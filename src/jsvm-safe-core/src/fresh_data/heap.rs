@@ -256,7 +256,7 @@ pub(super) fn delete_primitive(
     }
 }
 
-/// PutValue on a mandatory string own descriptor cannot invoke a setter
+/// `PutValue` on a mandatory string own descriptor cannot invoke a setter
 /// or mutate the primitive. Other primitive properties can reach an
 /// arbitrary inherited setter, so their effects remain opaque.
 pub(super) fn plan_primitive_write(
@@ -920,7 +920,7 @@ impl<T> Access<T> {
     }
 
     /// Rejection by an ordinary internal method has no effect before
-    /// PutValue/Delete converts false to TypeError in strict code.
+    /// `PutValue` or deletion converts false to `TypeError` in strict code.
     fn rejected(strict: Option<bool>, result: T) -> Self {
         Self::from_paths(
             (strict != Some(true)).then_some(result),
