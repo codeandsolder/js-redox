@@ -253,27 +253,31 @@ impl Analyzer<'_, '_> {
         // The RHS value is still a temporary root. Classify its acquisition
         // before any scope-exit heap collection; neither classification
         // reads a dynamic property nor executes user code.
-        // The same proof excludes both sync and async iterator methods:
-        // every possible untracked symbol descriptor is noncallable.
-        let fails = if iterable && environment.reachable() {
+        // The same acquisition proof excludes sync and async iterator
+        // methods. For-in instead classifies the complete descriptor graph.
+        let no_iteration = if !environment.reachable() {
+            Some(false)
+        } else if iterable {
             self.iterator_acquisition_fails(source.as_ref(), environment)
         } else {
-            Some(false)
+            source.as_ref().map_or(Some(false), |source| {
+                self.heap_result(environment.definitely_empty_enumeration(source, self.budget))
+            })
         };
         let exited = self.leave_instance(ticket, environment);
         if !exited {
             return None;
         }
-        let fails = fails?;
+        let no_iteration = no_iteration?;
         if !environment.reachable() {
             return Some(Flow::no_paths());
         }
-        if fails {
-            self.intrinsic_throw(environment)?;
-            return Some(Flow::no_paths());
-        }
-        if !iterable && source.as_ref().is_some_and(Fact::is_nullish) {
-            // Nullish for-in sources immediately finish with undefined.
+        if no_iteration {
+            if iterable {
+                self.intrinsic_throw(environment)?;
+                return Some(Flow::no_paths());
+            }
+            // A proven empty for-in source completes with undefined.
             return Some(Flow::normal(CompletionValue::undefined()));
         }
         Some(self.opaque_statement(statement, environment))

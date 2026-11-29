@@ -1897,6 +1897,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_enumeration_preserves_complete_prototype_shapes() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let a=[7],o={__proto__:null};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7],p={__proto__:null},o={__proto__:p};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7],o={__proto__:null,x:1};delete o.x;for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7],o={__proto__:null,get x(){throw 1}};delete o.x;for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7],o={__proto__:null,...null,...false,...''};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("function f(flag){let a=[7],p={__proto__:null},q={__proto__:p},o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}", &[("a[0]", "7")]),
+            ("let a=[0],p={__proto__:null};for(let k in (a[0]=7,{__proto__:p})){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7],o={__proto__:null};outer:for(a[(a[0]=9,0)] in o){a[0]=8;break outer;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7],o={};for(let k in o){a[0]=9;}a[0];", &[]),
+            ("let a=[7],p={__proto__:null,x:1},o={__proto__:p};for(let k in o){a[0]=9;}a[0];", &[]),
+            ("let a=[7],o={__proto__:null,get x(){throw 1}};for(let k in o){a[0]=9;}a[0];", &[]),
+            ("let o={__proto__:null,[Symbol.iterator]:7},a=[7];for(let k in o){a[0]=9;}a[0];", &[]),
+            ("function f(flag){let a=[7],p={__proto__:null},q={__proto__:null,x:1},o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}", &[]),
+            ("let a=[7],o={__proto__:null,...[1]};for(let k in o){a[0]=9;}a[0];", &[]),
+            ("let a=[1,2],o={__proto__:null,...a};o.length;o[0];o[1];", &[("o.length", "void 0"), ("o[0]", "1"), ("o[1]", "2")]),
+            ("let a=[];a.length=7;let o={__proto__:null,...a};o.length;for(let k in o){a[0]=9;}a.length;", &[("o.length", "void 0"), ("a.length", "7")]),
+        ])
+    }
+
+    #[test]
     fn noncallable_iterator_and_empty_enumeration_completions() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             ("let o={__proto__:null,[Symbol.iterator]:0},a=[7];try{let [x]=o;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
