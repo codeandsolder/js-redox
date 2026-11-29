@@ -1251,7 +1251,7 @@ fn depythonify_safe_deob_property_presence_runtime_equivalence() -> Result<()> {
         "let o=new Proxy({},{has(t,k){events.push(k);return true}});'x' in o;",
         "let a=[7],o={ __proto__: null,x:1};[(a[0]=9,'x') in o,a[0]];",
         "function f(){'use strict';return 'callee' in arguments;}f();",
-        "function f(k){let p={ __proto__: null,x:7},o={ __proto__: p,get [k](){throw 1}};return 'x' in o;}[f('x'),f('y')];",
+        "function f(k){let o={get [k](){throw 1},__proto__:{ __proto__: null,x:7}};return 'x' in o;}[f('x'),f('y')];",
         "function f(k){let o={ __proto__: null,get [k](){throw 1}},a=[7];return ['x' in o,a[0]];}[f('x'),f('y')];",
     ];
     script_eval_runtime_equivalence(&sources, "property-presence")

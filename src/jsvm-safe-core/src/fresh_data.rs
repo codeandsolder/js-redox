@@ -1987,7 +1987,7 @@ mod tests {
             ("function f(k){let o={x:7,get [k](){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
             ("function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };'x' in o;}", vec![]),
             ("let o={ __proto__: null,'null':7,'true':8};null in o;true in o;", vec![("null in o","true"),("true in o","true")]),
-            ("function f(k){let p={ __proto__: null,x:7},o={ __proto__: p,get [k](){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
+            ("function f(k){let o={get [k](){throw 1},__proto__:{ __proto__: null,x:7}};'x' in o;}", vec![("'x' in o","true")]),
         ] {
             let expected = expected.into_iter().map(|(text,value)|(text.to_owned(),value.to_owned())).collect::<Vec<_>>();
             assert_eq!(observed(source, true)?, expected, "{source}");
