@@ -1230,6 +1230,27 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_indexed_descriptor_ranges_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let a=[7,...[8,9]];a.length=1;let o={__proto__:null,...a};[o[0],o[1],o.x];",
+        "let a=[,...[8,9]];a.length=1;let o={__proto__:null,...a};[o[0],o[1]];",
+        "let a=[7,...[8]];let o={__proto__:null,...a,named:9};[o.named,o.missing,o['4294967295'],o[0],o[1]];",
+        "let a=[...[]];a.length=0;let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];",
+        "let a=[7,...[8,9]];a.length=1;a.length=10;let o={__proto__:null,...a};[o[0],o[1],o[9]];",
+        "function f(flag){let a=[7,...[8,9]];if(flag)a.length=1;let o={__proto__:null,...a};return [o[0],o[1],o.x];}[f(true),f(false)];",
+        "let a=[7,...[8,9]];a.length=2;let o={__proto__:null,...a};[o[0],o[1],o[2],o['01']];",
+        "let a=[7,...[8],...[]];a.length=1;let o={__proto__:null,...a};[o[0],o[1]];",
+        "let a=[...[]],o={__proto__:null,...a},b=[7];try{let []=o;}catch{}b[0];",
+        "Array.prototype[Symbol.iterator]=function*(){yield 9;yield 8;};let a=[7,...[1]];a.length=2;let o={__proto__:null,...a};[o[0],o[1],o[2],o.x];",
+        "let a=[7,...[8]];a['01']=9;a['4294967295']=8;a.length=0;let o={__proto__:null,...a};[o[0],o['01'],o['4294967295']];",
+        "function f(k){let a={__proto__:null,[k]:7},o={__proto__:null,...a};return [o[0],o.x];}[f('0'),f('x')];",
+        "let a=[7,...[8,9]],b={__proto__:null,0:6,2:4,...a};[b[0],b[1],b[2],b.x];",
+    ];
+    script_eval_runtime_equivalence(&sources, "indexed-descriptor-ranges")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_empty_enumeration_runtime_equivalence() -> Result<()> {
     let sources = [
         "let a=[7],o={ __proto__: null };for(let k in o){a[0]=9;}a[0];",

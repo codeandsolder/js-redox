@@ -54,7 +54,7 @@ impl Analyzer<'_, '_> {
     pub(super) fn iterator_rest(&mut self, environment: &mut Environment) -> Option<Fact> {
         self.exhaust_iterator(environment);
         let mut data = OwnData::new(AllocationKind::Array);
-        data.unknown_array_tail();
+        data.unknown_array_tail(0);
         data.define_data("length".into(), None);
         self.allocate(environment, data, false).fact
     }
