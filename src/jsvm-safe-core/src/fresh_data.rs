@@ -1962,6 +1962,7 @@ mod tests {
             ("let a=[7,...[8],...[]];a.length=1;let o={__proto__:null,...a};o[0];o[1];", &[("o[0]","7"),("o[1]","void 0")]),
             ("let a=[...[]];a.length=0;let o={__proto__:null,...a};let b=[7];try{let []=o;}catch{}b[0];", &[("b[0]","7")]),
             ("let a=[...[]],o={__proto__:null,...a},b=[7];try{let []=o;}catch{}b[0];", &[("b[0]","7")]),
+            ("let a=[...[]];a.length=1;delete a[0];let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];", &[("b[0]","7")]),
         ])
     }
 

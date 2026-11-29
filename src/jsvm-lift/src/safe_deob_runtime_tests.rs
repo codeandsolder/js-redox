@@ -1245,6 +1245,7 @@ fn depythonify_safe_deob_indexed_descriptor_ranges_runtime_equivalence() -> Resu
         "let a=[7,...[8]];a['01']=9;a['4294967295']=8;a.length=0;let o={__proto__:null,...a};[o[0],o['01'],o['4294967295']];",
         "function f(k){let a={__proto__:null,[k]:7},o={__proto__:null,...a};return [o[0],o.x];}[f('0'),f('x')];",
         "let a=[7,...[8,9]],b={__proto__:null,0:6,2:4,...a};[b[0],b[1],b[2],b.x];",
+        "let a=[...[8,9]];a.length=1;delete a[0];let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];",
     ];
     script_eval_runtime_equivalence(&sources, "indexed-descriptor-ranges")
 }
