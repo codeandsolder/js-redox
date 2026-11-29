@@ -1230,6 +1230,32 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_empty_enumeration_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let a=[7],o={__proto__:null};for(let k in o){a[0]=9;}a[0];",
+        "let a=[7],p={__proto__:null},o={__proto__:p};for(let k in o){a[0]=9;}a[0];",
+        "let a=[7],o={__proto__:null,x:1};delete o.x;for(let k in o){a[0]=9;}a[0];",
+        "let a=[7],o={__proto__:null,get x(){events.push('get');throw 1}};delete o.x;for(let k in o){a[0]=9;}a[0];",
+        "let a=[7],o={__proto__:null,...null,...false,...''};for(let k in o){a[0]=9;}a[0];",
+        "function f(flag){let a=[7],p={__proto__:null},q={__proto__:p},o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}[f(true),f(false)];",
+        "let a=[0],p={__proto__:null};for(let k in (a[0]=7,{__proto__:p})){a[0]=9;}a[0];",
+        "let a=[7],o={__proto__:null};outer:for(a[(a[0]=9,0)] in o){a[0]=8;break outer;}a[0];",
+        "Object.prototype.x=1;let a=[7],o={};for(let k in o){events.push(k);a[0]=9;}a[0];",
+        "let a=[7],p={__proto__:null,x:1},o={__proto__:p};for(let k in o){events.push(k);a[0]=9;}a[0];",
+        "let a=[7],o={__proto__:null,get x(){events.push('get');throw 1}};for(let k in o){events.push(k);a[0]=9;}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:7},a=[7];for(let k in o){a[0]=9;}a[0];",
+        "function f(flag){let a=[7],p={__proto__:null},q={__proto__:null,x:1},o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}[f(true),f(false)];",
+        "let a=[7],o={__proto__:null,...[1]};for(let k in o){a[0]=9;}a[0];",
+        "let a=[1,2],o={__proto__:null,...a};[o.length,o[0],o[1]];",
+        "let a=[];a.length=7;let o={__proto__:null,...a};events.push(o.length);for(let k in o){a[0]=9;}a.length;",
+        "let a=[];a[0]=7;delete a[0];let o={__proto__:null,...a};for(let k in o){a[0]=9;}[a.length,a[0]];",
+        "let a=[7],p={__proto__:null};7;for(let k in p){events.push(k)}",
+    ];
+    script_eval_runtime_equivalence(&sources, "empty-enumeration")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_iterator_acquisition_runtime_equivalence() -> Result<()> {
     let sources = [
         "let o={__proto__:null,[Symbol.iterator]:0},a=[7];try{let [x]=o;a[0]=9;}catch(e){events.push(e.name)}a[0];",
