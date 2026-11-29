@@ -895,6 +895,7 @@ fn depythonify_safe_deob_declarative_var_runtime_equivalence() -> Result<()> {
     for source in [
         "function f(){var a=[7];with({a:[2]}){var a=[9];events.push(a[0]);}return a[0];}f();",
         "function f(){var a=[7];with(new Proxy({},{has(t,k){if(k==='b')a[0]=9;return false;}})){var b=a[0];return b;}}f();",
+        "let o={ x: 7 };with(o){events.push(delete x)}o.x;",
     ] {
         let result = deobfuscate_source(
             source,
@@ -1357,7 +1358,7 @@ fn depythonify_safe_deob_delete_value_runtime_equivalence() -> Result<()> {
         "let f=function(a){let r=[delete arguments,delete a];return r};let r=f(7);[r[0],r[1]];",
         "function f(){var x=7;return [delete x,x]}f();",
         "let a=[7],r=[delete unknown];[r[0],a[0]];",
-        "let o={ x: 7 };with(o){events.push(delete x)}o.x;",
+        "let a=[7];var x=9;let r=[delete x];[r[0],a[0]];",
         "let a=[7],o={get x(){events.push('get');a[0]=9;return 0}};[delete (0,o.x),a[0]];",
         "let a=[7],f=()=>{a[0]=9;return 0};[delete f?.(),a[0]];",
     ];
