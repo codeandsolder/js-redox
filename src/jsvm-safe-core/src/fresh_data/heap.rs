@@ -731,6 +731,39 @@ impl Properties {
                 .all(|property| !matches!(property, Property::Opaque))
     }
 
+    /// Indexed summaries may have every possible enumerable key overridden
+    /// by an explicit descriptor. Count those keys rather than expanding the
+    /// interval; the exact descriptors are visited separately by enumeration.
+    fn has_unlisted_enumerable_keys(&self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
+        if self.unlisted.may_enumerate() {
+            return Ok(true);
+        }
+        charge(budget, self.indexed.ranges.len())?;
+        let mut remaining = self
+            .indexed
+            .ranges
+            .iter()
+            .filter(|range| range.property.may_enumerate())
+            .map(|range| u64::from(range.end - range.start))
+            .sum::<u64>();
+        if remaining == 0 {
+            return Ok(false);
+        }
+        if remaining > u64::try_from(self.listed.len()).unwrap_or(u64::MAX) {
+            return Ok(true);
+        }
+        charge(budget, self.listed.capacity())?;
+        for key in self.listed.keys() {
+            charge(budget, key.len())?;
+            if canonical_array_index_key(key)
+                .is_some_and(|index| self.indexed.get(index).may_enumerate())
+            {
+                remaining -= 1;
+            }
+        }
+        Ok(remaining != 0)
+    }
+
     fn define_unknown(
         &mut self,
         definition: &Property,
@@ -2118,15 +2151,7 @@ impl Environment {
             let Some(data) = data else {
                 return Ok(PrototypeVisit::Stop);
             };
-            charge(budget, data.properties.indexed.ranges.len())?;
-            if data.properties.unlisted.may_enumerate()
-                || data
-                    .properties
-                    .indexed
-                    .ranges
-                    .iter()
-                    .any(|range| range.property.may_enumerate())
-            {
+            if data.properties.has_unlisted_enumerable_keys(budget)? {
                 // There may be an untracked enumerable string key.
                 return Ok(PrototypeVisit::Unknown);
             }
@@ -3072,8 +3097,10 @@ mod tests {
     #[test]
     fn indexed_ranges_preserve_sparse_overrides_and_key_domains() -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("index-key-domains");
-        let mut left = Properties::default();
-        left.indexed = IndexedProperties::tail(2, Property::maybe_data(None));
+        let mut left = Properties {
+            indexed: IndexedProperties::tail(2, Property::maybe_data(None)),
+            ..Properties::default()
+        };
         let mut right = Properties::default();
         right.insert(
             "1".into(),
@@ -3099,6 +3126,23 @@ mod tests {
         assert!(matches!(left.get("0"), Property::MaybeData(_)));
         assert!(matches!(left.get("x"), Property::MaybeData(_)));
         assert!(matches!(left.unlisted, Property::MaybeData(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn finite_index_ranges_can_be_fully_shadowed_without_expansion() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("finite-index-overrides");
+        let mut properties = Properties {
+            indexed: IndexedProperties::tail(3, Property::maybe_data(None)),
+            ..Properties::default()
+        };
+        properties.indexed.truncate(6, Strength::Strong, &budget)?;
+        properties.insert("3".into(), Property::Absent);
+        properties.insert("4".into(), Property::hidden_data(None));
+        properties.insert("05".into(), Property::Absent);
+        assert!(properties.has_unlisted_enumerable_keys(&budget)?);
+        properties.insert("5".into(), Property::data(None));
+        assert!(!properties.has_unlisted_enumerable_keys(&budget)?);
         Ok(())
     }
 
