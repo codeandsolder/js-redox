@@ -1357,7 +1357,7 @@ fn depythonify_safe_deob_delete_value_runtime_equivalence() -> Result<()> {
         "let f=function(a){let r=[delete arguments,delete a];return r};let r=f(7);[r[0],r[1]];",
         "function f(){var x=7;return [delete x,x]}f();",
         "let a=[7],r=[delete unknown];[r[0],a[0]];",
-        "let o={x:7};with(o){events.push(delete x)}o.x;",
+        "let o={ x: 7 };with(o){events.push(delete x)}o.x;",
         "let a=[7],o={get x(){events.push('get');a[0]=9;return 0}};[delete (0,o.x),a[0]];",
         "let a=[7],f=()=>{a[0]=9;return 0};[delete f?.(),a[0]];",
     ];
