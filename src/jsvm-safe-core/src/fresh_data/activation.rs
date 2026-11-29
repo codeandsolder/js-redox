@@ -481,15 +481,8 @@ impl<'ast> Analyzer<'_, 'ast> {
     }
 
     fn definitely_noncallable(&mut self, fact: Option<&Fact>, environment: &Environment) -> bool {
-        match fact {
-            Some(Fact::Primitive(_)) => true,
-            Some(Fact::Objects(locations)) => {
-                self.heap_result(environment.reference_type(locations, self.budget))
-                    .flatten()
-                    == Some("object")
-            }
-            None => false,
-        }
+        self.heap_result(environment.definitely_noncallable(fact, self.budget))
+            .unwrap_or(false)
     }
 
     pub(super) fn definitely_nonconstructor(

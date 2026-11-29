@@ -1897,6 +1897,35 @@ mod tests {
     }
 
     #[test]
+    fn noncallable_iterator_and_empty_enumeration_completions() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let o={__proto__:null,[Symbol.iterator]:0},a=[7];try{let [x]=o;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:false},a=[7];try{[a[0]]=o;}catch{}a[0];", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:'bad'},a=[7];try{[...o,a[0]=9];}catch{}a[0];", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:{}},a=[7];try{(()=>{})(...o,a[0]=9);}catch{}a[0];", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:[]},a=[7];try{new (function(){}) (...o,a[0]=9);}catch{}a[0];", &[("a[0]", "7")]),
+            ("let p={__proto__:null,[Symbol.iterator]:7},o={__proto__:p},a=[7];try{let [...r]=o;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
+            ("function f(flag){let p={__proto__:null,[Symbol.iterator]:7},q={__proto__:null},o={__proto__:flag?p:q},a=[7];try{let []=o;a[0]=9;}catch{}return a[0];}", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:7},a=[0];try{let []=(a[0]=7,o);a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:7},a=[7],f=([x])=>{a[0]=9};try{f(o)}catch{}a[0];", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:()=>({next(){return {done:true}}})},a=[7];try{let []=o;}catch{}a[0];", &[]),
+            ("let o={__proto__:null,get [Symbol.iterator](){return 7}},a=[7];try{let []=o;}catch{}a[0];", &[]),
+            ("let o={ [Symbol.iterator]:7 },a=[7];try{let []=o;}catch{}a[0];", &[]),
+            ("let a=[7];try{for(let x of null){a[0]=9;}}catch{}a[0];", &[("a[0]", "7")]),
+            ("let a=[0];try{for(let x of (a[0]=7,null)){a[0]=9;}}catch{}a[0];", &[("a[0]", "7")]),
+            ("let a=[7];try{for(a[(a[0]=9,0)] of null){a[0]=8;}}catch{}a[0];", &[("a[0]", "7")]),
+            ("let o={__proto__:null,[Symbol.iterator]:7},a=[7];try{outer:for(const x of o){a[0]=9;break outer;}}catch{}a[0];", &[("a[0]", "7")]),
+            ("let a=[7];for(let x in null){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("let a=[0];for(let x in (a[0]=7,void 0)){a[0]=9;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7];for(a[(a[0]=9,0)] in null){a[0]=8;}a[0];", &[("a[0]", "7")]),
+            ("let a=[7];try{for(let x of [1]){a[0]=9;}}catch{}a[0];", &[]),
+            ("let a=[7];for(let x in { x: 1 }){a[0]=9;}a[0];", &[]),
+            ("function f(){let a=[7];for(var x=(a[0]=9) in null){a[0]=8;}return a[0];}", &[("a[0]", "9")]),
+            ("function f(){let a=[0];for(var x=(a[0]=7) in (a[0]=9,null)){}return a[0];}", &[("a[0]", "9")]),
+        ])
+    }
+
+    #[test]
     fn iterator_paths_preserve_acquisition_order_and_fresh_rest_arrays(
     ) -> Result<(), BudgetExceeded> {
         for (source, expected) in [

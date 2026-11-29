@@ -1295,6 +1295,23 @@ impl Environment {
         Ok(callable.map(|kind| if kind { "function" } else { "object" }))
     }
 
+    /// Internal callability is independent of ordinary property values.
+    /// A primitive or a set of proven non-callable allocation identities
+    /// cannot be invoked. Unknown values and lost identities prove nothing.
+    pub(super) fn definitely_noncallable(
+        &self,
+        fact: Option<&Fact>,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        match fact {
+            Some(Fact::Primitive(_)) => Ok(true),
+            Some(Fact::Objects(locations)) => {
+                Ok(self.reference_type(locations, budget)? == Some("object"))
+            }
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn get(&self, cell: CellId) -> Option<&Fact> {
         self.bindings.get(cell)
     }
@@ -1789,9 +1806,11 @@ impl Environment {
         Ok(Access::from_paths(found.then_some(()), throws))
     }
 
-    /// No well-known symbol can resolve to a method if its summarized
-    /// descriptor is absent/nullish throughout a proven prototype chain.
-    /// Never assume the ambient Symbol binding or an intrinsic prototype.
+    /// `GetIterator` fails without a user-code call when every possible
+    /// descriptor either throws intrinsically or resolves to a noncallable
+    /// value. An absent key contributes undefined through the same lookup.
+    /// The unlisted-property summary covers unknown symbol keys; never
+    /// assume the ambient `Symbol` binding or an intrinsic prototype.
     pub(super) fn definitely_noniterable(
         &self,
         source: &Fact,
@@ -1800,20 +1819,17 @@ impl Environment {
         match source {
             Fact::Primitive(value) => Ok(matches!(value, Value::Null | Value::Undefined)),
             Fact::Objects(locations) => {
-                let mut absent = true;
+                let mut noncallable = true;
                 let resolved = self.visit_resolved_data(
                     locations,
                     LookupKey::UntrackedSymbol,
                     budget,
                     |value| {
-                        absent &= matches!(
-                            value.and_then(Fact::primitive),
-                            Some(Value::Null | Value::Undefined)
-                        );
+                        noncallable &= self.definitely_noncallable(value, budget)?;
                         Ok(())
                     },
                 )?;
-                Ok(matches!(resolved, Access::Normal(())) && absent)
+                Ok(!matches!(resolved, Access::Opaque) && noncallable)
             }
         }
     }

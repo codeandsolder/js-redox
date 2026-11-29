@@ -1230,6 +1230,44 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_iterator_acquisition_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let o={__proto__:null,[Symbol.iterator]:0},a=[7];try{let [x]=o;a[0]=9;}catch(e){events.push(e.name)}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:false},a=[7];try{[a[0]]=o;}catch(e){events.push(e.name)}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:'bad'},a=[7];try{[...o,a[0]=9];}catch(e){events.push(e.name)}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:{}},a=[7];try{(()=>{})(...o,a[0]=9);}catch(e){events.push(e.name)}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:[]},a=[7];try{new (function(){}) (...o,a[0]=9);}catch(e){events.push(e.name)}a[0];",
+        "let p={__proto__:null,[Symbol.iterator]:7},o={__proto__:p},a=[7];try{let [...r]=o;a[0]=9;}catch(e){events.push(e.name)}a[0];",
+        "function f(flag){let p={__proto__:null,[Symbol.iterator]:7},q={__proto__:null},o={__proto__:flag?p:q},a=[7];try{let []=o;a[0]=9;}catch(e){events.push(e.name)}return a[0];}[f(true),f(false)];",
+        "let o={__proto__:null,[Symbol.iterator]:7},a=[0];try{let []=(a[0]=7,o);a[0]=9;}catch(e){events.push(e.name)}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:7},a=[7],f=([x])=>{a[0]=9};try{f(o)}catch(e){events.push(e.name)}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:()=>({next(){return {done:true}}})},a=[7];let []=o;a[0];",
+        "let a=[7],o={__proto__:null,get [Symbol.iterator](){a[0]=9;return 7}};try{let []=o;}catch(e){events.push(e.name)}a[0];",
+        "let o={ [Symbol.iterator]:7 },a=[7];try{let []=o;}catch(e){events.push(e.name)}a[0];",
+        "let a=[7];try{for(let x of null){a[0]=9;}}catch(e){events.push(e.name)}a[0];",
+        "let a=[0];try{for(let x of (a[0]=7,null)){a[0]=9;}}catch(e){events.push(e.name)}a[0];",
+        "let a=[7];try{for(a[(a[0]=9,0)] of null){a[0]=8;}}catch(e){events.push(e.name)}a[0];",
+        "let o={__proto__:null,[Symbol.iterator]:7},a=[7];try{outer:for(const x of o){a[0]=9;break outer;}}catch(e){events.push(e.name)}a[0];",
+        "let a=[7];for(let x in null){a[0]=9;}a[0];",
+        "let a=[0];for(let x in (a[0]=7,void 0)){a[0]=9;}a[0];",
+        "let a=[7];for(a[(a[0]=9,0)] in null){a[0]=8;}a[0];",
+        "let a=[7];try{for(let x of [1]){a[0]=9;}}catch{}a[0];",
+        "let a=[7];for(let x in { x: 1 }){a[0]=9;}a[0];",
+        "function f(){let a=[7];for(var x=(a[0]=9) in null){a[0]=8;}return a[0];}f();",
+        "function f(){let a=[0];for(var x=(a[0]=7) in (a[0]=9,null)){}return a[0];}f();",
+        "let a=[7];for(var x=(a[0]=9) in null){a[0]=8;}a[0];",
+        "function f(){let a=[7];try{for(var x=(()=>{a[0]=9;throw 1})() in (a[0]=8,null)){a[0]=6}}catch(e){events.push(e)}return a[0];}f();",
+        "7;for(let x in null){events.push(x)}",
+        "let a=[7],x=null;try{for(let x of x){a[0]=9;}}catch(e){events.push(e.name)}a[0];",
+        "let a=[7];for(let x of { [Symbol.iterator](){a[0]=9;return {next(){return {done:true}}}} }){a[0]=8}a[0];",
+        "let a=[7];for(let x in new Proxy({},{ownKeys(){a[0]=9;return []}})){a[0]=8}a[0];",
+        "let a=[7];try{for(let x of (()=>{a[0]=9;throw 1})()){a[0]=8;}}catch(e){events.push(e)}a[0];",
+    ];
+    script_eval_runtime_equivalence(&sources, "iterator-acquisition")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_iterator_paths_runtime_equivalence() -> Result<()> {
     let sources = [
         "let a=[7];try{let []=null;}catch{}a[0];",
