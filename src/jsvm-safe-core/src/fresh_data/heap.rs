@@ -477,6 +477,29 @@ impl Property {
         }
     }
 
+    fn same_descriptor(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
+        match (self, other) {
+            (Self::Absent, Self::Absent)
+            | (Self::Opaque, Self::Opaque)
+            | (Self::Restricted, Self::Restricted) => Ok(true),
+            (Self::Data(left), Self::Data(right))
+            | (Self::MaybeData(left), Self::MaybeData(right)) => {
+                if left.enumerable != right.enumerable {
+                    return Ok(false);
+                }
+                match (&left.storage, &right.storage) {
+                    (DataStorage::Cell(left), DataStorage::Cell(right)) => Ok(left == right),
+                    (DataStorage::Value(None), DataStorage::Value(None)) => Ok(true),
+                    (DataStorage::Value(Some(left)), DataStorage::Value(Some(right))) => {
+                        left.same_fact(right, budget)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn assigned(&self, value: Option<Fact>) -> Self {
         let enumerable = match self {
             Self::Data(descriptor) => descriptor.enumerable,
@@ -500,6 +523,133 @@ impl Property {
     }
 }
 
+/// Sparse, disjoint half-open ranges of possible own array-index descriptors.
+/// Gaps are absent. The upper endpoint excludes 2^32 - 1, which is an
+/// ordinary string key rather than an array index.
+#[derive(Clone, Default)]
+struct IndexedProperties {
+    ranges: Vec<IndexRange>,
+}
+
+#[derive(Clone)]
+struct IndexRange {
+    start: u32,
+    end: u32,
+    property: Property,
+}
+
+impl IndexedProperties {
+    fn tail(start: u32, property: Property) -> Self {
+        let mut result = Self::default();
+        if start < u32::MAX && !matches!(property, Property::Absent) {
+            result.ranges.push(IndexRange {
+                start,
+                end: u32::MAX,
+                property,
+            });
+        }
+        result
+    }
+
+    fn get(&self, index: u32) -> &Property {
+        self.ranges
+            .get(self.ranges.partition_point(|range| range.end <= index))
+            .filter(|range| range.start <= index)
+            .map_or(&Property::Absent, |range| &range.property)
+    }
+
+    fn charge_clone(&self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        charge(budget, self.ranges.len())?;
+        for range in &self.ranges {
+            charge(budget, range.property.clone_weight())?;
+        }
+        Ok(())
+    }
+
+    fn at(&self, index: u32, cursor: &mut usize) -> (&Property, u32) {
+        while let Some(range) = self.ranges.get(*cursor) {
+            if index < range.start {
+                return (&Property::Absent, range.start);
+            }
+            if index < range.end {
+                return (&range.property, range.end);
+            }
+            *cursor += 1;
+        }
+        (&Property::Absent, u32::MAX)
+    }
+
+    /// The common partition of both summaries is sufficient for either a
+    /// control-flow join or an enumerable-property overlay. No per-index
+    /// iteration is needed, even for an array at the maximum length.
+    fn combine(
+        &self,
+        other: &Self,
+        operation: impl Fn(&Property, &Property) -> Property,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        if self.ranges.is_empty() && other.ranges.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut result = Self::default();
+        let (mut left_cursor, mut right_cursor, mut index) = (0, 0, 0);
+        while index < u32::MAX {
+            let (left, left_end) = self.at(index, &mut left_cursor);
+            let (right, right_end) = other.at(index, &mut right_cursor);
+            let end = left_end.min(right_end);
+            left.charge_pair(right, budget)?;
+            let property = operation(left, right);
+            if !matches!(property, Property::Absent) {
+                if let Some(last) = result.ranges.last_mut() {
+                    if last.end == index && last.property.same_descriptor(&property, budget)? {
+                        last.end = end;
+                        index = end;
+                        continue;
+                    }
+                }
+                result.ranges.push(IndexRange {
+                    start: index,
+                    end,
+                    property,
+                });
+            }
+            index = end;
+        }
+        Ok(result)
+    }
+
+    fn truncate(
+        &mut self,
+        end: u32,
+        strength: Strength,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        if self.ranges.last().is_none_or(|range| range.end <= end) {
+            return Ok(());
+        }
+        match strength {
+            Strength::Strong => {
+                let keep = self.ranges.partition_point(|range| range.start < end);
+                charge(
+                    budget,
+                    self.ranges.len().saturating_sub(keep).saturating_add(1),
+                )?;
+                self.ranges.truncate(keep);
+                if let Some(last) = self.ranges.last_mut() {
+                    last.end = last.end.min(end);
+                }
+            }
+            Strength::Weak => {
+                self.charge_clone(budget)?;
+                let mut truncated = self.clone();
+                truncated.truncate(end, Strength::Strong, budget)?;
+                *self = self.combine(&truncated, Property::join, budget)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Enumerably copied properties are always writable own data on the
 /// fresh destination, regardless of the source's prototype. Reuse the
 /// same sparse descriptor lattice for source joins and destination overlays.
@@ -507,6 +657,7 @@ impl Property {
 struct Properties {
     listed: HashMap<String, Property>,
     unlisted: Property,
+    indexed: IndexedProperties,
 }
 
 impl Default for Properties {
@@ -514,6 +665,7 @@ impl Default for Properties {
         Self {
             listed: HashMap::new(),
             unlisted: Property::Absent,
+            indexed: IndexedProperties::default(),
         }
     }
 }
@@ -531,7 +683,13 @@ impl Property {
 
 impl Properties {
     fn get(&self, key: &str) -> &Property {
-        self.listed.get(key).unwrap_or(&self.unlisted)
+        self.listed
+            .get(key)
+            .unwrap_or_else(|| self.unlisted_for_key(key))
+    }
+
+    fn unlisted_for_key(&self, key: &str) -> &Property {
+        canonical_array_index_key(key).map_or(&self.unlisted, |index| self.indexed.get(index))
     }
 
     fn insert(&mut self, key: String, property: Property) {
@@ -556,11 +714,17 @@ impl Properties {
         for (key, property) in &self.listed {
             charge(budget, key.len().saturating_add(property.clone_weight()))?;
         }
-        charge(budget, self.unlisted.clone_weight())
+        charge(budget, self.unlisted.clone_weight())?;
+        self.indexed.charge_clone(budget)
     }
 
     fn data_only(&self) -> bool {
         !matches!(self.unlisted, Property::Opaque)
+            && self
+                .indexed
+                .ranges
+                .iter()
+                .all(|range| !matches!(range.property, Property::Opaque))
             && self
                 .listed
                 .values()
@@ -579,6 +743,9 @@ impl Properties {
         }
         self.unlisted.charge_pair(definition, budget)?;
         self.unlisted = self.unlisted.join(definition);
+        charge(budget, definition.clone_weight())?;
+        let unknown = IndexedProperties::tail(0, definition.clone());
+        self.indexed = self.indexed.combine(&unknown, Property::join, budget)?;
         Ok(())
     }
 
@@ -603,13 +770,15 @@ impl Properties {
         for (key, property) in &other.listed {
             charge(budget, key.len())?;
             if !self.listed.contains_key(key) {
-                self.unlisted.charge_pair(property, budget)?;
-                self.listed
-                    .insert(key.clone(), operation(&self.unlisted, property));
+                let left = self.unlisted_for_key(key);
+                left.charge_pair(property, budget)?;
+                let merged = operation(left, property);
+                self.listed.insert(key.clone(), merged);
             }
         }
         self.unlisted.charge_pair(&other.unlisted, budget)?;
         self.unlisted = operation(&self.unlisted, &other.unlisted);
+        self.indexed = self.indexed.combine(&other.indexed, operation, budget)?;
         Ok(())
     }
 
@@ -697,6 +866,7 @@ impl OwnData {
         // Function-specific own descriptors (name, length, prototype,
         // arguments and caller) are not ordinary writable literal slots.
         data.properties.unlisted = Property::Opaque;
+        data.properties.indexed = IndexedProperties::tail(0, Property::Opaque);
         data.closure = origin;
         data
     }
@@ -766,8 +936,8 @@ impl OwnData {
 
     /// Array spread cannot overwrite any of the already created prefix
     /// elements. Unknown later indices are data or absent, never accessors.
-    pub(super) fn unknown_array_tail(&mut self) {
-        self.properties.unlisted = Property::maybe_data(None);
+    pub(super) fn unknown_array_tail(&mut self, start: u32) {
+        self.properties.indexed = IndexedProperties::tail(start, Property::maybe_data(None));
     }
 
     fn property(&self, key: &str) -> &Property {
@@ -799,10 +969,21 @@ impl OwnData {
             .listed
             .values_mut()
             .chain(std::iter::once(&mut properties.unlisted))
+            .chain(
+                properties
+                    .indexed
+                    .ranges
+                    .iter_mut()
+                    .map(|range| &mut range.property),
+            )
         {
             *property =
                 std::mem::replace(property, Property::Absent).into_enumerable(cells, budget)?;
         }
+        properties
+            .indexed
+            .ranges
+            .retain(|range| !matches!(range.property, Property::Absent));
         Ok(properties.data_only().then_some(properties))
     }
 
@@ -875,6 +1056,7 @@ impl OwnData {
                     *property = strength.replace(property, Property::Absent, budget)?;
                 }
             }
+            self.properties.indexed.truncate(length, strength, budget)?;
             self.properties.replace(
                 key,
                 Property::hidden_data(Some(Fact::Primitive(Value::Number(f64::from(length))))),
@@ -1239,6 +1421,10 @@ impl<'b> Reachability<'b> {
         }
         for property in data.properties.listed.values() {
             self.property(property)?;
+        }
+        self.charge(data.properties.indexed.ranges.len())?;
+        for range in &data.properties.indexed.ranges {
+            self.property(&range.property)?;
         }
         self.property(&data.properties.unlisted)
     }
@@ -1932,7 +2118,15 @@ impl Environment {
             let Some(data) = data else {
                 return Ok(PrototypeVisit::Stop);
             };
-            if data.properties.unlisted.may_enumerate() {
+            charge(budget, data.properties.indexed.ranges.len())?;
+            if data.properties.unlisted.may_enumerate()
+                || data
+                    .properties
+                    .indexed
+                    .ranges
+                    .iter()
+                    .any(|range| range.property.may_enumerate())
+            {
                 // There may be an untracked enumerable string key.
                 return Ok(PrototypeVisit::Unknown);
             }
@@ -2833,6 +3027,82 @@ mod tests {
     }
 
     #[test]
+    fn indexed_ranges_join_overlay_and_truncate_at_boundaries() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("indexed-range-partitions");
+        let value = |n| Property::maybe_data(Some(Fact::Primitive(Value::Number(n))));
+        let mut left = IndexedProperties::tail(3, value(7.0));
+        left.truncate(9, Strength::Strong, &budget)?;
+        let mut right = IndexedProperties::tail(6, value(9.0));
+        right.truncate(12, Strength::Strong, &budget)?;
+        let joined = left.combine(&right, Property::join, &budget)?;
+        let overlay = left.combine(&right, |old, new| new.copied_over(old), &budget)?;
+        for index in [0, 2, 3, 5, 6, 8, 9, 11, 12, u32::MAX - 1] {
+            for (summary, operation) in [
+                (
+                    &joined,
+                    Property::join as fn(&Property, &Property) -> Property,
+                ),
+                (&overlay, |old, new| new.copied_over(old)),
+            ] {
+                assert!(summary
+                    .get(index)
+                    .same_descriptor(&operation(left.get(index), right.get(index)), &budget)?);
+            }
+        }
+        let mut weak = joined.clone();
+        weak.truncate(7, Strength::Weak, &budget)?;
+        let mut strong = joined.clone();
+        strong.truncate(7, Strength::Strong, &budget)?;
+        for index in [0, 3, 6, 7, 11, 12] {
+            assert!(weak
+                .get(index)
+                .same_descriptor(&joined.get(index).join(strong.get(index)), &budget)?);
+        }
+        let full = IndexedProperties::tail(0, Property::maybe_data(None));
+        let tiny_budget = WorkBudget::new("max-index-range", work_budget::BudgetLimits::work(32));
+        assert_eq!(
+            full.combine(&full, Property::join, &tiny_budget)?
+                .ranges
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_ranges_preserve_sparse_overrides_and_key_domains() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("index-key-domains");
+        let mut left = Properties::default();
+        left.indexed = IndexedProperties::tail(2, Property::maybe_data(None));
+        let mut right = Properties::default();
+        right.insert(
+            "1".into(),
+            Property::data(Some(Fact::Primitive(Value::Number(7.0)))),
+        );
+        right.insert(
+            "2".into(),
+            Property::data(Some(Fact::Primitive(Value::Number(9.0)))),
+        );
+        left.copy_from(&right, &budget)?;
+        assert!(matches!(left.get("0"), Property::Absent));
+        assert!(matches!(left.get("1"), Property::Data(_)));
+        assert!(matches!(left.get("2"), Property::Data(_)));
+        assert!(matches!(left.get("3"), Property::MaybeData(_)));
+        assert!(matches!(left.get("4294967294"), Property::MaybeData(_)));
+        for key in ["4294967295", "01", "-1", "x", "length"] {
+            assert!(matches!(left.get(key), Property::Absent));
+        }
+        left.define_unknown(
+            &Property::data(Some(Fact::Primitive(Value::Number(7.0)))),
+            &budget,
+        )?;
+        assert!(matches!(left.get("0"), Property::MaybeData(_)));
+        assert!(matches!(left.get("x"), Property::MaybeData(_)));
+        assert!(matches!(left.unlisted, Property::MaybeData(_)));
+        Ok(())
+    }
+
+    #[test]
     fn local_weak_mutations_match_full_object_join() -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("weak-update-oracle");
         for kind in [AllocationKind::Ordinary, AllocationKind::Array] {
@@ -2844,7 +3114,7 @@ mod tests {
                 original.define_data("length".into(), Some(Fact::Primitive(Value::Number(4.0))));
                 original.define_accessor("getter".into());
                 if unknown_tail {
-                    original.unknown_array_tail();
+                    original.unknown_array_tail(0);
                 }
                 for (key, value) in [
                     ("0", Some(Fact::Primitive(Value::Number(8.0)))),

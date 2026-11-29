@@ -1184,8 +1184,10 @@ impl Analyzer<'_, '_> {
                     {
                         return self.barrier(environment);
                     }
-                    known_index = false;
-                    data.unknown_array_tail();
+                    if known_index {
+                        data.unknown_array_tail(u32::try_from(index).unwrap_or(u32::MAX));
+                        known_index = false;
+                    }
                     inert = false;
                 }
                 _ => {
@@ -1944,6 +1946,22 @@ mod tests {
             ("let a=[7];for(let x in { x: 1 }){a[0]=9;}a[0];", &[]),
             ("function f(){let a=[7];for(var x=(a[0]=9) in null){a[0]=8;}return a[0];}", &[("a[0]", "9")]),
             ("function f(){let a=[0];for(var x=(a[0]=7) in (a[0]=9,null)){}return a[0];}", &[("a[0]", "9")]),
+        ])
+    }
+
+    #[test]
+    fn indexed_descriptor_ranges_survive_copies_and_length_changes() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let a=[7,...[8,9]];a.length=1;let o={__proto__:null,...a};o[0];o[1];o.x;", &[("o[0]","7"),("o[1]","void 0"),("o.x","void 0")]),
+            ("let a=[,...[8,9]];a.length=1;let o={__proto__:null,...a};o[0];o[1];", &[("o[0]","void 0"),("o[1]","void 0")]),
+            ("let a=[7,...[8]];let o={__proto__:null,...a,named:9};o.named;o.missing;o['4294967295'];o[0];o[1];", &[("o.named","9"),("o.missing","void 0"),("o['4294967295']","void 0"),("o[0]","7")]),
+            ("let a=[...[]];a.length=0;let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];", &[("b[0]","7")]),
+            ("let a=[7,...[8,9]];a.length=1;a.length=10;let o={__proto__:null,...a};o[0];o[1];o[9];", &[("o[0]","7"),("o[1]","void 0"),("o[9]","void 0")]),
+            ("function f(flag){let a=[7,...[8,9]];if(flag)a.length=1;let o={__proto__:null,...a};o[0];o[1];o.x;}", &[("o[0]","7"),("o.x","void 0")]),
+            ("let a=[7,...[8,9]];a.length=2;let o={__proto__:null,...a};o[0];o[1];o[2];o['01'];", &[("o[0]","7"),("o[2]","void 0"),("o['01']","void 0")]),
+            ("let a=[7,...[8],...[]];a.length=1;let o={__proto__:null,...a};o[0];o[1];", &[("o[0]","7"),("o[1]","void 0")]),
+            ("let a=[...[]];a.length=0;let o={__proto__:null,...a};let b=[7];try{let []=o;}catch{}b[0];", &[("b[0]","7")]),
+            ("let a=[...[]],o={__proto__:null,...a},b=[7];try{let []=o;}catch{}b[0];", &[("b[0]","7")]),
         ])
     }
 
