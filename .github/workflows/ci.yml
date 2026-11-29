@@ -20,6 +20,7 @@ jobs:
       rust-components: "rustfmt clippy"
       node-version: "26.13.1"
       timeout-minutes: 40
+      prepare-command: bash scripts/check-oxc-source.sh
       command: |
         python_files="$(git ls-files '*.py' '*.pyw' '*.pyi')"
         python_shebang_files="$(
@@ -36,7 +37,6 @@ jobs:
             "$python_files" "$python_shebang_files"
           exit 1
         fi
-        bash scripts/check-oxc-source.sh
         node tools/cloak-recorder/check-nested-cdp-session.mjs
       strict-suites: |
         [

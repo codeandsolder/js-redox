@@ -35,19 +35,20 @@ encoding_rs = "0.8"
 html-escape = "0.3"
 mime_guess = { version = "2", default-features = false }
 rustix = "1.1.6"
-oxc_allocator = "0.159.0"
-oxc_ast = "0.159.0"
-oxc_ast_visit = "0.159.0"
-oxc_codegen = "0.159.0"
-oxc_compat = "0.159.0"
-oxc_cfg = "0.159.0"
-oxc_diagnostics = "0.159.0"
-oxc_ecmascript = "0.159.0"
-oxc_parser = "0.159.0"
-oxc_regular_expression = "0.159.0"
-oxc_semantic = "0.159.0"
-oxc_span = "0.159.0"
-oxc_syntax = "0.159.0"
+# Direct consumers use the fork, never an independently updated registry version.
+oxc_allocator = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_ast = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_ast_visit = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_codegen = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_compat = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_cfg = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_diagnostics = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_ecmascript = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_parser = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_regular_expression = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_semantic = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_span = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
+oxc_syntax = { git = "https://github.com/codeandsolder/oxc.git", rev = "e06236d72ffefb736a9e68143c5a4807a576bef9" }
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
