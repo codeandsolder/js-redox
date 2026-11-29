@@ -1230,6 +1230,33 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_property_presence_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let o={ __proto__: null,x:7};['x' in o,'y' in o];",
+        "let o={get x(){events.push('get');throw 1}};'x' in o;",
+        "let o={ __proto__: null,set x(v){events.push(v)}};let before='x' in o;delete o.x;[before,'x' in o];",
+        "let p={get x(){events.push('get');throw 1}},o={ __proto__: p };'x' in o;",
+        "let a=[7,,9];[0 in a,2 in a,'length' in a];",
+        "let a=[7,...[8]];a.length=1;let o={ __proto__: null,...a};[0 in o,1 in o,'length' in o];",
+        "Object.prototype.x=7;let o={};'x' in o;",
+        "function f(flag){let o=flag?{x:7}:{get x(){throw 1}};return 'x' in o;}[f(true),f(false)];",
+        "function f(k){let o={x:7,get [k](){throw 1}};return 'x' in o;}[f('x'),f('y')];",
+        "function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };return 'x' in o;}[f(true),f(false)];",
+        "let o={ __proto__: null,'null':7,'true':8};[null in o,true in o];",
+        "let a=[7],o={get x(){a[0]=9;throw 1}};if('x' in o)a[0];",
+        "let a=[7],o={ __proto__: null };if('x' in o)a[0]=9;a[0];",
+        "function f(flag){let a=[7],o=flag?{ __proto__: null,x:1}:{ __proto__: null };'x' in o;return a[0];}[f(true),f(false)];",
+        "let a=[7],o={ __proto__: null,x:7};let k={toString(){a[0]=9;return 'x'}};[k in o,a[0]];",
+        "let a=[7];try{({toString(){a[0]=9;return 'x'}} in 0);}catch{}a[0];",
+        "let o=new Proxy({},{has(t,k){events.push(k);return true}});'x' in o;",
+        "let a=[7],o={ __proto__: null,x:1};[(a[0]=9,'x') in o,a[0]];",
+        "function f(){'use strict';return 'callee' in arguments;}f();",
+    ];
+    script_eval_runtime_equivalence(&sources, "property-presence")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_indexed_descriptor_ranges_runtime_equivalence() -> Result<()> {
     let sources = [
         "let a=[7,...[8,9]];a.length=1;let o={__proto__:null,...a};[o[0],o[1],o.x];",

@@ -398,6 +398,9 @@ enum Property {
     Absent,
     Data(DataDescriptor),
     MaybeData(DataDescriptor),
+    /// Definitely present ordinary descriptor, but reading or assigning
+    /// its value may execute arbitrary code.
+    PresentOpaque(Enumerable),
     Opaque,
     Restricted,
 }
@@ -417,6 +420,7 @@ impl Property {
         match self {
             Self::Absent | Self::Restricted => false,
             Self::Data(data) | Self::MaybeData(data) => data.may_enumerate(),
+            Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
             Self::Opaque => true,
         }
     }
@@ -428,7 +432,7 @@ impl Property {
     const fn fact(&self) -> Option<&Fact> {
         match self {
             Self::Data(value) | Self::MaybeData(value) => value.fact(),
-            Self::Absent | Self::Opaque | Self::Restricted => None,
+            Self::Absent | Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => None,
         }
     }
 
@@ -460,9 +464,10 @@ impl Property {
         match (self, other) {
             (Self::Absent, Self::Absent) => Self::Absent,
             (Self::Restricted, Self::Restricted) => Self::Restricted,
-            (Self::Data(left), Self::Data(right)) => {
-                left.join(right).map_or(Self::Opaque, Self::Data)
-            }
+            (Self::Data(left), Self::Data(right)) => left.join(right).map_or_else(
+                || Self::PresentOpaque(left.enumerable.join(right.enumerable)),
+                Self::Data,
+            ),
             (Self::Absent, Self::Data(value) | Self::MaybeData(value))
             | (Self::Data(value) | Self::MaybeData(value), Self::Absent)
                 if value.cell().is_none() =>
@@ -473,12 +478,20 @@ impl Property {
             | (Self::MaybeData(left), Self::Data(right)) => {
                 left.join(right).map_or(Self::Opaque, Self::MaybeData)
             }
+            (Self::PresentOpaque(left), Self::PresentOpaque(right)) => {
+                Self::PresentOpaque(left.join(*right))
+            }
+            (Self::PresentOpaque(opaque), Self::Data(data))
+            | (Self::Data(data), Self::PresentOpaque(opaque)) => {
+                Self::PresentOpaque(opaque.join(data.enumerable))
+            }
             _ => Self::Opaque,
         }
     }
 
     fn same_descriptor(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
         match (self, other) {
+            (Self::PresentOpaque(left), Self::PresentOpaque(right)) => Ok(left == right),
             (Self::Absent, Self::Absent)
             | (Self::Opaque, Self::Opaque)
             | (Self::Restricted, Self::Restricted) => Ok(true),
@@ -518,7 +531,8 @@ impl Property {
             Self::Data(descriptor) => descriptor.into_enumerable(false, cells, budget),
             Self::MaybeData(descriptor) => descriptor.into_enumerable(true, cells, budget),
             Self::Absent | Self::Restricted => Ok(Self::Absent),
-            Self::Opaque => Ok(Self::Opaque),
+            Self::PresentOpaque(Enumerable::No) => Ok(Self::Absent),
+            Self::PresentOpaque(_) | Self::Opaque => Ok(Self::Opaque),
         }
     }
 }
@@ -676,7 +690,7 @@ impl Property {
             Self::Absent => previous.clone(),
             Self::Data(value) => Self::Data(value.clone()),
             Self::MaybeData(value) => previous.join(&Self::Data(value.clone())),
-            Self::Opaque | Self::Restricted => Self::Opaque,
+            Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => Self::Opaque,
         }
     }
 }
@@ -927,7 +941,8 @@ impl OwnData {
     }
 
     pub(super) fn define_accessor(&mut self, key: String) {
-        self.properties.insert(key, Property::Opaque);
+        self.properties
+            .insert(key, Property::PresentOpaque(Enumerable::Yes));
     }
 
     pub(super) fn set_literal_prototype(&mut self, value: Option<Fact>) {
@@ -962,7 +977,7 @@ impl OwnData {
         let definition = if is_data {
             Property::data(value)
         } else {
-            Property::Opaque
+            Property::PresentOpaque(Enumerable::Yes)
         };
         self.properties.define_unknown(&definition, budget)
     }
@@ -1147,6 +1162,7 @@ impl LookupKey<'_> {
 enum ResolvedDescriptor<'a> {
     Absent,
     Data(&'a DataDescriptor),
+    PresentOpaque(Enumerable),
     Restricted,
 }
 
@@ -1155,6 +1171,7 @@ impl ResolvedDescriptor<'_> {
         match self {
             Self::Absent | Self::Restricted => false,
             Self::Data(data) => data.may_enumerate(),
+            Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
         }
     }
 }
@@ -2094,6 +2111,10 @@ impl Environment {
                     visit(ResolvedDescriptor::Restricted)?;
                     PrototypeVisit::Stop
                 }
+                Property::PresentOpaque(enumerable) => {
+                    visit(ResolvedDescriptor::PresentOpaque(*enumerable))?;
+                    PrototypeVisit::Stop
+                }
                 Property::Opaque => PrototypeVisit::Unknown,
             })
         })
@@ -2111,6 +2132,7 @@ impl Environment {
         let undefined = Fact::Primitive(Value::Undefined);
         let mut found = false;
         let mut throws = false;
+        let mut opaque = false;
         let complete = self.visit_resolved_descriptors(locations, key, budget, |descriptor| {
             match descriptor {
                 ResolvedDescriptor::Absent => {
@@ -2122,11 +2144,44 @@ impl Environment {
                     found = true;
                 }
                 ResolvedDescriptor::Restricted => throws = true,
+                ResolvedDescriptor::PresentOpaque(_) => opaque = true,
             }
             Ok(())
         })?;
-        Ok(if complete {
+        Ok(if complete && !opaque {
             Access::from_paths(found.then_some(()), throws)
+        } else {
+            Access::Opaque
+        })
+    }
+
+    /// `HasProperty` needs descriptor presence, not `GetValue`. A getter
+    /// (including an intrinsic throwing accessor) can be known to exist
+    /// without being called. Uncertain ordinary presence is still inert;
+    /// unknown prototypes or unproved descriptors may run proxy traps.
+    pub(super) fn has_property(
+        &self,
+        locations: &Locations,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<Access<Option<bool>>, BudgetExceeded> {
+        let mut present = false;
+        let mut absent = false;
+        let complete = self.visit_resolved_descriptors(
+            locations,
+            LookupKey::String(key),
+            budget,
+            |descriptor| {
+                if matches!(descriptor, ResolvedDescriptor::Absent) {
+                    absent = true;
+                } else {
+                    present = true;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(if complete {
+            Access::Normal((present != absent).then_some(present))
         } else {
             Access::Opaque
         })
@@ -2801,7 +2856,7 @@ mod tests {
                     .and_then(Fact::primitive)
                     .and_then(Value::render),
             ),
-            Property::Opaque | Property::Restricted => (3, None),
+            Property::PresentOpaque(_) | Property::Opaque | Property::Restricted => (3, None),
         }
     }
 
