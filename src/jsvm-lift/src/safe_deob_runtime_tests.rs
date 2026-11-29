@@ -895,6 +895,7 @@ fn depythonify_safe_deob_declarative_var_runtime_equivalence() -> Result<()> {
     for source in [
         "function f(){var a=[7];with({a:[2]}){var a=[9];events.push(a[0]);}return a[0];}f();",
         "function f(){var a=[7];with(new Proxy({},{has(t,k){if(k==='b')a[0]=9;return false;}})){var b=a[0];return b;}}f();",
+        "let o={ x: 7 };with(o){events.push(delete x)}o.x;",
     ] {
         let result = deobfuscate_source(
             source,
@@ -1340,6 +1341,52 @@ fn depythonify_safe_deob_descriptor_failure_runtime_equivalence() -> Result<()> 
         "function f(flag){let make=function(a=1){return arguments};let r=make(7),o={callee: 0},q=flag?r:o;try{q.callee+=(o.callee=7);}catch{}return o.callee;}[f(true),f(false)];",
     ];
     script_eval_runtime_equivalence(&sources, "descriptor-failures")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_delete_value_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let a=[7],r=[delete a];[r[0],a[0]];",
+        "let a=[7],r=[delete x];let x=1;[r[0],a[0]];",
+        "let a=[0],r=[delete (a[0]=7)];[r[0],a[0]];",
+        "'use strict';let a=[0],r=[delete (a[0]=7)];[r[0],a[0]];",
+        "let a=[0],f=()=>{a[0]=7},r=[delete f()];[r[0],a[0]];",
+        "let o={__proto__:null,x:7};[delete (0,o.x),o.x,delete (o.x),o.x];",
+        "let o={__proto__:null,x:7};[delete (true?o.x:0),o.x];",
+        "let a=[7];try{delete (null.x,a[0]=9);a[0]=8;}catch(e){events.push(e.name)}a[0];",
+        "let f=function(a){let r=[delete arguments,delete a];return r};let r=f(7);[r[0],r[1]];",
+        "function f(){var x=7;return [delete x,x]}f();",
+        "let a=[7],r=[delete unknown];[r[0],a[0]];",
+        "let a=[7];var x=9;let r=[delete x];[r[0],a[0]];",
+        "let a=[7],o={get x(){events.push('get');a[0]=9;return 0}};[delete (0,o.x),a[0]];",
+        "let a=[7],f=()=>{a[0]=9;return 0};[delete f?.(),a[0]];",
+    ];
+    script_eval_runtime_equivalence(&sources, "delete-value")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_primitive_write_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let s='abc',a=[0],r=[s.length=(a[0]=7)];[r[0],s.length,a[0]];",
+        "let s='abc',r=[s[0]='z'];[r[0],s[0]];",
+        "'use strict';let s='abc',a=[0];try{s.length=(a[0]=7);a[0]=9;}catch(e){events.push(e.name)}[a[0],s.length];",
+        "'use strict';let s='abc',a=[0];try{s.length+=(a[0]=2);a[0]=9;}catch(e){events.push(e.name)}a[0];",
+        "let s='abc',a=[0],r=[s.length+=(a[0]=2)];[r[0],s.length,a[0]];",
+        "let s='7',r=[s[0]++,++s[0]];[r[0],r[1],s[0]];",
+        "'use strict';let s='7',a=[0];try{s[0]++;a[0]=9;}catch(e){events.push(e.name)}a[0];",
+        "'use strict';let s='abc',a=[0],r=[s[0]||=(a[0]=9)];[r[0],a[0]];",
+        "'use strict';let s='',a=[0];try{s.length||=(a[0]=7);a[0]=9;}catch(e){events.push(e.name)}a[0];",
+        "let s='abc',a=[0];s[(s='z',a[0]=7,'length')]=9;[s.length,a[0]];",
+        "let s='😀',a=[0];s[1]=(a[0]=7);[a[0],s.length];",
+        "'use strict';let s='abc',a=[0];try{({x:s.length}={x:(a[0]=7)});a[0]=9;}catch(e){events.push(e.name)}a[0];",
+        "let a=[7];Object.defineProperty(String.prototype,'01',{set(v){a[0]=v;events.push(v)},configurable:true});let s='abc';s['01']=9;a[0];",
+        "let a=[7];Object.defineProperty(Number.prototype,'x',{set(v){a[0]=v;events.push(v)},configurable:true});let n=1;n.x=9;a[0];",
+        "let s='abc',a=[0],f=()=>{'use strict';s.length=(a[0]=7);a[0]=9};try{f()}catch(e){events.push(e.name)}a[0];",
+        "let s='abc',a=[0],f=()=>{s.length=7;a[0]=9};f();a[0];",
+    ];
+    script_eval_runtime_equivalence(&sources, "primitive-writes")
 }
 
 #[test]

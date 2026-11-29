@@ -51,7 +51,7 @@ use heap::{
 
 enum Reference {
     Binding(CellId),
-    Member { locations: Locations, key: String },
+    Member { receiver: Fact, key: String },
     // Reference creation does not perform ToObject. In particular a
     // simple assignment must evaluate its RHS before PutValue throws.
     NullishMember,
@@ -70,8 +70,8 @@ impl Reference {
             Self::Binding(symbol) => analyzer
                 .heap_result(environment.read_binding(*symbol, analyzer.budget))
                 .map(Access::Normal),
-            Self::Member { locations, key } => {
-                analyzer.heap_result(environment.read(locations, key, analyzer.budget))
+            Self::Member { receiver, key } => {
+                analyzer.heap_result(environment.read_value(receiver, key, analyzer.budget))
             }
             Self::NullishMember => Some(Access::Throw),
         }
@@ -97,19 +97,36 @@ impl Reference {
                 analyzer.heap_result(result)?;
                 Some(true)
             }
-            Self::Member { locations, key } => {
-                let plan = analyzer.heap_result(environment.plan_write(
-                    locations,
-                    key,
-                    value,
-                    analyzer.strict_execution == Some(true),
-                    analyzer.budget,
-                ))?;
-                let Some(targets) = analyzer.access_normal(plan, environment) else {
-                    return Some(!environment.reachable());
-                };
-                analyzer.heap_result(environment.apply_write(&targets, key, value, analyzer.budget))
-            }
+            Self::Member { receiver, key } => match receiver {
+                Fact::Objects(locations) => {
+                    let plan = analyzer.heap_result(environment.plan_write(
+                        locations,
+                        key,
+                        value,
+                        analyzer.strict_execution == Some(true),
+                        analyzer.budget,
+                    ))?;
+                    let Some(targets) = analyzer.access_normal(plan, environment) else {
+                        return Some(!environment.reachable());
+                    };
+                    analyzer.heap_result(environment.apply_write(
+                        &targets,
+                        key,
+                        value,
+                        analyzer.budget,
+                    ))
+                }
+                Fact::Primitive(receiver) => {
+                    let plan = analyzer.heap_result(heap::plan_primitive_write(
+                        receiver,
+                        key,
+                        analyzer.strict_execution,
+                        analyzer.budget,
+                    ))?;
+                    let normal = analyzer.access_normal(plan, environment).is_some();
+                    Some(normal || !environment.reachable())
+                }
+            },
             Self::NullishMember => {
                 analyzer.intrinsic_throw(environment)?;
                 Some(true)
@@ -678,10 +695,10 @@ impl Analyzer<'_, '_> {
             return Some(Reference::NullishMember);
         }
         let key = key.primitive_value()?.js_string();
-        let Fact::Objects(locations) = object.fact? else {
-            return None;
-        };
-        Some(Reference::Member { locations, key })
+        Some(Reference::Member {
+            receiver: object.fact?,
+            key,
+        })
     }
 
     fn reference(
@@ -877,13 +894,28 @@ impl Analyzer<'_, '_> {
         environment: &mut Environment,
     ) -> Evaluation {
         let argument = argument.without_parentheses();
-        if let Expression::ChainExpression(chain) = argument {
-            return self.delete_chain(chain, environment);
-        }
-        let result = argument
-            .as_member_expression()
-            .and_then(|member| self.member_components(member, environment))
-            .and_then(|(object, key)| self.delete_member(object, &key, environment));
+        let result = match argument {
+            Expression::ChainExpression(chain) => return self.delete_chain(chain, environment),
+            Expression::Identifier(identifier) => {
+                // DeleteBinding does not perform GetValue or check the TDZ.
+                // A proven declarative source binding is non-deletable;
+                // ambient object records and dynamically introduced names
+                // still require an opaque environment operation.
+                (self.lexical_reference(identifier).is_some()
+                    || self.implicit_arguments_cell(identifier).is_some())
+                .then(|| Evaluation::primitive(Value::Bool(false), true))
+            }
+            expression if crate::trivial_loops::inherently_value(expression) => {
+                let value = self.expression(expression, environment);
+                // Even an unknown ordinary result is not a Reference.
+                // Evaluate the operand first and retain its effects.
+                Some(Evaluation::primitive(Value::Bool(true), value.inert))
+            }
+            _ => argument
+                .as_member_expression()
+                .and_then(|member| self.member_components(member, environment))
+                .and_then(|(object, key)| self.delete_member(object, &key, environment)),
+        };
         result.unwrap_or_else(|| {
             self.unobserved(argument.span());
             self.barrier(environment)
@@ -1994,6 +2026,66 @@ mod tests {
             ("'use strict';let a=[7];try{delete a?.length;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
             ("function f(flag){let a=[7],o={__proto__:null,length:8},q=flag?a:o;let r=[delete q.length];r[0];a.length;o.length;}", &[("a.length", "1")]),
             ("function f(flag){'use strict';let a=[7],o={__proto__:null,length:8},q=flag?a:o;try{let r=[delete q.length];r[0];o.length;}catch{o.length;}}", &[("r[0]", "true"), ("o.length", "void 0"), ("o.length", "8")]),
+        ])
+    }
+
+    #[test]
+    fn primitive_writes_preserve_readonly_descriptors_and_reaching_effects(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let s='abc',a=[0],r=[s.length=(a[0]=7)];r[0];s.length;a[0];", &[("r[0]", "7"), ("s.length", "3"), ("a[0]", "7")]),
+            ("let s='abc',r=[s[0]='z'];r[0];s[0];", &[("r[0]", "\"z\""), ("s[0]", "\"a\"")]),
+            ("'use strict';let s='abc',a=[0];try{s.length=(a[0]=7);a[0]=9;}catch{}a[0];s.length;", &[("a[0]", "7"), ("s.length", "3")]),
+            ("'use strict';let s='abc',a=[0];try{s.length+=(a[0]=2);a[0]=9;}catch{}a[0];", &[("a[0]", "2")]),
+            ("let s='abc',a=[0],r=[s.length+=(a[0]=2)];r[0];s.length;a[0];", &[("r[0]", "5"), ("s.length", "3"), ("a[0]", "2")]),
+            ("let s='7',r=[s[0]++,++s[0]];r[0];r[1];s[0];", &[("r[0]", "7"), ("r[1]", "8"), ("s[0]", "\"7\"")]),
+            ("'use strict';let s='7',a=[0];try{s[0]++;a[0]=9;}catch{}a[0];", &[("a[0]", "0")]),
+            ("'use strict';let s='abc',a=[0],r=[s[0]||=(a[0]=9)];r[0];a[0];", &[("r[0]", "\"a\""), ("a[0]", "0")]),
+            ("'use strict';let s='',a=[0];try{s.length||=(a[0]=7);a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
+            ("let s='abc',a=[0];s[(s='z',a[0]=7,'length')]=9;s.length;a[0];", &[("s.length", "1"), ("a[0]", "7")]),
+            ("let s='😀',a=[0];s[1]=(a[0]=7);a[0];s.length;", &[("a[0]", "7"), ("s.length", "2")]),
+            ("'use strict';let s='abc',a=[0];try{({x:s.length}={x:(a[0]=7)});a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
+            ("let s='abc',a=[7];s['01']=9;a[0];", &[]),
+            ("let n=1,a=[7];n.x=9;a[0];", &[]),
+        ])
+    }
+
+    #[test]
+    fn delete_value_and_declarative_binding_completion() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            (
+                "let a=[7],r=[delete a];r[0];a[0];",
+                &[("r[0]", "false"), ("a[0]", "7")],
+            ),
+            (
+                "let a=[7],r=[delete x];let x=1;r[0];a[0];",
+                &[("r[0]", "false"), ("a[0]", "7")],
+            ),
+            (
+                "let a=[0],r=[delete (a[0]=7)];r[0];a[0];",
+                &[("r[0]", "true"), ("a[0]", "7")],
+            ),
+            (
+                "'use strict';let a=[0],r=[delete (a[0]=7)];r[0];a[0];",
+                &[("r[0]", "true"), ("a[0]", "7")],
+            ),
+            (
+                "let a=[0],f=()=>{a[0]=7},r=[delete f()];r[0];a[0];",
+                &[("r[0]", "true"), ("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,x:7},r=[delete (0,o.x)];r[0];o.x;",
+                &[("o.x", "7"), ("r[0]", "true"), ("o.x", "7")],
+            ),
+            (
+                "let o={__proto__:null,x:7},r=[delete (true?o.x:0)];r[0];o.x;",
+                &[("o.x", "7"), ("r[0]", "true"), ("o.x", "7")],
+            ),
+            (
+                "let a=[7];try{delete (null.x,a[0]=9);a[0]=8;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            ("let a=[7],r=[delete unknown];r[0];a[0];", &[]),
         ])
     }
 

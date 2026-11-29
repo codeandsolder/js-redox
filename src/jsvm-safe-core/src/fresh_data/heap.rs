@@ -183,36 +183,28 @@ fn string_code_unit(unit: u16) -> Option<Fact> {
         .map(|character| Fact::Primitive(Value::String(character.to_string())))
 }
 
-/// Prove only the mandatory own properties of a primitive string wrapper.
-/// All other lookups can reach a modified String.prototype.
-fn read_string_own(text: &str, key: &str, budget: &WorkBudget) -> Result<Lookup, BudgetExceeded> {
-    charge(budget, key.len())?;
-    if key == "length" {
-        charge(budget, text.len())?;
-        let length = text.encode_utf16().count();
-        // ECMAScript string lengths are bounded by the largest safe integer.
-        let Ok(length) = u64::try_from(length) else {
-            return Ok(Access::Opaque);
-        };
-        if length >= (1_u64 << 53) {
-            return Ok(Access::Opaque);
-        }
-        let number = js_number_from_u64(length);
-        return Ok(Access::Normal(Some(Fact::Primitive(Value::Number(number)))));
-    }
-    Ok(
-        string_index(text, key, budget)?.map_or(Access::Opaque, |unit| {
-            Access::Normal(string_code_unit(unit))
-        }),
-    )
+/// Mandatory string exotic own descriptors are non-writable and
+/// non-configurable. Keep their existence separate from rendering the
+/// value (an unpaired UTF-16 surrogate is not representable in Value).
+enum StringOwnProperty {
+    Length,
+    Index(u16),
 }
 
-/// Unlike array indexes, string exotic indexes have no uint32 bound.
-/// A canonical nonnegative decimal below the actual UTF-16 length suffices.
-fn string_index(text: &str, key: &str, budget: &WorkBudget) -> Result<Option<u16>, BudgetExceeded> {
+fn string_own_property(
+    text: &str,
+    key: &str,
+    budget: &WorkBudget,
+) -> Result<Option<StringOwnProperty>, BudgetExceeded> {
+    charge(budget, key.len())?;
+    if key == "length" {
+        return Ok(Some(StringOwnProperty::Length));
+    }
     let Ok(index) = key.parse::<usize>() else {
         return Ok(None);
     };
+    // Unlike array indexes, string exotic indexes have no uint32 bound.
+    // A canonical nonnegative decimal below the actual UTF-16 length suffices.
     if index.to_string() != key || index >= text.len() {
         return Ok(None);
     }
@@ -220,7 +212,30 @@ fn string_index(text: &str, key: &str, budget: &WorkBudget) -> Result<Option<u16
         budget,
         text.len().min(index.saturating_add(1).saturating_mul(3)),
     )?;
-    Ok(text.encode_utf16().nth(index))
+    Ok(text.encode_utf16().nth(index).map(StringOwnProperty::Index))
+}
+
+/// Prove only the mandatory own properties of a primitive string wrapper.
+/// All other lookups can reach a modified String.prototype.
+fn read_string_own(text: &str, key: &str, budget: &WorkBudget) -> Result<Lookup, BudgetExceeded> {
+    match string_own_property(text, key, budget)? {
+        Some(StringOwnProperty::Length) => {
+            charge(budget, text.len())?;
+            let length = text.encode_utf16().count();
+            // ECMAScript string lengths are bounded by the largest safe integer.
+            let Ok(length) = u64::try_from(length) else {
+                return Ok(Access::Opaque);
+            };
+            if length >= (1_u64 << 53) {
+                return Ok(Access::Opaque);
+            }
+            Ok(Access::Normal(Some(Fact::Primitive(Value::Number(
+                js_number_from_u64(length),
+            )))))
+        }
+        Some(StringOwnProperty::Index(unit)) => Ok(Access::Normal(string_code_unit(unit))),
+        None => Ok(Access::Opaque),
+    }
 }
 
 /// Boxing a non-nullish primitive makes a fresh, inaccessible wrapper.
@@ -232,16 +247,30 @@ pub(super) fn delete_primitive(
     strict: Option<bool>,
     budget: &WorkBudget,
 ) -> Result<Access<bool>, BudgetExceeded> {
-    charge(budget, key.len())?;
     match value {
         Value::Null | Value::Undefined => Ok(Access::Throw),
-        Value::String(text) if key == "length" || string_index(text, key, budget)?.is_some() => {
-            Ok(Access::from_paths(
-                (strict != Some(true)).then_some(false),
-                strict != Some(false),
-            ))
+        Value::String(text) if string_own_property(text, key, budget)?.is_some() => {
+            Ok(Access::rejected(strict, false))
         }
         _ => Ok(Access::Normal(true)),
+    }
+}
+
+/// `PutValue` on a mandatory string own descriptor cannot invoke a setter
+/// or mutate the primitive. Other primitive properties can reach an
+/// arbitrary inherited setter, so their effects remain opaque.
+pub(super) fn plan_primitive_write(
+    value: &Value,
+    key: &str,
+    strict: Option<bool>,
+    budget: &WorkBudget,
+) -> Result<Access<()>, BudgetExceeded> {
+    match value {
+        Value::Null | Value::Undefined => Ok(Access::Throw),
+        Value::String(text) if string_own_property(text, key, budget)?.is_some() => {
+            Ok(Access::rejected(strict, ()))
+        }
+        _ => Ok(Access::Opaque),
     }
 }
 
@@ -888,6 +917,15 @@ impl<T> Access<T> {
             (None, true) => Self::Throw,
             (None, false) => Self::Opaque,
         }
+    }
+
+    /// Rejection by an ordinary internal method has no effect before
+    /// `PutValue` or deletion converts false to `TypeError` in strict code.
+    fn rejected(strict: Option<bool>, result: T) -> Self {
+        Self::from_paths(
+            (strict != Some(true)).then_some(result),
+            strict != Some(false),
+        )
     }
 
     fn try_map<U>(
