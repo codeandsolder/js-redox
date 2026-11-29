@@ -1045,6 +1045,30 @@ impl Analyzer<'_, '_> {
             // object check precedes property-key conversion or @@hasInstance.
             return self.intrinsic_failure(environment);
         }
+        if operator == "in" {
+            let (Some(key), Some(Fact::Objects(locations))) =
+                (left.primitive_value(), right.fact.as_ref())
+            else {
+                return self.barrier(environment);
+            };
+            if !self.charge_values([key]) {
+                return self.barrier(environment);
+            }
+            let Some(access) = self.heap_result(environment.has_property(
+                locations,
+                &key.js_string(),
+                self.budget,
+            )) else {
+                return self.barrier(environment);
+            };
+            return match access {
+                heap::Access::Normal(result) => Evaluation {
+                    fact: result.map(|value| Fact::Primitive(Value::Bool(value))),
+                    inert: left.inert && right.inert,
+                },
+                _ => self.barrier(environment),
+            };
+        }
         if let (Some(left_value), Some(right_value)) =
             (left.primitive_value(), right.primitive_value())
         {
@@ -1308,7 +1332,7 @@ impl Analyzer<'_, '_> {
         }
         let member = expression.is_member_expression();
         let comparison = matches!(expression, Expression::BinaryExpression(binary)
-            if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!=="));
+            if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"));
         if member || comparison {
             if self.heap_result(self.budget.consume(1)).is_none() {
                 return self.barrier(environment);
@@ -1946,6 +1970,33 @@ mod tests {
             ("let a=[7];for(let x in { x: 1 }){a[0]=9;}a[0];", &[]),
             ("function f(){let a=[7];for(var x=(a[0]=9) in null){a[0]=8;}return a[0];}", &[("a[0]", "9")]),
             ("function f(){let a=[0];for(var x=(a[0]=7) in (a[0]=9,null)){}return a[0];}", &[("a[0]", "9")]),
+        ])
+    }
+
+    #[test]
+    fn property_presence_uses_descriptors_without_getting_values() -> Result<(), BudgetExceeded> {
+        for (source, expected) in [
+            ("let o={ __proto__: null,x:7};'x' in o;'y' in o;", vec![("'x' in o","true"),("'y' in o","false")]),
+            ("let o={get x(){throw 1}};'x' in o;", vec![("'x' in o","true")]),
+            ("let o={ __proto__: null,set x(v){throw 1}};'x' in o;delete o.x;'x' in o;", vec![("'x' in o","true"),("'x' in o","false")]),
+            ("let p={get x(){throw 1}},o={ __proto__: p };'x' in o;", vec![("'x' in o","true")]),
+            ("let a=[7,,9];0 in a;2 in a;'length' in a;", vec![("0 in a","true"),("2 in a","true"),("'length' in a","true")]),
+            ("let a=[7,...[8]];a.length=1;let o={ __proto__: null,...a};0 in o;1 in o;'length' in o;", vec![("0 in o","true"),("1 in o","false"),("'length' in o","false")]),
+            ("let o={};'x' in o;", vec![]),
+            ("function f(flag){let o=flag?{x:7}:{get x(){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
+            ("function f(k){let o={x:7,get [k](){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
+            ("function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };'x' in o;}", vec![]),
+            ("let o={ __proto__: null,'null':7,'true':8};null in o;true in o;", vec![("null in o","true"),("true in o","true")]),
+        ] {
+            let expected = expected.into_iter().map(|(text,value)|(text.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            assert_eq!(observed(source, true)?, expected, "{source}");
+        }
+        assert_intrinsic_failures(&[
+            ("let a=[7],o={get x(){a[0]=9;throw 1}};if('x' in o)a[0];", &[("a[0]","7")]),
+            ("let a=[7],o={ __proto__: null };if('x' in o)a[0]=9;a[0];", &[("a[0]","7")]),
+            ("function f(flag){let a=[7],o=flag?{ __proto__: null,x:1}:{ __proto__: null };'x' in o;a[0];}", &[("a[0]","7")]),
+            ("let a=[7],o={ __proto__: null,x:7};let k={toString(){a[0]=9;return 'x'}};k in o;a[0];", &[]),
+            ("let a=[7];try{({toString(){a[0]=9;return 'x'}} in 0);}catch{}a[0];", &[("a[0]","7")]),
         ])
     }
 
