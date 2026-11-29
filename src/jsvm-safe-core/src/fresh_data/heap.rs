@@ -532,8 +532,9 @@ impl Property {
         match self {
             Self::Data(descriptor) => descriptor.into_enumerable(false, cells, budget),
             Self::MaybeData(descriptor) => descriptor.into_enumerable(true, cells, budget),
-            Self::Absent | Self::Restricted => Ok(Self::Absent),
-            Self::PresentOpaque(Enumerable::No) => Ok(Self::Absent),
+            Self::Absent | Self::Restricted | Self::PresentOpaque(Enumerable::No) => {
+                Ok(Self::Absent)
+            }
             Self::PresentOpaque(_) | Self::Opaque => Ok(Self::Opaque),
         }
     }

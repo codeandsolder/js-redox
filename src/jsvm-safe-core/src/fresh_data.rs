@@ -1983,7 +1983,7 @@ mod tests {
             ("let a=[7,,9];0 in a;2 in a;'length' in a;", vec![("0 in a","true"),("2 in a","true"),("'length' in a","true")]),
             ("let a=[7,...[8]];a.length=1;let o={ __proto__: null,...a};0 in o;1 in o;'length' in o;", vec![("0 in o","true"),("1 in o","false"),("'length' in o","false")]),
             ("let o={};'x' in o;", vec![]),
-            ("function f(flag){let o=flag?{x:7}:{get x(){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
+            ("function f(flag){let o=flag?{ x: 7 }:{get x(){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
             ("function f(k){let o={x:7,get [k](){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
             ("function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };'x' in o;}", vec![]),
             ("let o={ __proto__: null,'null':7,'true':8};null in o;true in o;", vec![("null in o","true"),("true in o","true")]),
