@@ -1239,7 +1239,7 @@ fn depythonify_safe_deob_property_presence_runtime_equivalence() -> Result<()> {
         "let a=[7,,9];[0 in a,2 in a,'length' in a];",
         "let a=[7,...[8]];a.length=1;let o={ __proto__: null,...a};[0 in o,1 in o,'length' in o];",
         "Object.prototype.x=7;let o={};'x' in o;",
-        "function f(flag){let o=flag?{x:7}:{get x(){throw 1}};return 'x' in o;}[f(true),f(false)];",
+        "function f(flag){let o=flag?{ x: 7 }:{get x(){throw 1}};return 'x' in o;}[f(true),f(false)];",
         "function f(k){let o={x:7,get [k](){throw 1}};return 'x' in o;}[f('x'),f('y')];",
         "function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };return 'x' in o;}[f(true),f(false)];",
         "let o={ __proto__: null,'null':7,'true':8};[null in o,true in o];",
