@@ -1987,6 +1987,7 @@ mod tests {
             ("function f(k){let o={x:7,get [k](){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
             ("function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };'x' in o;}", vec![]),
             ("let o={ __proto__: null,'null':7,'true':8};null in o;true in o;", vec![("null in o","true"),("true in o","true")]),
+            ("function f(k){let p={ __proto__: null,x:7},o={ __proto__: p,get [k](){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
         ] {
             let expected = expected.into_iter().map(|(text,value)|(text.to_owned(),value.to_owned())).collect::<Vec<_>>();
             assert_eq!(observed(source, true)?, expected, "{source}");
@@ -1997,6 +1998,7 @@ mod tests {
             ("function f(flag){let a=[7],o=flag?{ __proto__: null,x:1}:{ __proto__: null };'x' in o;a[0];}", &[("a[0]","7")]),
             ("let a=[7],o={ __proto__: null,x:7};let k={toString(){a[0]=9;return 'x'}};k in o;a[0];", &[]),
             ("let a=[7];try{({toString(){a[0]=9;return 'x'}} in 0);}catch{}a[0];", &[("a[0]","7")]),
+            ("function f(k){let o={ __proto__: null,get [k](){throw 1}},a=[7];'x' in o;a[0];}", &[("a[0]","7")]),
         ])
     }
 

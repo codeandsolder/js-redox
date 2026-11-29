@@ -401,6 +401,8 @@ enum Property {
     /// Definitely present ordinary descriptor, but reading or assigning
     /// its value may execute arbitrary code.
     PresentOpaque(Enumerable),
+    /// Unknown ordinary own descriptor: either absent or present with
+    /// unknown access behavior and attributes.
     Opaque,
     Restricted,
 }
@@ -2115,7 +2117,13 @@ impl Environment {
                     visit(ResolvedDescriptor::PresentOpaque(*enumerable))?;
                     PrototypeVisit::Stop
                 }
-                Property::Opaque => PrototypeVisit::Unknown,
+                Property::Opaque => {
+                    // Unknown own descriptors do not make a known ordinary
+                    // allocation a proxy. Presence can still be resolved
+                    // through every possible inherited descriptor.
+                    visit(ResolvedDescriptor::PresentOpaque(Enumerable::Maybe))?;
+                    PrototypeVisit::Follow
+                }
             })
         })
     }
