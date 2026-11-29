@@ -8,7 +8,17 @@ use super::{
 };
 
 impl Analyzer<'_, '_> {
-    /// Nullish values and receivers with a proven missing iterator method
+    pub(super) fn iterator_acquisition_fails(
+        &mut self,
+        source: Option<&Fact>,
+        environment: &Environment,
+    ) -> Option<bool> {
+        source.map_or(Some(false), |source| {
+            self.heap_result(environment.definitely_noniterable(source, self.budget))
+        })
+    }
+
+    /// Nullish values and receivers with a proven noncallable iterator method
     /// fail `GetIterator` without calling user code. The `TypeError` is opaque,
     /// but the pre-error heap is unchanged. Other values may invoke a
     /// user-defined iterator, even when the receiver is a fresh literal.
@@ -20,12 +30,7 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(());
         }
-        let missing = if let Some(source) = source {
-            self.heap_result(environment.definitely_noniterable(source, self.budget))?
-        } else {
-            false
-        };
-        if missing {
+        if self.iterator_acquisition_fails(source, environment)? {
             self.intrinsic_throw(environment)?;
         } else {
             self.invalidate(environment);
