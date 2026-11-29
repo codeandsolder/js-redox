@@ -912,10 +912,10 @@ impl Analyzer<'_, '_> {
                     self.strict_execution,
                     self.budget,
                 ))?;
-                self.access_normal(access, environment).map_or_else(
-                    Evaluation::default,
-                    |value| Evaluation::primitive(Value::Bool(value), false),
-                )
+                self.access_normal(access, environment)
+                    .map_or_else(Evaluation::default, |value| {
+                        Evaluation::primitive(Value::Bool(value), false)
+                    })
             }
         })
     }
