@@ -413,7 +413,7 @@ impl Property {
 
     /// The possible presence of an enumerable own key is independent of
     /// whether its getter/value can be evaluated.
-    fn may_enumerate(&self) -> bool {
+    const fn may_enumerate(&self) -> bool {
         match self {
             Self::Absent | Self::Restricted => false,
             Self::Data(data) | Self::MaybeData(data) => data.may_enumerate(),
@@ -936,7 +936,7 @@ enum ResolvedDescriptor<'a> {
 }
 
 impl ResolvedDescriptor<'_> {
-    fn may_enumerate(&self) -> bool {
+    const fn may_enumerate(&self) -> bool {
         match self {
             Self::Absent | Self::Restricted => false,
             Self::Data(data) => data.may_enumerate(),
