@@ -25,6 +25,55 @@ struct ProtocolMethod {
     candidates: MethodCandidates,
 }
 
+/// Object-result checks belong to the invocation's consumer. Keep
+/// successful objects and intrinsic `TypeError` alternatives distinct
+/// before the ordinary value lattice would collapse them.
+struct ProtocolObjects {
+    objects: Option<Fact>,
+    invalid: bool,
+}
+
+impl ReturnDomain for Option<ProtocolObjects> {
+    fn classify(
+        value: Option<Fact>,
+        _environment: &Environment,
+        _budget: &work_budget::WorkBudget,
+    ) -> Result<Self, work_budget::BudgetExceeded> {
+        Ok(value.map(|value| match value {
+            value @ Fact::Objects(_) => ProtocolObjects {
+                objects: Some(value),
+                invalid: false,
+            },
+            Fact::Primitive(_) => ProtocolObjects {
+                objects: None,
+                invalid: true,
+            },
+        }))
+    }
+
+    fn root(&self) -> Option<&Fact> {
+        self.as_ref()?.objects.as_ref()
+    }
+
+    fn join(
+        self,
+        other: Self,
+        budget: &work_budget::WorkBudget,
+    ) -> Result<Self, work_budget::BudgetExceeded> {
+        let (Some(left), Some(right)) = (self, other) else {
+            return Ok(None);
+        };
+        let objects = match (left.objects, right.objects) {
+            (Some(left), Some(right)) => left.join(&right, budget)?,
+            (left, right) => left.or(right),
+        };
+        Ok(Some(ProtocolObjects {
+            objects,
+            invalid: left.invalid || right.invalid,
+        }))
+    }
+}
+
 pub(super) enum IteratorStep {
     Done,
     Value(Option<Fact>),
@@ -146,25 +195,32 @@ impl Analyzer<'_, '_> {
         if methods.missing || methods.invalid {
             self.intrinsic_throw_path(environment)?;
         }
-        let result = self.invoke_local_method(callee, &method.receiver, Vec::new(), environment)?;
-        self.require_protocol_object(result.fact, environment)
+        self.invoke_object_method(callee, &method.receiver, environment)
     }
 
-    fn require_protocol_object(
+    fn invoke_object_method(
         &mut self,
-        value: Option<Fact>,
+        callee: &Fact,
+        receiver: &Fact,
         environment: &mut Environment,
     ) -> Option<Fact> {
+        let result = self.invoke_local_method_result::<Option<ProtocolObjects>>(
+            callee,
+            receiver,
+            Vec::new(),
+            environment,
+        )?;
         if !environment.reachable() {
             return None;
         }
-        match value? {
-            value @ Fact::Objects(_) => Some(value),
-            Fact::Primitive(_) => {
-                self.intrinsic_throw(environment)?;
-                None
-            }
+        let result = result?;
+        if result.invalid {
+            self.intrinsic_throw_path(environment)?;
         }
+        if result.objects.is_none() {
+            environment.terminate();
+        }
+        result.objects
     }
 
     /// A complete acquisition proof may have both a successful record
@@ -322,13 +378,13 @@ impl Analyzer<'_, '_> {
             .missing
             .then(|| (environment.clone(), self.next_identity));
         if let Some(callee) = &methods.callable {
-            let result =
-                self.invoke_local_method(callee, &method.receiver, Vec::new(), environment)?;
             if require_object {
-                let object = self.require_protocol_object(result.fact, environment);
+                let object = self.invoke_object_method(callee, &method.receiver, environment);
                 if environment.reachable() {
                     object?;
                 }
+            } else {
+                self.invoke_local_method(callee, &method.receiver, Vec::new(), environment)?;
             }
         } else if !methods.missing {
             environment.terminate();
