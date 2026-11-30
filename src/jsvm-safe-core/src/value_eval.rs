@@ -84,11 +84,10 @@ pub fn exact_property_key(
     key: &PropertyKey<'_>,
     primitive: impl FnOnce(&Expression<'_>) -> Option<Value>,
 ) -> Option<String> {
-    if let Some(expression) = key.as_expression() {
-        exact_computed_property_key(expression, primitive)
-    } else {
-        literal_property_key(key)
-    }
+    key.as_expression().map_or_else(
+        || literal_property_key(key),
+        |expression| exact_computed_property_key(expression, primitive),
+    )
 }
 
 /// The special object initializer colon-form is a prototype setter, not an
