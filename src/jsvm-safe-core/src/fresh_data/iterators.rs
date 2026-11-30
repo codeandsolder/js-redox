@@ -5,7 +5,7 @@
 use super::{
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::MethodCandidates,
-    AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Value,
+    Access, AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Value,
 };
 
 /// The iterator object and the next method captured by `GetIterator`.
@@ -42,6 +42,12 @@ impl Analyzer<'_, '_> {
         environment: &mut Environment,
     ) -> Option<MethodCandidates> {
         let access = self.heap_result(environment.method_candidates(source, key, self.budget))?;
+        if matches!(access, Access::Opaque) {
+            // An ordinary named method can itself be supplied by a getter.
+            // Unknown well-known symbol identity is still not guessed.
+            let value = self.read_descriptor(source, key?, environment)?.fact;
+            return self.heap_result(environment.classify_method(value.as_ref(), self.budget))?;
+        }
         self.access_normal(access, environment)
     }
 
@@ -115,13 +121,9 @@ impl Analyzer<'_, '_> {
         key: &str,
         environment: &mut Environment,
     ) -> Option<Evaluation> {
-        let access = self.heap_result(environment.read_value(receiver, key, self.budget))?;
-        let result = self.access_normal(access, environment);
+        let result = self.read_descriptor(receiver, key, environment);
         if environment.reachable() {
-            Some(Evaluation {
-                fact: result?,
-                inert: false,
-            })
+            result
         } else {
             Some(Evaluation::default())
         }

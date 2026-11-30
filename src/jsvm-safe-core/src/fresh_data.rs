@@ -61,19 +61,20 @@ impl Reference {
     fn read(
         &self,
         analyzer: &mut Analyzer<'_, '_>,
-        environment: &Environment,
-    ) -> Option<heap::Lookup> {
+        environment: &mut Environment,
+    ) -> Option<Evaluation> {
         if !environment.reachable() {
             return None;
         }
         match self {
             Self::Binding(symbol) => analyzer
                 .heap_result(environment.read_binding(*symbol, analyzer.budget))
-                .map(Access::Normal),
-            Self::Member { receiver, key } => {
-                analyzer.heap_result(environment.read_value(receiver, key, analyzer.budget))
+                .map(|fact| Evaluation { fact, inert: true }),
+            Self::Member { receiver, key } => analyzer.read_descriptor(receiver, key, environment),
+            Self::NullishMember => {
+                analyzer.intrinsic_throw(environment)?;
+                None
             }
-            Self::NullishMember => Some(Access::Throw),
         }
     }
 
@@ -619,6 +620,53 @@ impl Analyzer<'_, '_> {
         self.expression(expression, environment)
     }
 
+    /// Evaluate a resolved property read exactly once. Pure data reads
+    /// keep the fast lookup path; executable accessor alternatives use
+    /// the same captured activation machinery as ordinary method calls.
+    fn read_descriptor(
+        &mut self,
+        receiver: &Fact,
+        key: &str,
+        environment: &mut Environment,
+    ) -> Option<Evaluation> {
+        let access = self.heap_result(environment.read_value(receiver, key, self.budget))?;
+        if !matches!(access, Access::Opaque) {
+            let inert = !access.may_throw();
+            return Some(Evaluation {
+                fact: self.access_normal(access, environment)?,
+                inert,
+            });
+        }
+        let access = self.heap_result(environment.getter_read(receiver, key, self.budget))?;
+        let inert = !access.may_throw();
+        let plan = self.access_normal(access, environment)?;
+        let Some(getter) = plan.getter else {
+            return Some(Evaluation {
+                fact: plan.data?.fact,
+                inert,
+            });
+        };
+        let skipped = plan
+            .data
+            .map(|data| (environment.clone(), self.next_identity, data.fact));
+        let mut result = self.invoke_protocol_method(&getter, receiver, environment)?;
+        result.inert = false;
+        if let Some((skipped, first_new, data)) = skipped {
+            if environment.reachable() {
+                result.fact = match (result.fact.as_ref(), data.as_ref()) {
+                    (Some(left), Some(right)) => self.heap_result(left.join(right, self.budget))?,
+                    _ => None,
+                };
+            } else {
+                result.fact = data;
+            }
+            if !self.join_heap(environment, &skipped, first_new) {
+                return None;
+            }
+        }
+        Some(result)
+    }
+
     fn member(
         &mut self,
         object: Evaluation,
@@ -641,17 +689,11 @@ impl Analyzer<'_, '_> {
         };
         // The receiver was evaluated before the key, but its contents must
         // be read *after* key evaluation, including any effects on aliases.
-        let Some(access) = self.heap_result(environment.read_value(&receiver, &name, self.budget))
-        else {
+        let Some(mut result) = self.read_descriptor(&receiver, &name, environment) else {
             return self.barrier(environment);
         };
-        // A normal fact obtained only after a possibly throwing lookup
-        // cannot replace that lookup, even if every normal value agrees.
-        let inert = object.inert && key.inert && !access.may_throw();
-        let Some(fact) = self.access_normal(access, environment) else {
-            return self.barrier(environment);
-        };
-        Evaluation { fact, inert }
+        result.inert &= object.inert && key.inert;
+        result
     }
 
     /// Evaluate the receiver before the key, for reads, assignment targets,
@@ -788,7 +830,7 @@ impl Analyzer<'_, '_> {
 
         let Some(previous) = reference
             .read(self, environment)
-            .and_then(|access| self.access_normal(access, environment))
+            .map(|evaluation| evaluation.fact)
         else {
             self.unobserved(assignment.right.span());
             return self.barrier(environment);
@@ -866,7 +908,7 @@ impl Analyzer<'_, '_> {
         };
         let Some(previous) = reference
             .read(self, environment)
-            .and_then(|access| self.access_normal(access, environment))
+            .map(|evaluation| evaluation.fact)
             .flatten()
             .and_then(|fact| Some(fact.primitive()?.number()))
         else {
@@ -1324,8 +1366,13 @@ impl Analyzer<'_, '_> {
                         data.set_literal_prototype(value.fact);
                     } else if is_data {
                         data.define_data(key, value.fact);
-                    } else {
-                        data.define_accessor(key);
+                    } else if property.kind == PropertyKind::Get {
+                        data.define_getter(key, value.fact);
+                    } else if self
+                        .heap_result(data.define_setter(key, self.budget))
+                        .is_none()
+                    {
+                        return self.barrier(environment);
                     }
                 }
             }
@@ -2022,6 +2069,43 @@ mod tests {
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){f=()=>[9];return {__proto__:null,done:true}}}}},f=()=>[7];let r=f(...o);r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{let [x]=o;}catch{}r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7],f=()=>{throw 1};try{[r[f()]]=o;}catch{}r[0];", &[("r[0]","7")]),
+        ])
+    }
+
+    #[test]
+    fn local_getters_preserve_reference_receivers_effects_and_exception_paths(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let o={get x(){return 7}},r=[o.x];r[0];", &[("r[0]","7")]),
+            ("let n=0,o={get x(){n++;return 7}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
+            ("let p={__proto__:null,get x(){return this.y}},o={__proto__:p,y:7},r=[o.x];r[0];", &[("this.y","7"), ("r[0]","7")]),
+            ("let p={__proto__:null,get x(){this.y=7;return 9}},o={__proto__:p,y:0},r=[o.x];o.y;r[0];", &[("o.y","7"), ("r[0]","9")]),
+            ("let n=0,o={get x(){n++;return 7},set x(v){n=v}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={set x(v){n=v},get x(){n++;return 7}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
+            ("let o={set x(v){throw 1}},r=[o.x];r[0];", &[("o.x","void 0"), ("r[0]","void 0")]),
+            ("let p={__proto__:null,get x(){throw 1}},o={__proto__:p,set x(v){throw 2}},r=[o.x];r[0];", &[("o.x","void 0"), ("r[0]","void 0")]),
+            ("let o={get x(){throw 1},x:4,set x(v){}},r=[o.x];r[0];", &[("o.x","void 0"), ("r[0]","void 0")]),
+            ("let o={get x(){throw 1},get x(){return 7}},r=[o.x];r[0];", &[("r[0]","7")]),
+            ("let o={get x(){return 7},x:9},r=[o.x];r[0];", &[("o.x","9"), ("r[0]","9")]),
+            ("let n=0,o={get x(){n=7;throw 1}};try{o.x;n=9;}catch{}let r=[n];r[0];", &[("r[0]","7")]),
+            ("let n=0,o={get x(){n++;return {__proto__:null,m(){return this.y},y:7}}},r=[o.x.m(),n];r[0];r[1];", &[("this.y","7"), ("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={get x(){n++;return function(){return this.y}},y:7},r=[o.x(),n];r[0];r[1];", &[("this.y","7"), ("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={get x(){n++;return 7}},r=[o?.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={get x(){n++;return 7}};let {x}=o,r=[x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={get x(){n++;return 7}},r=[0];({x:r[0]}=o);r[0];let a=[n];a[0];", &[("r[0]","7"), ("a[0]","1")]),
+            ("function f(flag){let a={__proto__:null,get x(){return 7}},b={__proto__:null,x:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,get x(){return 7}},b={__proto__:null,get x(){return 7}},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let n=0,a={__proto__:null,get x(){n++;return 7}},b={__proto__:null,x:7},o=flag?a:b,r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,get x(){throw 1}},b={__proto__:null,x:7},o=flag?a:b,r=[7];try{r[0]=o.x;}catch{}return r[0];}", &[("r[0]","7")]),
+            ("let o={get x(){return 7}},n=0;try{o.x+=(n=9);}catch{}let r=[n];r[0];", &[]),
+            ("let n=0,o={__proto__:null,get x(){n++;return 7}},r=[''];for(let k in o)r[0]+=k;let a=[n];r[0];a[0];", &[("r[0]","\"x\""), ("a[0]","0")]),
+            ("let n=0,o={__proto__:null,get x(){n++;return 7}},r=['x' in o,n];r[0];r[1];", &[("r[0]","true"), ("r[1]","0")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,get next(){n++;return function(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}}},n=0,r=[0];for(let x of o)r[0]+=x;let a=[n];r[0];a[0];", &[("r[0]","3"), ("a[0]","1")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;let i=this.i;return {__proto__:null,get done(){return i>2},get value(){return i}}}}}},r=[0];for(let x of o)r[0]+=x;r[0];", &[("r[0]","3")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,get done(){throw 1},get value(){r[0]=9;return 7}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,get value(){throw 1}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,get value(){throw 1}}},get return(){r[0]=9;return function(){return {}}}}}},r=[7];try{let []=o;}catch{}r[0];", &[]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){r[0]=9;return function(){r[0]=8;return {}}}}}},r=[0];for(let x of o){break;}r[0];", &[("r[0]","8")]),
         ])
     }
 

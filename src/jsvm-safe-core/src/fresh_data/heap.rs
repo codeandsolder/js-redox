@@ -402,6 +402,9 @@ enum Property {
     Absent,
     Data(DataDescriptor),
     MaybeData(DataDescriptor),
+    /// Ordinary literal accessor. Undefined means no getter; an unknown
+    /// value means getter identity was lost. Set is not a data write.
+    Accessor(Option<Fact>),
     /// Definitely present ordinary descriptor, but reading or assigning
     /// its value may execute arbitrary code.
     PresentOpaque(Enumerable),
@@ -426,6 +429,7 @@ impl Property {
         match self {
             Self::Absent | Self::Restricted => false,
             Self::Data(data) | Self::MaybeData(data) => data.may_enumerate(),
+            Self::Accessor(_) => true,
             Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
             Self::Opaque => true,
         }
@@ -438,6 +442,7 @@ impl Property {
     const fn fact(&self) -> Option<&Fact> {
         match self {
             Self::Data(value) | Self::MaybeData(value) => value.fact(),
+            Self::Accessor(getter) => getter.as_ref(),
             Self::Absent | Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => None,
         }
     }
@@ -484,6 +489,16 @@ impl Property {
             | (Self::MaybeData(left), Self::Data(right)) => {
                 left.join(right).map_or(Self::Opaque, Self::MaybeData)
             }
+            (Self::Accessor(left), Self::Accessor(right)) => {
+                Self::Accessor(join_value(left.as_ref(), right.as_ref()))
+            }
+            (Self::Accessor(_), Self::Data(data)) | (Self::Data(data), Self::Accessor(_)) => {
+                Self::PresentOpaque(Enumerable::Yes.join(data.enumerable))
+            }
+            (Self::Accessor(_), Self::PresentOpaque(enumerable))
+            | (Self::PresentOpaque(enumerable), Self::Accessor(_)) => {
+                Self::PresentOpaque(Enumerable::Yes.join(*enumerable))
+            }
             (Self::PresentOpaque(left), Self::PresentOpaque(right)) => {
                 Self::PresentOpaque(left.join(*right))
             }
@@ -497,6 +512,11 @@ impl Property {
 
     fn same_descriptor(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
         match (self, other) {
+            (Self::Accessor(left), Self::Accessor(right)) => match (left, right) {
+                (Some(left), Some(right)) => left.same_fact(right, budget),
+                (None, None) => Ok(true),
+                _ => Ok(false),
+            },
             (Self::PresentOpaque(left), Self::PresentOpaque(right)) => Ok(left == right),
             (Self::Absent, Self::Absent)
             | (Self::Opaque, Self::Opaque)
@@ -539,7 +559,7 @@ impl Property {
             Self::Absent | Self::Restricted | Self::PresentOpaque(Enumerable::No) => {
                 Ok(Self::Absent)
             }
-            Self::PresentOpaque(_) | Self::Opaque => Ok(Self::Opaque),
+            Self::Accessor(_) | Self::PresentOpaque(_) | Self::Opaque => Ok(Self::Opaque),
         }
     }
 }
@@ -699,7 +719,9 @@ impl Property {
             Self::Absent => previous.clone(),
             Self::Data(value) => Self::Data(value.clone()),
             Self::MaybeData(value) => previous.join(&Self::Data(value.clone())),
-            Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => Self::Opaque,
+            Self::Accessor(_) | Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => {
+                Self::Opaque
+            }
         }
     }
 }
@@ -971,9 +993,32 @@ impl OwnData {
         self.properties.insert(key, Property::Restricted);
     }
 
+    #[cfg(test)]
     pub(super) fn define_accessor(&mut self, key: String) {
         self.properties
             .insert(key, Property::PresentOpaque(Enumerable::Yes));
+    }
+
+    pub(super) fn define_getter(&mut self, key: String, getter: Option<Fact>) {
+        self.properties.insert(key, Property::Accessor(getter));
+    }
+
+    pub(super) fn define_setter(
+        &mut self,
+        key: String,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        // A setter definition updates only [[Set]] on an existing accessor.
+        // On data/absent descriptors it creates an accessor without [[Get]].
+        let getter = match self.property(&key) {
+            Property::Accessor(getter) => {
+                getter.as_ref().map(|fact| fact.copy(budget)).transpose()?
+            }
+            Property::Opaque | Property::PresentOpaque(_) => None,
+            _ => Some(Fact::Primitive(Value::Undefined)),
+        };
+        self.properties.insert(key, Property::Accessor(getter));
+        Ok(())
     }
 
     pub(super) fn set_literal_prototype(&mut self, value: Option<Fact>) {
@@ -1205,6 +1250,7 @@ impl LookupKey<'_> {
 enum ResolvedDescriptor<'a> {
     Absent,
     Data(&'a DataDescriptor),
+    Accessor(&'a Option<Fact>),
     PresentOpaque(Enumerable),
     Restricted,
 }
@@ -1214,6 +1260,7 @@ impl ResolvedDescriptor<'_> {
         match self {
             Self::Absent | Self::Restricted => false,
             Self::Data(data) => data.may_enumerate(),
+            Self::Accessor(_) => true,
             Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
         }
     }
@@ -1397,6 +1444,15 @@ impl LookupValues {
     }
 }
 
+pub(super) struct DataRead {
+    pub(super) fact: Option<Fact>,
+}
+
+pub(super) struct GetterRead {
+    pub(super) data: Option<DataRead>,
+    pub(super) getter: Option<Fact>,
+}
+
 /// A descriptor's possible call targets, without conflating nullish
 /// absence, a noncallable value and an unknown effectful lookup.
 #[derive(Default)]
@@ -1404,6 +1460,63 @@ pub(super) struct MethodCandidates {
     pub(super) callable: Option<Fact>,
     pub(super) missing: bool,
     pub(super) invalid: bool,
+}
+
+#[derive(Default)]
+struct MethodCandidateBuilder {
+    candidates: MethodCandidates,
+    targets: HashSet<AllocationId>,
+    opaque: bool,
+}
+
+impl MethodCandidateBuilder {
+    fn add(
+        &mut self,
+        environment: &Environment,
+        value: Option<&Fact>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        match value {
+            Some(Fact::Primitive(Value::Null | Value::Undefined)) => {
+                self.candidates.missing = true;
+            }
+            Some(Fact::Primitive(_)) => self.candidates.invalid = true,
+            Some(Fact::Objects(ids)) => {
+                charge(budget, ids.len())?;
+                for &id in ids.iter() {
+                    match environment.allocation_kind(id) {
+                        Some(AllocationKind::Callable) => {
+                            self.targets.insert(id);
+                        }
+                        Some(_) => self.candidates.invalid = true,
+                        None => self.opaque = true,
+                    }
+                }
+            }
+            None => self.opaque = true,
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, budget: &WorkBudget) -> Result<Option<MethodCandidates>, BudgetExceeded> {
+        if self.opaque {
+            return Ok(None);
+        }
+        charge(
+            budget,
+            self.targets
+                .capacity()
+                .saturating_add(self.targets.len().saturating_mul(
+                    usize::try_from(self.targets.len().bit_width()).unwrap_or(usize::MAX),
+                )),
+        )?;
+        if !self.targets.is_empty() {
+            let mut locations = self.targets.into_iter().collect::<Vec<_>>();
+            locations.sort_unstable();
+            self.candidates.callable = Some(Fact::Objects(locations.into()));
+        }
+        Ok(Some(self.candidates))
+    }
 }
 
 /// Bound dead allocation retention without tracing the entire live heap
@@ -2165,6 +2278,10 @@ impl Environment {
                     visit(ResolvedDescriptor::Restricted)?;
                     PrototypeVisit::Stop
                 }
+                Property::Accessor(getter) => {
+                    visit(ResolvedDescriptor::Accessor(getter))?;
+                    PrototypeVisit::Stop
+                }
                 Property::PresentOpaque(enumerable) => {
                     visit(ResolvedDescriptor::PresentOpaque(*enumerable))?;
                     PrototypeVisit::Stop
@@ -2204,7 +2321,9 @@ impl Environment {
                     found = true;
                 }
                 ResolvedDescriptor::Restricted => throws = true,
-                ResolvedDescriptor::PresentOpaque(_) => opaque = true,
+                ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
+                    opaque = true
+                }
             }
             Ok(())
         })?;
@@ -2317,53 +2436,27 @@ impl Environment {
                 Access::Opaque
             });
         };
-        let mut candidates = MethodCandidates::default();
-        let mut targets = HashSet::new();
-        let mut opaque = false;
+        let mut builder = MethodCandidateBuilder::default();
         let resolved = self.visit_resolved_data(
             locations,
             key.map_or(LookupKey::UntrackedSymbol, LookupKey::String),
             budget,
-            |value| {
-                match value {
-                    Some(Fact::Primitive(Value::Null | Value::Undefined)) => {
-                        candidates.missing = true;
-                    }
-                    Some(Fact::Primitive(_)) => candidates.invalid = true,
-                    Some(Fact::Objects(ids)) => {
-                        charge(budget, ids.len())?;
-                        for &id in ids.iter() {
-                            match self.allocation_kind(id) {
-                                Some(AllocationKind::Callable) => {
-                                    targets.insert(id);
-                                }
-                                Some(_) => candidates.invalid = true,
-                                None => opaque = true,
-                            }
-                        }
-                    }
-                    None => opaque = true,
-                }
-                Ok(())
-            },
+            |value| builder.add(self, value, budget),
         )?;
-        if opaque {
+        let Some(candidates) = builder.finish(budget)? else {
             return Ok(Access::Opaque);
-        }
-        charge(
-            budget,
-            targets.capacity().saturating_add(
-                targets.len().saturating_mul(
-                    usize::try_from(targets.len().bit_width()).unwrap_or(usize::MAX),
-                ),
-            ),
-        )?;
-        if !targets.is_empty() {
-            let mut locations = targets.into_iter().collect::<Vec<_>>();
-            locations.sort_unstable();
-            candidates.callable = Some(Fact::Objects(locations.into()));
-        }
+        };
         resolved.try_map(|()| Ok(candidates))
+    }
+
+    pub(super) fn classify_method(
+        &self,
+        value: Option<&Fact>,
+        budget: &WorkBudget,
+    ) -> Result<Option<MethodCandidates>, BudgetExceeded> {
+        let mut builder = MethodCandidateBuilder::default();
+        builder.add(self, value, budget)?;
+        builder.finish(budget)
     }
 
     /// Acquisition fails on every path if no possible iterator method is
@@ -2378,6 +2471,62 @@ impl Environment {
             Access::Normal(methods) | Access::NormalOrThrow(methods) => methods.callable.is_none(),
             Access::Opaque => false,
         })
+    }
+
+    /// Collect all resolved data and getter alternatives without invoking
+    /// code. The evaluator executes each getter on the original receiver
+    /// and joins its normal heap with the data-only alternatives.
+    pub(super) fn getter_read(
+        &self,
+        receiver: &Fact,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<Access<GetterRead>, BudgetExceeded> {
+        let Fact::Objects(locations) = receiver else {
+            return Ok(Access::Opaque);
+        };
+        let mut data = LookupValues::default();
+        let mut getters = LookupValues::default();
+        let mut throws = false;
+        let mut opaque = false;
+        let undefined = Fact::Primitive(Value::Undefined);
+        let complete = self.visit_resolved_descriptors(
+            locations,
+            LookupKey::String(key),
+            budget,
+            |descriptor| {
+                match descriptor {
+                    ResolvedDescriptor::Absent => data.add(Some(&undefined), budget)?,
+                    ResolvedDescriptor::Data(value) => {
+                        data.add(value.value(&self.bindings), budget)?
+                    }
+                    ResolvedDescriptor::Accessor(Some(getter @ Fact::Objects(_))) => {
+                        getters.add(Some(getter), budget)?
+                    }
+                    ResolvedDescriptor::Accessor(Some(Fact::Primitive(Value::Undefined))) => {
+                        data.add(Some(&undefined), budget)?
+                    }
+                    ResolvedDescriptor::Restricted => throws = true,
+                    ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
+                        opaque = true
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if !complete || opaque {
+            return Ok(Access::Opaque);
+        }
+        let data = if matches!(data, LookupValues::Unseen) {
+            None
+        } else {
+            Some(DataRead {
+                fact: data.finish(budget)?,
+            })
+        };
+        let getter = getters.finish(budget)?;
+        let normal = (data.is_some() || getter.is_some()).then_some(GetterRead { data, getter });
+        Ok(Access::from_paths(normal, throws))
     }
 
     pub(super) fn read_value(
@@ -3074,7 +3223,10 @@ mod tests {
                     .and_then(Fact::primitive)
                     .and_then(Value::render),
             ),
-            Property::PresentOpaque(_) | Property::Opaque | Property::Restricted => (3, None),
+            Property::Accessor(_)
+            | Property::PresentOpaque(_)
+            | Property::Opaque
+            | Property::Restricted => (3, None),
         }
     }
 
