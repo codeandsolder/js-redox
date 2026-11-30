@@ -1438,14 +1438,14 @@ impl MutationTargets {
     }
 }
 
-pub(super) struct SetterCall {
+pub(super) struct AccessorCall {
     pub(super) receiver: Fact,
     pub(super) callee: Fact,
 }
 
 pub(super) struct WritePlan {
     pub(super) data: Option<MutationTargets>,
-    pub(super) setters: Vec<SetterCall>,
+    pub(super) setters: Vec<AccessorCall>,
 }
 
 #[derive(Default)]
@@ -1554,9 +1554,15 @@ pub(super) struct DataRead {
 pub(super) enum ReadPlan {
     Value(Option<Fact>),
     Call {
-        getter: Fact,
+        getters: Vec<AccessorCall>,
         data: Option<DataRead>,
     },
+}
+
+struct ReadResolution {
+    data: Option<DataRead>,
+    getter: Option<Fact>,
+    throws: bool,
 }
 
 /// A descriptor's possible call targets, without conflating nullish
@@ -2608,6 +2614,54 @@ impl Environment {
         key: &str,
         budget: &WorkBudget,
     ) -> Result<Access<ReadPlan>, BudgetExceeded> {
+        let Some(resolution) = self.resolve_read(locations, key, budget)? else {
+            return Ok(Access::Opaque);
+        };
+        let Some(getter) = resolution.getter else {
+            return Ok(Access::from_paths(
+                resolution.data.map(|data| ReadPlan::Value(data.fact)),
+                resolution.throws,
+            ));
+        };
+        // Data-only reads retain the shared prototype traversal above.
+        // For executable descriptors resolve each receiver separately,
+        // rather than invoking a union of getters with unrelated receivers.
+        let mut getters = Vec::new();
+        if locations.len() == 1 {
+            getters.push(AccessorCall {
+                receiver: Fact::Objects(Rc::clone(locations)),
+                callee: getter,
+            });
+        } else {
+            charge(budget, locations.len())?;
+            for &id in locations.iter() {
+                let receiver = Rc::from([id]);
+                let Some(path) = self.resolve_read(&receiver, key, budget)? else {
+                    return Ok(Access::Opaque);
+                };
+                if let Some(callee) = path.getter {
+                    getters.push(AccessorCall {
+                        receiver: Fact::Objects(receiver),
+                        callee,
+                    });
+                }
+            }
+        }
+        Ok(Access::from_paths(
+            Some(ReadPlan::Call {
+                getters,
+                data: resolution.data,
+            }),
+            resolution.throws,
+        ))
+    }
+
+    fn resolve_read(
+        &self,
+        locations: &Locations,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<Option<ReadResolution>, BudgetExceeded> {
         let mut data = LookupValues::default();
         let mut getters = LookupValues::default();
         let mut throws = false;
@@ -2644,7 +2698,7 @@ impl Environment {
             },
         )?;
         if !complete || opaque {
-            return Ok(Access::Opaque);
+            return Ok(None);
         }
         let data = if matches!(data, LookupValues::Unseen) {
             None
@@ -2653,11 +2707,11 @@ impl Environment {
                 fact: data.finish(budget)?,
             })
         };
-        let normal = match getters.finish(budget)? {
-            Some(getter) => Some(ReadPlan::Call { getter, data }),
-            None => data.map(|data| ReadPlan::Value(data.fact)),
-        };
-        Ok(Access::from_paths(normal, throws))
+        Ok(Some(ReadResolution {
+            data,
+            getter: getters.finish(budget)?,
+            throws,
+        }))
     }
 
     // Low-level data lookup tests deliberately do not execute user code.
@@ -2867,7 +2921,7 @@ impl Environment {
             throws |= resolution.throws;
             may_skip |= resolution.skip;
             if let Some(callee) = resolution.setter {
-                setters.push(SetterCall {
+                setters.push(AccessorCall {
                     receiver: Fact::Objects(receiver),
                     callee,
                 });
