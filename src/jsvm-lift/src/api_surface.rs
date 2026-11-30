@@ -6,8 +6,7 @@ use jsvm_safe_core::{
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, ComputedMemberExpression, Expression, NewExpression,
-    ObjectPropertyKind, Program, PropertyKind, StaticMemberExpression, VariableDeclarator,
-    WithStatement,
+    ObjectPropertyKind, Program, StaticMemberExpression, VariableDeclarator, WithStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
@@ -670,24 +669,22 @@ impl SinkMutationCollector<'_, '_> {
         call_span: Span,
     ) {
         if let Expression::ObjectExpression(object) = unparenthesized(source) {
-            for property in &object.properties {
-                match property {
-                    ObjectPropertyKind::ObjectProperty(property) => {
-                        let key = exact_property_key(&property.key, property.computed, |expr| {
-                            self.constants.exact_primitive(expr, self.scoping)
-                        });
-                        if key
-                            .as_deref()
-                            .is_some_and(|key| is_prototype_setter(property, key))
-                        {
-                            continue;
-                        }
-                        self.record(Some(target.with_key(key)), call_span, "Object.assign", true);
-                    }
-                    ObjectPropertyKind::SpreadProperty(spread) => {
-                        self.record_assign_source(target, &spread.argument, call_span);
-                    }
+            for item in &object.properties {
+                if let ObjectPropertyKind::SpreadProperty(spread) = item {
+                    self.record_assign_source(target, &spread.argument, call_span);
+                    continue;
                 }
+                let key = item.key().and_then(|key| {
+                    exact_property_key(key, |expr| {
+                        self.constants.exact_primitive(expr, self.scoping)
+                    })
+                });
+                if matches!(item, ObjectPropertyKind::ObjectProperty(property)
+                    if key.as_deref().is_some_and(|key| is_prototype_setter(property, key)))
+                {
+                    continue;
+                }
+                self.record(Some(target.with_key(key)), call_span, "Object.assign", true);
             }
         } else {
             self.record(
@@ -791,11 +788,8 @@ fn literal_data_key(
     property: &oxc_ast::ast::ObjectProperty<'_>,
     primitive: impl FnOnce(&Expression<'_>) -> Option<StaticPrimitiveValue>,
 ) -> Option<String> {
-    let name = exact_property_key(&property.key, property.computed, primitive)?;
-    if property.kind != PropertyKind::Init
-        || property.method
-        || is_prototype_setter(property, &name)
-    {
+    let name = exact_property_key(&property.key, primitive)?;
+    if is_prototype_setter(property, &name) {
         return None;
     }
     Some(name)
@@ -831,35 +825,28 @@ fn fetch_init_method(
 
     let mut state = FetchInitMethod::NoOwnMethod;
     for item in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = item else {
-            state = FetchInitMethod::Unknown;
-            continue;
-        };
-
-        let Some(name) = exact_property_key(&property.key, property.computed, |expr| {
-            constants.exact_primitive(expr, scoping)
+        let Some(name) = item.key().and_then(|key| {
+            exact_property_key(key, |expr| constants.exact_primitive(expr, scoping))
         }) else {
             state = FetchInitMethod::Unknown;
             continue;
         };
-
-        if is_prototype_setter(property, &name) {
+        if matches!(item, ObjectPropertyKind::ObjectProperty(property) if is_prototype_setter(property, &name))
+        {
             if matches!(state, FetchInitMethod::NoOwnMethod) {
                 state = FetchInitMethod::Unknown;
             }
             continue;
         }
-
         if name != "method" {
             continue;
         }
-
-        if property.kind != PropertyKind::Init || property.method {
-            state = FetchInitMethod::Unknown;
-            continue;
-        }
-
-        state = method_value_evidence(source, &property.value, scoping, constants);
+        state = match item {
+            ObjectPropertyKind::ObjectProperty(property) => {
+                method_value_evidence(source, &property.value, scoping, constants)
+            }
+            _ => FetchInitMethod::Unknown,
+        };
     }
     state
 }

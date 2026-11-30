@@ -203,25 +203,20 @@ pub fn detect_object_handler_table(
     }
     let mut function_values = 0usize;
     let mut async_function_values = 0usize;
-    for property in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = property else {
-            continue;
+    for item in &object.properties {
+        let asynchronous = match item {
+            ObjectPropertyKind::ObjectProperty(property) => match &property.value {
+                Expression::FunctionExpression(function) => function.r#async,
+                Expression::ArrowFunctionExpression(function) => function.r#async,
+                _ => continue,
+            },
+            ObjectPropertyKind::MethodProperty(method) if !method.kind.is_accessor() => {
+                method.value.r#async
+            }
+            _ => continue,
         };
-        match &property.value {
-            Expression::FunctionExpression(function) => {
-                function_values += 1;
-                if function.r#async {
-                    async_function_values += 1;
-                }
-            }
-            Expression::ArrowFunctionExpression(function) => {
-                function_values += 1;
-                if function.r#async {
-                    async_function_values += 1;
-                }
-            }
-            _ => {}
-        }
+        function_values += 1;
+        async_function_values += usize::from(asynchronous);
     }
     if function_values < 8 || function_values * 2 < properties {
         return None;

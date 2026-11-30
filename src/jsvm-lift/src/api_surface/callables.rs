@@ -1274,7 +1274,7 @@ impl BindingCollector<'_, '_> {
                     return;
                 };
                 for property in &object.properties {
-                    let key = exact_property_key(&property.key, property.computed, |expr| {
+                    let key = exact_property_key(&property.key, |expr| {
                         self.constants.exact_primitive(expr, self.scoping)
                     });
                     let Some(key) = key else {

@@ -24,7 +24,7 @@ use crate::{
 use oxc_ast::{
     ast::{
         ArrayExpressionElement, AssignmentTarget, BindingPattern, Expression, FormalParameter,
-        Function, ObjectPropertyKind, Program, PropertyKind, Statement,
+        Function, ObjectPropertyKind, Program, Statement,
     },
     AstKind,
 };
@@ -3773,18 +3773,15 @@ fn getter_descriptor_delegate(
 ) -> Option<Span> {
     let mut getter = None;
     for item in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = item else {
-            return None;
-        };
-        let name = jsvm_safe_core::exact_property_key(
-            &property.key,
-            property.computed,
-            jsvm_safe_core::eval_static_primitive,
-        )?;
+        let name =
+            jsvm_safe_core::exact_property_key(item.key()?, jsvm_safe_core::eval_static_primitive)?;
         if name != "get" {
             continue;
         }
-        if property.kind != PropertyKind::Init || property.method || property.shorthand {
+        let ObjectPropertyKind::ObjectProperty(property) = item else {
+            return None;
+        };
+        if property.shorthand {
             return None;
         }
         let Expression::FunctionExpression(function) = last_sequence_expression(&property.value)
@@ -3940,18 +3937,15 @@ fn descriptor_parameter_for_projection(
 ) -> Option<usize> {
     let mut matched = None;
     for item in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = item else {
-            return None;
-        };
-        let name = jsvm_safe_core::exact_property_key(
-            &property.key,
-            property.computed,
-            jsvm_safe_core::eval_static_primitive,
-        )?;
+        let name =
+            jsvm_safe_core::exact_property_key(item.key()?, jsvm_safe_core::eval_static_primitive)?;
         if name != projection_property {
             continue;
         }
-        if property.kind != PropertyKind::Init || property.method || property.shorthand {
+        let ObjectPropertyKind::ObjectProperty(property) = item else {
+            return None;
+        };
+        if property.shorthand {
             return None;
         }
         let symbol = reference_symbol(scoping, &property.value)?;

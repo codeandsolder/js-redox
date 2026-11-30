@@ -1,8 +1,7 @@
 use crate::numeric::exact_i64;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
-    Expression, Function, FunctionBody, ObjectExpression, ObjectPropertyKind, PropertyKind,
-    Statement,
+    Expression, Function, FunctionBody, ObjectExpression, ObjectPropertyKind, Statement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::Span;
@@ -468,16 +467,11 @@ fn detect_operator_proxy_table(object: &ObjectExpression<'_>) -> Option<Structur
         let ObjectPropertyKind::ObjectProperty(property) = item else {
             continue;
         };
-        if property.kind != PropertyKind::Init
-            || property.computed
-            || property.method
-            || property.shorthand
-        {
+        if property.key.is_computed() || property.shorthand {
             continue;
         }
         let Some(key) = jsvm_safe_core::exact_property_key(
             &property.key,
-            property.computed,
             jsvm_safe_core::eval_static_primitive,
         ) else {
             continue;

@@ -19,13 +19,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn source_metadata_name(object: &oxc_ast::ast::ObjectExpression<'_>) -> Option<String> {
     for wanted in ["__name", "displayName", "name"] {
-        for property in &object.properties {
-            let ObjectPropertyKind::ObjectProperty(property) = property else {
+        for item in &object.properties {
+            let Some(key) = item.key() else {
                 continue;
             };
-            if property.computed || !property.key.is_specific_static_name(wanted) {
+            if !key.is_specific_literal_name(wanted) {
                 continue;
             }
+            let ObjectPropertyKind::ObjectProperty(property) = item else {
+                return None;
+            };
             let StaticPrimitiveValue::String(name) = eval_static_primitive(&property.value)? else {
                 continue;
             };
@@ -89,7 +92,7 @@ fn explicit_function_name(call: &CallExpression<'_>) -> Option<String> {
                 let ObjectPropertyKind::ObjectProperty(property) = entry else {
                     return None;
                 };
-                if property.computed {
+                if property.key.is_computed() {
                     return None;
                 }
                 if property.key.is_specific_static_name("displayName") {
@@ -129,7 +132,7 @@ fn explicit_function_name(call: &CallExpression<'_>) -> Option<String> {
             let ObjectPropertyKind::ObjectProperty(property) = entry else {
                 return None;
             };
-            (!property.computed && property.key.is_specific_static_name("value"))
+            (!property.key.is_computed() && property.key.is_specific_static_name("value"))
                 .then_some(&property.value)
         })?
     };
@@ -340,11 +343,9 @@ impl<'a> Visit<'a> for NameCandidates {
 
     fn visit_binding_property(&mut self, property: &BindingProperty<'a>) {
         if !property.shorthand {
-            if let Some(name) = jsvm_safe_core::exact_property_key(
-                &property.key,
-                property.computed,
-                eval_static_primitive,
-            ) {
+            if let Some(name) =
+                jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
+            {
                 if meaningful_property_name(&name) {
                     let binding = match &property.value {
                         BindingPattern::BindingIdentifier(id) => Some(id.as_ref()),

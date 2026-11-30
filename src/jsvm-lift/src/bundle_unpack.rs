@@ -237,14 +237,13 @@ impl ExportCollector<'_> {
         let Some(Argument::ObjectExpression(object)) = call.arguments.get(1) else {
             return;
         };
-        for property in &object.properties {
-            let ObjectPropertyKind::ObjectProperty(property) = property else {
-                continue;
-            };
-            if let Some(name) =
-                exact_property_key(&property.key, property.computed, eval_static_primitive)
+        for item in &object.properties {
+            if let Some(name) = item
+                .key()
+                .and_then(|key| exact_property_key(key, eval_static_primitive))
             {
-                if !is_prototype_setter(property, &name) {
+                if !matches!(item, ObjectPropertyKind::ObjectProperty(property) if is_prototype_setter(property, &name))
+                {
                     self.add_name(name);
                 }
             }
@@ -636,10 +635,11 @@ impl Collector<'_, '_> {
         }
     }
 
-    fn module_dependencies(&self, value: &Expression<'_>) -> Vec<String> {
-        let Some((params, body, _, _)) = Self::amd_factory_expression_parts(value) else {
-            return Vec::new();
-        };
+    fn module_dependencies(
+        &self,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: &oxc_ast::ast::FunctionBody<'_>,
+    ) -> Vec<String> {
         let Some(require_symbol) = params
             .items
             .get(2)
@@ -686,14 +686,6 @@ impl Collector<'_, '_> {
         )
     }
 
-    fn module_exports(&self, value: &Expression<'_>) -> (Vec<String>, bool) {
-        let Some((params, body, _, _)) = Self::amd_factory_expression_parts(value) else {
-            return (Vec::new(), false);
-        };
-        // Webpack-style module ABI: (module, exports, require).
-        self.factory_exports(params, body, [0, 1, 2])
-    }
-
     fn module_records(
         &self,
         module_table: &oxc_ast::ast::ObjectExpression<'_>,
@@ -701,32 +693,46 @@ impl Collector<'_, '_> {
         let mut modules = Vec::with_capacity(module_table.properties.len());
         let mut seen_ids = HashSet::with_capacity(module_table.properties.len());
         for item in &module_table.properties {
-            let ObjectPropertyKind::ObjectProperty(prop) = item else {
-                return None;
-            };
-            if prop.kind != oxc_ast::ast::PropertyKind::Init {
+            let id = exact_property_key(item.key()?, eval_static_primitive)?;
+            if !seen_ids.insert(id.clone()) {
                 return None;
             }
-            let id = exact_property_key(&prop.key, prop.computed, eval_static_primitive)?;
-            if is_prototype_setter(prop, &id) || !seen_ids.insert(id.clone()) {
-                return None;
-            }
-            let value = unwrap_parenthesized(&prop.value);
-            let (value_kind, span) = match value {
-                Expression::FunctionExpression(f) => ("function", f.span),
-                Expression::ArrowFunctionExpression(f) => ("arrow", f.span),
+            let (params, body, span, value_kind, method) = match item {
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    if is_prototype_setter(prop, &id) {
+                        return None;
+                    }
+                    match unwrap_parenthesized(&prop.value) {
+                        Expression::FunctionExpression(f) => {
+                            (&f.params, f.body.as_deref(), f.span, "function", false)
+                        }
+                        Expression::ArrowFunctionExpression(f) => {
+                            (&f.params, arrow_block_body(f), f.span, "arrow", false)
+                        }
+                        _ => return None,
+                    }
+                }
+                ObjectPropertyKind::MethodProperty(method) if !method.kind.is_accessor() => {
+                    let f = &method.value;
+                    (&f.params, f.body.as_deref(), f.span, "function", true)
+                }
                 _ => return None,
             };
-            let dependencies = self.module_dependencies(value);
-            let (export_names, commonjs_export) = self.module_exports(value);
+            let dependencies =
+                body.map_or_else(Vec::new, |body| self.module_dependencies(params, body));
+            let (export_names, commonjs_export) = body.map_or_else(
+                || (Vec::new(), false),
+                |body| self.factory_exports(params, body, [0, 1, 2]),
+            );
+            let property_span = item.span();
             modules.push(ModuleRecord {
                 id,
-                property_start: prop.span.start,
-                property_end: prop.span.end,
+                property_start: property_span.start,
+                property_end: property_span.end,
                 value_start: span.start,
                 value_end: span.end,
                 value_kind: value_kind.to_string(),
-                method: prop.method,
+                method,
                 dependencies,
                 dependency_map: BTreeMap::new(),
                 export_names,
@@ -745,10 +751,7 @@ impl Collector<'_, '_> {
             let ObjectPropertyKind::ObjectProperty(prop) = item else {
                 return None;
             };
-            if prop.kind != oxc_ast::ast::PropertyKind::Init {
-                return None;
-            }
-            let name = exact_property_key(&prop.key, prop.computed, eval_static_primitive)?;
+            let name = exact_property_key(&prop.key, eval_static_primitive)?;
             if is_prototype_setter(prop, &name) {
                 return None;
             }
@@ -798,10 +801,7 @@ impl Collector<'_, '_> {
             let ObjectPropertyKind::ObjectProperty(prop) = item else {
                 return None;
             };
-            if prop.kind != oxc_ast::ast::PropertyKind::Init {
-                return None;
-            }
-            let id = exact_property_key(&prop.key, prop.computed, eval_static_primitive)?;
+            let id = exact_property_key(&prop.key, eval_static_primitive)?;
             if is_prototype_setter(prop, &id) || !seen_ids.insert(id.clone()) {
                 return None;
             }
@@ -830,7 +830,7 @@ impl Collector<'_, '_> {
                 value_start: span.start,
                 value_end: span.end,
                 value_kind: value_kind.to_string(),
-                method: prop.method,
+                method: false,
                 dependencies: Vec::new(),
                 dependency_map,
                 export_names,
@@ -969,12 +969,16 @@ impl Collector<'_, '_> {
 
         let mut conventional_arity = 0usize;
         for item in &module_table.properties {
-            let ObjectPropertyKind::ObjectProperty(prop) = item else {
-                return false;
-            };
-            let arity = match unwrap_parenthesized(&prop.value) {
-                Expression::FunctionExpression(f) => f.params.items.len(),
-                Expression::ArrowFunctionExpression(f) => f.params.items.len(),
+            let arity = match item {
+                ObjectPropertyKind::ObjectProperty(prop) => match unwrap_parenthesized(&prop.value)
+                {
+                    Expression::FunctionExpression(f) => f.params.items.len(),
+                    Expression::ArrowFunctionExpression(f) => f.params.items.len(),
+                    _ => return false,
+                },
+                ObjectPropertyKind::MethodProperty(method) if !method.kind.is_accessor() => {
+                    method.value.params.items.len()
+                }
                 _ => return false,
             };
             if (2..=3).contains(&arity) {

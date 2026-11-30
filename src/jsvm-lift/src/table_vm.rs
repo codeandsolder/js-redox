@@ -739,10 +739,15 @@ impl<'s> Analyzer<'s> {
     fn record_object_table(&mut self, binding: &str, obj: &oxc_ast::ast::ObjectExpression<'_>) {
         let mut handlers = Vec::new();
         for (i, item) in obj.properties.iter().enumerate() {
-            let ObjectPropertyKind::ObjectProperty(prop) = item else {
-                continue;
+            let metadata = match item {
+                ObjectPropertyKind::ObjectProperty(prop) => function_expr_meta(&prop.value),
+                ObjectPropertyKind::MethodProperty(method) if !method.kind.is_accessor() => {
+                    let f = &method.value;
+                    Some((f.span.start, f.span.end, f.params.items.len(), f.r#async))
+                }
+                _ => None,
             };
-            let Some((start, end, params, r#async)) = function_expr_meta(&prop.value) else {
+            let Some((start, end, params, r#async)) = metadata else {
                 continue;
             };
             handlers.push(HandlerFunctionSlot {

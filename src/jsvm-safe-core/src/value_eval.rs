@@ -52,9 +52,9 @@ pub fn string_literal_value(literal: &StringLiteral<'_>) -> Option<String> {
 pub fn literal_property_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
-        PropertyKey::StringLiteral(literal) => string_literal_value(literal),
-        PropertyKey::NumericLiteral(literal) => Some(literal.value.to_js_string()),
-        PropertyKey::BigIntLiteral(literal) => Some(literal.value.to_string()),
+        PropertyKey::StaticStringLiteral(literal) => string_literal_value(literal),
+        PropertyKey::StaticNumericLiteral(literal) => Some(literal.value.to_js_string()),
+        PropertyKey::StaticBigIntLiteral(literal) => Some(literal.value.to_string()),
         _ => None,
     }
 }
@@ -74,19 +74,18 @@ pub fn exact_computed_property_key(
     Some(primitive(expression)?.js_string())
 }
 
-/// Canonical ECMAScript property identity, with an explicit computed-key
-/// evaluator.
+/// Canonical ECMAScript property identity. The key node distinguishes
+/// computed expressions from noncomputed names.
 ///
 /// In particular, never treat a computed `RegExp` or object literal
 /// as a statically known name: `ToPrimitive` can invoke user code.
 #[must_use = "Use the property key only when its value is proven"]
 pub fn exact_property_key(
     key: &PropertyKey<'_>,
-    computed: bool,
     primitive: impl FnOnce(&Expression<'_>) -> Option<Value>,
 ) -> Option<String> {
-    if computed {
-        exact_computed_property_key(key.as_expression()?, primitive)
+    if let Some(expression) = key.as_expression() {
+        exact_computed_property_key(expression, primitive)
     } else {
         literal_property_key(key)
     }
@@ -97,11 +96,7 @@ pub fn exact_property_key(
 /// definitions, even if the key has the same text.
 #[must_use = "Check whether the property has special prototype setter semantics"]
 pub fn is_prototype_setter(property: &oxc_ast::ast::ObjectProperty<'_>, name: &str) -> bool {
-    name == "__proto__"
-        && property.kind == oxc_ast::ast::PropertyKind::Init
-        && !property.computed
-        && !property.method
-        && !property.shorthand
+    name == "__proto__" && !property.key.is_computed() && !property.shorthand
 }
 
 /// Recover the cooked value of a template quasi.
@@ -609,21 +604,21 @@ fn logical_literal_facts(logical: &LogicalExpression<'_>) -> Option<LiteralFacts
 /// inherited setters. Computed keys must be primitive to avoid user-defined
 /// `ToPrimitive`; spread can invoke arbitrary getters and is not covered.
 fn inert_object_property(property: &ObjectPropertyKind<'_>) -> bool {
-    let ObjectPropertyKind::ObjectProperty(property) = property else {
+    let Some(key) = property.key() else {
         return false;
     };
-    if property.computed {
+    if let Some(expression) = key.as_expression() {
         let primitive = LiteralTypes::ORDINARY_PRIMITIVE.union(LiteralTypes::BIGINT);
-        if !property.key.as_expression().is_some_and(|key| {
-            inert_literal_facts(key).is_some_and(|facts| facts.types.subset_of(primitive))
-        }) {
+        if !inert_literal_facts(expression).is_some_and(|facts| facts.types.subset_of(primitive)) {
             return false;
         }
     }
-    // A method/accessor's function body is not executed during definition.
-    // The special __proto__ initializer also only sets the fresh object's
-    // prototype (or ignores a primitive); its value still must be inert.
-    inert_literal_value(&property.value)
+    match property {
+        ObjectPropertyKind::ObjectProperty(property) => inert_literal_value(&property.value),
+        // Method/accessor creation does not execute the function body.
+        ObjectPropertyKind::MethodProperty(_) => true,
+        ObjectPropertyKind::SpreadProperty(_) => false,
+    }
 }
 
 fn inert_array_element(element: &ArrayExpressionElement<'_>) -> bool {
@@ -913,13 +908,11 @@ mod tests {
             .properties
             .iter()
             .map(|item| {
-                let ObjectPropertyKind::ObjectProperty(property) = item else {
-                    unreachable!("ordinary property");
-                };
-                let name = super::exact_property_key(&property.key, property.computed, super::eval);
-                let prototype = name
-                    .as_deref()
-                    .is_some_and(|name| super::is_prototype_setter(property, name));
+                let name = super::exact_property_key(
+                    item.key().unwrap_or_else(|| unreachable!("property key")), super::eval,
+                );
+                let prototype = matches!(item, ObjectPropertyKind::ObjectProperty(property)
+                    if name.as_deref().is_some_and(|name| super::is_prototype_setter(property, name)));
                 (name, prototype)
             })
             .collect::<Vec<_>>();

@@ -8,12 +8,11 @@
 use crate::binding_facts::BindingFacts;
 use crate::pure_function::PureFunction;
 use crate::value_eval::{
-    eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter,
-    literal_property_key, Value,
+    eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter, Value,
 };
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, Expression, ForStatement,
-    IdentifierReference, MemberExpression, ObjectPropertyKind, Program, PropertyKind,
+    IdentifierReference, MemberExpression, ObjectMethodKind, ObjectPropertyKind, Program,
     SimpleAssignmentTarget, Statement, VariableDeclaration, VariableDeclarationKind,
     VariableDeclarator,
 };
@@ -1406,29 +1405,33 @@ impl Analyzer<'_, '_> {
                     inert &= value.inert && copied_inert;
                 }
                 ObjectPropertyKind::ObjectProperty(property) => {
-                    let key = if property.computed {
-                        let result = property
-                            .key
-                            .as_expression()
-                            .map_or_default(|key| self.key(key, environment));
-                        inert &= result.inert;
-                        let key = result.primitive_value().map(Value::js_string);
-                        if key.is_none() {
-                            self.invalidate(environment);
-                            inert = false;
-                        }
-                        key
-                    } else {
-                        literal_property_key(&property.key)
-                    };
+                    let key = self.pattern_key(&property.key, environment);
                     let value = self.expression(&property.value, environment);
-                    inert &= value.inert;
-                    if property.kind != PropertyKind::Init {
+                    inert &= key.inert && value.inert;
+                    if let Some(key) = key.primitive_value().map(Value::js_string) {
+                        if is_prototype_setter(property, &key) {
+                            data.set_literal_prototype(value.fact);
+                        } else {
+                            data.define_data(key, value.fact);
+                        }
+                    } else if self
+                        .heap_result(data.define_unknown_key(value.fact, self.budget))
+                        .is_none()
+                    {
+                        return self.barrier(environment);
+                    }
+                }
+                ObjectPropertyKind::MethodProperty(method) => {
+                    let key = self.pattern_key(&method.key, environment);
+                    let value = self.allocate_callable(method.value.scope_id.get(), environment);
+                    inert &= key.inert && value.inert;
+                    let key = key.primitive_value().map(Value::js_string);
+                    if method.kind != ObjectMethodKind::Method {
                         if self
                             .heap_result(data.define_literal_accessor(
                                 key,
                                 value.fact,
-                                property.kind == PropertyKind::Get,
+                                method.kind == ObjectMethodKind::Get,
                                 self.budget,
                             ))
                             .is_none()
@@ -1436,11 +1439,7 @@ impl Analyzer<'_, '_> {
                             return self.barrier(environment);
                         }
                     } else if let Some(key) = key {
-                        if is_prototype_setter(property, &key) {
-                            data.set_literal_prototype(value.fact);
-                        } else {
-                            data.define_data(key, value.fact);
-                        }
+                        data.define_data(key, value.fact);
                     } else if self
                         .heap_result(data.define_unknown_key(value.fact, self.budget))
                         .is_none()

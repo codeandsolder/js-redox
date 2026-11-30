@@ -34,12 +34,9 @@ fn inert_heritage(expression: &Expression<'_>) -> bool {
 /// A computed name performs `ToPropertyKey` at definition time. A static
 /// public name of "prototype" is forbidden even when the key is computed,
 /// and may throw before any later definitions or static initializers run.
-fn inert_class_key(key: &PropertyKey<'_>, computed: bool, is_static: bool) -> bool {
-    if !computed {
-        return !is_static || literal_property_key(key).as_deref() != Some("prototype");
-    }
+fn inert_class_key(key: &PropertyKey<'_>, is_static: bool) -> bool {
     let Some(expression) = key.as_expression() else {
-        return false;
+        return !is_static || literal_property_key(key).as_deref() != Some("prototype");
     };
     let Some(facts) = inert_literal_facts(expression) else {
         return false;
@@ -58,13 +55,13 @@ fn inert_element(element: &ClassElement<'_>) -> bool {
         ClassElement::MethodDefinition(method) => {
             method.r#type == MethodDefinitionType::MethodDefinition
                 && method.decorators.is_empty()
-                && inert_class_key(&method.key, method.computed, method.r#static)
+                && inert_class_key(&method.key, method.r#static)
         }
         ClassElement::PropertyDefinition(property) => {
             property.r#type == PropertyDefinitionType::PropertyDefinition
                 && !property.declare
                 && property.decorators.is_empty()
-                && inert_class_key(&property.key, property.computed, property.r#static)
+                && inert_class_key(&property.key, property.r#static)
                 // Instance initializers execute on construction, not definition.
                 && (!property.r#static
                     || property.value.as_ref().is_none_or(inert_literal_value))

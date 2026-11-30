@@ -1374,11 +1374,22 @@ fn expression_to_sink(
         }
         Expression::ObjectExpression(object) => {
             for item in &object.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = item else {
-                    continue;
-                };
-                if span_contains(property.value.span(), sink.span) {
-                    return expression_to_sink(&property.value, sink, evaluator, state);
+                match item {
+                    ObjectPropertyKind::ObjectProperty(property)
+                        if span_contains(property.value.span(), sink.span) =>
+                    {
+                        return expression_to_sink(&property.value, sink, evaluator, state);
+                    }
+                    ObjectPropertyKind::MethodProperty(method)
+                        if span_contains(method.value.span, sink.span) =>
+                    {
+                        *state = EvalState::default();
+                        let Some(body) = &method.value.body else {
+                            return Ok(None);
+                        };
+                        return statements_to_sink(&body.statements, sink, evaluator, state);
+                    }
+                    _ => {}
                 }
             }
             Ok(None)

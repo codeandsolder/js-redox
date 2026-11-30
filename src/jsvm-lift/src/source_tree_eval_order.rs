@@ -925,6 +925,14 @@ impl<'s> Plan<'s> {
             "fresh object; property order follows source",
         );
         for property in &object.properties {
+            if let Some(key) = property.key().and_then(|key| key.as_expression()) {
+                self.expression(key);
+                self.mark(
+                    key.span(),
+                    "ToPropertyKey",
+                    "object literal computed key converted before its value",
+                );
+            }
             match property {
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     self.expression(&spread.argument);
@@ -935,24 +943,23 @@ impl<'s> Plan<'s> {
                     );
                 }
                 ObjectPropertyKind::ObjectProperty(entry) => {
-                    if entry.computed {
-                        if let Some(key) = entry.key.as_expression() {
-                            self.expression(key);
-                            self.mark(
-                                entry.key.span(),
-                                "ToPropertyKey",
-                                "object literal computed key converted before its value",
-                            );
-                        } else {
-                            self.opaque(entry.span, "unmodeled computed object property");
-                            continue;
-                        }
-                    }
                     self.expression(&entry.value);
                     self.mark(
                         entry.span,
                         "define object property",
-                        "data/method/accessor definition; static __proto__ may set prototype",
+                        "data definition; static __proto__ may set prototype",
+                    );
+                }
+                ObjectPropertyKind::MethodProperty(method) => {
+                    self.mark(
+                        method.value.span,
+                        "create function",
+                        "body deferred; method home object and name established",
+                    );
+                    self.mark(
+                        method.span,
+                        "define object property",
+                        "method/accessor definition",
                     );
                 }
             }
