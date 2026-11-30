@@ -212,7 +212,7 @@ fn charge_names(names: &[String], budget: &WorkBudget) -> Result<(), BudgetExcee
     Ok(())
 }
 
-type OrderedKeys<'a> = Vec<(&'a str, bool)>;
+type OrderedKeys<'a, T = bool> = Vec<(&'a str, T)>;
 type OrderedGraph<'a> = HashMap<AllocationId, OrderedKeys<'a>>;
 
 impl Properties {
@@ -232,7 +232,7 @@ impl Properties {
         &self,
         budget: &WorkBudget,
         classify: impl Fn(&Property) -> Option<Option<T>>,
-    ) -> Result<Option<Vec<(&str, T)>>, BudgetExceeded> {
+    ) -> Result<Option<OrderedKeys<'_, T>>, BudgetExceeded> {
         if self.has_unlisted_keys(budget, |property| !matches!(property, Property::Absent))? {
             return Ok(None);
         }
