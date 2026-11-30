@@ -329,6 +329,10 @@ impl DataDescriptor {
         }
     }
 
+    const fn may_enumerate(&self) -> bool {
+        !matches!(self.enumerable, Enumerable::No)
+    }
+
     const fn fact(&self) -> Option<&Fact> {
         match &self.storage {
             DataStorage::Value(value) => value.as_ref(),
@@ -394,6 +398,11 @@ enum Property {
     Absent,
     Data(DataDescriptor),
     MaybeData(DataDescriptor),
+    /// Definitely present ordinary descriptor, but reading or assigning
+    /// its value may execute arbitrary code.
+    PresentOpaque(Enumerable),
+    /// Unknown ordinary own descriptor: either absent or present with
+    /// unknown access behavior and attributes.
     Opaque,
     Restricted,
 }
@@ -403,6 +412,21 @@ impl Property {
         Self::Data(DataDescriptor::plain(value, Enumerable::Yes))
     }
 
+    const fn hidden_data(value: Option<Fact>) -> Self {
+        Self::Data(DataDescriptor::plain(value, Enumerable::No))
+    }
+
+    /// The possible presence of an enumerable own key is independent of
+    /// whether its getter/value can be evaluated.
+    const fn may_enumerate(&self) -> bool {
+        match self {
+            Self::Absent | Self::Restricted => false,
+            Self::Data(data) | Self::MaybeData(data) => data.may_enumerate(),
+            Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
+            Self::Opaque => true,
+        }
+    }
+
     const fn maybe_data(value: Option<Fact>) -> Self {
         Self::MaybeData(DataDescriptor::plain(value, Enumerable::Yes))
     }
@@ -410,7 +434,7 @@ impl Property {
     const fn fact(&self) -> Option<&Fact> {
         match self {
             Self::Data(value) | Self::MaybeData(value) => value.fact(),
-            Self::Absent | Self::Opaque | Self::Restricted => None,
+            Self::Absent | Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => None,
         }
     }
 
@@ -442,9 +466,10 @@ impl Property {
         match (self, other) {
             (Self::Absent, Self::Absent) => Self::Absent,
             (Self::Restricted, Self::Restricted) => Self::Restricted,
-            (Self::Data(left), Self::Data(right)) => {
-                left.join(right).map_or(Self::Opaque, Self::Data)
-            }
+            (Self::Data(left), Self::Data(right)) => left.join(right).map_or_else(
+                || Self::PresentOpaque(left.enumerable.join(right.enumerable)),
+                Self::Data,
+            ),
             (Self::Absent, Self::Data(value) | Self::MaybeData(value))
             | (Self::Data(value) | Self::MaybeData(value), Self::Absent)
                 if value.cell().is_none() =>
@@ -455,7 +480,38 @@ impl Property {
             | (Self::MaybeData(left), Self::Data(right)) => {
                 left.join(right).map_or(Self::Opaque, Self::MaybeData)
             }
+            (Self::PresentOpaque(left), Self::PresentOpaque(right)) => {
+                Self::PresentOpaque(left.join(*right))
+            }
+            (Self::PresentOpaque(opaque), Self::Data(data))
+            | (Self::Data(data), Self::PresentOpaque(opaque)) => {
+                Self::PresentOpaque(opaque.join(data.enumerable))
+            }
             _ => Self::Opaque,
+        }
+    }
+
+    fn same_descriptor(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
+        match (self, other) {
+            (Self::PresentOpaque(left), Self::PresentOpaque(right)) => Ok(left == right),
+            (Self::Absent, Self::Absent)
+            | (Self::Opaque, Self::Opaque)
+            | (Self::Restricted, Self::Restricted) => Ok(true),
+            (Self::Data(left), Self::Data(right))
+            | (Self::MaybeData(left), Self::MaybeData(right)) => {
+                if left.enumerable != right.enumerable {
+                    return Ok(false);
+                }
+                match (&left.storage, &right.storage) {
+                    (DataStorage::Cell(left), DataStorage::Cell(right)) => Ok(left == right),
+                    (DataStorage::Value(None), DataStorage::Value(None)) => Ok(true),
+                    (DataStorage::Value(Some(left)), DataStorage::Value(Some(right))) => {
+                        left.same_fact(right, budget)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            _ => Ok(false),
         }
     }
 
@@ -476,9 +532,138 @@ impl Property {
         match self {
             Self::Data(descriptor) => descriptor.into_enumerable(false, cells, budget),
             Self::MaybeData(descriptor) => descriptor.into_enumerable(true, cells, budget),
-            Self::Absent | Self::Restricted => Ok(Self::Absent),
-            Self::Opaque => Ok(Self::Opaque),
+            Self::Absent | Self::Restricted | Self::PresentOpaque(Enumerable::No) => {
+                Ok(Self::Absent)
+            }
+            Self::PresentOpaque(_) | Self::Opaque => Ok(Self::Opaque),
         }
+    }
+}
+
+/// Sparse, disjoint half-open ranges of possible own array-index descriptors.
+/// Gaps are absent. The upper endpoint excludes 2^32 - 1, which is an
+/// ordinary string key rather than an array index.
+#[derive(Clone, Default)]
+struct IndexedProperties {
+    ranges: Vec<IndexRange>,
+}
+
+#[derive(Clone)]
+struct IndexRange {
+    start: u32,
+    end: u32,
+    property: Property,
+}
+
+impl IndexedProperties {
+    fn tail(start: u32, property: Property) -> Self {
+        let mut result = Self::default();
+        if start < u32::MAX && !matches!(property, Property::Absent) {
+            result.ranges.push(IndexRange {
+                start,
+                end: u32::MAX,
+                property,
+            });
+        }
+        result
+    }
+
+    fn get(&self, index: u32) -> &Property {
+        self.ranges
+            .get(self.ranges.partition_point(|range| range.end <= index))
+            .filter(|range| range.start <= index)
+            .map_or(&Property::Absent, |range| &range.property)
+    }
+
+    fn charge_clone(&self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        charge(budget, self.ranges.len())?;
+        for range in &self.ranges {
+            charge(budget, range.property.clone_weight())?;
+        }
+        Ok(())
+    }
+
+    fn at(&self, index: u32, cursor: &mut usize) -> (&Property, u32) {
+        while let Some(range) = self.ranges.get(*cursor) {
+            if index < range.start {
+                return (&Property::Absent, range.start);
+            }
+            if index < range.end {
+                return (&range.property, range.end);
+            }
+            *cursor += 1;
+        }
+        (&Property::Absent, u32::MAX)
+    }
+
+    /// The common partition of both summaries is sufficient for either a
+    /// control-flow join or an enumerable-property overlay. No per-index
+    /// iteration is needed, even for an array at the maximum length.
+    fn combine(
+        &self,
+        other: &Self,
+        operation: impl Fn(&Property, &Property) -> Property,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        if self.ranges.is_empty() && other.ranges.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut result = Self::default();
+        let (mut left_cursor, mut right_cursor, mut index) = (0, 0, 0);
+        while index < u32::MAX {
+            let (left, left_end) = self.at(index, &mut left_cursor);
+            let (right, right_end) = other.at(index, &mut right_cursor);
+            let end = left_end.min(right_end);
+            left.charge_pair(right, budget)?;
+            let property = operation(left, right);
+            if !matches!(property, Property::Absent) {
+                if let Some(last) = result.ranges.last_mut() {
+                    if last.end == index && last.property.same_descriptor(&property, budget)? {
+                        last.end = end;
+                        index = end;
+                        continue;
+                    }
+                }
+                result.ranges.push(IndexRange {
+                    start: index,
+                    end,
+                    property,
+                });
+            }
+            index = end;
+        }
+        Ok(result)
+    }
+
+    fn truncate(
+        &mut self,
+        end: u32,
+        strength: Strength,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        if self.ranges.last().is_none_or(|range| range.end <= end) {
+            return Ok(());
+        }
+        match strength {
+            Strength::Strong => {
+                let keep = self.ranges.partition_point(|range| range.start < end);
+                charge(
+                    budget,
+                    self.ranges.len().saturating_sub(keep).saturating_add(1),
+                )?;
+                self.ranges.truncate(keep);
+                if let Some(last) = self.ranges.last_mut() {
+                    last.end = last.end.min(end);
+                }
+            }
+            Strength::Weak => {
+                self.charge_clone(budget)?;
+                let mut truncated = self.clone();
+                truncated.truncate(end, Strength::Strong, budget)?;
+                *self = self.combine(&truncated, Property::join, budget)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -489,6 +674,7 @@ impl Property {
 struct Properties {
     listed: HashMap<String, Property>,
     unlisted: Property,
+    indexed: IndexedProperties,
 }
 
 impl Default for Properties {
@@ -496,6 +682,7 @@ impl Default for Properties {
         Self {
             listed: HashMap::new(),
             unlisted: Property::Absent,
+            indexed: IndexedProperties::default(),
         }
     }
 }
@@ -506,14 +693,20 @@ impl Property {
             Self::Absent => previous.clone(),
             Self::Data(value) => Self::Data(value.clone()),
             Self::MaybeData(value) => previous.join(&Self::Data(value.clone())),
-            Self::Opaque | Self::Restricted => Self::Opaque,
+            Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => Self::Opaque,
         }
     }
 }
 
 impl Properties {
     fn get(&self, key: &str) -> &Property {
-        self.listed.get(key).unwrap_or(&self.unlisted)
+        self.listed
+            .get(key)
+            .unwrap_or_else(|| self.unlisted_for_key(key))
+    }
+
+    fn unlisted_for_key(&self, key: &str) -> &Property {
+        canonical_array_index_key(key).map_or(&self.unlisted, |index| self.indexed.get(index))
     }
 
     fn insert(&mut self, key: String, property: Property) {
@@ -538,15 +731,54 @@ impl Properties {
         for (key, property) in &self.listed {
             charge(budget, key.len().saturating_add(property.clone_weight()))?;
         }
-        charge(budget, self.unlisted.clone_weight())
+        charge(budget, self.unlisted.clone_weight())?;
+        self.indexed.charge_clone(budget)
     }
 
     fn data_only(&self) -> bool {
         !matches!(self.unlisted, Property::Opaque)
             && self
+                .indexed
+                .ranges
+                .iter()
+                .all(|range| !matches!(range.property, Property::Opaque))
+            && self
                 .listed
                 .values()
                 .all(|property| !matches!(property, Property::Opaque))
+    }
+
+    /// Indexed summaries may have every possible enumerable key overridden
+    /// by an explicit descriptor. Count those keys rather than expanding the
+    /// interval; the exact descriptors are visited separately by enumeration.
+    fn has_unlisted_enumerable_keys(&self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
+        if self.unlisted.may_enumerate() {
+            return Ok(true);
+        }
+        charge(budget, self.indexed.ranges.len())?;
+        let mut remaining = self
+            .indexed
+            .ranges
+            .iter()
+            .filter(|range| range.property.may_enumerate())
+            .map(|range| u64::from(range.end - range.start))
+            .sum::<u64>();
+        if remaining == 0 {
+            return Ok(false);
+        }
+        if remaining > u64::try_from(self.listed.len()).unwrap_or(u64::MAX) {
+            return Ok(true);
+        }
+        charge(budget, self.listed.capacity())?;
+        for key in self.listed.keys() {
+            charge(budget, key.len())?;
+            if canonical_array_index_key(key)
+                .is_some_and(|index| self.indexed.get(index).may_enumerate())
+            {
+                remaining -= 1;
+            }
+        }
+        Ok(remaining != 0)
     }
 
     fn define_unknown(
@@ -561,6 +793,9 @@ impl Properties {
         }
         self.unlisted.charge_pair(definition, budget)?;
         self.unlisted = self.unlisted.join(definition);
+        charge(budget, definition.clone_weight())?;
+        let unknown = IndexedProperties::tail(0, definition.clone());
+        self.indexed = self.indexed.combine(&unknown, Property::join, budget)?;
         Ok(())
     }
 
@@ -585,13 +820,15 @@ impl Properties {
         for (key, property) in &other.listed {
             charge(budget, key.len())?;
             if !self.listed.contains_key(key) {
-                self.unlisted.charge_pair(property, budget)?;
-                self.listed
-                    .insert(key.clone(), operation(&self.unlisted, property));
+                let left = self.unlisted_for_key(key);
+                left.charge_pair(property, budget)?;
+                let merged = operation(left, property);
+                self.listed.insert(key.clone(), merged);
             }
         }
         self.unlisted.charge_pair(&other.unlisted, budget)?;
         self.unlisted = operation(&self.unlisted, &other.unlisted);
+        self.indexed = self.indexed.combine(&other.indexed, operation, budget)?;
         Ok(())
     }
 
@@ -657,10 +894,19 @@ pub(super) struct OwnData {
 
 impl OwnData {
     pub(super) fn new(kind: AllocationKind) -> Self {
+        let mut properties = Properties::default();
+        if kind == AllocationKind::Array {
+            // Every fresh Array has a mandatory non-enumerable length,
+            // even before its elements or unknown spread tail are defined.
+            properties.insert(
+                "length".to_owned(),
+                Property::hidden_data(Some(Fact::Primitive(Value::Number(0.0)))),
+            );
+        }
         Self {
             kind,
             prototype: Prototype::Unknown,
-            properties: Properties::default(),
+            properties,
             closure: None,
         }
     }
@@ -670,19 +916,22 @@ impl OwnData {
         // Function-specific own descriptors (name, length, prototype,
         // arguments and caller) are not ordinary writable literal slots.
         data.properties.unlisted = Property::Opaque;
+        data.properties.indexed = IndexedProperties::tail(0, Property::Opaque);
         data.closure = origin;
         data
     }
 
     pub(super) fn define_data(&mut self, key: String, value: Option<Fact>) {
-        self.properties.insert(key, Property::data(value));
+        let property = if self.is_length(&key) {
+            Property::hidden_data(value)
+        } else {
+            Property::data(value)
+        };
+        self.properties.insert(key, property);
     }
 
     pub(super) fn define_hidden_data(&mut self, key: String, value: Option<Fact>) {
-        self.properties.insert(
-            key,
-            Property::Data(DataDescriptor::plain(value, Enumerable::No)),
-        );
+        self.properties.insert(key, Property::hidden_data(value));
     }
 
     pub(super) fn define_mapped(&mut self, key: String, cell: CellId) {
@@ -695,7 +944,8 @@ impl OwnData {
     }
 
     pub(super) fn define_accessor(&mut self, key: String) {
-        self.properties.insert(key, Property::Opaque);
+        self.properties
+            .insert(key, Property::PresentOpaque(Enumerable::Yes));
     }
 
     pub(super) fn set_literal_prototype(&mut self, value: Option<Fact>) {
@@ -730,15 +980,15 @@ impl OwnData {
         let definition = if is_data {
             Property::data(value)
         } else {
-            Property::Opaque
+            Property::PresentOpaque(Enumerable::Yes)
         };
         self.properties.define_unknown(&definition, budget)
     }
 
     /// Array spread cannot overwrite any of the already created prefix
     /// elements. Unknown later indices are data or absent, never accessors.
-    pub(super) fn unknown_array_tail(&mut self) {
-        self.properties.unlisted = Property::maybe_data(None);
+    pub(super) fn unknown_array_tail(&mut self, start: u32) {
+        self.properties.indexed = IndexedProperties::tail(start, Property::maybe_data(None));
     }
 
     fn property(&self, key: &str) -> &Property {
@@ -762,11 +1012,6 @@ impl OwnData {
         if self.kind == AllocationKind::Callable {
             return Ok(None);
         }
-        if self.kind == AllocationKind::Array {
-            // All tracked ordinary literal properties are enumerable,
-            // except the intrinsic own Array length descriptor.
-            properties.insert("length".to_owned(), Property::Absent);
-        }
         for key in excluded {
             charge(budget, key.len())?;
             properties.insert(key.clone(), Property::Absent);
@@ -775,10 +1020,21 @@ impl OwnData {
             .listed
             .values_mut()
             .chain(std::iter::once(&mut properties.unlisted))
+            .chain(
+                properties
+                    .indexed
+                    .ranges
+                    .iter_mut()
+                    .map(|range| &mut range.property),
+            )
         {
             *property =
                 std::mem::replace(property, Property::Absent).into_enumerable(cells, budget)?;
         }
+        properties
+            .indexed
+            .ranges
+            .retain(|range| !matches!(range.property, Property::Absent));
         Ok(properties.data_only().then_some(properties))
     }
 
@@ -851,9 +1107,10 @@ impl OwnData {
                     *property = strength.replace(property, Property::Absent, budget)?;
                 }
             }
+            self.properties.indexed.truncate(length, strength, budget)?;
             self.properties.replace(
                 key,
-                Property::data(Some(Fact::Primitive(Value::Number(f64::from(length))))),
+                Property::hidden_data(Some(Fact::Primitive(Value::Number(f64::from(length))))),
                 strength,
                 budget,
             )
@@ -863,8 +1120,12 @@ impl OwnData {
                     let length = self.exact_length().map(|length| {
                         Fact::Primitive(Value::Number(f64::from(length.max(index + 1))))
                     });
-                    self.properties
-                        .replace("length", Property::data(length), strength, budget)?;
+                    self.properties.replace(
+                        "length",
+                        Property::hidden_data(length),
+                        strength,
+                        budget,
+                    )?;
                 }
             }
             let replacement = self.property(key).assigned(value);
@@ -897,6 +1158,33 @@ impl LookupKey<'_> {
             Self::UntrackedSymbol => 1,
         }
     }
+}
+
+/// A descriptor resolution distinguishes the ordinary missing-key result
+/// from an opaque descriptor and from a known throwing intrinsic accessor.
+enum ResolvedDescriptor<'a> {
+    Absent,
+    Data(&'a DataDescriptor),
+    PresentOpaque(Enumerable),
+    Restricted,
+}
+
+impl ResolvedDescriptor<'_> {
+    const fn may_enumerate(&self) -> bool {
+        match self {
+            Self::Absent | Self::Restricted => false,
+            Self::Data(data) => data.may_enumerate(),
+            Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
+        }
+    }
+}
+
+/// A traversal client can stop at an own descriptor, examine the prototype
+/// too, or reject an unproved shape. No path may silently skip a prototype.
+enum PrototypeVisit {
+    Stop,
+    Follow,
+    Unknown,
 }
 
 /// A modeled operation may have ordinary and intrinsic-throw outcomes.
@@ -1187,6 +1475,10 @@ impl<'b> Reachability<'b> {
         for property in data.properties.listed.values() {
             self.property(property)?;
         }
+        self.charge(data.properties.indexed.ranges.len())?;
+        for range in &data.properties.indexed.ranges {
+            self.property(&range.property)?;
+        }
         self.property(&data.properties.unlisted)
     }
 }
@@ -1293,6 +1585,23 @@ impl Environment {
             callable = Some(kind);
         }
         Ok(callable.map(|kind| if kind { "function" } else { "object" }))
+    }
+
+    /// Internal callability is independent of ordinary property values.
+    /// A primitive or a set of proven non-callable allocation identities
+    /// cannot be invoked. Unknown values and lost identities prove nothing.
+    pub(super) fn definitely_noncallable(
+        &self,
+        fact: Option<&Fact>,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        match fact {
+            Some(Fact::Primitive(_)) => Ok(true),
+            Some(Fact::Objects(locations)) => {
+                Ok(self.reference_type(locations, budget)? == Some("object"))
+            }
+            None => Ok(false),
+        }
     }
 
     pub(super) fn get(&self, cell: CellId) -> Option<&Fact> {
@@ -1716,11 +2025,112 @@ impl Environment {
         }
     }
 
-    /// Prove ordinary property resolution on every possible receiver.
-    /// The caller chooses whether to materialize data values or merely
-    /// establish that no opaque descriptor can intercept the operation.
-    /// Restricted intrinsic accessors contribute a throw path, not a
-    /// user-code effect or an absent descriptor.
+    /// Walk all reachable ordinary prototype alternatives once. The
+    /// visitor decides whether an own descriptor shadows the rest of that
+    /// path; the null endpoint is an explicit absent-descriptor witness.
+    fn visit_prototype_paths<'a>(
+        &'a self,
+        locations: &Locations,
+        budget: &WorkBudget,
+        mut visit: impl FnMut(Option<&'a OwnData>) -> Result<PrototypeVisit, BudgetExceeded>,
+    ) -> Result<bool, BudgetExceeded> {
+        charge(budget, locations.len())?;
+        if locations.is_empty() {
+            return Ok(false);
+        }
+        let mut pending = locations.to_vec();
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            charge(budget, 1)?;
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(data) = self.allocations.get(&id) else {
+                return Ok(false);
+            };
+            match visit(Some(data))? {
+                PrototypeVisit::Stop => continue,
+                PrototypeVisit::Unknown => return Ok(false),
+                PrototypeVisit::Follow => {}
+            }
+            match &data.prototype {
+                Prototype::Unknown => return Ok(false),
+                Prototype::Null => {
+                    if matches!(visit(None)?, PrototypeVisit::Unknown) {
+                        return Ok(false);
+                    }
+                }
+                Prototype::Objects(prototypes) => {
+                    charge(budget, prototypes.len())?;
+                    if prototypes.is_empty() || prototypes.iter().any(|&prototype| prototype >= id)
+                    {
+                        return Ok(false);
+                    }
+                    pending.extend(prototypes.iter().copied());
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Resolve descriptors, not their values. A possible own data property
+    /// contributes both its present descriptor and its inherited alternative.
+    /// Attribute-only operations must not execute a getter.
+    fn visit_resolved_descriptors(
+        &self,
+        locations: &Locations,
+        key: LookupKey<'_>,
+        budget: &WorkBudget,
+        mut visit: impl FnMut(ResolvedDescriptor<'_>) -> Result<(), BudgetExceeded>,
+    ) -> Result<bool, BudgetExceeded> {
+        // Preserve the hot singleton own-data lookup without a graph allocation.
+        if let [id] = locations.as_ref() {
+            charge(budget, key.weight())?;
+            let Some(data) = self.allocations.get(id) else {
+                return Ok(false);
+            };
+            if let Property::Data(value) = key.property(data) {
+                visit(ResolvedDescriptor::Data(value))?;
+                return Ok(true);
+            }
+        }
+        self.visit_prototype_paths(locations, budget, |data| {
+            let Some(data) = data else {
+                visit(ResolvedDescriptor::Absent)?;
+                return Ok(PrototypeVisit::Stop);
+            };
+            charge(budget, key.weight())?;
+            Ok(match key.property(data) {
+                Property::Data(value) => {
+                    visit(ResolvedDescriptor::Data(value))?;
+                    PrototypeVisit::Stop
+                }
+                Property::MaybeData(value) => {
+                    visit(ResolvedDescriptor::Data(value))?;
+                    PrototypeVisit::Follow
+                }
+                Property::Absent => PrototypeVisit::Follow,
+                Property::Restricted => {
+                    visit(ResolvedDescriptor::Restricted)?;
+                    PrototypeVisit::Stop
+                }
+                Property::PresentOpaque(enumerable) => {
+                    visit(ResolvedDescriptor::PresentOpaque(*enumerable))?;
+                    PrototypeVisit::Stop
+                }
+                Property::Opaque => {
+                    // Unknown own descriptors do not make a known ordinary
+                    // allocation a proxy. Presence can still be resolved
+                    // through every possible inherited descriptor.
+                    visit(ResolvedDescriptor::PresentOpaque(Enumerable::Maybe))?;
+                    PrototypeVisit::Follow
+                }
+            })
+        })
+    }
+
+    /// Property reads resolve the same descriptors as attribute queries,
+    /// but restricted intrinsic accessors throw instead of returning data.
     fn visit_resolved_data(
         &self,
         locations: &Locations,
@@ -1728,70 +2138,122 @@ impl Environment {
         budget: &WorkBudget,
         mut visit: impl FnMut(Option<&Fact>) -> Result<(), BudgetExceeded>,
     ) -> Result<Access<()>, BudgetExceeded> {
-        if let [id] = locations.as_ref() {
-            charge(budget, key.weight())?;
-            let Some(data) = self.allocations.get(id) else {
-                return Ok(Access::Opaque);
-            };
-            if let Property::Data(value) = key.property(data) {
-                visit(value.value(&self.bindings))?;
-                return Ok(Access::Normal(()));
-            }
-        }
-        charge(budget, locations.len())?;
-        let mut pending = locations.to_vec();
-        let mut visited = HashSet::new();
         let undefined = Fact::Primitive(Value::Undefined);
         let mut found = false;
         let mut throws = false;
-        while let Some(id) = pending.pop() {
-            charge(budget, 1)?;
-            if !visited.insert(id) {
-                continue;
-            }
-            let Some(data) = self.allocations.get(&id) else {
-                return Ok(Access::Opaque);
-            };
-            charge(budget, key.weight())?;
-            match key.property(data) {
-                Property::Data(value) => {
-                    visit(value.value(&self.bindings))?;
-                    found = true;
-                    continue;
-                }
-                Property::MaybeData(value) => {
-                    visit(value.value(&self.bindings))?;
-                    found = true;
-                }
-                Property::Absent => {}
-                Property::Restricted => {
-                    throws = true;
-                    continue;
-                }
-                Property::Opaque => return Ok(Access::Opaque),
-            }
-            match &data.prototype {
-                Prototype::Unknown => return Ok(Access::Opaque),
-                Prototype::Null => {
+        let mut opaque = false;
+        let complete = self.visit_resolved_descriptors(locations, key, budget, |descriptor| {
+            match descriptor {
+                ResolvedDescriptor::Absent => {
                     visit(Some(&undefined))?;
                     found = true;
                 }
-                Prototype::Objects(prototypes) => {
-                    charge(budget, prototypes.len())?;
-                    if prototypes.is_empty() || prototypes.iter().any(|&prototype| prototype >= id)
-                    {
-                        return Ok(Access::Opaque);
-                    }
-                    pending.extend(prototypes.iter().copied());
+                ResolvedDescriptor::Data(value) => {
+                    visit(value.value(&self.bindings))?;
+                    found = true;
                 }
+                ResolvedDescriptor::Restricted => throws = true,
+                ResolvedDescriptor::PresentOpaque(_) => opaque = true,
             }
-        }
-        Ok(Access::from_paths(found.then_some(()), throws))
+            Ok(())
+        })?;
+        Ok(if complete && !opaque {
+            Access::from_paths(found.then_some(()), throws)
+        } else {
+            Access::Opaque
+        })
     }
 
-    /// No well-known symbol can resolve to a method if its summarized
-    /// descriptor is absent/nullish throughout a proven prototype chain.
-    /// Never assume the ambient Symbol binding or an intrinsic prototype.
+    /// `HasProperty` needs descriptor presence, not `GetValue`. A getter
+    /// (including an intrinsic throwing accessor) can be known to exist
+    /// without being called. Uncertain ordinary presence is still inert;
+    /// unknown prototypes or unproved descriptors may run proxy traps.
+    pub(super) fn has_property(
+        &self,
+        locations: &Locations,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<Access<Option<bool>>, BudgetExceeded> {
+        let mut present = false;
+        let mut absent = false;
+        let complete = self.visit_resolved_descriptors(
+            locations,
+            LookupKey::String(key),
+            budget,
+            |descriptor| {
+                if matches!(descriptor, ResolvedDescriptor::Absent) {
+                    absent = true;
+                } else {
+                    present = true;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(if complete {
+            Access::Normal((present != absent).then_some(present))
+        } else {
+            Access::Opaque
+        })
+    }
+
+    /// For-in does not read property values. Prove an empty enumeration
+    /// from a complete ordinary prototype graph and the effective
+    /// enumerability of every candidate string key. A definite hidden
+    /// own property shadows even an enumerable inherited accessor.
+    pub(super) fn definitely_empty_enumeration(
+        &self,
+        source: &Fact,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        let Fact::Objects(locations) = source else {
+            // Non-nullish primitive wrappers can inherit enumerable keys
+            // from mutable ambient prototypes.
+            return Ok(source.is_nullish());
+        };
+        let mut keys = HashSet::new();
+        let complete = self.visit_prototype_paths(locations, budget, |data| {
+            let Some(data) = data else {
+                return Ok(PrototypeVisit::Stop);
+            };
+            if data.properties.has_unlisted_enumerable_keys(budget)? {
+                // There may be an untracked enumerable string key.
+                return Ok(PrototypeVisit::Unknown);
+            }
+            charge(budget, data.properties.listed.capacity())?;
+            for (key, property) in &data.properties.listed {
+                if property.may_enumerate() {
+                    charge(budget, key.len())?;
+                    keys.insert(key.as_str());
+                }
+            }
+            Ok(PrototypeVisit::Follow)
+        })?;
+        if !complete {
+            return Ok(false);
+        }
+        for key in keys {
+            let mut enumerable = false;
+            let complete = self.visit_resolved_descriptors(
+                locations,
+                LookupKey::String(key),
+                budget,
+                |descriptor| {
+                    enumerable |= descriptor.may_enumerate();
+                    Ok(())
+                },
+            )?;
+            if !complete || enumerable {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `GetIterator` fails without a user-code call when every possible
+    /// descriptor either throws intrinsically or resolves to a noncallable
+    /// value. An absent key contributes undefined through the same lookup.
+    /// The unlisted-property summary covers unknown symbol keys; never
+    /// assume the ambient `Symbol` binding or an intrinsic prototype.
     pub(super) fn definitely_noniterable(
         &self,
         source: &Fact,
@@ -1800,20 +2262,17 @@ impl Environment {
         match source {
             Fact::Primitive(value) => Ok(matches!(value, Value::Null | Value::Undefined)),
             Fact::Objects(locations) => {
-                let mut absent = true;
+                let mut noncallable = true;
                 let resolved = self.visit_resolved_data(
                     locations,
                     LookupKey::UntrackedSymbol,
                     budget,
                     |value| {
-                        absent &= matches!(
-                            value.and_then(Fact::primitive),
-                            Some(Value::Null | Value::Undefined)
-                        );
+                        noncallable &= self.definitely_noncallable(value, budget)?;
                         Ok(())
                     },
                 )?;
-                Ok(matches!(resolved, Access::Normal(())) && absent)
+                Ok(!matches!(resolved, Access::Opaque) && noncallable)
             }
         }
     }
@@ -2116,6 +2575,86 @@ mod tests {
     }
 
     #[test]
+    fn empty_enumeration_resolves_descriptor_attributes_without_get_value(
+    ) -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("empty-enumeration");
+        let mut heap = Environment::new();
+        let null = Fact::Primitive(Value::Null);
+        assert!(heap.definitely_empty_enumeration(&null, &budget)?);
+        assert!(!heap.definitely_empty_enumeration(
+            &Fact::Primitive(Value::String(String::new())),
+            &budget
+        )?);
+
+        let mut inherited = OwnData::new(AllocationKind::Ordinary);
+        inherited.set_literal_prototype(Some(null.clone()));
+        inherited.define_accessor("x".into());
+        let inherited = heap.allocate(0, inherited, &budget)?;
+        assert!(!heap.definitely_empty_enumeration(&inherited, &budget)?);
+
+        let mut shadow = OwnData::new(AllocationKind::Ordinary);
+        shadow.set_literal_prototype(Some(inherited.clone()));
+        shadow.define_hidden_data("x".into(), Some(Fact::Primitive(Value::Number(7.0))));
+        let shadow = heap.allocate(1, shadow, &budget)?;
+        assert!(heap.definitely_empty_enumeration(&shadow, &budget)?);
+
+        let mut restricted = OwnData::new(AllocationKind::Ordinary);
+        restricted.set_literal_prototype(Some(inherited.clone()));
+        restricted.define_restricted("x".into());
+        let restricted = heap.allocate(2, restricted, &budget)?;
+        assert!(heap.definitely_empty_enumeration(&restricted, &budget)?);
+        assert!(matches!(
+            heap.read_value(&restricted, "x", &budget)?,
+            Access::Throw
+        ));
+
+        let mut maybe_shadow = OwnData::new(AllocationKind::Ordinary);
+        maybe_shadow.set_literal_prototype(Some(inherited));
+        maybe_shadow.define_hidden_data("x".into(), None);
+        maybe_shadow.delete_own("x", Strength::Weak, &budget)?;
+        let maybe_shadow = heap.allocate(3, maybe_shadow, &budget)?;
+        assert!(!heap.definitely_empty_enumeration(&maybe_shadow, &budget)?);
+
+        let empty_alternatives = Fact::Objects(Rc::from([1, 2]));
+        assert!(heap.definitely_empty_enumeration(&empty_alternatives, &budget)?);
+        let nonempty_alternatives = Fact::Objects(Rc::from([1, 3]));
+        assert!(!heap.definitely_empty_enumeration(&nonempty_alternatives, &budget)?);
+
+        let mut unknown = OwnData::new(AllocationKind::Ordinary);
+        unknown.set_literal_prototype(Some(null.clone()));
+        unknown.define_unknown_key(true, Some(Fact::Primitive(Value::Number(7.0))), &budget)?;
+        let unknown = heap.allocate(4, unknown, &budget)?;
+        assert!(!heap.definitely_empty_enumeration(&unknown, &budget)?);
+
+        let mut array = OwnData::new(AllocationKind::Array);
+        array.set_literal_prototype(Some(null));
+        array.define_data("length".into(), Some(Fact::Primitive(Value::Number(0.0))));
+        let array = heap.allocate(5, array, &budget)?;
+        assert!(heap.definitely_empty_enumeration(&array, &budget)?);
+        let locations = Rc::from([5]);
+        assert!(heap.write_normal(
+            &locations,
+            "length",
+            Some(&Fact::Primitive(Value::Number(4.0))),
+            &budget
+        )?);
+        assert!(heap.definitely_empty_enumeration(&array, &budget)?);
+        assert!(heap.write_normal(
+            &locations,
+            "0",
+            Some(&Fact::Primitive(Value::Number(7.0))),
+            &budget
+        )?);
+        assert!(!heap.definitely_empty_enumeration(&array, &budget)?);
+        let Access::Normal(plan) = heap.plan_delete(&locations, "0", Some(false), &budget)? else {
+            unreachable!()
+        };
+        assert!(heap.apply_delete(&plan, "0", &budget)?);
+        assert!(heap.definitely_empty_enumeration(&array, &budget)?);
+        Ok(())
+    }
+
+    #[test]
     fn intrinsic_access_plans_keep_normal_receivers_and_exceptional_paths(
     ) -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("descriptor-completions");
@@ -2326,7 +2865,7 @@ mod tests {
                     .and_then(Fact::primitive)
                     .and_then(Value::render),
             ),
-            Property::Opaque | Property::Restricted => (3, None),
+            Property::PresentOpaque(_) | Property::Opaque | Property::Restricted => (3, None),
         }
     }
 
@@ -2577,6 +3116,101 @@ mod tests {
     }
 
     #[test]
+    fn indexed_ranges_join_overlay_and_truncate_at_boundaries() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("indexed-range-partitions");
+        let value = |n| Property::maybe_data(Some(Fact::Primitive(Value::Number(n))));
+        let mut left = IndexedProperties::tail(3, value(7.0));
+        left.truncate(9, Strength::Strong, &budget)?;
+        let mut right = IndexedProperties::tail(6, value(9.0));
+        right.truncate(12, Strength::Strong, &budget)?;
+        let joined = left.combine(&right, Property::join, &budget)?;
+        let overlay = left.combine(&right, |old, new| new.copied_over(old), &budget)?;
+        for index in [0, 2, 3, 5, 6, 8, 9, 11, 12, u32::MAX - 1] {
+            for (summary, operation) in [
+                (
+                    &joined,
+                    Property::join as fn(&Property, &Property) -> Property,
+                ),
+                (&overlay, |old, new| new.copied_over(old)),
+            ] {
+                assert!(summary
+                    .get(index)
+                    .same_descriptor(&operation(left.get(index), right.get(index)), &budget)?);
+            }
+        }
+        let mut weak = joined.clone();
+        weak.truncate(7, Strength::Weak, &budget)?;
+        let mut strong = joined.clone();
+        strong.truncate(7, Strength::Strong, &budget)?;
+        for index in [0, 3, 6, 7, 11, 12] {
+            assert!(weak
+                .get(index)
+                .same_descriptor(&joined.get(index).join(strong.get(index)), &budget)?);
+        }
+        let full = IndexedProperties::tail(0, Property::maybe_data(None));
+        let tiny_budget = WorkBudget::new("max-index-range", work_budget::BudgetLimits::work(32));
+        assert_eq!(
+            full.combine(&full, Property::join, &tiny_budget)?
+                .ranges
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_ranges_preserve_sparse_overrides_and_key_domains() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("index-key-domains");
+        let mut left = Properties {
+            indexed: IndexedProperties::tail(2, Property::maybe_data(None)),
+            ..Properties::default()
+        };
+        let mut right = Properties::default();
+        right.insert(
+            "1".into(),
+            Property::data(Some(Fact::Primitive(Value::Number(7.0)))),
+        );
+        right.insert(
+            "2".into(),
+            Property::data(Some(Fact::Primitive(Value::Number(9.0)))),
+        );
+        left.copy_from(&right, &budget)?;
+        assert!(matches!(left.get("0"), Property::Absent));
+        assert!(matches!(left.get("1"), Property::Data(_)));
+        assert!(matches!(left.get("2"), Property::Data(_)));
+        assert!(matches!(left.get("3"), Property::MaybeData(_)));
+        assert!(matches!(left.get("4294967294"), Property::MaybeData(_)));
+        for key in ["4294967295", "01", "-1", "x", "length"] {
+            assert!(matches!(left.get(key), Property::Absent));
+        }
+        left.define_unknown(
+            &Property::data(Some(Fact::Primitive(Value::Number(7.0)))),
+            &budget,
+        )?;
+        assert!(matches!(left.get("0"), Property::MaybeData(_)));
+        assert!(matches!(left.get("x"), Property::MaybeData(_)));
+        assert!(matches!(left.unlisted, Property::MaybeData(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn finite_index_ranges_can_be_fully_shadowed_without_expansion() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("finite-index-overrides");
+        let mut properties = Properties {
+            indexed: IndexedProperties::tail(3, Property::maybe_data(None)),
+            ..Properties::default()
+        };
+        properties.indexed.truncate(6, Strength::Strong, &budget)?;
+        properties.insert("3".into(), Property::Absent);
+        properties.insert("4".into(), Property::hidden_data(None));
+        properties.insert("05".into(), Property::Absent);
+        assert!(properties.has_unlisted_enumerable_keys(&budget)?);
+        properties.insert("5".into(), Property::data(None));
+        assert!(!properties.has_unlisted_enumerable_keys(&budget)?);
+        Ok(())
+    }
+
+    #[test]
     fn local_weak_mutations_match_full_object_join() -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("weak-update-oracle");
         for kind in [AllocationKind::Ordinary, AllocationKind::Array] {
@@ -2588,7 +3222,7 @@ mod tests {
                 original.define_data("length".into(), Some(Fact::Primitive(Value::Number(4.0))));
                 original.define_accessor("getter".into());
                 if unknown_tail {
-                    original.unknown_array_tail();
+                    original.unknown_array_tail(0);
                 }
                 for (key, value) in [
                     ("0", Some(Fact::Primitive(Value::Number(8.0)))),

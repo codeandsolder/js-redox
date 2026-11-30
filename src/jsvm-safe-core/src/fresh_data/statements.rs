@@ -3,7 +3,9 @@ use super::{
     flow::{CompletionValue, Flow, Transfer},
     Analyzer, Environment, Fact, Value,
 };
-use oxc_ast::ast::{BlockStatement, Declaration, IfStatement, Statement, SwitchStatement};
+use oxc_ast::ast::{
+    BlockStatement, Declaration, ForStatementLeft, IfStatement, Statement, SwitchStatement,
+};
 use oxc_span::GetSpan;
 
 /// Unsupported syntax may contain a transfer to an enclosing modeled
@@ -216,6 +218,71 @@ impl Analyzer<'_, '_> {
         Some(flow)
     }
 
+    /// The RHS is evaluated once, inside the loop's head lexical
+    /// environment, before enumeration/iterator acquisition and any LHS
+    /// assignment. Prove only the outcomes that do not enter the body.
+    /// Successful arbitrary iterators/enumerators remain opaque.
+    fn enumeration_statement(
+        &mut self,
+        statement: &Statement<'_>,
+        environment: &mut Environment,
+    ) -> Option<Flow> {
+        let (left, right, scope, iterable) = match statement {
+            Statement::ForInStatement(node) => {
+                (&node.left, &node.right, node.scope_id.get(), false)
+            }
+            Statement::ForOfStatement(node) => (&node.left, &node.right, node.scope_id.get(), true),
+            _ => return Some(self.opaque_statement(statement, environment)),
+        };
+        let ticket = self.enter_instance(scope, environment);
+        // Annex B permits an initializer in a sloppy var for-in head.
+        // Its declaration/assignment runs before the RHS, even when the
+        // source is nullish. Ordinary iteration bindings have no initializer.
+        match left {
+            ForStatementLeft::VariableDeclaration(declaration)
+                if declaration
+                    .declarations
+                    .iter()
+                    .any(|declarator| declarator.init.is_some()) =>
+            {
+                self.declaration(declaration, environment);
+            }
+            _ => {}
+        }
+        let source = self.expression(right, environment).fact;
+        // The RHS value is still a temporary root. Classify its acquisition
+        // before any scope-exit heap collection; neither classification
+        // reads a dynamic property nor executes user code.
+        // The same acquisition proof excludes sync and async iterator
+        // methods. For-in instead classifies the complete descriptor graph.
+        let no_iteration = if !environment.reachable() {
+            Some(false)
+        } else if iterable {
+            self.iterator_acquisition_fails(source.as_ref(), environment)
+        } else {
+            source.as_ref().map_or(Some(false), |source| {
+                self.heap_result(environment.definitely_empty_enumeration(source, self.budget))
+            })
+        };
+        let exited = self.leave_instance(ticket, environment);
+        if !exited {
+            return None;
+        }
+        let no_iteration = no_iteration?;
+        if !environment.reachable() {
+            return Some(Flow::no_paths());
+        }
+        if no_iteration {
+            if iterable {
+                self.intrinsic_throw(environment)?;
+                return Some(Flow::no_paths());
+            }
+            // A proven empty for-in source completes with undefined.
+            return Some(Flow::normal(CompletionValue::undefined()));
+        }
+        Some(self.opaque_statement(statement, environment))
+    }
+
     pub(super) fn opaque_statement(
         &mut self,
         statement: &Statement<'_>,
@@ -268,6 +335,9 @@ impl Analyzer<'_, '_> {
             | Statement::WhileStatement(_)
             | Statement::DoWhileStatement(_) => {
                 return self.bounded_loop(statement, &[], environment)
+            }
+            Statement::ForInStatement(_) | Statement::ForOfStatement(_) => {
+                return self.enumeration_statement(statement, environment);
             }
             Statement::IfStatement(branch) => return self.if_statement(branch, environment),
             Statement::SwitchStatement(switch) => {
