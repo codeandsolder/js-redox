@@ -39,7 +39,7 @@ impl AccessorEndpoint {
         }
     }
 
-    fn weight(&self) -> usize {
+    pub(super) fn weight(&self) -> usize {
         self.callee().map_or(1, Fact::clone_weight)
     }
 
