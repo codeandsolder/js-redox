@@ -1397,6 +1397,15 @@ impl LookupValues {
     }
 }
 
+/// A descriptor's possible call targets, without conflating nullish
+/// absence, a noncallable value and an unknown effectful lookup.
+#[derive(Default)]
+pub(super) struct MethodCandidates {
+    pub(super) callable: Option<Fact>,
+    pub(super) missing: bool,
+    pub(super) invalid: bool,
+}
+
 /// Bound dead allocation retention without tracing the entire live heap
 /// after every statement. Collection is amortized against heap growth;
 /// the first threshold avoids overhead on ordinary short functions.
@@ -2291,32 +2300,84 @@ impl Environment {
         Ok(true)
     }
 
-    /// `GetIterator` fails without a user-code call when every possible
-    /// descriptor either throws intrinsically or resolves to a noncallable
-    /// value. An absent key contributes undefined through the same lookup.
-    /// The unlisted-property summary covers unknown symbol keys; never
-    /// assume the ambient `Symbol` binding or an intrinsic prototype.
+    /// Partition resolved data values by internal callability. Unknown
+    /// symbol identity contributes the unlisted descriptor's alternatives:
+    /// success can select a known local callable even if absence is also
+    /// possible. Never identify an ambient expression with @@iterator.
+    pub(super) fn method_candidates(
+        &self,
+        source: &Fact,
+        key: Option<&str>,
+        budget: &WorkBudget,
+    ) -> Result<Access<MethodCandidates>, BudgetExceeded> {
+        let Fact::Objects(locations) = source else {
+            return Ok(if source.is_nullish() {
+                Access::Throw
+            } else {
+                Access::Opaque
+            });
+        };
+        let mut candidates = MethodCandidates::default();
+        let mut targets = HashSet::new();
+        let mut opaque = false;
+        let resolved = self.visit_resolved_data(
+            locations,
+            key.map_or(LookupKey::UntrackedSymbol, LookupKey::String),
+            budget,
+            |value| {
+                match value {
+                    Some(Fact::Primitive(Value::Null | Value::Undefined)) => {
+                        candidates.missing = true;
+                    }
+                    Some(Fact::Primitive(_)) => candidates.invalid = true,
+                    Some(Fact::Objects(ids)) => {
+                        charge(budget, ids.len())?;
+                        for &id in ids.iter() {
+                            match self.allocation_kind(id) {
+                                Some(AllocationKind::Callable) => {
+                                    targets.insert(id);
+                                }
+                                Some(_) => candidates.invalid = true,
+                                None => opaque = true,
+                            }
+                        }
+                    }
+                    None => opaque = true,
+                }
+                Ok(())
+            },
+        )?;
+        if opaque {
+            return Ok(Access::Opaque);
+        }
+        charge(
+            budget,
+            targets.capacity().saturating_add(
+                targets.len().saturating_mul(
+                    usize::try_from(targets.len().bit_width()).unwrap_or(usize::MAX),
+                ),
+            ),
+        )?;
+        if !targets.is_empty() {
+            let mut locations = targets.into_iter().collect::<Vec<_>>();
+            locations.sort_unstable();
+            candidates.callable = Some(Fact::Objects(locations.into()));
+        }
+        resolved.try_map(|()| Ok(candidates))
+    }
+
+    /// Acquisition fails on every path if no possible iterator method is
+    /// callable and the descriptor traversal itself is proved.
     pub(super) fn definitely_noniterable(
         &self,
         source: &Fact,
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
-        match source {
-            Fact::Primitive(value) => Ok(matches!(value, Value::Null | Value::Undefined)),
-            Fact::Objects(locations) => {
-                let mut noncallable = true;
-                let resolved = self.visit_resolved_data(
-                    locations,
-                    LookupKey::UntrackedSymbol,
-                    budget,
-                    |value| {
-                        noncallable &= self.definitely_noncallable(value, budget)?;
-                        Ok(())
-                    },
-                )?;
-                Ok(!matches!(resolved, Access::Opaque) && noncallable)
-            }
-        }
+        Ok(match self.method_candidates(source, None, budget)? {
+            Access::Throw => true,
+            Access::Normal(methods) | Access::NormalOrThrow(methods) => methods.callable.is_none(),
+            Access::Opaque => false,
+        })
     }
 
     pub(super) fn read_value(

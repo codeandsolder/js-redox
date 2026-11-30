@@ -2,8 +2,8 @@
 //! Assignment references are prepared before the source property is read,
 //! unlike binding initialization.
 use super::{
-    heap::charge, AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Reference,
-    Value,
+    heap::charge, iterators::IteratorRecord, AllocationKind, Analyzer, Environment, Evaluation,
+    Fact, OwnData, Reference, Value,
 };
 use crate::value_eval::literal_property_key;
 use oxc_ast::ast::{
@@ -176,11 +176,14 @@ impl Analyzer<'_, '_> {
     pub(super) fn assign_iteration_target(
         &mut self,
         target: &AssignmentTarget<'_>,
-        value: &Fact,
+        value: Option<&Fact>,
         environment: &mut Environment,
     ) -> Option<()> {
-        let destination = self.destination(target, environment)?;
-        self.write_destination(destination, Some(value), environment)
+        let destination = self.destination(target, environment);
+        if !environment.reachable() {
+            return Some(());
+        }
+        self.write_destination(destination?, value, environment)
     }
 
     fn destination<'a, 'ast>(
@@ -250,8 +253,20 @@ impl Analyzer<'_, '_> {
         }
     }
 
+    fn iterator_destination<'a, 'ast>(
+        &mut self,
+        iterator: &IteratorRecord,
+        target: &'a AssignmentTarget<'ast>,
+        environment: &mut Environment,
+    ) -> Option<Destination<'a, 'ast>> {
+        self.iterator_prefix(iterator, environment, |analyzer, environment| {
+            analyzer.destination(target, environment)
+        })
+    }
+
     fn assign_array_element(
         &mut self,
+        iterator: &mut IteratorRecord,
         element: &AssignmentTargetMaybeDefault<'_>,
         environment: &mut Environment,
     ) -> Option<()> {
@@ -263,14 +278,23 @@ impl Analyzer<'_, '_> {
         };
         // DestructuringAssignmentEvaluation obtains the target reference
         // before advancing the iterator, including a rest target.
-        let destination = self.destination(target, environment);
+        let destination = self.iterator_destination(iterator, target, environment);
         if !environment.reachable() {
             return Some(());
         }
         let destination = destination?;
-        self.advance_iterator(environment);
-        let value = default.and_then(|default| self.apply_default(None, default, environment));
-        self.write_destination(destination, value.as_ref(), environment)
+        let value = self.advance_iterator(iterator, true, environment)?.fact;
+        if !environment.reachable() {
+            return Some(());
+        }
+        self.iterator_prefix(iterator, environment, |analyzer, environment| {
+            let value = if let Some(default) = default {
+                analyzer.apply_default(value, default, environment)
+            } else {
+                value
+            };
+            analyzer.write_destination(destination, value.as_ref(), environment)
+        })
     }
 
     fn assign_array(
@@ -279,43 +303,30 @@ impl Analyzer<'_, '_> {
         source: Option<&Fact>,
         environment: &mut Environment,
     ) -> Option<()> {
-        self.acquire_iterator(source, environment)?;
-        if !environment.reachable() {
-            return Some(());
-        }
-        let destination = self.iterator_prefix(environment, |analyzer, environment| {
-            for element in &pattern.elements {
-                if !environment.reachable() {
-                    return Some(None);
-                }
-                if let Some(element) = element {
-                    analyzer.assign_array_element(element, environment)?;
-                } else {
-                    analyzer.advance_iterator(environment);
-                }
-            }
+        let mut iterator = self.acquire_iterator(source, environment)?;
+        for element in &pattern.elements {
             if !environment.reachable() {
-                return Some(None);
+                return Some(());
             }
-            if let Some(rest) = &pattern.rest {
-                let destination = analyzer.destination(&rest.target, environment);
-                if !environment.reachable() {
-                    return Some(None);
-                }
-                Some(Some(destination?))
+            if let Some(element) = element {
+                self.assign_array_element(&mut iterator, element, environment)?;
             } else {
-                Some(None)
+                self.advance_iterator(&mut iterator, false, environment)?;
             }
-        })?;
+        }
         if !environment.reachable() {
             return Some(());
         }
-        if let Some(destination) = destination {
-            let value = self.iterator_rest(environment);
+        if let Some(rest) = &pattern.rest {
+            let destination = self.iterator_destination(&iterator, &rest.target, environment);
+            if !environment.reachable() {
+                return Some(());
+            }
+            let destination = destination?;
+            let value = self.iterator_rest(&mut iterator, environment);
             self.write_destination(destination, value.as_ref(), environment)
         } else {
-            self.close_iterator(environment);
-            Some(())
+            self.close_iterator(&iterator, environment)
         }
     }
 

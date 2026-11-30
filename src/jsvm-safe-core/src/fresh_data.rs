@@ -135,6 +135,11 @@ impl Reference {
     }
 }
 
+struct EvaluatedArguments {
+    values: Option<Vec<Option<Fact>>>,
+    inert: bool,
+}
+
 #[derive(Default)]
 struct Evaluation {
     fact: Option<Fact>,
@@ -1196,40 +1201,59 @@ impl Analyzer<'_, '_> {
     ) -> Evaluation {
         let mut data = OwnData::new(AllocationKind::Array);
         let mut inert = true;
-        let mut known_index = true;
-        for (index, element) in array.elements.iter().enumerate() {
-            match element {
-                ArrayExpressionElement::Elision(_) => {}
-                ArrayExpressionElement::SpreadElement(spread) => {
-                    let source = self.expression(&spread.argument, environment);
-                    if self
-                        .consume_iterable(source.fact.as_ref(), environment)
-                        .is_none()
-                    {
-                        return self.barrier(environment);
-                    }
-                    if known_index {
-                        data.unknown_array_tail(u32::try_from(index).unwrap_or(u32::MAX));
-                        known_index = false;
-                    }
-                    inert = false;
+        let mut next_index = Some(0_u32);
+        for element in &array.elements {
+            if !environment.reachable() {
+                return Evaluation::default();
+            }
+            if let ArrayExpressionElement::SpreadElement(spread) = element {
+                let source = self.expression(&spread.argument, environment);
+                let Some(collection) = self.collect_iterable(source.fact.as_ref(), environment)
+                else {
+                    return self.barrier(environment);
+                };
+                if !environment.reachable() {
+                    return Evaluation::default();
                 }
-                _ => {
-                    let Some(value) = element.as_expression() else {
-                        return self.barrier(environment);
-                    };
-                    let result = self.expression(value, environment);
-                    inert &= result.inert;
-                    if known_index {
-                        data.define_data(index.to_string(), result.fact);
+                if let Some(mut index) = next_index {
+                    for value in collection.values {
+                        let Some(next) = index.checked_add(1) else {
+                            return self.intrinsic_failure(environment);
+                        };
+                        data.define_data(index.to_string(), value);
+                        index = next;
+                    }
+                    if collection.complete {
+                        next_index = Some(index);
+                    } else {
+                        data.unknown_array_tail(index);
+                        next_index = None;
                     }
                 }
+                inert = false;
+                continue;
+            }
+            let value = if matches!(element, ArrayExpressionElement::Elision(_)) {
+                None
+            } else {
+                let Some(expression) = element.as_expression() else {
+                    return self.barrier(environment);
+                };
+                let result = self.expression(expression, environment);
+                inert &= result.inert;
+                Some(result.fact)
+            };
+            if let Some(index) = next_index {
+                if let Some(value) = value {
+                    data.define_data(index.to_string(), value);
+                }
+                let Some(next) = index.checked_add(1) else {
+                    return self.intrinsic_failure(environment);
+                };
+                next_index = Some(next);
             }
         }
-        let length = known_index
-            .then(|| u32::try_from(array.elements.len()).ok())
-            .flatten()
-            .map(|length| Fact::Primitive(Value::Number(f64::from(length))));
+        let length = next_index.map(|length| Fact::Primitive(Value::Number(f64::from(length))));
         data.define_data("length".into(), length);
         self.allocate(environment, data, inert)
     }
@@ -1506,20 +1530,48 @@ impl Analyzer<'_, '_> {
         self.allocate(environment, OwnData::callable(origin), true)
     }
 
-    fn arguments(&mut self, arguments: &[Argument<'_>], environment: &mut Environment) {
+    /// Evaluate argument expressions and spread exhaustion exactly once
+    /// in source order. A lost arity proof does not skip later effects.
+    fn evaluate_arguments(
+        &mut self,
+        arguments: &[Argument<'_>],
+        collect: bool,
+        environment: &mut Environment,
+    ) -> Option<EvaluatedArguments> {
+        let mut values = collect.then(|| Vec::with_capacity(arguments.len()));
+        let mut inert = true;
         for argument in arguments {
+            if !environment.reachable() {
+                break;
+            }
             if let Argument::SpreadElement(spread) = argument {
                 let source = self.expression(&spread.argument, environment);
-                if self
-                    .consume_iterable(source.fact.as_ref(), environment)
-                    .is_none()
-                {
-                    self.invalidate(environment);
-                    return;
+                let collection = self.collect_iterable(source.fact.as_ref(), environment)?;
+                if collection.complete {
+                    if let Some(values) = &mut values {
+                        values.extend(collection.values);
+                    }
+                } else {
+                    values = None;
                 }
-            } else if let Some(expression) = argument.as_expression() {
-                self.expression(expression, environment);
+                inert = false;
+            } else {
+                let result = self.expression(argument.as_expression()?, environment);
+                inert &= result.inert;
+                if let Some(values) = &mut values {
+                    values.push(result.fact);
+                }
             }
+        }
+        Some(EvaluatedArguments { values, inert })
+    }
+
+    fn arguments(&mut self, arguments: &[Argument<'_>], environment: &mut Environment) {
+        if self
+            .evaluate_arguments(arguments, false, environment)
+            .is_none()
+        {
+            self.invalidate(environment);
         }
     }
 
@@ -1940,6 +1992,66 @@ mod tests {
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn local_iterator_records_share_binding_assignment_spread_and_close_semantics(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [a,b,c=9]=o;let r=[a,b,c];r[0];r[1];r[2];", &[("r[0]","1"), ("r[1]","2"), ("r[2]","9")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [a,...r]=o;r[0];r.length;", &[("r[0]","2"), ("r.length","1")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [...r]=o;r[0];r[1];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r.length","2")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [,,,a]=o;let r=[a];r[0];", &[("r[0]","void 0")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let r=[0,0];[r[0],r[1]]=o;r[0];r[1];", &[("r[0]","1"), ("r[1]","2")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let a=0,r;[a,...r]=o;r[0];r.length;", &[("r[0]","2"), ("r.length","1")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let r=[0,...o,,9];r[0];r[1];r[2];r[4];r.length;", &[("r[0]","0"), ("r[1]","1"), ("r[2]","2"), ("r[4]","9"), ("r.length","5")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let r=[...o,...o];r[0];r[1];r[2];r[3];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r[2]","1"), ("r[3]","2"), ("r.length","4")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let f=(a,b,c,d)=>[a,b,c,d],r=f(0,...o,9);r[0];r[1];r[2];r[3];", &[("r[0]","0"), ("r[1]","1"), ("r[2]","2"), ("r[3]","9")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let f=(...args)=>args,r=f(...o);r[0];r[1];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r.length","2")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let f=([x,y])=>[x,y],r=f(o);r[0];r[1];", &[("r[0]","1"), ("r[1]","2")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return this.i===1?{__proto__:null,done:false,get value(){throw 1}}:{__proto__:null,done:false,value:7}}}}};let [,x]=o;let r=[x];r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];let [x]=o;r[0];", &[("r[0]","9")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next:7,return(){r[0]=9;return {}}}}},r=[0];let []=o;r[0];", &[("r[0]","9")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:idx}}}}},r=[0],idx=0;[r[(idx=1,0)]]=o;r[0];", &[("r[0]","1")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:idx}}}}},r=[0],idx=0;[...r[(idx=7,0)]]=o;r[0][0];", &[("r[0][0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}}},r=[7],f=()=>{throw 1};try{let [x=f()]=o;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{let [x]=o;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){return {}}}}};let [x=7]=o;let r=[x];r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};unknown();return {__proto__:null,done:true}}}}};let r=[0,...o,9];r[0];r[1];r.length;", &[("r[0]","0"), ("r[1]","7"), ("r.length","3")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};return unknown()}}}};let r=[0,...o,9];r[0];r[1];r.length;", &[("r[0]","0"), ("r[1]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){f=()=>[9];return {__proto__:null,done:true}}}}},f=()=>[7];let r=f(...o);r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{let [x]=o;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7],f=()=>{throw 1};try{[r[f()]]=o;}catch{}r[0];", &[("r[0]","7")]),
+        ])
+    }
+
+    #[test]
+    fn local_iterator_protocol_preserves_normal_and_abrupt_completion_heaps(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true}}}}},r=[7];for(let x of o)r[0]=9;r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];", &[("r[0]","3")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;this.next=0;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];", &[("r[0]","3")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];", &[("r[0]","9")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>3,value:this.i}},return(){r[0]=99;return {}}}}},r=[0];outer:for(let x of o){if(x===2)continue outer;r[0]+=x;}r[0];", &[("r[0]","4")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];outer:for(let x of o){r[0]=x;break outer;}r[0];", &[("r[0]","9")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0],f,g;for(let x of o){if(x===1)f=()=>[x];else g=()=>[x];}let a=f(),b=g();a[0];b[0];", &[("a[0]","1"),("b[0]","2")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:{__proto__:null,n:this.i}}}}}},r=[0];for(const {n} of o)r[0]+=n;r[0];", &[("r[0]","3")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(r[0] of o){break;}r[0];", &[("r[0]","9")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return 7}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next:7}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return 7},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true,get value(){throw 1}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7];try{for(let x of o){throw 1;}}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{for(let x of o){break;}}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}},r=[7];try{for(null.x of o){r[0]=9;}}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return:7}}},r=[7];try{for(let x of o){break;}}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;unknown();break;}r[0];", &[]),
+            ("let r=[0];for(let x of [1,2])r[0]+=x;r[0];", &[]),
+        ])
     }
 
     #[test]

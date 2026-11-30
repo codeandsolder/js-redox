@@ -129,31 +129,28 @@ impl Analyzer<'_, '_> {
         source: Option<&Fact>,
         environment: &mut Environment,
     ) -> Option<()> {
-        self.acquire_iterator(source, environment)?;
-        if !environment.reachable() {
-            return Some(());
-        }
-        self.iterator_prefix(environment, |analyzer, environment| {
-            for element in &pattern.elements {
-                if !environment.reachable() {
-                    break;
-                }
-                analyzer.advance_iterator(environment);
-                if let Some(element) = element {
-                    analyzer.bind_pattern(element, None, environment)?;
-                }
+        let mut iterator = self.acquire_iterator(source, environment)?;
+        for element in &pattern.elements {
+            if !environment.reachable() {
+                return Some(());
             }
-            Some(())
-        })?;
+            let value = self
+                .advance_iterator(&mut iterator, element.is_some(), environment)?
+                .fact;
+            if let Some(element) = element {
+                self.iterator_prefix(&iterator, environment, |analyzer, environment| {
+                    analyzer.bind_pattern(element, value, environment)
+                })?;
+            }
+        }
         if !environment.reachable() {
             return Some(());
         }
         if let Some(rest) = &pattern.rest {
-            let value = self.iterator_rest(environment);
+            let value = self.iterator_rest(&mut iterator, environment);
             self.bind_pattern(&rest.argument, value, environment)
         } else {
-            self.close_iterator(environment);
-            Some(())
+            self.close_iterator(&iterator, environment)
         }
     }
 
