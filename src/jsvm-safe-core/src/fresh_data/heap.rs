@@ -514,10 +514,7 @@ impl Property {
         if let Self::Accessor(accessor) = self {
             return accessor.weight();
         }
-        match self.fact() {
-            Some(fact) => fact.clone_weight(),
-            None => 1,
-        }
+        self.fact().map_or(1, Fact::clone_weight)
     }
 
     fn charge_pair(&self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
@@ -2729,7 +2726,7 @@ impl Environment {
     }
 
     /// Partition ordinary [[Set]] outcomes before evaluating any setter.
-    /// Unlike GetValue this must distinguish missing setter from missing
+    /// Unlike `GetValue` this must distinguish missing setter from missing
     /// getter, and use the original receiver even for inherited setters.
     fn resolve_write(
         &self,

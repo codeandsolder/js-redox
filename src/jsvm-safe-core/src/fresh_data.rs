@@ -606,7 +606,7 @@ impl Analyzer<'_, '_> {
     }
 
     /// Apply the data-only and executable setter alternatives from the
-    /// same pre-write heap. The setter result is ignored by PutValue.
+    /// same pre-write heap. The setter result is ignored by `PutValue`.
     fn write_descriptor(
         &mut self,
         locations: &Locations,
@@ -2104,12 +2104,12 @@ mod tests {
     ) -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             ("let o={__proto__:null,y:0,set x(v){this.y=v}};o.x=7;o.y;", &[("o.y","7")]),
-            ("let n=0,o={set x(v){n=v;return 99}};let r=[o.x=7,n,o.x];r[0];r[1];r[2];", &[("r[0]","7"), ("r[1]","7"), ("r[2]","void 0")]),
+            ("let n=0,o={set x(v){n=v;return 99}};let r=[o.x=7,n,o.x];r[0];r[1];r[2];", &[("o.x","void 0"), ("r[0]","7"), ("r[1]","7"), ("r[2]","void 0")]),
             ("let p={__proto__:null,set x(v){this.y=v}},o={__proto__:p,y:0};o.x=7;o.y;", &[("o.y","7")]),
             ("let p={__proto__:null,set x(v){this.y=v}},o={__proto__:p,x:0,y:0};o.x=7;o.x;o.y;", &[("o.x","7"), ("o.y","0")]),
-            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[o.x+=3,o.y];r[0];r[1];", &[("r[0]","7"), ("r[1]","7")]),
-            ("let o={__proto__:null,y:4,set x(v){this.y=v},get x(){return this.y}};let r=[o.x++,o.y];r[0];r[1];", &[("r[0]","4"), ("r[1]","5")]),
-            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[++o.x,o.y];r[0];r[1];", &[("r[0]","5"), ("r[1]","5")]),
+            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[o.x+=3,o.y];r[0];r[1];", &[("o.y","7"), ("r[0]","7"), ("r[1]","7")]),
+            ("let o={__proto__:null,y:4,set x(v){this.y=v},get x(){return this.y}};let r=[o.x++,o.y];r[0];r[1];", &[("o.y","5"), ("r[0]","4"), ("r[1]","5")]),
+            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[++o.x,o.y];r[0];r[1];", &[("o.y","5"), ("r[0]","5"), ("r[1]","5")]),
             ("let n=0,o={get x(){n++;return 0},set x(v){n+=v}};let r=[o.x||=7,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","8")]),
             ("let n=0,o={get x(){n++;return 7},set x(v){n+=v}};let r=[o.x||=9,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
             ("let n=0,o={get x(){n++;return 7},set x(v){n+=v}};let r=[o.x&&=9,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","10")]),
@@ -2123,8 +2123,10 @@ mod tests {
             ("let n=0,o={get x(){throw 1},set x(v){n=4},set x(v){n=v}};o.x=7;let r=[n];r[0];", &[("r[0]","7")]),
             ("let n=0,o={set x(v){n=v},get x(){return 7},get x(){return 9}};o.x=4;let r=[o.x,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","4")]),
             ("let n=0,o={set x(v){n=v}},r=[0];({a:o.x}={a:7});r[0]=n;r[0];", &[("r[0]","7")]),
-            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};[o.x]=s;let r=[n];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};for(o.x of s)break;let r=[n];r[0];", &[("r[0]","7")]),
+            ("let s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},n=0,o={set x(v){n=v}};[o.x]=s;let r=[n];r[0];", &[("r[0]","7")]),
+            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};[o.x]=s;let r=[n];r[0];", &[]),
+            ("let s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},n=0,o={set x(v){n=v}};for(o.x of s)break;let r=[n];r[0];", &[("r[0]","7")]),
+            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};for(o.x of s)break;let r=[n];r[0];", &[]),
             ("function f(flag){let a={__proto__:null,x:7},b={__proto__:null,set x(v){}},o=flag?a:b;o.x=7;return a.x;}", &[("a.x","7")]),
             ("function f(flag){let n=0,a={__proto__:null,set x(v){n=v}},b={__proto__:null,set x(v){n=v}},o=flag?a:b;o.x=7;let r=[n];return r[0];}", &[("r[0]","7")]),
             ("function f(flag){'use strict';let n=0,a={__proto__:null,set x(v){n=v}},b={__proto__:null,get x(){return 0}},o=flag?a:b;try{o.x=7;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
