@@ -1233,16 +1233,15 @@ impl Analyzer<'_, '_> {
                 inert = false;
                 continue;
             }
-            let value = match element {
-                ArrayExpressionElement::Elision(_) => None,
-                _ => {
-                    let Some(expression) = element.as_expression() else {
-                        return self.barrier(environment);
-                    };
-                    let result = self.expression(expression, environment);
-                    inert &= result.inert;
-                    Some(result.fact)
-                }
+            let value = if matches!(element, ArrayExpressionElement::Elision(_)) {
+                None
+            } else {
+                let Some(expression) = element.as_expression() else {
+                    return self.barrier(environment);
+                };
+                let result = self.expression(expression, environment);
+                inert &= result.inert;
+                Some(result.fact)
             };
             if let Some(index) = next_index {
                 if let Some(value) = value {
@@ -2018,7 +2017,8 @@ mod tests {
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}}},r=[7],f=()=>{throw 1};try{let [x=f()]=o;}catch{}r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{let [x]=o;}catch{}r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){return {}}}}};let [x=7]=o;let r=[x];r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};unknown();return {__proto__:null,done:true}}}}};let r=[0,...o,9];r[0];r[1];r.length;", &[("r[0]","0"), ("r[1]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};unknown();return {__proto__:null,done:true}}}}};let r=[0,...o,9];r[0];r[1];r.length;", &[("r[0]","0"), ("r[1]","7"), ("r.length","3")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};return unknown()}}}};let r=[0,...o,9];r[0];r[1];r.length;", &[("r[0]","0"), ("r[1]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){f=()=>[9];return {__proto__:null,done:true}}}}},f=()=>[7];let r=f(...o);r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{let [x]=o;}catch{}r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7],f=()=>{throw 1};try{[r[f()]]=o;}catch{}r[0];", &[("r[0]","7")]),

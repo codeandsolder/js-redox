@@ -1252,6 +1252,7 @@ fn depythonify_safe_deob_local_iterator_records_runtime_equivalence() -> Result<
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{let [x]=o;}catch{}r[0];",
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){return {}}}}};let [x=7]=o;let r=[x];r[0];",
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};unknown();return {__proto__:null,done:true}}}}};let r=[0,...o,9];r[0];r[1];r.length;",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};return unknown()}}}};let r=[0,...o,9];r[0];r[1];r.length;",
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){f=()=>[9];return {__proto__:null,done:true}}}}},f=()=>[7];let r=f(...o);r[0];",
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{let [x]=o;}catch{}r[0];",
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7],f=()=>{throw 1};try{[r[f()]]=o;}catch{}r[0];",
@@ -1265,7 +1266,14 @@ fn depythonify_safe_deob_local_iterator_records_runtime_equivalence() -> Result<
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}},return(){events.push('close');return {}}}}};try{new (0)(...o,(events.push('later'),7));}catch(e){e.name;}",
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let f=(x,y)=>[x,y],r=f(...o);[r[0],r[1]];",
     ];
-    script_eval_runtime_equivalence(&sources, "local-iterator-records")
+    script_eval_runtime_equivalence_checked(&sources, "local-iterator-records", |index, result| {
+        if index < 11 {
+            assert!(
+                count(&result.report, "fresh_own_member") > 0,
+                "iterator record fixture {index}"
+            );
+        }
+    })
 }
 
 #[test]
@@ -1306,7 +1314,14 @@ fn depythonify_safe_deob_local_iterator_protocol_runtime_equivalence() -> Result
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return {}}}}};for(let x of o){x;break;}",
         "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return {}}}}};function f(){for(let x of o){return x;}}f();",
     ];
-    script_eval_runtime_equivalence(&sources, "local-iterator-protocol")
+    script_eval_runtime_equivalence_checked(&sources, "local-iterator-protocol", |index, result| {
+        if index < 11 {
+            assert!(
+                count(&result.report, "fresh_own_member") > 0,
+                "iterator protocol fixture {index}"
+            );
+        }
+    })
 }
 
 #[test]
@@ -1670,11 +1685,20 @@ fn depythonify_safe_deob_nonconfigurable_delete_runtime_equivalence() -> Result<
 }
 
 fn script_eval_runtime_equivalence(sources: &[&str], suite: &str) -> Result<()> {
+    script_eval_runtime_equivalence_checked(sources, suite, |_, _| {})
+}
+
+fn script_eval_runtime_equivalence_checked(
+    sources: &[&str],
+    suite: &str,
+    verify: impl Fn(usize, &SafeDeobOutcome),
+) -> Result<()> {
     let mut comparisons = Vec::with_capacity(sources.len() * 2);
     for (index, source) in sources.iter().enumerate() {
         let label = format!("{suite}-{index}");
         let result =
             deobfuscate_source(source, &label, SourceMode::Auto, 48, false, &budget(&label))?;
+        verify(index, &result);
         comparisons.push(script_observations::Comparison {
             label: format!("{label}-eval"),
             original: format!("eval({})", serde_json::to_string(source)?),

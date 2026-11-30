@@ -451,10 +451,10 @@ impl Analyzer<'_, '_> {
         for path in throws {
             match iterator {
                 IteratorRecord::Known(record) => {
-                    self.close_protocol_path(record, &Transfer::Throw, path, &mut closed)?
+                    self.close_protocol_path(record, &Transfer::Throw, path, &mut closed)?;
                 }
                 IteratorRecord::Opaque => {
-                    self.opaque_close_path(&Transfer::Throw, path, &mut closed)?
+                    self.opaque_close_path(&Transfer::Throw, path, &mut closed)?;
                 }
                 IteratorRecord::Done => unreachable!(),
             }
