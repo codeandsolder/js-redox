@@ -429,9 +429,8 @@ impl Property {
         match self {
             Self::Absent | Self::Restricted => false,
             Self::Data(data) | Self::MaybeData(data) => data.may_enumerate(),
-            Self::Accessor(_) => true,
             Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
-            Self::Opaque => true,
+            Self::Accessor(_) | Self::Opaque => true,
         }
     }
 
@@ -1448,9 +1447,12 @@ pub(super) struct DataRead {
     pub(super) fact: Option<Fact>,
 }
 
-pub(super) struct GetterRead {
-    pub(super) data: Option<DataRead>,
-    pub(super) getter: Option<Fact>,
+pub(super) enum ReadPlan {
+    Value(Option<Fact>),
+    Call {
+        getter: Fact,
+        data: Option<DataRead>,
+    },
 }
 
 /// A descriptor's possible call targets, without conflating nullish
@@ -2322,7 +2324,7 @@ impl Environment {
                 }
                 ResolvedDescriptor::Restricted => throws = true,
                 ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
-                    opaque = true
+                    opaque = true;
                 }
             }
             Ok(())
@@ -2473,18 +2475,30 @@ impl Environment {
         })
     }
 
-    /// Collect all resolved data and getter alternatives without invoking
-    /// code. The evaluator executes each getter on the original receiver
-    /// and joins its normal heap with the data-only alternatives.
-    pub(super) fn getter_read(
+    /// Collect all resolved data and getter alternatives in one traversal.
+    /// The evaluator invokes getters on the original receiver and joins
+    /// their normal heaps with the data-only alternatives.
+    pub(super) fn read_plan(
         &self,
         receiver: &Fact,
         key: &str,
         budget: &WorkBudget,
-    ) -> Result<Access<GetterRead>, BudgetExceeded> {
-        let Fact::Objects(locations) = receiver else {
-            return Ok(Access::Opaque);
-        };
+    ) -> Result<Access<ReadPlan>, BudgetExceeded> {
+        match receiver {
+            Fact::Objects(locations) => self.object_read_plan(locations, key, budget),
+            Fact::Primitive(Value::String(text)) => {
+                read_string_own(text, key, budget)?.try_map(|fact| Ok(ReadPlan::Value(fact)))
+            }
+            Fact::Primitive(_) => Ok(Access::Opaque),
+        }
+    }
+
+    fn object_read_plan(
+        &self,
+        locations: &Locations,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<Access<ReadPlan>, BudgetExceeded> {
         let mut data = LookupValues::default();
         let mut getters = LookupValues::default();
         let mut throws = false;
@@ -2496,19 +2510,19 @@ impl Environment {
             budget,
             |descriptor| {
                 match descriptor {
-                    ResolvedDescriptor::Absent => data.add(Some(&undefined), budget)?,
+                    ResolvedDescriptor::Absent
+                    | ResolvedDescriptor::Accessor(Some(Fact::Primitive(Value::Undefined))) => {
+                        data.add(Some(&undefined), budget)?;
+                    }
                     ResolvedDescriptor::Data(value) => {
-                        data.add(value.value(&self.bindings), budget)?
+                        data.add(value.value(&self.bindings), budget)?;
                     }
                     ResolvedDescriptor::Accessor(Some(getter @ Fact::Objects(_))) => {
-                        getters.add(Some(getter), budget)?
-                    }
-                    ResolvedDescriptor::Accessor(Some(Fact::Primitive(Value::Undefined))) => {
-                        data.add(Some(&undefined), budget)?
+                        getters.add(Some(getter), budget)?;
                     }
                     ResolvedDescriptor::Restricted => throws = true,
                     ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
-                        opaque = true
+                        opaque = true;
                     }
                 }
                 Ok(())
@@ -2524,35 +2538,38 @@ impl Environment {
                 fact: data.finish(budget)?,
             })
         };
-        let getter = getters.finish(budget)?;
-        let normal = (data.is_some() || getter.is_some()).then_some(GetterRead { data, getter });
+        let normal = match getters.finish(budget)? {
+            Some(getter) => Some(ReadPlan::Call { getter, data }),
+            None => data.map(|data| ReadPlan::Value(data.fact)),
+        };
         Ok(Access::from_paths(normal, throws))
     }
 
+    // Low-level data lookup tests deliberately do not execute user code.
+    #[cfg(test)]
     pub(super) fn read_value(
         &self,
         receiver: &Fact,
         key: &str,
         budget: &WorkBudget,
     ) -> Result<Lookup, BudgetExceeded> {
-        match receiver {
-            Fact::Objects(locations) => self.read(locations, key, budget),
-            Fact::Primitive(Value::String(text)) => read_string_own(text, key, budget),
-            Fact::Primitive(_) => Ok(Access::Opaque),
-        }
+        let result = self.read_plan(receiver, key, budget)?;
+        Ok(match result {
+            Access::Normal(ReadPlan::Value(value)) => Access::Normal(value),
+            Access::NormalOrThrow(ReadPlan::Value(value)) => Access::NormalOrThrow(value),
+            Access::Throw => Access::Throw,
+            _ => Access::Opaque,
+        })
     }
 
+    #[cfg(test)]
     pub(super) fn read(
         &self,
         locations: &Locations,
         key: &str,
         budget: &WorkBudget,
     ) -> Result<Lookup, BudgetExceeded> {
-        let mut values = LookupValues::default();
-        self.visit_resolved_data(locations, LookupKey::String(key), budget, |value| {
-            values.add(value, budget)
-        })?
-        .try_map(|()| values.finish(budget))
+        self.read_value(&Fact::Objects(Rc::clone(locations)), key, budget)
     }
 
     fn update(

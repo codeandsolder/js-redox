@@ -629,26 +629,13 @@ impl Analyzer<'_, '_> {
         key: &str,
         environment: &mut Environment,
     ) -> Option<Evaluation> {
-        let access = self.heap_result(environment.read_value(receiver, key, self.budget))?;
-        if !matches!(access, Access::Opaque) {
-            let inert = !access.may_throw();
-            return Some(Evaluation {
-                fact: self.access_normal(access, environment)?,
-                inert,
-            });
-        }
-        let access = self.heap_result(environment.getter_read(receiver, key, self.budget))?;
+        let access = self.heap_result(environment.read_plan(receiver, key, self.budget))?;
         let inert = !access.may_throw();
-        let plan = self.access_normal(access, environment)?;
-        let Some(getter) = plan.getter else {
-            return Some(Evaluation {
-                fact: plan.data?.fact,
-                inert,
-            });
+        let (getter, data) = match self.access_normal(access, environment)? {
+            heap::ReadPlan::Value(fact) => return Some(Evaluation { fact, inert }),
+            heap::ReadPlan::Call { getter, data } => (getter, data),
         };
-        let skipped = plan
-            .data
-            .map(|data| (environment.clone(), self.next_identity, data.fact));
+        let skipped = data.map(|data| (environment.clone(), self.next_identity, data.fact));
         let mut result = self.invoke_protocol_method(&getter, receiver, environment)?;
         result.inert = false;
         if let Some((skipped, first_new, data)) = skipped {
@@ -908,8 +895,7 @@ impl Analyzer<'_, '_> {
         };
         let Some(previous) = reference
             .read(self, environment)
-            .map(|evaluation| evaluation.fact)
-            .flatten()
+            .and_then(|evaluation| evaluation.fact)
             .and_then(|fact| Some(fact.primitive()?.number()))
         else {
             return self.barrier(environment);
