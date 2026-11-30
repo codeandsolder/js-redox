@@ -2155,6 +2155,32 @@ mod tests {
     }
 
     #[test]
+    fn accessor_descriptor_alternatives_preserve_data_absence_and_endpoints(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:7}:{})},r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,set x(v){throw 1}};if(flag)delete o.x;let r=[o.x];return r[0];}", &[("o.x","void 0"), ("r[0]","void 0")]),
+            ("function f(flag){let n=0,o={__proto__:null,get x(){n++;return 7},...(flag?{x:7}:{})},r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:9}:{})},r=[o.x];return r[0];}", &[]),
+            ("function f(flag){let n=0,p={__proto__:null,x:7},o={__proto__:p,get x(){n++;return 7}};if(flag)delete o.x;let r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:7}:{})},r=['x' in o];return r[0];}", &[("r[0]","true")]),
+            ("function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}", &[("r[0]","true")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:7}:{})};delete o.x;return o.x;}", &[("o.x","void 0")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:7}:{})};o.x=7;let r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){'use strict';let n=0,o={__proto__:null,get x(){return 7},...(flag?{x:0}:{})};try{o.x=7;n=7;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let n=0,o={__proto__:null,set x(v){n=v},...(flag?{x:0}:{})};o.x=7;let r=[n];return [o.x,r[0]];}", &[]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:7}:{}),set x(v){}};let r=[o.x];return r[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,set x(v){throw 1},...(flag?{x:0}:{}),get x(){return 7}};let r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){'use strict';let n=0,o={__proto__:null,set x(v){n=7},...(flag?{x:0}:{}),get x(){return 0}};try{o.x=9;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let n=7,o={__proto__:null,set x(v){n=v},...(flag?{x:0}:{}),get x(){return 7}};o.x=7;let r=[n,o.x];return [r[0],r[1]];}", &[("r[0]","7"), ("r[1]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:7}:{})},r={...o};return r.x;}", &[("r.x","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x:7}:{})};let {...r}=o;return r.x;}", &[("r.x","7")]),
+        ])
+    }
+
+    #[test]
     fn accessor_reads_preserve_receiver_descriptor_correlation() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
