@@ -1689,7 +1689,7 @@ impl<D: ReadValues> ReadCollector<D> {
         match descriptor {
             ResolvedDescriptor::Absent => self.add_data(Some(&undefined), environment, budget)?,
             ResolvedDescriptor::Data(value) => {
-                self.add_data(value.value(&environment.bindings), environment, budget)?
+                self.add_data(value.value(&environment.bindings), environment, budget)?;
             }
             ResolvedDescriptor::Accessor(accessor) => match &accessor.get {
                 AccessorEndpoint::Unknown => self.opaque = true,
