@@ -635,12 +635,13 @@ impl<'ast> Analyzer<'_, 'ast> {
         }
     }
 
-    /// Invoke an already captured local method. Protocol operations have
-    /// no source-level `CallExpression` or argument evaluation to replay.
-    pub(super) fn invoke_protocol_method(
+    /// Invoke a captured local method with already evaluated arguments.
+    /// Implicit protocol/accessor calls have no source-level `CallExpression`.
+    pub(super) fn invoke_local_method(
         &mut self,
         callee: &Fact,
         receiver: &Fact,
+        arguments: Vec<Option<Fact>>,
         environment: &mut Environment,
     ) -> Option<Evaluation> {
         let activations = self.captured_activations(callee, environment)?;
@@ -653,10 +654,10 @@ impl<'ast> Analyzer<'_, 'ast> {
         let receiver = self.heap_result(receiver.copy(self.budget))?;
         let result = match activations {
             CallTargets::Single(activation) => {
-                self.run_activation(&activation, Vec::new(), Some(receiver), environment)
+                self.run_activation(&activation, arguments, Some(receiver), environment)
             }
             CallTargets::Alternatives(activations) => {
-                self.run_alternatives(activations, &[], Some(&receiver), environment)
+                self.run_alternatives(activations, &arguments, Some(&receiver), environment)
             }
         };
         Some(result)

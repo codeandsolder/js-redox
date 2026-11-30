@@ -397,14 +397,68 @@ impl DataDescriptor {
     }
 }
 
+/// Literal accessors independently retain the captured getter and setter.
+/// Undefined is an absent endpoint; None is an unknown endpoint.
+#[derive(Clone)]
+struct AccessorDescriptor {
+    get: Option<Fact>,
+    set: Option<Fact>,
+}
+
+impl AccessorDescriptor {
+    fn join(&self, other: &Self) -> Self {
+        Self {
+            get: join_value(self.get.as_ref(), other.get.as_ref()),
+            set: join_value(self.set.as_ref(), other.set.as_ref()),
+        }
+    }
+
+    fn same(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
+        fn equal(
+            left: Option<&Fact>,
+            right: Option<&Fact>,
+            budget: &WorkBudget,
+        ) -> Result<bool, BudgetExceeded> {
+            match (left, right) {
+                (Some(left), Some(right)) => left.same_fact(right, budget),
+                (None, None) => Ok(true),
+                _ => Ok(false),
+            }
+        }
+        Ok(equal(self.get.as_ref(), other.get.as_ref(), budget)?
+            && equal(self.set.as_ref(), other.set.as_ref(), budget)?)
+    }
+
+    fn charge_pair(&self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        for (left, right) in [(&self.get, &other.get), (&self.set, &other.set)] {
+            if let (Some(left), Some(right)) = (left, right) {
+                left.charge_merge(right, budget)?;
+            } else {
+                charge(
+                    budget,
+                    left.as_ref()
+                        .map_or(1, Fact::clone_weight)
+                        .saturating_add(right.as_ref().map_or(1, Fact::clone_weight)),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn weight(&self) -> usize {
+        self.get
+            .as_ref()
+            .map_or(1, Fact::clone_weight)
+            .saturating_add(self.set.as_ref().map_or(1, Fact::clone_weight))
+    }
+}
+
 #[derive(Clone)]
 enum Property {
     Absent,
     Data(DataDescriptor),
     MaybeData(DataDescriptor),
-    /// Ordinary literal accessor. Undefined means no getter; an unknown
-    /// value means getter identity was lost. Set is not a data write.
-    Accessor(Option<Fact>),
+    Accessor(AccessorDescriptor),
     /// Definitely present ordinary descriptor, but reading or assigning
     /// its value may execute arbitrary code.
     PresentOpaque(Enumerable),
@@ -441,8 +495,11 @@ impl Property {
     const fn fact(&self) -> Option<&Fact> {
         match self {
             Self::Data(value) | Self::MaybeData(value) => value.fact(),
-            Self::Accessor(getter) => getter.as_ref(),
-            Self::Absent | Self::PresentOpaque(_) | Self::Opaque | Self::Restricted => None,
+            Self::Accessor(_)
+            | Self::Absent
+            | Self::PresentOpaque(_)
+            | Self::Opaque
+            | Self::Restricted => None,
         }
     }
 
@@ -453,7 +510,10 @@ impl Property {
         }
     }
 
-    const fn clone_weight(&self) -> usize {
+    fn clone_weight(&self) -> usize {
+        if let Self::Accessor(accessor) = self {
+            return accessor.weight();
+        }
         match self.fact() {
             Some(fact) => fact.clone_weight(),
             None => 1,
@@ -461,6 +521,9 @@ impl Property {
     }
 
     fn charge_pair(&self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        if let (Self::Accessor(left), Self::Accessor(right)) = (self, other) {
+            return left.charge_pair(right, budget);
+        }
         match (self.fact(), other.fact()) {
             (Some(left), Some(right)) => left.charge_merge(right, budget),
             _ => charge(
@@ -488,9 +551,7 @@ impl Property {
             | (Self::MaybeData(left), Self::Data(right)) => {
                 left.join(right).map_or(Self::Opaque, Self::MaybeData)
             }
-            (Self::Accessor(left), Self::Accessor(right)) => {
-                Self::Accessor(join_value(left.as_ref(), right.as_ref()))
-            }
+            (Self::Accessor(left), Self::Accessor(right)) => Self::Accessor(left.join(right)),
             (Self::Accessor(_), Self::Data(data)) | (Self::Data(data), Self::Accessor(_)) => {
                 Self::PresentOpaque(Enumerable::Yes.join(data.enumerable))
             }
@@ -511,11 +572,7 @@ impl Property {
 
     fn same_descriptor(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
         match (self, other) {
-            (Self::Accessor(left), Self::Accessor(right)) => match (left, right) {
-                (Some(left), Some(right)) => left.same_fact(right, budget),
-                (None, None) => Ok(true),
-                _ => Ok(false),
-            },
+            (Self::Accessor(left), Self::Accessor(right)) => left.same(right, budget),
             (Self::PresentOpaque(left), Self::PresentOpaque(right)) => Ok(left == right),
             (Self::Absent, Self::Absent)
             | (Self::Opaque, Self::Opaque)
@@ -998,25 +1055,30 @@ impl OwnData {
             .insert(key, Property::PresentOpaque(Enumerable::Yes));
     }
 
-    pub(super) fn define_getter(&mut self, key: String, getter: Option<Fact>) {
-        self.properties.insert(key, Property::Accessor(getter));
-    }
-
-    pub(super) fn define_setter(
+    pub(super) fn define_literal_accessor(
         &mut self,
         key: String,
+        value: Option<Fact>,
+        getter: bool,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        // A setter definition updates only [[Set]] on an existing accessor.
-        // On data/absent descriptors it creates an accessor without [[Get]].
-        let getter = match self.property(&key) {
-            Property::Accessor(getter) => {
-                getter.as_ref().map(|fact| fact.copy(budget)).transpose()?
+        // DefineProperty updates one endpoint of an existing accessor,
+        // but converts a data or absent descriptor to a new accessor.
+        let other = match self.property(&key) {
+            Property::Accessor(accessor) => {
+                let other = if getter { &accessor.set } else { &accessor.get };
+                other.as_ref().map(|fact| fact.copy(budget)).transpose()?
             }
             Property::Opaque | Property::PresentOpaque(_) => None,
             _ => Some(Fact::Primitive(Value::Undefined)),
         };
-        self.properties.insert(key, Property::Accessor(getter));
+        let (get, set) = if getter {
+            (value, other)
+        } else {
+            (other, value)
+        };
+        self.properties
+            .insert(key, Property::Accessor(AccessorDescriptor { get, set }));
         Ok(())
     }
 
@@ -1249,7 +1311,7 @@ impl LookupKey<'_> {
 enum ResolvedDescriptor<'a> {
     Absent,
     Data(&'a DataDescriptor),
-    Accessor(&'a Option<Fact>),
+    Accessor(&'a AccessorDescriptor),
     PresentOpaque(Enumerable),
     Restricted,
 }
@@ -1350,6 +1412,24 @@ impl MutationTargets {
             Strength::Weak
         }
     }
+}
+
+pub(super) struct SetterCall {
+    pub(super) receiver: Fact,
+    pub(super) callee: Fact,
+}
+
+pub(super) struct WritePlan {
+    pub(super) data: Option<MutationTargets>,
+    pub(super) setters: Vec<SetterCall>,
+}
+
+#[derive(Default)]
+struct WriteResolution {
+    data: bool,
+    throws: bool,
+    skip: bool,
+    setter: Option<Fact>,
 }
 
 pub(super) struct DeletePlan {
@@ -1617,6 +1697,11 @@ impl<'b> Reachability<'b> {
     fn property(&mut self, property: &Property) -> Result<(), BudgetExceeded> {
         if let Some(fact) = property.fact() {
             self.fact(fact)?;
+        }
+        if let Property::Accessor(accessor) = property {
+            for fact in accessor.get.iter().chain(&accessor.set) {
+                self.fact(fact)?;
+            }
         }
         if let Some(cell) = property.mapped_cell() {
             self.charge(1)?;
@@ -2511,13 +2596,19 @@ impl Environment {
             |descriptor| {
                 match descriptor {
                     ResolvedDescriptor::Absent
-                    | ResolvedDescriptor::Accessor(Some(Fact::Primitive(Value::Undefined))) => {
+                    | ResolvedDescriptor::Accessor(AccessorDescriptor {
+                        get: Some(Fact::Primitive(Value::Undefined)),
+                        ..
+                    }) => {
                         data.add(Some(&undefined), budget)?;
                     }
                     ResolvedDescriptor::Data(value) => {
                         data.add(value.value(&self.bindings), budget)?;
                     }
-                    ResolvedDescriptor::Accessor(Some(getter @ Fact::Objects(_))) => {
+                    ResolvedDescriptor::Accessor(AccessorDescriptor {
+                        get: Some(getter @ Fact::Objects(_)),
+                        ..
+                    }) => {
                         getters.add(Some(getter), budget)?;
                     }
                     ResolvedDescriptor::Restricted => throws = true,
@@ -2637,34 +2728,70 @@ impl Environment {
         Ok(())
     }
 
-    /// Determine the normal receiver set and any intrinsic failure before
-    /// mutating descriptors or mapped cells. The caller retains the exact
-    /// pre-write heap for the exceptional path. Ordinary homogeneous
-    /// accesses reuse the original shared location set.
+    /// Partition ordinary [[Set]] outcomes before evaluating any setter.
+    /// Unlike GetValue this must distinguish missing setter from missing
+    /// getter, and use the original receiver even for inherited setters.
+    fn resolve_write(
+        &self,
+        locations: &Locations,
+        key: &str,
+        strict: Option<bool>,
+        budget: &WorkBudget,
+    ) -> Result<Option<WriteResolution>, BudgetExceeded> {
+        let mut result = WriteResolution::default();
+        let mut setters = LookupValues::default();
+        let mut opaque = false;
+        let complete = self.visit_resolved_descriptors(
+            locations,
+            LookupKey::String(key),
+            budget,
+            |descriptor| {
+                match descriptor {
+                    ResolvedDescriptor::Absent | ResolvedDescriptor::Data(_) => result.data = true,
+                    ResolvedDescriptor::Restricted => {
+                        // V8 can reject a restricted arguments write without
+                        // invoking the throwing setter in sloppy execution.
+                        result.throws = true;
+                        result.skip |= strict != Some(true);
+                    }
+                    ResolvedDescriptor::Accessor(AccessorDescriptor {
+                        set: Some(Fact::Primitive(Value::Undefined)),
+                        ..
+                    }) => {
+                        result.throws |= strict != Some(false);
+                        result.skip |= strict != Some(true);
+                    }
+                    ResolvedDescriptor::Accessor(AccessorDescriptor {
+                        set: Some(setter @ Fact::Objects(_)),
+                        ..
+                    }) => {
+                        setters.add(Some(setter), budget)?;
+                    }
+                    ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
+                        opaque = true;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if !complete || opaque {
+            return Ok(None);
+        }
+        result.setter = setters.finish(budget)?;
+        Ok(Some(result))
+    }
+
     pub(super) fn plan_write(
         &self,
         locations: &Locations,
         key: &str,
         value: Option<&Fact>,
-        strict: bool,
+        strict: Option<bool>,
         budget: &WorkBudget,
-    ) -> Result<Access<MutationTargets>, BudgetExceeded> {
-        let resolution =
-            self.visit_resolved_data(locations, LookupKey::String(key), budget, |_| Ok(()))?;
-        match resolution {
-            Access::Opaque => return Ok(Access::Opaque),
-            // ECMAScript invokes the restricted accessor's thrower on Set.
-            // V8 can instead report a failed [[Set]] without calling it
-            // (including Reflect.set). PutValue throws in strict code in
-            // either case; sloppy code must retain both no-op and throw.
-            Access::Throw => {
-                return Ok(Access::from_paths(
-                    MutationTargets::from_alternatives(Vec::new(), !strict),
-                    true,
-                ))
-            }
-            Access::Normal(()) | Access::NormalOrThrow(()) => {}
-        }
+    ) -> Result<Access<WritePlan>, BudgetExceeded> {
+        let Some(resolution) = self.resolve_write(locations, key, strict, budget)? else {
+            return Ok(Access::Opaque);
+        };
         charge(budget, locations.len())?;
         if key == "length" {
             charge(
@@ -2674,23 +2801,22 @@ impl Environment {
                     .saturating_mul(value.map_or(1, Fact::clone_weight)),
             )?;
         }
-        if matches!(resolution, Access::Normal(()))
+        if resolution.data
+            && !resolution.throws
+            && !resolution.skip
+            && resolution.setter.is_none()
             && locations.iter().all(|id| {
                 self.allocations
                     .get(id)
                     .is_some_and(|data| data.can_write(key, value))
             })
         {
-            return Ok(Access::Normal(MutationTargets::certain(locations)));
+            return Ok(Access::Normal(WritePlan {
+                data: Some(MutationTargets::certain(locations)),
+                setters: Vec::new(),
+            }));
         }
-        self.plan_alternative_writes(
-            locations,
-            key,
-            value,
-            resolution.may_throw(),
-            strict,
-            budget,
-        )
+        self.plan_alternative_writes(locations, key, value, strict, budget)
     }
 
     fn plan_alternative_writes(
@@ -2698,45 +2824,44 @@ impl Environment {
         locations: &Locations,
         key: &str,
         value: Option<&Fact>,
-        mixed_resolution: bool,
-        strict: bool,
+        strict: Option<bool>,
         budget: &WorkBudget,
-    ) -> Result<Access<MutationTargets>, BudgetExceeded> {
+    ) -> Result<Access<WritePlan>, BudgetExceeded> {
         let mut normal = Vec::with_capacity(locations.len());
-        let mut throws = mixed_resolution;
-        let may_skip = mixed_resolution && !strict;
+        let mut setters = Vec::new();
+        let mut throws = false;
+        let mut may_skip = false;
         for &id in locations.iter() {
             charge(budget, 1)?;
             let Some(data) = self.allocations.get(&id) else {
                 return Ok(Access::Opaque);
             };
-            if mixed_resolution {
-                let single = Rc::from([id]);
-                match self
-                    .visit_resolved_data(&single, LookupKey::String(key), budget, |_| Ok(()))?
-                {
-                    Access::Throw => continue,
-                    Access::Opaque => return Ok(Access::Opaque),
-                    Access::Normal(()) | Access::NormalOrThrow(()) => {}
-                }
-            }
-            if !data.can_write(key, value) {
-                // ArraySetLength converts and validates its input before
-                // changing length or deleting indices. Primitive invalid
-                // lengths fail without invoking coercion hooks. Object or
-                // unknown inputs may execute arbitrary user code instead.
-                if matches!(value, Some(Fact::Primitive(_))) {
-                    throws = true;
-                    continue;
-                }
+            let receiver = Rc::from([id]);
+            let Some(resolution) = self.resolve_write(&receiver, key, strict, budget)? else {
                 return Ok(Access::Opaque);
+            };
+            throws |= resolution.throws;
+            may_skip |= resolution.skip;
+            if let Some(callee) = resolution.setter {
+                setters.push(SetterCall {
+                    receiver: Fact::Objects(receiver),
+                    callee,
+                });
             }
-            normal.push(id);
+            if resolution.data {
+                if data.can_write(key, value) {
+                    normal.push(id);
+                } else if matches!(value, Some(Fact::Primitive(_))) {
+                    // Invalid primitive ArraySetLength fails before mutation.
+                    throws = true;
+                } else {
+                    return Ok(Access::Opaque);
+                }
+            }
         }
-        Ok(Access::from_paths(
-            MutationTargets::from_alternatives(normal, may_skip),
-            throws,
-        ))
+        let data = MutationTargets::from_alternatives(normal, may_skip);
+        let normal = (data.is_some() || !setters.is_empty()).then_some(WritePlan { data, setters });
+        Ok(Access::from_paths(normal, throws))
     }
 
     pub(super) fn apply_write(
@@ -2833,9 +2958,12 @@ mod tests {
             value: Option<&Fact>,
             budget: &WorkBudget,
         ) -> Result<bool, BudgetExceeded> {
-            if let Access::Normal(locations) =
-                self.plan_write(locations, key, value, true, budget)?
+            if let Access::Normal(WritePlan {
+                data: Some(locations),
+                setters,
+            }) = self.plan_write(locations, key, value, Some(true), budget)?
             {
+                assert!(setters.is_empty());
                 self.apply_write(&locations, key, value, budget)
             } else {
                 Ok(false)
@@ -3057,11 +3185,14 @@ mod tests {
             Access::Opaque
         ));
         let value = Fact::Primitive(Value::Number(9.0));
-        let Access::NormalOrThrow(normal) =
-            heap.plan_write(&mixed, "callee", Some(&value), true, &budget)?
+        let Access::NormalOrThrow(WritePlan {
+            data: Some(normal),
+            setters,
+        }) = heap.plan_write(&mixed, "callee", Some(&value), Some(true), &budget)?
         else {
             unreachable!()
         };
+        assert!(setters.is_empty());
         assert_eq!(&*normal.locations, &[1]);
         assert!(!normal.may_skip);
         assert!(heap.apply_write(&normal, "callee", Some(&value), &budget)?);
@@ -3086,11 +3217,14 @@ mod tests {
         heap.insert(cell(0), Fact::Primitive(Value::Number(7.0)), &budget)?;
 
         let value = Fact::Primitive(Value::Number(9.0));
-        let Access::NormalOrThrow(rejected) =
-            heap.plan_write(&Rc::from([0]), "callee", Some(&value), false, &budget)?
+        let Access::NormalOrThrow(WritePlan {
+            data: Some(rejected),
+            setters,
+        }) = heap.plan_write(&Rc::from([0]), "callee", Some(&value), Some(false), &budget)?
         else {
             unreachable!()
         };
+        assert!(setters.is_empty());
         assert!(rejected.may_skip && rejected.locations.is_empty());
         assert!(heap.apply_write(&rejected, "callee", Some(&value), &budget)?);
         assert!(matches!(
@@ -3098,11 +3232,20 @@ mod tests {
             Access::Throw
         ));
 
-        let Access::NormalOrThrow(mixed) =
-            heap.plan_write(&Rc::from([0, 1]), "callee", Some(&value), false, &budget)?
+        let Access::NormalOrThrow(WritePlan {
+            data: Some(mixed),
+            setters,
+        }) = heap.plan_write(
+            &Rc::from([0, 1]),
+            "callee",
+            Some(&value),
+            Some(false),
+            &budget,
+        )?
         else {
             unreachable!()
         };
+        assert!(setters.is_empty());
         assert!(mixed.may_skip);
         assert_eq!(&*mixed.locations, &[1]);
         assert!(heap.apply_write(&mixed, "callee", Some(&value), &budget)?);
@@ -3187,19 +3330,28 @@ mod tests {
         heap.allocate(1, ordinary, &budget)?;
         let invalid = Fact::Primitive(Value::Number(-1.0));
         assert!(matches!(
-            heap.plan_write(&Rc::from([0]), "length", Some(&invalid), false, &budget)?,
+            heap.plan_write(
+                &Rc::from([0]),
+                "length",
+                Some(&invalid),
+                Some(false),
+                &budget
+            )?,
             Access::Throw
         ));
         assert!(matches!(
-            heap.plan_write(&Rc::from([0]), "length", None, false, &budget)?,
+            heap.plan_write(&Rc::from([0]), "length", None, Some(false), &budget)?,
             Access::Opaque
         ));
         let mixed = Rc::from([0, 1]);
-        let Access::NormalOrThrow(normal) =
-            heap.plan_write(&mixed, "length", Some(&invalid), false, &budget)?
+        let Access::NormalOrThrow(WritePlan {
+            data: Some(normal),
+            setters,
+        }) = heap.plan_write(&mixed, "length", Some(&invalid), Some(false), &budget)?
         else {
             unreachable!()
         };
+        assert!(setters.is_empty());
         assert_eq!(&*normal.locations, &[1]);
         assert!(!normal.may_skip);
         assert!(heap.apply_write(&normal, "length", Some(&invalid), &budget)?);

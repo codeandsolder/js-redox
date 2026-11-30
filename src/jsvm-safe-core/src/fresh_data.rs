@@ -100,22 +100,7 @@ impl Reference {
             }
             Self::Member { receiver, key } => match receiver {
                 Fact::Objects(locations) => {
-                    let plan = analyzer.heap_result(environment.plan_write(
-                        locations,
-                        key,
-                        value,
-                        analyzer.strict_execution == Some(true),
-                        analyzer.budget,
-                    ))?;
-                    let Some(targets) = analyzer.access_normal(plan, environment) else {
-                        return Some(!environment.reachable());
-                    };
-                    analyzer.heap_result(environment.apply_write(
-                        &targets,
-                        key,
-                        value,
-                        analyzer.budget,
-                    ))
+                    analyzer.write_descriptor(locations, key, value, environment)
                 }
                 Fact::Primitive(receiver) => {
                     let plan = analyzer.heap_result(heap::plan_primitive_write(
@@ -620,6 +605,59 @@ impl Analyzer<'_, '_> {
         self.expression(expression, environment)
     }
 
+    /// Apply the data-only and executable setter alternatives from the
+    /// same pre-write heap. The setter result is ignored by PutValue.
+    fn write_descriptor(
+        &mut self,
+        locations: &Locations,
+        key: &str,
+        value: Option<&Fact>,
+        environment: &mut Environment,
+    ) -> Option<bool> {
+        let plan = self.heap_result(environment.plan_write(
+            locations,
+            key,
+            value,
+            self.strict_execution,
+            self.budget,
+        ))?;
+        let Some(plan) = self.access_normal(plan, environment) else {
+            return Some(!environment.reachable());
+        };
+        if plan.setters.is_empty() {
+            return self.heap_result(environment.apply_write(&plan.data?, key, value, self.budget));
+        }
+        let base = environment.clone();
+        let first_new = self.next_identity;
+        if let Some(data) = plan.data {
+            if !self.heap_result(environment.apply_write(&data, key, value, self.budget))? {
+                return Some(false);
+            }
+        } else {
+            environment.terminate();
+        }
+        for setter in plan.setters {
+            let mut candidate = base.clone();
+            let argument =
+                self.heap_result(value.map(|fact| fact.copy(self.budget)).transpose())?;
+            if self
+                .invoke_local_method(
+                    &setter.callee,
+                    &setter.receiver,
+                    vec![argument],
+                    &mut candidate,
+                )
+                .is_none()
+            {
+                self.invalidate(&mut candidate);
+            }
+            if !self.join_heap(environment, &candidate, first_new) {
+                return None;
+            }
+        }
+        Some(true)
+    }
+
     /// Evaluate a resolved property read exactly once. Pure data reads
     /// keep the fast lookup path; executable accessor alternatives use
     /// the same captured activation machinery as ordinary method calls.
@@ -636,7 +674,7 @@ impl Analyzer<'_, '_> {
             heap::ReadPlan::Call { getter, data } => (getter, data),
         };
         let skipped = data.map(|data| (environment.clone(), self.next_identity, data.fact));
-        let mut result = self.invoke_protocol_method(&getter, receiver, environment)?;
+        let mut result = self.invoke_local_method(&getter, receiver, Vec::new(), environment)?;
         result.inert = false;
         if let Some((skipped, first_new, data)) = skipped {
             if environment.reachable() {
@@ -1352,10 +1390,13 @@ impl Analyzer<'_, '_> {
                         data.set_literal_prototype(value.fact);
                     } else if is_data {
                         data.define_data(key, value.fact);
-                    } else if property.kind == PropertyKind::Get {
-                        data.define_getter(key, value.fact);
                     } else if self
-                        .heap_result(data.define_setter(key, self.budget))
+                        .heap_result(data.define_literal_accessor(
+                            key,
+                            value.fact,
+                            property.kind == PropertyKind::Get,
+                            self.budget,
+                        ))
                         .is_none()
                     {
                         return self.barrier(environment);
@@ -2059,6 +2100,41 @@ mod tests {
     }
 
     #[test]
+    fn local_setters_preserve_receiver_mutation_and_rejection_completions(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let o={__proto__:null,y:0,set x(v){this.y=v}};o.x=7;o.y;", &[("o.y","7")]),
+            ("let n=0,o={set x(v){n=v;return 99}};let r=[o.x=7,n,o.x];r[0];r[1];r[2];", &[("r[0]","7"), ("r[1]","7"), ("r[2]","void 0")]),
+            ("let p={__proto__:null,set x(v){this.y=v}},o={__proto__:p,y:0};o.x=7;o.y;", &[("o.y","7")]),
+            ("let p={__proto__:null,set x(v){this.y=v}},o={__proto__:p,x:0,y:0};o.x=7;o.x;o.y;", &[("o.x","7"), ("o.y","0")]),
+            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[o.x+=3,o.y];r[0];r[1];", &[("r[0]","7"), ("r[1]","7")]),
+            ("let o={__proto__:null,y:4,set x(v){this.y=v},get x(){return this.y}};let r=[o.x++,o.y];r[0];r[1];", &[("r[0]","4"), ("r[1]","5")]),
+            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[++o.x,o.y];r[0];r[1];", &[("r[0]","5"), ("r[1]","5")]),
+            ("let n=0,o={get x(){n++;return 0},set x(v){n+=v}};let r=[o.x||=7,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","8")]),
+            ("let n=0,o={get x(){n++;return 7},set x(v){n+=v}};let r=[o.x||=9,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={get x(){n++;return 7},set x(v){n+=v}};let r=[o.x&&=9,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","10")]),
+            ("let n=0,o={get x(){n++;return null},set x(v){n+=v}};let r=[o.x??=9,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","10")]),
+            ("let n=0,o={set x(v){n=v;throw 1}};try{o.x=7;n=9;}catch{}let r=[n];r[0];", &[("r[0]","7")]),
+            ("let n=0,o={get x(){n++;return 7}};o.x=(n=9);let r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","10")]),
+            ("'use strict';let n=0,o={get x(){n++;return 7}};try{o.x=(n=9);n=4;}catch{}let r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","10")]),
+            ("let p={__proto__:null,get x(){return 7}},o={__proto__:p};o.x=9;let r=[o.x];r[0];", &[("r[0]","7")]),
+            ("'use strict';let p={__proto__:null,get x(){return 7}},o={__proto__:p},r=[0];try{o.x=9;r[0]=1;}catch{r[0]=7;}r[0];", &[("r[0]","7")]),
+            ("let n=0,o={set x(v){n=v},x:4,get x(){return 7}};o.x=9;let r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","0")]),
+            ("let n=0,o={get x(){throw 1},set x(v){n=4},set x(v){n=v}};o.x=7;let r=[n];r[0];", &[("r[0]","7")]),
+            ("let n=0,o={set x(v){n=v},get x(){return 7},get x(){return 9}};o.x=4;let r=[o.x,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","4")]),
+            ("let n=0,o={set x(v){n=v}},r=[0];({a:o.x}={a:7});r[0]=n;r[0];", &[("r[0]","7")]),
+            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};[o.x]=s;let r=[n];r[0];", &[("r[0]","7")]),
+            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};for(o.x of s)break;let r=[n];r[0];", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,x:7},b={__proto__:null,set x(v){}},o=flag?a:b;o.x=7;return a.x;}", &[("a.x","7")]),
+            ("function f(flag){let n=0,a={__proto__:null,set x(v){n=v}},b={__proto__:null,set x(v){n=v}},o=flag?a:b;o.x=7;let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){'use strict';let n=0,a={__proto__:null,set x(v){n=v}},b={__proto__:null,get x(){return 0}},o=flag?a:b;try{o.x=7;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("let n=0,o={set x(v){n=v}};for(let i=0;i<256;i++){let a=[i];}o.x=7;let r=[n];r[0];", &[("r[0]","7")]),
+            ("let a=[7],o={get x(){a[0]=9;throw 1},set x(v){a[0]=v}};try{o.x+=4;}catch{}a[0];", &[("a[0]","9")]),
+            ("let a=[7],o={set x(v){a[0]=9;throw 1}};try{o.x=(a[0]=4);}catch{}a[0];", &[("a[0]","9")]),
+        ])
+    }
+
+    #[test]
     fn local_getters_preserve_reference_receivers_effects_and_exception_paths(
     ) -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
@@ -2083,7 +2159,7 @@ mod tests {
             ("function f(flag){let a={__proto__:null,get x(){return 7}},b={__proto__:null,get x(){return 7}},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
             ("function f(flag){let n=0,a={__proto__:null,get x(){n++;return 7}},b={__proto__:null,x:7},o=flag?a:b,r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
             ("function f(flag){let a={__proto__:null,get x(){throw 1}},b={__proto__:null,x:7},o=flag?a:b,r=[7];try{r[0]=o.x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("let o={get x(){return 7}},n=0;try{o.x+=(n=9);}catch{}let r=[n];r[0];", &[]),
+            ("let o={get x(){return 7}},n=0;try{o.x+=(n=9);}catch{}let r=[n];r[0];", &[("r[0]","9")]),
             ("let n=0,o={__proto__:null,get x(){n++;return 7}},r=[''];for(let k in o)r[0]+=k;let a=[n];r[0];a[0];", &[("r[0]","\"x\""), ("a[0]","0")]),
             ("let n=0,o={__proto__:null,get x(){n++;return 7}},r=['x' in o,n];r[0];r[1];", &[("r[0]","true"), ("r[1]","0")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,get next(){n++;return function(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}}},n=0,r=[0];for(let x of o)r[0]+=x;let a=[n];r[0];a[0];", &[("r[0]","3"), ("a[0]","1")]),
