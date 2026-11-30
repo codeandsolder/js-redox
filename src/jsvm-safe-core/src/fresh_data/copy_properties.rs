@@ -1,4 +1,4 @@
-//! Ordered CopyDataProperties for object spread, binding rest and assignment rest.
+//! Ordered `CopyDataProperties` for object spread, binding rest and assignment rest.
 //! Bulk data-only copies retain the existing compact descriptor summaries.
 //! Accessor-bearing copies snapshot keys, then recheck the own descriptor at
 //! each step. No destination property is exposed to source getter code.
