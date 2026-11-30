@@ -1612,7 +1612,7 @@ impl LookupValues {
 
 /// The same descriptor traversal can collect ordinary values or partition
 /// them by callability. The latter must not collapse callable/nullish
-/// alternatives into an unknown ordinary value before GetMethod.
+/// alternatives into an unknown ordinary value before `GetMethod`.
 trait ReadValues: Default {
     type Output;
 
