@@ -380,7 +380,7 @@ impl<'ast> Analyzer<'_, 'ast> {
         receiver: Option<Fact>,
         environment: &mut Environment,
     ) -> Option<super::flow::Flow> {
-        use super::flow::{CompletionValue, Flow, Transfer};
+        use super::flow::{Flow, Transfer};
         let initialized = self.initialize_activation(activation, arguments, receiver, environment);
         if !environment.reachable() {
             return Some(Flow::no_paths());
@@ -388,15 +388,7 @@ impl<'ast> Analyzer<'_, 'ast> {
         initialized?;
         match activation.body {
             Body::Expression(expression) => {
-                let result = self.expression(expression, environment);
-                if !environment.reachable() {
-                    return Some(Flow::no_paths());
-                }
-                Some(Flow::abrupt(
-                    Transfer::Return,
-                    CompletionValue::value(result.fact),
-                    environment,
-                ))
+                self.expression_transfer(expression, Transfer::Return, environment)
             }
             Body::Statements(body) => self.statements(&body.statements, environment),
         }
