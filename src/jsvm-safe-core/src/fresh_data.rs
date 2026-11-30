@@ -669,28 +669,63 @@ impl Analyzer<'_, '_> {
         environment: &mut Environment,
     ) -> Option<Evaluation> {
         let access = self.heap_result(environment.read_plan(receiver, key, self.budget))?;
+        self.execute_read_plan(access, environment)
+    }
+
+    fn execute_read_plan(
+        &mut self,
+        access: Access<heap::ReadPlan>,
+        environment: &mut Environment,
+    ) -> Option<Evaluation> {
         let inert = !access.may_throw();
-        let (getter, data) = match self.access_normal(access, environment)? {
+        let (getters, data) = match self.access_normal(access, environment)? {
             heap::ReadPlan::Value(fact) => return Some(Evaluation { fact, inert }),
-            heap::ReadPlan::Call { getter, data } => (getter, data),
+            heap::ReadPlan::Call { getters, data } => (getters, data),
         };
-        let skipped = data.map(|data| (environment.clone(), self.next_identity, data.fact));
-        let mut result = self.invoke_local_method(&getter, receiver, Vec::new(), environment)?;
-        result.inert = false;
-        if let Some((skipped, first_new, data)) = skipped {
-            if environment.reachable() {
-                result.fact = match (result.fact.as_ref(), data.as_ref()) {
+        if data.is_none() {
+            if let [getter] = getters.as_slice() {
+                let mut result = self.invoke_local_method(
+                    &getter.callee,
+                    &getter.receiver,
+                    Vec::new(),
+                    environment,
+                )?;
+                result.inert = false;
+                return Some(result);
+            }
+        }
+        let base = environment.clone();
+        let first_new = self.next_identity;
+        let mut result = data.map(|data| data.fact);
+        if result.is_none() {
+            environment.terminate();
+        }
+        for getter in getters {
+            let mut candidate = base.clone();
+            let next = self
+                .invoke_local_method(&getter.callee, &getter.receiver, Vec::new(), &mut candidate)
+                .unwrap_or_else(|| self.barrier(&mut candidate));
+            if self.failure.is_some() {
+                return None;
+            }
+            if !candidate.reachable() {
+                continue;
+            }
+            result = Some(match result {
+                Some(previous) => match (previous.as_ref(), next.fact.as_ref()) {
                     (Some(left), Some(right)) => self.heap_result(left.join(right, self.budget))?,
                     _ => None,
-                };
-            } else {
-                result.fact = data;
-            }
-            if !self.join_heap(environment, &skipped, first_new) {
+                },
+                None => next.fact,
+            });
+            if !self.join_heap(environment, &candidate, first_new) {
                 return None;
             }
         }
-        Some(result)
+        Some(Evaluation {
+            fact: result.flatten(),
+            inert: false,
+        })
     }
 
     fn member(
@@ -2124,6 +2159,47 @@ mod tests {
             ("let n=0,o={set x(v){n=v}};for(let i=0;i<256;i++){let a=[i];}o.x=7;let r=[n];r[0];", &[("r[0]","7")]),
             ("let a=[7],o={get x(){a[0]=9;throw 1},set x(v){a[0]=v}};try{o.x+=4;}catch{}a[0];", &[("a[0]","9")]),
             ("let a=[7],o={set x(v){a[0]=9;throw 1}};try{o.x=(a[0]=4);}catch{}a[0];", &[("a[0]","9")]),
+        ])
+    }
+
+    #[test]
+    fn accessor_descriptor_alternatives_preserve_data_absence_and_endpoints(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,set x(v){throw 1}};if(flag)delete o.x;let r=[o.x];return r[0];}", &[("o.x","void 0"), ("r[0]","void 0")]),
+            ("function f(flag){let n=0,o={__proto__:null,get x(){n++;return 7},...(flag?{x: 7}:{})},r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 9}:{})},r=[o.x];return r[0];}", &[]),
+            ("function f(flag){let n=0,p={__proto__:null,x:7},o={__proto__:p,get x(){n++;return 7}};if(flag)delete o.x;let r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r=['x' in o];return r[0];}", &[("r[0]","true")]),
+            ("function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}", &[("r[0]","true")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};delete o.x;return o.x;}", &[("o.x","void 0")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};o.x=7;let r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){'use strict';let n=0,o={__proto__:null,get x(){return 7},...(flag?{x: 0}:{})};try{o.x=7;n=7;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let n=0,o={__proto__:null,set x(v){n=v},...(flag?{x: 0}:{})};o.x=7;let r=[n];return [o.x,r[0]];}", &[]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{}),set x(v){}};let r=[o.x];return r[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,set x(v){throw 1},...(flag?{x: 0}:{}),get x(){return 7}};let r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){'use strict';let n=0,o={__proto__:null,set x(v){n=7},...(flag?{x: 0}:{}),get x(){return 0}};try{o.x=9;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let n=7,o={__proto__:null,set x(v){n=v},...(flag?{x: 0}:{}),get x(){return 7}};o.x=7;let r=[n,o.x];return [r[0],r[1]];}", &[("r[0]","7"), ("r[1]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r={...o};return r.x;}", &[("r.x","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};let {...r}=o;return r.x;}", &[("r.x","7")]),
+        ])
+    }
+
+    #[test]
+    fn accessor_reads_preserve_receiver_descriptor_correlation() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let p={__proto__:null,get x(){return this.v}},q={__proto__:null,get x(){return this.v-1}},a={__proto__:p,v:7},b={__proto__:q,v:8},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,x:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v}},o=flag?a:b,r=[o.x];return r[0];}", &[]),
+            ("function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;return 0}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b,r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","0"),("r[1]","7")]),
+            ("function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;throw 1}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b;try{o.x;}catch{}let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let p={__proto__:null,get x(){return this.v}},a={__proto__:p,v:7},b={__proto__:p,v:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o?.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b;let {x}=o,r=[x];return r[0];}", &[("r[0]","7")]),
         ])
     }
 
@@ -3856,6 +3932,26 @@ mod tests {
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn conditional_copy_preserves_own_descriptor_alternatives() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:7,...o};return [r.x,r.y];}", &[("r.x","9"), ("r.y","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:8,...o};return [r.x,r.y];}", &[("r.x","9")]),
+            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}", &[("r.x","9"), ("r.y","7"), ("a[0]","0")]),
+            ("function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}", &[("r.x","9"), ("r.y","7")]),
+            ("function f(flag){let a=[0],o={__proto__:null,get x(){if(flag)delete this.y;return 7},get y(){a[0]=9;throw 1}};try{let r={...o};return r.x;}catch{return a[0]-2;}}", &[("r.x","7"), ("a[0]","9")]),
+            ("function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7},get z(){n=7;return 8}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,r.z,a[0]];}", &[("r.x","9"), ("r.y","7"), ("r.z","8"), ("a[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,...o};return [r.x,r.y];}", &[("r.x","9")]),
+            ("function f(flag){let o={__proto__:null,get x(){if(flag){delete this.y;this.y=7}return 9},y:7},r={...o};return [r.x,r.y];}", &[("r.x","9"), ("r.y","7")]),
+            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7};let {...r}=o,a=[n];return [r.x,a[0],r.y];}", &[("r.x","9"), ("a[0]","0")]),
+            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7};let r;({...r}=o);let a=[n];return [r.x,a[0],r.y];}", &[("r.x","9"), ("a[0]","0")]),
+            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},get y(){return 7}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}", &[("r.x","9"), ("r.y","7"), ("a[0]","0")]),
+            ("function f(flag){let o={__proto__:null,get 1(){if(flag)delete this[2];return 9},2:7},r={__proto__:null,2:7,...o};return [r[1],r[2]];}", &[("r[1]","9"), ("r[2]","7")]),
+            ("function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7}},r={__proto__:null,get y(){return 7},...o},a=[n],b=[r.y];return [r.x,b[0],a[0]];}", &[("r.x","9"), ("b[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},set y(v){throw 1}},r={__proto__:null,y:void 0,...o};return [r.x,r.y];}", &[("r.x","9"), ("r.y","void 0")]),
+        ])
     }
 
     #[test]

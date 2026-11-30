@@ -2,9 +2,11 @@
 //! Bulk data-only copies retain the existing compact descriptor summaries.
 //! Accessor-bearing copies snapshot keys, then recheck the own descriptor at
 //! each step. No destination property is exposed to source getter code.
-use super::{heap::charge, AllocationId, Analyzer, Environment, Fact, OwnData};
+use super::{
+    heap::{charge, OwnCopyPlan, ReadPlan},
+    Access, AllocationId, Analyzer, Environment, Fact, OwnData,
+};
 use std::collections::HashSet;
-use std::rc::Rc;
 
 impl Analyzer<'_, '_> {
     /// Return whether the copy is inert on every normal path.
@@ -77,44 +79,57 @@ impl Analyzer<'_, '_> {
         else {
             return self.opaque_copy(target, environment);
         };
-        let receiver = Fact::Objects(Rc::from([id]));
         let mut inert = true;
         for key in keys {
             if !environment.reachable() {
                 return Some(false);
             }
-            match self.heap_result(environment.own_copy_presence(id, &key, self.budget))? {
-                Some(false) => {}
-                Some(true) => {
-                    let result = self.read_descriptor(&receiver, &key, environment);
-                    if !environment.reachable() {
-                        return Some(false);
-                    }
-                    let value = if let Some(result) = result {
-                        inert &= result.inert;
-                        result.fact
-                    } else {
-                        if self.failure.is_some() {
-                            return None;
-                        }
-                        self.invalidate(environment);
-                        inert = false;
-                        None
-                    };
-                    // Presence was checked before the getter; even a getter
-                    // that deletes itself still produces a destination key.
-                    self.heap_result(target.define_copied_key(&key, value, true, self.budget))?;
+            let plan = self.heap_result(environment.own_copy_plan(id, &key, self.budget))?;
+            let OwnCopyPlan::Read { access, may_skip } = plan else {
+                continue;
+            };
+            if let Access::Normal(ReadPlan::Value(value)) = access {
+                // Inert reads need no heap fork even if the key can be skipped.
+                self.heap_result(target.define_copied_key(&key, value, !may_skip, self.budget))?;
+            } else if may_skip {
+                let first_new = self.next_identity;
+                let mut candidate = environment.clone();
+                inert &= self.copy_key(target, &key, access, false, &mut candidate)?;
+                if !self.join_heap(environment, &candidate, first_new) {
+                    return None;
                 }
-                None => {
-                    // Unknown current descriptor may be absent, hidden, data
-                    // or effectful. Only this remaining snapshot key can be
-                    // overwritten; the preceding destination keys stay intact.
-                    self.invalidate(environment);
-                    self.heap_result(target.define_copied_key(&key, None, false, self.budget))?;
-                    inert = false;
-                }
+            } else {
+                inert &= self.copy_key(target, &key, access, true, environment)?;
             }
         }
+        Some(inert && environment.reachable())
+    }
+
+    fn copy_key(
+        &mut self,
+        target: &mut OwnData,
+        key: &str,
+        access: Access<ReadPlan>,
+        present: bool,
+        environment: &mut Environment,
+    ) -> Option<bool> {
+        let result = self.execute_read_plan(access, environment);
+        if self.failure.is_some() {
+            return None;
+        }
+        if !environment.reachable() {
+            return Some(false);
+        }
+        let (value, inert) = result.map_or_else(
+            || {
+                self.invalidate(environment);
+                (None, false)
+            },
+            |result| (result.fact, result.inert),
+        );
+        // A selected own getter may delete itself, but its normal result
+        // still creates a destination key.
+        self.heap_result(target.define_copied_key(key, value, present, self.budget))?;
         Some(inert)
     }
 }

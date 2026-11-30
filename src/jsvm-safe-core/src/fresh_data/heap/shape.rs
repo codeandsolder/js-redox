@@ -22,12 +22,27 @@ pub(super) enum KeyPresence {
 }
 
 impl Property {
-    pub(super) const fn key_presence(&self) -> KeyPresence {
+    /// Presence is independent of the enumerable attribute.
+    pub(super) fn own_presence(&self) -> Option<bool> {
+        match self {
+            Self::Absent => Some(false),
+            Self::Data(_) | Self::Restricted | Self::PresentOpaque(_) => Some(true),
+            Self::Accessor(accessor) if !accessor.absent => Some(true),
+            Self::MaybeData(_) | Self::Opaque | Self::Accessor(_) => None,
+        }
+    }
+
+    pub(super) fn key_presence(&self) -> KeyPresence {
         let enumerable = match self {
             Self::Absent => return KeyPresence::Absent,
             Self::Restricted => return KeyPresence::Hidden,
             Self::Data(data) => data.enumerable,
-            Self::Accessor(_) => Enumerable::Yes,
+            Self::Accessor(accessor) => {
+                if accessor.absent {
+                    return KeyPresence::Unknown;
+                }
+                accessor.enumerability()
+            }
             Self::PresentOpaque(enumerable) => *enumerable,
             Self::MaybeData(_) | Self::Opaque => return KeyPresence::Unknown,
         };
@@ -121,8 +136,8 @@ impl KeyShape {
     pub(super) fn insert(
         &mut self,
         key: &str,
-        before: KeyPresence,
-        after: KeyPresence,
+        before: Option<bool>,
+        after: Option<bool>,
         change: KeyChange,
     ) {
         match change {
@@ -133,12 +148,12 @@ impl KeyShape {
         if canonical_array_index_key(key).is_some() {
             return;
         }
-        if before == KeyPresence::Unknown || after == KeyPresence::Unknown {
+        if before.is_none() || after.is_none() {
             self.names = None;
         } else if let Some(names) = &mut self.names {
-            if before == KeyPresence::Absent {
+            if before == Some(false) {
                 Rc::make_mut(names).push(key.to_owned());
-            } else if after == KeyPresence::Absent {
+            } else if after == Some(false) {
                 Rc::make_mut(names).retain(|name| name != key);
             }
         }
@@ -147,21 +162,19 @@ impl KeyShape {
     pub(super) fn charge_insert(
         &self,
         key: &str,
-        before: KeyPresence,
-        after: KeyPresence,
+        before: Option<bool>,
+        after: Option<bool>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         if before == after
-            || before == KeyPresence::Unknown
-            || after == KeyPresence::Unknown
+            || before.is_none()
+            || after.is_none()
             || canonical_array_index_key(key).is_some()
         {
             return Ok(());
         }
         if let Some(names) = &self.names {
-            if after == KeyPresence::Absent
-                || (before == KeyPresence::Absent && Rc::strong_count(names) > 1)
-            {
+            if after == Some(false) || (before == Some(false) && Rc::strong_count(names) > 1) {
                 charge_names(names, budget)?;
             }
         }
@@ -199,7 +212,7 @@ fn charge_names(names: &[String], budget: &WorkBudget) -> Result<(), BudgetExcee
     Ok(())
 }
 
-type OrderedKeys<'a> = Vec<(&'a str, bool)>;
+type OrderedKeys<'a, T = bool> = Vec<(&'a str, T)>;
 type OrderedGraph<'a> = HashMap<AllocationId, OrderedKeys<'a>>;
 
 impl Properties {
@@ -207,6 +220,19 @@ impl Properties {
     /// indices ascending, then non-index strings in creation order.
     /// Symbol keys are not string enumeration candidates.
     fn ordered_keys(&self, budget: &WorkBudget) -> Result<Option<OrderedKeys<'_>>, BudgetExceeded> {
+        self.ordered_keys_by(budget, |property| match property.key_presence() {
+            KeyPresence::Absent => Some(None),
+            KeyPresence::Hidden => Some(Some(false)),
+            KeyPresence::Enumerable => Some(Some(true)),
+            KeyPresence::Unknown => None,
+        })
+    }
+
+    fn ordered_keys_by<T>(
+        &self,
+        budget: &WorkBudget,
+        classify: impl Fn(&Property) -> Option<Option<T>>,
+    ) -> Result<Option<OrderedKeys<'_, T>>, BudgetExceeded> {
         if self.has_unlisted_keys(budget, |property| !matches!(property, Property::Absent))? {
             return Ok(None);
         }
@@ -218,14 +244,13 @@ impl Properties {
         let mut named_count = 0;
         for (key, property) in &self.listed {
             charge(budget, key.len())?;
-            let enumerable = match property.key_presence() {
-                KeyPresence::Absent => continue,
-                KeyPresence::Hidden => false,
-                KeyPresence::Enumerable => true,
-                KeyPresence::Unknown => return Ok(None),
+            let attribute = match classify(property) {
+                Some(Some(attribute)) => attribute,
+                Some(None) => continue,
+                None => return Ok(None),
             };
             if let Some(index) = canonical_array_index_key(key) {
-                indexed.push((index, key.as_str(), enumerable));
+                indexed.push((index, key.as_str(), attribute));
             } else {
                 named_count += 1;
             }
@@ -246,12 +271,10 @@ impl Properties {
             .collect::<Vec<_>>();
         for key in names.iter() {
             charge(budget, key.len())?;
-            let enumerable = match self.get(key).key_presence() {
-                KeyPresence::Hidden => false,
-                KeyPresence::Enumerable => true,
-                _ => return Ok(None),
+            let Some(Some(attribute)) = classify(self.get(key)) else {
+                return Ok(None);
             };
-            result.push((key.as_str(), enumerable));
+            result.push((key.as_str(), attribute));
         }
         Ok(Some(result))
     }
@@ -263,28 +286,46 @@ impl Properties {
     ) -> Result<(), BudgetExceeded> {
         // CopyDataProperties defines keys in source own-key order. Existing
         // destination keys keep their creation position; only new names append.
-        let mut order = self.shape.names.take();
-        if let (Some(names), Some(source)) = (&mut order, &other.shape.names) {
-            if !matches!(other.unlisted, Property::Absent) {
-                order = None;
-            } else if names.is_empty() {
-                *names = Rc::clone(source);
+        self.shape.changed();
+        let Some(mut names) = self.shape.names.take() else {
+            return Ok(());
+        };
+        if !matches!(other.unlisted, Property::Absent) {
+            return Ok(());
+        }
+        if let Some(source) = &other.shape.names {
+            if names.is_empty() {
+                names = Rc::clone(source);
             } else {
                 for key in source.iter() {
                     charge(budget, key.len())?;
-                    if self.get(key).key_presence() == KeyPresence::Absent {
-                        if Rc::strong_count(names) > 1 {
-                            charge_names(names, budget)?;
+                    match self.get(key).own_presence() {
+                        Some(true) => {}
+                        Some(false) => {
+                            if Rc::strong_count(&names) > 1 {
+                                charge_names(&names, budget)?;
+                            }
+                            Rc::make_mut(&mut names).push(key.clone());
                         }
-                        Rc::make_mut(names).push(key.clone());
+                        None => return Ok(()),
                     }
                 }
             }
         } else {
-            order = None;
+            // Unknown source order cannot change destination creation order
+            // when every possible copied named key already exists there.
+            charge(budget, other.listed.capacity())?;
+            for (key, property) in &other.listed {
+                charge(budget, key.len())?;
+                if canonical_array_index_key(key).is_none()
+                    && property.may_enumerate()
+                    && self.get(key).own_presence() != Some(true)
+                {
+                    return Ok(());
+                }
+            }
         }
-        self.shape.names = order;
-        self.shape.changed();
+        self.shape.names = Some(names);
         Ok(())
     }
 
@@ -389,36 +430,20 @@ impl Environment {
         let Some(data) = self.allocations.get(&id) else {
             return Ok(None);
         };
-        let Some(keys) = data.properties.ordered_keys(budget)? else {
+        let Some(keys) = data.properties.ordered_keys_by(budget, |property| {
+            property.own_presence().map(|present| present.then_some(()))
+        })?
+        else {
             return Ok(None);
         };
         let mut result = Vec::with_capacity(keys.len());
-        for (key, _) in keys {
+        for (key, ()) in keys {
             charge(budget, key.len())?;
             if !excluded.contains(key) {
                 result.push(key.to_owned());
             }
         }
         Ok(Some(result))
-    }
-
-    /// The current own descriptor, not the inherited descriptor, decides
-    /// whether a key from the snapshot is still eligible for copying.
-    pub(in crate::fresh_data) fn own_copy_presence(
-        &self,
-        id: AllocationId,
-        key: &str,
-        budget: &WorkBudget,
-    ) -> Result<Option<bool>, BudgetExceeded> {
-        charge(budget, key.len())?;
-        Ok(self
-            .allocations
-            .get(&id)
-            .and_then(|data| match data.property(key).key_presence() {
-                KeyPresence::Absent | KeyPresence::Hidden => Some(false),
-                KeyPresence::Enumerable => Some(true),
-                KeyPresence::Unknown => None,
-            }))
     }
 
     /// Extract each reachable own-key shape once. A single prototype

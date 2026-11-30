@@ -285,6 +285,33 @@ fn join_value(left: Option<&Fact>, right: Option<&Fact>) -> Option<Fact> {
     left?.join_proven(right?)
 }
 
+fn same_value(
+    left: Option<&Fact>,
+    right: Option<&Fact>,
+    budget: &WorkBudget,
+) -> Result<bool, BudgetExceeded> {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same_fact(right, budget),
+        (None, None) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+fn charge_value_pair(
+    left: Option<&Fact>,
+    right: Option<&Fact>,
+    budget: &WorkBudget,
+) -> Result<(), BudgetExceeded> {
+    match (left, right) {
+        (Some(left), Some(right)) => left.charge_merge(right, budget),
+        _ => charge(
+            budget,
+            left.map_or(1, Fact::clone_weight)
+                .saturating_add(right.map_or(1, Fact::clone_weight)),
+        ),
+    }
+}
+
 /// All modeled data properties are writable. Enumerability is independent
 /// of presence and value, and a mapped argument descriptor stores a cell
 /// reference rather than a snapshot. Non-configurable opaque accessors
@@ -374,6 +401,19 @@ impl DataDescriptor {
         })
     }
 
+    fn same(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
+        if self.enumerable != other.enumerable {
+            return Ok(false);
+        }
+        match (&self.storage, &other.storage) {
+            (DataStorage::Cell(left), DataStorage::Cell(right)) => Ok(left == right),
+            (DataStorage::Value(left), DataStorage::Value(right)) => {
+                same_value(left.as_ref(), right.as_ref(), budget)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn into_enumerable(
         self,
         maybe_absent: bool,
@@ -397,68 +437,15 @@ impl DataDescriptor {
     }
 }
 
-/// Literal accessors independently retain the captured getter and setter.
-/// Undefined is an absent endpoint; None is an unknown endpoint.
-#[derive(Clone)]
-struct AccessorDescriptor {
-    get: Option<Fact>,
-    set: Option<Fact>,
-}
-
-impl AccessorDescriptor {
-    fn join(&self, other: &Self) -> Self {
-        Self {
-            get: join_value(self.get.as_ref(), other.get.as_ref()),
-            set: join_value(self.set.as_ref(), other.set.as_ref()),
-        }
-    }
-
-    fn same(&self, other: &Self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
-        fn equal(
-            left: Option<&Fact>,
-            right: Option<&Fact>,
-            budget: &WorkBudget,
-        ) -> Result<bool, BudgetExceeded> {
-            match (left, right) {
-                (Some(left), Some(right)) => left.same_fact(right, budget),
-                (None, None) => Ok(true),
-                _ => Ok(false),
-            }
-        }
-        Ok(equal(self.get.as_ref(), other.get.as_ref(), budget)?
-            && equal(self.set.as_ref(), other.set.as_ref(), budget)?)
-    }
-
-    fn charge_pair(&self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
-        for (left, right) in [(&self.get, &other.get), (&self.set, &other.set)] {
-            if let (Some(left), Some(right)) = (left, right) {
-                left.charge_merge(right, budget)?;
-            } else {
-                charge(
-                    budget,
-                    left.as_ref()
-                        .map_or(1, Fact::clone_weight)
-                        .saturating_add(right.as_ref().map_or(1, Fact::clone_weight)),
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    fn weight(&self) -> usize {
-        self.get
-            .as_ref()
-            .map_or(1, Fact::clone_weight)
-            .saturating_add(self.set.as_ref().map_or(1, Fact::clone_weight))
-    }
-}
+mod accessor;
+use accessor::{AccessorDescriptor, AccessorEndpoint, AccessorProperty};
 
 #[derive(Clone)]
 enum Property {
     Absent,
     Data(DataDescriptor),
     MaybeData(DataDescriptor),
-    Accessor(AccessorDescriptor),
+    Accessor(Box<AccessorProperty>),
     /// Definitely present ordinary descriptor, but reading or assigning
     /// its value may execute arbitrary code.
     PresentOpaque(Enumerable),
@@ -518,15 +505,24 @@ impl Property {
     }
 
     fn charge_pair(&self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
-        if let (Self::Accessor(left), Self::Accessor(right)) = (self, other) {
-            return left.charge_pair(right, budget);
+        match (self, other) {
+            (Self::Accessor(left), Self::Accessor(right)) => {
+                left.endpoints.charge_pair(&right.endpoints, budget)?;
+            }
+            (Self::Accessor(accessor), _) | (_, Self::Accessor(accessor)) => {
+                charge(budget, accessor.endpoints.weight())?;
+            }
+            _ => {}
         }
-        match (self.fact(), other.fact()) {
-            (Some(left), Some(right)) => left.charge_merge(right, budget),
-            _ => charge(
-                budget,
-                self.clone_weight().saturating_add(other.clone_weight()),
-            ),
+        charge_value_pair(self.data_for_merge(), other.data_for_merge(), budget)
+    }
+
+    /// Data alternatives contribute to join cost even when a read also
+    /// has an executable accessor alternative.
+    fn data_for_merge(&self) -> Option<&Fact> {
+        match self {
+            Self::Accessor(accessor) => accessor.data.as_ref().and_then(DataDescriptor::fact),
+            _ => self.fact(),
         }
     }
 
@@ -548,13 +544,8 @@ impl Property {
             | (Self::MaybeData(left), Self::Data(right)) => {
                 left.join(right).map_or(Self::Opaque, Self::MaybeData)
             }
-            (Self::Accessor(left), Self::Accessor(right)) => Self::Accessor(left.join(right)),
-            (Self::Accessor(_), Self::Data(data)) | (Self::Data(data), Self::Accessor(_)) => {
-                Self::PresentOpaque(Enumerable::Yes.join(data.enumerable))
-            }
-            (Self::Accessor(_), Self::PresentOpaque(enumerable))
-            | (Self::PresentOpaque(enumerable), Self::Accessor(_)) => {
-                Self::PresentOpaque(Enumerable::Yes.join(*enumerable))
+            (Self::Accessor(accessor), other) | (other, Self::Accessor(accessor)) => {
+                accessor.join(other)
             }
             (Self::PresentOpaque(left), Self::PresentOpaque(right)) => {
                 Self::PresentOpaque(left.join(*right))
@@ -575,19 +566,7 @@ impl Property {
             | (Self::Opaque, Self::Opaque)
             | (Self::Restricted, Self::Restricted) => Ok(true),
             (Self::Data(left), Self::Data(right))
-            | (Self::MaybeData(left), Self::MaybeData(right)) => {
-                if left.enumerable != right.enumerable {
-                    return Ok(false);
-                }
-                match (&left.storage, &right.storage) {
-                    (DataStorage::Cell(left), DataStorage::Cell(right)) => Ok(left == right),
-                    (DataStorage::Value(None), DataStorage::Value(None)) => Ok(true),
-                    (DataStorage::Value(Some(left)), DataStorage::Value(Some(right))) => {
-                        left.same_fact(right, budget)
-                    }
-                    _ => Ok(false),
-                }
-            }
+            | (Self::MaybeData(left), Self::MaybeData(right)) => left.same(right, budget),
             _ => Ok(false),
         }
     }
@@ -596,6 +575,7 @@ impl Property {
         let enumerable = match self {
             Self::Data(descriptor) => descriptor.enumerable,
             Self::MaybeData(descriptor) => descriptor.enumerable.join(Enumerable::Yes),
+            Self::Accessor(accessor) => accessor.assigned_enumerability(),
             _ => Enumerable::Yes,
         };
         Self::Data(DataDescriptor::plain(value, enumerable))
@@ -792,10 +772,10 @@ impl Properties {
 
     fn insert(&mut self, key: String, property: Property) {
         let previous = self.get(&key);
-        let before = previous.key_presence();
+        let before = previous.own_presence();
         let change = KeyChange::replacement(previous, &property);
         self.shape
-            .insert(&key, before, property.key_presence(), change);
+            .insert(&key, before, property.own_presence(), change);
         self.listed.insert(key, property);
     }
 
@@ -809,9 +789,9 @@ impl Properties {
         charge(budget, key.len().saturating_add(next.clone_weight()))?;
         let previous = self.get(key);
         let change = KeyChange::replacement(previous, &next);
-        let before = previous.key_presence();
+        let before = previous.own_presence();
         let replacement = strength.replace(previous, next, budget)?;
-        let after = replacement.key_presence();
+        let after = replacement.own_presence();
         self.shape.charge_insert(key, before, after, budget)?;
         self.shape.insert(key, before, after, change);
         self.listed.insert(key.to_owned(), replacement);
@@ -1062,20 +1042,23 @@ impl OwnData {
         // DefineProperty updates one endpoint of an existing accessor,
         // but converts a data or absent descriptor to a new accessor.
         let other = match self.property(&key) {
-            Property::Accessor(accessor) => {
-                let other = if getter { &accessor.set } else { &accessor.get };
-                other.as_ref().map(|fact| fact.copy(budget)).transpose()?
-            }
-            Property::Opaque | Property::PresentOpaque(_) => None,
-            _ => Some(Fact::Primitive(Value::Undefined)),
+            Property::Accessor(accessor) => accessor.other_endpoint(getter, budget)?,
+            Property::Opaque | Property::PresentOpaque(_) => AccessorEndpoint::Unknown,
+            _ => AccessorEndpoint::missing(),
         };
+        let value = AccessorEndpoint::defined(value);
         let (get, set) = if getter {
             (value, other)
         } else {
             (other, value)
         };
-        self.properties
-            .insert(key, Property::Accessor(AccessorDescriptor { get, set }));
+        self.properties.insert(
+            key,
+            Property::Accessor(Box::new(AccessorProperty::exact(AccessorDescriptor {
+                get,
+                set,
+            }))),
+        );
         Ok(())
     }
 
@@ -1332,6 +1315,7 @@ impl LookupKey<'_> {
 
 /// A descriptor resolution distinguishes the ordinary missing-key result
 /// from an opaque descriptor and from a known throwing intrinsic accessor.
+#[derive(Clone, Copy)]
 enum ResolvedDescriptor<'a> {
     Absent,
     Data(&'a DataDescriptor),
@@ -1341,13 +1325,54 @@ enum ResolvedDescriptor<'a> {
 }
 
 impl ResolvedDescriptor<'_> {
-    const fn may_enumerate(&self) -> bool {
+    const fn enumerability(&self) -> Enumerable {
         match self {
-            Self::Absent | Self::Restricted => false,
-            Self::Data(data) => data.may_enumerate(),
-            Self::Accessor(_) => true,
-            Self::PresentOpaque(enumerable) => !matches!(enumerable, Enumerable::No),
+            Self::Absent | Self::Restricted => Enumerable::No,
+            Self::Data(data) => data.enumerable,
+            Self::Accessor(_) => Enumerable::Yes,
+            Self::PresentOpaque(enumerable) => *enumerable,
         }
+    }
+
+    const fn may_enumerate(&self) -> bool {
+        !matches!(self.enumerability(), Enumerable::No)
+    }
+}
+
+impl Property {
+    /// Visit every possible present own descriptor. The returned flag is
+    /// the distinct absent alternative; only a normal property lookup
+    /// follows the prototype on that path.
+    fn visit_own_descriptors(
+        &self,
+        mut visit: impl FnMut(ResolvedDescriptor<'_>) -> Result<(), BudgetExceeded>,
+    ) -> Result<bool, BudgetExceeded> {
+        Ok(match self {
+            Self::Data(data) | Self::MaybeData(data) => {
+                visit(ResolvedDescriptor::Data(data))?;
+                matches!(self, Self::MaybeData(_))
+            }
+            Self::Absent => true,
+            Self::Restricted => {
+                visit(ResolvedDescriptor::Restricted)?;
+                false
+            }
+            Self::Accessor(accessor) => {
+                if let Some(data) = &accessor.data {
+                    visit(ResolvedDescriptor::Data(data))?;
+                }
+                visit(ResolvedDescriptor::Accessor(&accessor.endpoints))?;
+                accessor.absent
+            }
+            Self::PresentOpaque(enumerable) => {
+                visit(ResolvedDescriptor::PresentOpaque(*enumerable))?;
+                false
+            }
+            Self::Opaque => {
+                visit(ResolvedDescriptor::PresentOpaque(Enumerable::Maybe))?;
+                true
+            }
+        })
     }
 }
 
@@ -1438,14 +1463,14 @@ impl MutationTargets {
     }
 }
 
-pub(super) struct SetterCall {
+pub(super) struct AccessorCall {
     pub(super) receiver: Fact,
     pub(super) callee: Fact,
 }
 
 pub(super) struct WritePlan {
     pub(super) data: Option<MutationTargets>,
-    pub(super) setters: Vec<SetterCall>,
+    pub(super) setters: Vec<AccessorCall>,
 }
 
 #[derive(Default)]
@@ -1554,8 +1579,93 @@ pub(super) struct DataRead {
 pub(super) enum ReadPlan {
     Value(Option<Fact>),
     Call {
-        getter: Fact,
+        getters: Vec<AccessorCall>,
         data: Option<DataRead>,
+    },
+}
+
+struct ReadResolution {
+    data: Option<DataRead>,
+    getter: Option<Fact>,
+    throws: bool,
+}
+
+impl ReadResolution {
+    fn for_receiver(self, receiver: Fact) -> Access<ReadPlan> {
+        let normal = match self.getter {
+            Some(callee) => Some(ReadPlan::Call {
+                getters: vec![AccessorCall { receiver, callee }],
+                data: self.data,
+            }),
+            None => self.data.map(|data| ReadPlan::Value(data.fact)),
+        };
+        Access::from_paths(normal, self.throws)
+    }
+}
+
+#[derive(Default)]
+struct ReadCollector {
+    data: LookupValues,
+    getters: LookupValues,
+    throws: bool,
+    opaque: bool,
+}
+
+impl ReadCollector {
+    fn add(
+        &mut self,
+        descriptor: ResolvedDescriptor<'_>,
+        bindings: &CellStore,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        let undefined = Fact::Primitive(Value::Undefined);
+        match descriptor {
+            ResolvedDescriptor::Absent => self.data.add(Some(&undefined), budget)?,
+            ResolvedDescriptor::Data(value) => self.data.add(value.value(bindings), budget)?,
+            ResolvedDescriptor::Accessor(accessor) => match &accessor.get {
+                AccessorEndpoint::Unknown => self.opaque = true,
+                AccessorEndpoint::Known { callee, missing } => {
+                    if *missing {
+                        self.data.add(Some(&undefined), budget)?;
+                    }
+                    if let Some(getter) = callee {
+                        self.getters.add(Some(getter), budget)?;
+                    }
+                }
+            },
+            ResolvedDescriptor::Restricted => self.throws = true,
+            ResolvedDescriptor::PresentOpaque(_) => self.opaque = true,
+        }
+        Ok(())
+    }
+
+    fn finish(self, budget: &WorkBudget) -> Result<Option<ReadResolution>, BudgetExceeded> {
+        if self.opaque {
+            return Ok(None);
+        }
+        let data = if matches!(self.data, LookupValues::Unseen) {
+            None
+        } else {
+            Some(DataRead {
+                fact: self.data.finish(budget)?,
+            })
+        };
+        Ok(Some(ReadResolution {
+            data,
+            getter: self.getters.finish(budget)?,
+            throws: self.throws,
+        }))
+    }
+}
+
+/// A snapshotted own key can become absent or non-enumerable before it
+/// is visited. Reading only the eligible descriptors must never resolve
+/// a prototype on the skipped path.
+pub(super) enum OwnCopyPlan {
+    Skip,
+    Read {
+        access: Access<ReadPlan>,
+        may_skip: bool,
     },
 }
 
@@ -1723,7 +1833,11 @@ impl<'b> Reachability<'b> {
             self.fact(fact)?;
         }
         if let Property::Accessor(accessor) = property {
-            for fact in accessor.get.iter().chain(&accessor.set) {
+            for fact in accessor
+                .endpoints
+                .facts()
+                .chain(accessor.data.as_ref().and_then(DataDescriptor::fact))
+            {
                 self.fact(fact)?;
             }
         }
@@ -2375,35 +2489,10 @@ impl Environment {
                 return Ok(PrototypeVisit::Stop);
             };
             charge(budget, key.weight())?;
-            Ok(match key.property(data) {
-                Property::Data(value) => {
-                    visit(ResolvedDescriptor::Data(value))?;
-                    PrototypeVisit::Stop
-                }
-                Property::MaybeData(value) => {
-                    visit(ResolvedDescriptor::Data(value))?;
-                    PrototypeVisit::Follow
-                }
-                Property::Absent => PrototypeVisit::Follow,
-                Property::Restricted => {
-                    visit(ResolvedDescriptor::Restricted)?;
-                    PrototypeVisit::Stop
-                }
-                Property::Accessor(getter) => {
-                    visit(ResolvedDescriptor::Accessor(getter))?;
-                    PrototypeVisit::Stop
-                }
-                Property::PresentOpaque(enumerable) => {
-                    visit(ResolvedDescriptor::PresentOpaque(*enumerable))?;
-                    PrototypeVisit::Stop
-                }
-                Property::Opaque => {
-                    // Unknown own descriptors do not make a known ordinary
-                    // allocation a proxy. Presence can still be resolved
-                    // through every possible inherited descriptor.
-                    visit(ResolvedDescriptor::PresentOpaque(Enumerable::Maybe))?;
-                    PrototypeVisit::Follow
-                }
+            Ok(if key.property(data).visit_own_descriptors(&mut visit)? {
+                PrototypeVisit::Follow
+            } else {
+                PrototypeVisit::Stop
             })
         })
     }
@@ -2608,56 +2697,93 @@ impl Environment {
         key: &str,
         budget: &WorkBudget,
     ) -> Result<Access<ReadPlan>, BudgetExceeded> {
-        let mut data = LookupValues::default();
-        let mut getters = LookupValues::default();
-        let mut throws = false;
-        let mut opaque = false;
-        let undefined = Fact::Primitive(Value::Undefined);
+        let Some(resolution) = self.resolve_read(locations, key, budget)? else {
+            return Ok(Access::Opaque);
+        };
+        if resolution.getter.is_none() || locations.len() == 1 {
+            return Ok(resolution.for_receiver(Fact::Objects(Rc::clone(locations))));
+        }
+        // Data-only reads retain the shared prototype traversal above.
+        // For executable descriptors resolve each receiver separately.
+        let mut getters = Vec::new();
+        charge(budget, locations.len())?;
+        for &id in locations.iter() {
+            let receiver = Rc::from([id]);
+            let Some(path) = self.resolve_read(&receiver, key, budget)? else {
+                return Ok(Access::Opaque);
+            };
+            if let Some(callee) = path.getter {
+                getters.push(AccessorCall {
+                    receiver: Fact::Objects(receiver),
+                    callee,
+                });
+            }
+        }
+        Ok(Access::from_paths(
+            Some(ReadPlan::Call {
+                getters,
+                data: resolution.data,
+            }),
+            resolution.throws,
+        ))
+    }
+
+    fn resolve_read(
+        &self,
+        locations: &Locations,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<Option<ReadResolution>, BudgetExceeded> {
+        let mut collector = ReadCollector::default();
         let complete = self.visit_resolved_descriptors(
             locations,
             LookupKey::String(key),
             budget,
-            |descriptor| {
-                match descriptor {
-                    ResolvedDescriptor::Absent
-                    | ResolvedDescriptor::Accessor(AccessorDescriptor {
-                        get: Some(Fact::Primitive(Value::Undefined)),
-                        ..
-                    }) => {
-                        data.add(Some(&undefined), budget)?;
-                    }
-                    ResolvedDescriptor::Data(value) => {
-                        data.add(value.value(&self.bindings), budget)?;
-                    }
-                    ResolvedDescriptor::Accessor(AccessorDescriptor {
-                        get: Some(getter @ Fact::Objects(_)),
-                        ..
-                    }) => {
-                        getters.add(Some(getter), budget)?;
-                    }
-                    ResolvedDescriptor::Restricted => throws = true,
-                    ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
-                        opaque = true;
-                    }
-                }
-                Ok(())
-            },
+            |descriptor| collector.add(descriptor, &self.bindings, budget),
         )?;
-        if !complete || opaque {
-            return Ok(Access::Opaque);
+        if !complete {
+            return Ok(None);
         }
-        let data = if matches!(data, LookupValues::Unseen) {
-            None
-        } else {
-            Some(DataRead {
-                fact: data.finish(budget)?,
-            })
+        collector.finish(budget)
+    }
+
+    pub(super) fn own_copy_plan(
+        &self,
+        id: AllocationId,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<OwnCopyPlan, BudgetExceeded> {
+        charge(budget, key.len())?;
+        let Some(source) = self.allocations.get(&id) else {
+            return Ok(OwnCopyPlan::Read {
+                access: Access::Opaque,
+                may_skip: true,
+            });
         };
-        let normal = match getters.finish(budget)? {
-            Some(getter) => Some(ReadPlan::Call { getter, data }),
-            None => data.map(|data| ReadPlan::Value(data.fact)),
-        };
-        Ok(Access::from_paths(normal, throws))
+        let mut collector = ReadCollector::default();
+        let mut may_skip = false;
+        let mut eligible = false;
+        let absent = source.property(key).visit_own_descriptors(|descriptor| {
+            let enumerable = descriptor.enumerability();
+            may_skip |= enumerable != Enumerable::Yes;
+            if enumerable != Enumerable::No {
+                eligible = true;
+                collector.add(descriptor, &self.bindings, budget)?;
+            }
+            Ok(())
+        })?;
+        if !eligible {
+            return Ok(OwnCopyPlan::Skip);
+        }
+        let access = collector
+            .finish(budget)?
+            .map_or(Access::Opaque, |resolution| {
+                resolution.for_receiver(Fact::Objects(Rc::from([id])))
+            });
+        Ok(OwnCopyPlan::Read {
+            access,
+            may_skip: may_skip || absent,
+        })
     }
 
     // Low-level data lookup tests deliberately do not execute user code.
@@ -2778,22 +2904,19 @@ impl Environment {
                         result.throws = true;
                         result.skip |= strict != Some(true);
                     }
-                    ResolvedDescriptor::Accessor(AccessorDescriptor {
-                        set: Some(Fact::Primitive(Value::Undefined)),
-                        ..
-                    }) => {
-                        result.throws |= strict != Some(false);
-                        result.skip |= strict != Some(true);
-                    }
-                    ResolvedDescriptor::Accessor(AccessorDescriptor {
-                        set: Some(setter @ Fact::Objects(_)),
-                        ..
-                    }) => {
-                        setters.add(Some(setter), budget)?;
-                    }
-                    ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
-                        opaque = true;
-                    }
+                    ResolvedDescriptor::Accessor(accessor) => match &accessor.set {
+                        AccessorEndpoint::Unknown => opaque = true,
+                        AccessorEndpoint::Known { callee, missing } => {
+                            if *missing {
+                                result.throws |= strict != Some(false);
+                                result.skip |= strict != Some(true);
+                            }
+                            if let Some(setter) = callee {
+                                setters.add(Some(setter), budget)?;
+                            }
+                        }
+                    },
+                    ResolvedDescriptor::PresentOpaque(_) => opaque = true,
                 }
                 Ok(())
             },
@@ -2867,7 +2990,7 @@ impl Environment {
             throws |= resolution.throws;
             may_skip |= resolution.skip;
             if let Some(callee) = resolution.setter {
-                setters.push(SetterCall {
+                setters.push(AccessorCall {
                     receiver: Fact::Objects(receiver),
                     callee,
                 });
