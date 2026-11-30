@@ -1250,6 +1250,25 @@ fn depythonify_safe_deob_terminal_expression_paths_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_iterator_exhaustion_alternatives_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x=7]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];let [x]=o;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=8;return {}}}}};let r=[7];let [x]=o;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x,y]=o,r=[x,y];return [r[0],r[1]];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];let [,x]=o;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];try{let [x=(()=>{throw 1})()]=o;}catch{}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let x=7;[x]=o;let r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let r=[...o];return r.length;}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}[f(true),f(false)];",
+    ];
+    script_eval_runtime_equivalence_checked(&sources, "iterator-exhaustion-alternatives", |_, _| {})
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_iterator_receiver_method_runtime_equivalence() -> Result<()> {
     let sources = [
         "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
