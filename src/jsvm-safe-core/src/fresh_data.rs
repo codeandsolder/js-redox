@@ -32,6 +32,7 @@ mod activation;
 mod arguments;
 mod cells;
 mod chains;
+mod copy_properties;
 mod coverage;
 mod dispatch;
 mod exceptions;
@@ -1332,31 +1333,21 @@ impl Analyzer<'_, '_> {
         let mut data = OwnData::new(AllocationKind::Ordinary);
         let mut inert = true;
         for item in &object.properties {
+            if !environment.reachable() {
+                return Evaluation::default();
+            }
             match item {
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     let value = self.expression(&spread.argument, environment);
-                    let copied = match value.fact.as_ref() {
-                        Some(fact) => match data.spread(environment, fact, self.budget) {
-                            Ok(copied) => copied,
-                            Err(failure) => {
-                                self.failure = Some(failure);
-                                return self.barrier(environment);
-                            }
-                        },
-                        None => false,
+                    let Some(copied_inert) = self.copy_data_properties(
+                        &mut data,
+                        value.fact.as_ref(),
+                        Some(&HashSet::new()),
+                        environment,
+                    ) else {
+                        return self.barrier(environment);
                     };
-                    if copied {
-                        inert &= value.inert;
-                    } else {
-                        self.invalidate(environment);
-                        if self
-                            .heap_result(data.define_unknown_key(true, None, self.budget))
-                            .is_none()
-                        {
-                            return self.barrier(environment);
-                        }
-                        inert = false;
-                    }
+                    inert &= value.inert && copied_inert;
                 }
                 ObjectPropertyKind::ObjectProperty(property) => {
                     let key = if property.computed {
@@ -3868,6 +3859,45 @@ mod tests {
     }
 
     #[test]
+    fn ordered_accessor_copy_preserves_own_key_snapshot_and_getter_effects(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let o={get x(){return 7}},r={...o};r.x;", &[("r.x","7")]),
+            ("let n=0,o={get x(){n++;return 7}},r={...o},a=[n];r.x;a[0];", &[("r.x","7"), ("a[0]","1")]),
+            ("let o={__proto__:null,get x(){this.y=9;return 7},y:4},r={...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","9"), ("o.y","9")]),
+            ("let o={__proto__:null,y:4,get x(){this.y=9;return 7}},r={...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","4"), ("o.y","9")]),
+            ("let o={__proto__:null,get x(){delete this.y;return 7},y:4},r={__proto__:null,...o};r.x;r.y;", &[("r.x","7"), ("r.y","void 0")]),
+            ("let p={y:9},o={__proto__:p,get x(){delete this.y;return 7},y:4},r={__proto__:null,...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","void 0"), ("o.y","9")]),
+            ("let o={__proto__:null,get x(){this.y=9;return 7}},r={__proto__:null,...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","void 0"), ("o.y","9")]),
+            ("let o={__proto__:null,get x(){delete this.y;this.y=9;return 7},y:4},r={...o};r.x;r.y;", &[("r.x","7"), ("r.y","9")]),
+            ("let o={__proto__:null,get x(){delete this.x;return 7}},r={__proto__:null,...o};r.x;o.x;", &[("r.x","7"), ("o.x","void 0")]),
+            ("let o={__proto__:null,get 2(){this[1]=9;return 7},1:4},r={...o};r[1];r[2];o[1];", &[("r[1]","4"), ("r[2]","7"), ("o[1]","9")]),
+            ("let o={__proto__:null,get 1(){this[2]=9;return 7},2:4},r={...o};r[1];r[2];", &[("r[1]","7"), ("r[2]","9")]),
+            ("let n=0,o={get z(){n=n*10+3;return n},get 2(){n=n*10+2;return n},get 1(){n=n*10+1;return n}},r={...o},a=[n];r[1];r[2];r.z;a[0];", &[("r[1]","1"), ("r[2]","12"), ("r.z","123"), ("a[0]","123")]),
+            ("let o={__proto__:null,get x(){this.y=9;return 7},y:4};let {x,...r}=o;r.y;let a=[x];a[0];", &[("r.y","9"), ("a[0]","7")]),
+            ("let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let {x,...r}=o;let a=[n];r.y;a[0];", &[("r.y","8"), ("a[0]","2")]),
+            ("let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let x,r;({x,...r}=o);let a=[x,n];r.y;a[0];a[1];", &[("r.y","8"), ("a[0]","7"), ("a[1]","2")]),
+            ("let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let r={get x(){throw 1},...o};let a=[n];r.x;r.y;a[0];", &[("r.x","7"), ("r.y","8"), ("a[0]","2")]),
+            ("let n=0,o={get x(){n++;return 7}},r={set x(v){n=99},...o},a=[n];r.x;a[0];", &[("r.x","7"), ("a[0]","1")]),
+            ("let o={get ['__proto__'](){return 7}},r={__proto__:null,...o};r.__proto__;r.x;", &[("r.__proto__","7"), ("r.x","void 0")]),
+            ("let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let r={...o,z:(a[0]=9)};}catch{}a[0];", &[("a[0]","7")]),
+            ("let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let {...r}=o;}catch{}a[0];", &[("a[0]","7")]),
+            ("let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let r;({...r}=o);}catch{}a[0];", &[("a[0]","7")]),
+            ("let o={__proto__:null,x:7,get y(){unknown();return 8},z:9},r={__proto__:null,...o};r.x;r.y;r.z;r.extra;", &[("r.x","7"), ("r.y","8"), ("r.extra","void 0")]),
+            ("let o={__proto__:null,x:7,get y(){return unknown()},z:9},r={__proto__:null,...o};r.x;r.y;r.z;r.extra;", &[("r.x","7"), ("r.extra","void 0")]),
+            ("let o={__proto__:null,x:7,get y(){unknown();return 8},z:9},r={__proto__:null,z:9,...o};r.x;r.y;r.z;r.extra;", &[("r.x","7"), ("r.y","8"), ("r.extra","void 0")]),
+            ("let o={__proto__:null,x:7,get y(){return {__proto__:null,v:8}},get z(){return this.x}},r={...o};r.x;r.y.v;r.z;", &[("r.x","7"), ("r.y.v","8"), ("r.z","7")]),
+            ("function f(flag){let a={get x(){return 7}},b={get x(){return 7}},r={...(flag?a:b)};return r.x;}", &[("r.x","7")]),
+            ("function f(flag){let n=0,a={get x(){n++;return 7}},b={get x(){n++;return 7}},r={...(flag?a:b)},z=[n];return [r.x,z[0]];}", &[("r.x","7"), ("z[0]","1")]),
+            ("function f(flag){let a={get x(){return 7}},b={x:7},r={...(flag?a:b)};return r.x;}", &[("r.x","7")]),
+            ("function f(flag){let n=0,a={get x(){n++;return 7}},b={x:7},r={...(flag?a:b)},z=[n];return [r.x,z[0]];}", &[("r.x","7")]),
+            ("function f(flag){let a={get x(){throw 1}},b={get x(){return 7}},r={...(flag?a:b)};return r.x;}", &[("r.x","7")]),
+            ("let o={set x(v){throw 1}},r={...o};r.x;", &[("r.x","void 0")]),
+            ("let o={__proto__:null,get x(){return 7},get y(){throw 1}};let {y:unused,...r}=o;r.x;", &[]),
+        ])
+    }
+
+    #[test]
     #[expect(
         clippy::literal_string_with_formatting_args,
         reason = "JavaScript fixture braces are source syntax, not Rust format placeholders"
@@ -3894,8 +3924,8 @@ mod tests {
             ("function f(flag){let a=flag?{x:7}:{y:8};let b={__proto__:null,...a};b.x;b.z;}",vec![("b.z","void 0")]),
             ("function f(k){const a={__proto__:null,[k]:7};const b={__proto__:null,x:7,...a};b.x;}",vec![("b.x","7")]),
             ("let a={x:7,...thing};let b={...a};b.x=9;b.x;",vec![("b.x","9")]),
-            ("let p={x:7};let b={...{get x(){p.x=9;return 7}}};p.x;",vec![]),
-            ("let a={get x(){return 7}};let b={...a};b.x;",vec![]),
+            ("let p={x:7};let b={...{get x(){p.x=9;return 7}}};p.x;",vec![("p.x","9")]),
+            ("let a={get x(){return 7}};let b={...a};b.x;",vec![("b.x","7")]),
             ("function f(k){let a={get [k](){return 7}};let b={__proto__:null,...a};b.x;}",vec![]),
             ("let a={x:7};let b={...a,y:side()};b.x;a.x;",vec![("b.x","7")]),
             ("let a={x:7};let b={...a,y:side()};a.x;b.x;",vec![]),

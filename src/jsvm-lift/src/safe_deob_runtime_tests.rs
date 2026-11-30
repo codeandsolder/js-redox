@@ -1230,6 +1230,65 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_ordered_accessor_copy_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let o={get x(){return 7}},r={...o};r.x;",
+        "let n=0,o={get x(){n++;return 7}},r={...o},a=[n];r.x;a[0];",
+        "let o={__proto__:null,get x(){this.y=9;return 7},y:4},r={...o};r.x;r.y;o.y;",
+        "let o={__proto__:null,y:4,get x(){this.y=9;return 7}},r={...o};r.x;r.y;o.y;",
+        "let o={__proto__:null,get x(){delete this.y;return 7},y:4},r={__proto__:null,...o};r.x;r.y;",
+        "let p={y:9},o={__proto__:p,get x(){delete this.y;return 7},y:4},r={__proto__:null,...o};r.x;r.y;o.y;",
+        "let o={__proto__:null,get x(){this.y=9;return 7}},r={__proto__:null,...o};r.x;r.y;o.y;",
+        "let o={__proto__:null,get x(){delete this.y;this.y=9;return 7},y:4},r={...o};r.x;r.y;",
+        "let o={__proto__:null,get x(){delete this.x;return 7}},r={__proto__:null,...o};r.x;o.x;",
+        "let o={__proto__:null,get 2(){this[1]=9;return 7},1:4},r={...o};r[1];r[2];o[1];",
+        "let o={__proto__:null,get 1(){this[2]=9;return 7},2:4},r={...o};r[1];r[2];",
+        "let n=0,o={get z(){n=n*10+3;return n},get 2(){n=n*10+2;return n},get 1(){n=n*10+1;return n}},r={...o},a=[n];r[1];r[2];r.z;a[0];",
+        "let o={__proto__:null,get x(){this.y=9;return 7},y:4};let {x,...r}=o;r.y;let a=[x];a[0];",
+        "let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let {x,...r}=o;let a=[n];r.y;a[0];",
+        "let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let x,r;({x,...r}=o);let a=[x,n];r.y;a[0];a[1];",
+        "let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let r={get x(){throw 1},...o};let a=[n];r.x;r.y;a[0];",
+        "let n=0,o={get x(){n++;return 7}},r={set x(v){n=99},...o},a=[n];r.x;a[0];",
+        "let o={get ['__proto__'](){return 7}},r={__proto__:null,...o};r.__proto__;r.x;",
+        "let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let r={...o,z:(a[0]=9)};}catch{}a[0];",
+        "let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let {...r}=o;}catch{}a[0];",
+        "let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let r;({...r}=o);}catch{}a[0];",
+        "let o={__proto__:null,x:7,get y(){unknown();return 8},z:9},r={__proto__:null,...o};r.x;r.y;r.z;r.extra;",
+        "let o={__proto__:null,x:7,get y(){return unknown()},z:9},r={__proto__:null,...o};r.x;r.y;r.z;r.extra;",
+        "let o={__proto__:null,x:7,get y(){unknown();return 8},z:9},r={__proto__:null,z:9,...o};r.x;r.y;r.z;r.extra;",
+        "let o={__proto__:null,x:7,get y(){return {__proto__:null,v:8}},get z(){return this.x}},r={...o};r.x;r.y.v;r.z;",
+        "function f(flag){let a={get x(){return 7}},b={get x(){return 7}},r={...(flag?a:b)};return r.x;}",
+        "function f(flag){let n=0,a={get x(){n++;return 7}},b={get x(){n++;return 7}},r={...(flag?a:b)},z=[n];return [r.x,z[0]];}",
+        "function f(flag){let a={get x(){return 7}},b={x:7},r={...(flag?a:b)};return r.x;}",
+        "function f(flag){let n=0,a={get x(){n++;return 7}},b={x:7},r={...(flag?a:b)},z=[n];return [r.x,z[0]];}",
+        "function f(flag){let a={get x(){throw 1}},b={get x(){return 7}},r={...(flag?a:b)};return r.x;}",
+        "let o={set x(v){throw 1}},r={...o};r.x;",
+        "let o={__proto__:null,get x(){return 7},get y(){throw 1}};let {y:unused,...r}=o;r.x;",
+        "let o={__proto__:null,get x(){events.push('x');delete this.y;return 7},get y(){events.push('y');return 9}},r={...o};[r.x,Object.keys(r)];",
+        "let o={__proto__:null,get x(){events.push('x');this.z=9;return 7},get y(){events.push('y');return 9}},r={...o};[r.x,Object.keys(r)];",
+        "let o={__proto__:null,get x(){events.push('x');delete this.y;this.y=9;return 7},y:4},r={...o};[r.x,r.y,Object.keys(r)];",
+        "let o={__proto__:null,get 2(){events.push(2);return 7},get z(){events.push('z');return 9},get 1(){events.push(1);return 8}},r={...o};[r[1],r[2],r.z,Object.keys(r)];",
+        "let o={get x(){events.push('x');return 7},get y(){events.push('y');return 9}};let {x,...r}=o;[x,r.y,Object.keys(r)];",
+        "let o={get x(){events.push('x');return 7},get y(){events.push('y');return 9}},t={set rest(v){events.push('rest');events.push(v.y)}};let x;({x,...t.rest}=o);x;",
+        "let o={get x(){events.push('x');throw 1},get y(){events.push('y');return 9}};try{let r={...o,z:events.push('z')};}catch(e){e;}",
+        "let o={get x(){events.push('x');throw 1},get y(){events.push('y');return 9}};try{let {...r}=o;}catch(e){e;}",
+        "let o={get x(){events.push('x');return 7}},r={set x(v){events.push('setter')},...o};r.x;",
+        "let o={get ['__proto__'](){events.push('get');return 7}},r={...o};[r.__proto__,Object.getPrototypeOf(r)===Object.prototype];",
+        "let s=Symbol('s'),o={get [s](){events.push('symbol');return 7},get x(){events.push('x');return 9}},r={...o};[r.x,r[s]];",
+        "let o={get x(){Object.defineProperty(this,'y',{enumerable:false});return 7},y:9},r={...o};[r.x,Object.keys(r)];",
+    ];
+    script_eval_runtime_equivalence_checked(&sources, "ordered-accessor-copy", |index, result| {
+        if index < 17 {
+            assert!(
+                count(&result.report, "fresh_own_member") > 0,
+                "ordered accessor copy fixture {index}"
+            );
+        }
+    })
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_local_setter_runtime_equivalence() -> Result<()> {
     let sources = [
         "let o={__proto__:null,y:0,set x(v){this.y=v}};o.x=7;o.y;",
