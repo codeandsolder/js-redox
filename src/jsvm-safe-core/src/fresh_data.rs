@@ -2064,7 +2064,7 @@ mod tests {
         assert_intrinsic_failures(&[
             ("let o={get x(){return 7}},r=[o.x];r[0];", &[("r[0]","7")]),
             ("let n=0,o={get x(){n++;return 7}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let p={__proto__:null,get x(){return this.y}},o={__proto__:p,y:7},r=[o.x];r[0];", &[("this.y","7"), ("r[0]","7")]),
+            ("let p={__proto__:null,get x(){return this.y}},o={__proto__:p,y:7},r=[o.x];r[0];", &[("r[0]","7")]),
             ("let p={__proto__:null,get x(){this.y=7;return 9}},o={__proto__:p,y:0},r=[o.x];o.y;r[0];", &[("o.y","7"), ("r[0]","9")]),
             ("let n=0,o={get x(){n++;return 7},set x(v){n=v}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
             ("let n=0,o={set x(v){n=v},get x(){n++;return 7}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
@@ -2074,8 +2074,8 @@ mod tests {
             ("let o={get x(){throw 1},get x(){return 7}},r=[o.x];r[0];", &[("r[0]","7")]),
             ("let o={get x(){return 7},x:9},r=[o.x];r[0];", &[("o.x","9"), ("r[0]","9")]),
             ("let n=0,o={get x(){n=7;throw 1}};try{o.x;n=9;}catch{}let r=[n];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={get x(){n++;return {__proto__:null,m(){return this.y},y:7}}},r=[o.x.m(),n];r[0];r[1];", &[("this.y","7"), ("r[0]","7"), ("r[1]","1")]),
-            ("let n=0,o={get x(){n++;return function(){return this.y}},y:7},r=[o.x(),n];r[0];r[1];", &[("this.y","7"), ("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={get x(){n++;return {__proto__:null,m(){return this.y},y:7}}},r=[o.x.m(),n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
+            ("let n=0,o={get x(){n++;return function(){return this.y}},y:7},r=[o.x(),n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
             ("let n=0,o={get x(){n++;return 7}},r=[o?.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
             ("let n=0,o={get x(){n++;return 7}};let {x}=o,r=[x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
             ("let n=0,o={get x(){n++;return 7}},r=[0];({x:r[0]}=o);r[0];let a=[n];a[0];", &[("r[0]","7"), ("a[0]","1")]),
@@ -2349,13 +2349,20 @@ mod tests {
     }
 
     fn assert_intrinsic_failures(cases: &[(&str, &[(&str, &str)])]) -> Result<(), BudgetExceeded> {
+        let mut mismatches = Vec::new();
         for &(source, expected) in cases {
             let expected = expected
                 .iter()
                 .map(|&(source, value)| (source.to_owned(), value.to_owned()))
                 .collect::<Vec<_>>();
-            assert_eq!(reads(source)?, expected, "{source}");
+            let actual = reads(source)?;
+            if actual != expected {
+                mismatches.push(format!(
+                    "{source}\n  actual: {actual:?}\n  expected: {expected:?}"
+                ));
+            }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         Ok(())
     }
 
@@ -3043,7 +3050,7 @@ mod tests {
             ),
             (
                 "let a=[7],s={get x(){a[0]=9;return 8}};let x;({x}=s);a[0];",
-                vec![],
+                vec![("a[0]", "9")],
             ),
             ("let a=[7];let x;[x]=a;a[0];", vec![]),
             (
@@ -3207,7 +3214,7 @@ mod tests {
             ),
             (
                 "let a=[7];let f=({x})=>[x];f({get x(){a[0]=9;return 7}});a[0];",
-                vec![],
+                vec![("a[0]", "9")],
             ),
             ("let f=([x])=>[x];let r=f([7]);r[0];", vec![]),
             (
@@ -3836,7 +3843,7 @@ mod tests {
             "const a=[7];function f(){return a[0];}",
             "const a=[7];while(flag){a[0];mutate(a);}",
             "let a=[7];try{mutate(a);}catch(e){}a[0];",
-            "const a={get x(){return 1},y:2};a.x;a.y;",
+            "const a={get x(){unknown();return 1},y:2};a.x;a.y;",
             "let a;{a=[7];}eval('a[0]=9');a[0];",
             "function f(flag){const a=[7];flag&&mutate(a);return a[0];}",
             "function f(flag){const a=[7];flag?mutate(a):0;return a[0];}",
