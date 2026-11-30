@@ -1275,7 +1275,7 @@ fn depythonify_safe_deob_ordered_accessor_copy_runtime_equivalence() -> Result<(
         "let o={get x(){events.push('x');return 7}},r={set x(v){events.push('setter')},...o};r.x;",
         "let o={get ['__proto__'](){events.push('get');return 7}},r={...o};[r.__proto__,Object.getPrototypeOf(r)===Object.prototype];",
         "let s=Symbol('s'),o={get [s](){events.push('symbol');return 7},get x(){events.push('x');return 9}},r={...o};[r.x,r[s]];",
-        "let o={get x(){Object.defineProperty(this,'y',{enumerable:false});return 7},y:9},r={...o};[r.x,Object.keys(r)];",
+        "let o={get x(){Object.defineProperty(this,'y',{enumerable: false});return 7},y:9},r={...o};[r.x,Object.keys(r)];",
     ];
     script_eval_runtime_equivalence_checked(&sources, "ordered-accessor-copy", |index, result| {
         if index < 17 {
