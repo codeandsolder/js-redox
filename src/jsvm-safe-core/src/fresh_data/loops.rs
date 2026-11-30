@@ -1,11 +1,12 @@
 //! Shared bounded loop execution and target-aware completion accumulation.
 use super::{
     flow::{CompletionValue, Flow, Path, Transfer},
-    Analyzer, Environment, FreshDataReads, Observation,
+    heap::EnumerationPlan,
+    Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
 };
 use oxc_ast::ast::{
-    DoWhileStatement, Expression, ForStatement, ForStatementInit, Statement,
-    VariableDeclarationKind, WhileStatement,
+    DoWhileStatement, Expression, ForInStatement, ForStatement, ForStatementInit, ForStatementLeft,
+    Statement, VariableDeclarationKind, WhileStatement,
 };
 use oxc_span::GetSpan;
 use oxc_syntax::scope::ScopeId;
@@ -14,6 +15,7 @@ use work_budget::{BudgetExceeded, WorkBudget};
 #[derive(Clone, Copy)]
 pub(super) enum Loop<'a, 'ast> {
     For(&'a ForStatement<'ast>),
+    ForIn(&'a ForInStatement<'ast>),
     While(&'a WhileStatement<'ast>),
     DoWhile(&'a DoWhileStatement<'ast>),
 }
@@ -22,6 +24,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
     pub(super) fn new(statement: &'a Statement<'ast>) -> Option<Self> {
         match statement {
             Statement::ForStatement(statement) => Some(Self::For(statement)),
+            Statement::ForInStatement(statement) => Some(Self::ForIn(statement)),
             Statement::WhileStatement(statement) => Some(Self::While(statement)),
             Statement::DoWhileStatement(statement) => Some(Self::DoWhile(statement)),
             _ => None,
@@ -31,6 +34,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
     const fn scope(self) -> Option<ScopeId> {
         match self {
             Self::For(statement) => statement.scope_id.get(),
+            Self::ForIn(statement) => statement.scope_id.get(),
             Self::While(_) | Self::DoWhile(_) => None,
         }
     }
@@ -38,6 +42,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
     const fn body(self) -> &'a Statement<'ast> {
         match self {
             Self::For(statement) => &statement.body,
+            Self::ForIn(statement) => &statement.body,
             Self::While(statement) => &statement.body,
             Self::DoWhile(statement) => &statement.body,
         }
@@ -46,6 +51,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
     const fn test(self) -> Option<&'a Expression<'ast>> {
         match self {
             Self::For(statement) => statement.test.as_ref(),
+            Self::ForIn(_) => None,
             Self::While(statement) => Some(&statement.test),
             Self::DoWhile(statement) => Some(&statement.test),
         }
@@ -208,12 +214,134 @@ impl Analyzer<'_, '_> {
         })
     }
 
+    fn bind_enumerated_key(
+        &mut self,
+        left: &ForStatementLeft<'_>,
+        key: &str,
+        environment: &mut Environment,
+    ) -> Option<()> {
+        self.heap_result(super::heap::charge(self.budget, key.len()))?;
+        let value = Fact::Primitive(Value::String(key.to_owned()));
+        if let ForStatementLeft::VariableDeclaration(declaration) = left {
+            let [declarator] = declaration.declarations.as_slice() else {
+                return None;
+            };
+            let kind = declaration.kind;
+            if !matches!(
+                kind,
+                VariableDeclarationKind::Var
+                    | VariableDeclarationKind::Let
+                    | VariableDeclarationKind::Const
+            ) || !self.declaration_binding_targets_proven(declarator, kind)
+            {
+                return None;
+            }
+            self.bind_pattern(&declarator.id, Some(value), environment)
+        } else {
+            self.assign_iteration_target(left.as_assignment_target()?, &value, environment)
+        }
+    }
+
+    fn enumerate_body(
+        &mut self,
+        node: &ForInStatement<'_>,
+        key: &str,
+        environment: &mut Environment,
+    ) -> Option<Flow> {
+        // Lexical for-in bindings have a fresh, initially uninitialized
+        // environment per iteration. Closures retain that exact instance.
+        let ticket = if matches!(&node.left, ForStatementLeft::VariableDeclaration(declaration)
+            if matches!(declaration.kind, VariableDeclarationKind::Let | VariableDeclarationKind::Const))
+        {
+            Some(self.enter_empty_instance(node.scope_id.get()?, environment)?)
+        } else {
+            None
+        };
+        let flow = self.capture_expression_exceptions(environment, |analyzer, environment| {
+            analyzer.bind_enumerated_key(&node.left, key, environment)?;
+            if environment.reachable() {
+                analyzer.statement(&node.body, environment)
+            } else {
+                Some(Flow::no_paths())
+            }
+        });
+        let exited = self.leave_instance(ticket, environment);
+        flow.filter(|_| exited)
+    }
+
+    fn execute_enumeration(
+        &mut self,
+        node: &ForInStatement<'_>,
+        plan: &EnumerationPlan,
+        labels: &[Transfer],
+        environment: &mut Environment,
+    ) -> Option<Flow> {
+        let mut run = LoopRun::new();
+        for key in &plan.keys {
+            self.consume_iteration()?;
+            let body = self.enumerate_body(node, key, environment)?;
+            if body.unproved || self.loop_failed {
+                return None;
+            }
+            self.heap_result(run.accept_body(body, labels, environment, self.budget))?;
+            if run.flow.normal.is_none() {
+                break;
+            }
+            // Only a continuing path needs the next-key guarantee. Value
+            // writes and additions to root-only receivers do not affect
+            // it; removals, prototype additions and opaque mutations do.
+            if !self.heap_result(plan.unchanged(environment, self.budget))?
+                || !self.collect_heap(environment)
+            {
+                return None;
+            }
+        }
+        self.heap_result(run.finish(environment, self.budget))
+    }
+
+    fn simulate_for_in(
+        &mut self,
+        node: &ForInStatement<'_>,
+        labels: &[Transfer],
+        environment: &mut Environment,
+    ) -> Option<Flow> {
+        self.enumeration_initializer(&node.left, environment);
+        let source = self.expression(&node.right, environment).fact;
+        if !environment.reachable() {
+            return Some(Flow::no_paths());
+        }
+        let source = source?;
+        let plan = self.heap_result(environment.enumeration_plan(&source, self.budget))?;
+        let Some(plan) = plan else {
+            return if self
+                .heap_result(environment.definitely_empty_enumeration(&source, self.budget))?
+            {
+                Some(Flow::normal(CompletionValue::undefined()))
+            } else {
+                None
+            };
+        };
+        // The RHS may be a temporary object or an object whose last
+        // lexical alias is reassigned in the body. Preserve the enumeration
+        // receiver and all prototype identities across statement collection.
+        let floor = environment.protect_before(self.next_identity);
+        let result = self.execute_enumeration(node, &plan, labels, environment);
+        environment.protect_before(floor);
+        result.map(|mut flow| {
+            flow.restore_floor(floor);
+            flow
+        })
+    }
+
     fn simulate_loop(
         &mut self,
         node: Loop<'_, '_>,
         labels: &[Transfer],
         environment: &mut Environment,
     ) -> Option<Flow> {
+        if let Loop::ForIn(statement) = node {
+            return self.simulate_for_in(statement, labels, environment);
+        }
         if let Loop::For(statement) = node {
             self.for_initializer(statement, environment)?;
             if !environment.reachable() {
@@ -363,6 +491,10 @@ impl Analyzer<'_, '_> {
         if let Some(flow) = flow {
             *environment = candidate;
             Some(flow)
+        } else if matches!(node, Loop::ForIn(_)) {
+            // Even when a positive enumeration cannot be certified, its
+            // acquisition prefix may throw or prove an empty enumeration.
+            self.enumeration_statement(statement, environment)
         } else {
             Some(self.opaque_statement(statement, environment))
         }

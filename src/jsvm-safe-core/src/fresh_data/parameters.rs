@@ -187,6 +187,23 @@ impl Analyzer<'_, '_> {
         Some(())
     }
 
+    pub(super) fn declaration_binding_targets_proven(
+        &self,
+        declarator: &VariableDeclarator<'_>,
+        kind: VariableDeclarationKind,
+    ) -> bool {
+        kind != VariableDeclarationKind::Var
+            || declarator
+                .id
+                .get_binding_identifiers()
+                .iter()
+                .all(|identifier| {
+                    self.bindings
+                        .var_initializer_binding_target(self.scoping, declarator, identifier)
+                        .is_some()
+                })
+    }
+
     /// Variable patterns share binding initialization with parameters.
     /// Var patterns may resolve through dynamic environments, so prove
     /// every target before interpreting any property or default operation.
@@ -202,17 +219,7 @@ impl Analyzer<'_, '_> {
             return true;
         };
         let value = self.expression(initializer, environment).fact;
-        if kind == VariableDeclarationKind::Var
-            && !declarator
-                .id
-                .get_binding_identifiers()
-                .iter()
-                .all(|identifier| {
-                    self.bindings
-                        .var_initializer_binding_target(self.scoping, declarator, identifier)
-                        .is_some()
-                })
-        {
+        if !self.declaration_binding_targets_proven(declarator, kind) {
             self.unobserved(declarator.id.span());
             self.invalidate(environment);
             return true;

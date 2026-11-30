@@ -173,6 +173,16 @@ impl Analyzer<'_, '_> {
         }
     }
 
+    pub(super) fn assign_iteration_target(
+        &mut self,
+        target: &AssignmentTarget<'_>,
+        value: &Fact,
+        environment: &mut Environment,
+    ) -> Option<()> {
+        let destination = self.destination(target, environment)?;
+        self.write_destination(destination, Some(value), environment)
+    }
+
     fn destination<'a, 'ast>(
         &mut self,
         target: &'a AssignmentTarget<'ast>,

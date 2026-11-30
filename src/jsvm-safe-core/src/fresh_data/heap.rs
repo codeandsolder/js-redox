@@ -19,6 +19,10 @@ pub(super) fn charge(budget: &WorkBudget, units: usize) -> Result<(), BudgetExce
     budget.consume(u64::try_from(units).unwrap_or(u64::MAX))
 }
 
+mod shape;
+pub(super) use shape::EnumerationPlan;
+use shape::{KeyChange, KeyPresence, KeyShape};
+
 pub(super) type AllocationId = usize;
 pub(super) type Locations = Rc<[AllocationId]>;
 
@@ -675,6 +679,7 @@ struct Properties {
     listed: HashMap<String, Property>,
     unlisted: Property,
     indexed: IndexedProperties,
+    shape: KeyShape,
 }
 
 impl Default for Properties {
@@ -683,6 +688,7 @@ impl Default for Properties {
             listed: HashMap::new(),
             unlisted: Property::Absent,
             indexed: IndexedProperties::default(),
+            shape: KeyShape::default(),
         }
     }
 }
@@ -710,6 +716,11 @@ impl Properties {
     }
 
     fn insert(&mut self, key: String, property: Property) {
+        let previous = self.get(&key);
+        let before = previous.key_presence();
+        let change = KeyChange::replacement(previous, &property);
+        self.shape
+            .insert(&key, before, property.key_presence(), change);
         self.listed.insert(key, property);
     }
 
@@ -721,8 +732,14 @@ impl Properties {
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         charge(budget, key.len().saturating_add(next.clone_weight()))?;
-        let replacement = strength.replace(self.get(key), next, budget)?;
-        self.insert(key.to_owned(), replacement);
+        let previous = self.get(key);
+        let change = KeyChange::replacement(previous, &next);
+        let before = previous.key_presence();
+        let replacement = strength.replace(previous, next, budget)?;
+        let after = replacement.key_presence();
+        self.shape.charge_insert(key, before, after, budget)?;
+        self.shape.insert(key, before, after, change);
+        self.listed.insert(key.to_owned(), replacement);
         Ok(())
     }
 
@@ -752,7 +769,15 @@ impl Properties {
     /// by an explicit descriptor. Count those keys rather than expanding the
     /// interval; the exact descriptors are visited separately by enumeration.
     fn has_unlisted_enumerable_keys(&self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
-        if self.unlisted.may_enumerate() {
+        self.has_unlisted_keys(budget, Property::may_enumerate)
+    }
+
+    fn has_unlisted_keys(
+        &self,
+        budget: &WorkBudget,
+        includes: impl Fn(&Property) -> bool,
+    ) -> Result<bool, BudgetExceeded> {
+        if includes(&self.unlisted) {
             return Ok(true);
         }
         charge(budget, self.indexed.ranges.len())?;
@@ -760,7 +785,7 @@ impl Properties {
             .indexed
             .ranges
             .iter()
-            .filter(|range| range.property.may_enumerate())
+            .filter(|range| includes(&range.property))
             .map(|range| u64::from(range.end - range.start))
             .sum::<u64>();
         if remaining == 0 {
@@ -772,8 +797,7 @@ impl Properties {
         charge(budget, self.listed.capacity())?;
         for key in self.listed.keys() {
             charge(budget, key.len())?;
-            if canonical_array_index_key(key)
-                .is_some_and(|index| self.indexed.get(index).may_enumerate())
+            if canonical_array_index_key(key).is_some_and(|index| includes(self.indexed.get(index)))
             {
                 remaining -= 1;
             }
@@ -786,6 +810,7 @@ impl Properties {
         definition: &Property,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
+        self.shape.unknown();
         charge(budget, self.listed.capacity())?;
         for property in self.listed.values_mut() {
             property.charge_pair(definition, budget)?;
@@ -833,10 +858,12 @@ impl Properties {
     }
 
     fn join(&mut self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        self.shape.join(&other.shape, budget)?;
         self.combine(other, budget, Property::join)
     }
 
     fn copy_from(&mut self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        self.copy_key_order(other, budget)?;
         self.combine(other, budget, |previous, source| {
             source.copied_over(previous)
         })
@@ -915,6 +942,7 @@ impl OwnData {
         let mut data = Self::new(AllocationKind::Callable);
         // Function-specific own descriptors (name, length, prototype,
         // arguments and caller) are not ordinary writable literal slots.
+        data.properties.shape.unknown();
         data.properties.unlisted = Property::Opaque;
         data.properties.indexed = IndexedProperties::tail(0, Property::Opaque);
         data.closure = origin;
@@ -988,6 +1016,7 @@ impl OwnData {
     /// Array spread cannot overwrite any of the already created prefix
     /// elements. Unknown later indices are data or absent, never accessors.
     pub(super) fn unknown_array_tail(&mut self, start: u32) {
+        self.properties.shape.changed();
         self.properties.indexed = IndexedProperties::tail(start, Property::maybe_data(None));
     }
 
@@ -1014,7 +1043,7 @@ impl OwnData {
         }
         for key in excluded {
             charge(budget, key.len())?;
-            properties.insert(key.clone(), Property::Absent);
+            properties.listed.insert(key.clone(), Property::Absent);
         }
         for property in properties
             .listed
@@ -1035,6 +1064,7 @@ impl OwnData {
             .indexed
             .ranges
             .retain(|range| !matches!(range.property, Property::Absent));
+        properties.filter_copied_key_order(budget)?;
         Ok(properties.data_only().then_some(properties))
     }
 
@@ -1101,11 +1131,21 @@ impl OwnData {
             };
             // Truncation changes only the removed indices and length.
             charge(budget, self.properties.listed.capacity())?;
+            let mut changed = self
+                .properties
+                .indexed
+                .ranges
+                .last()
+                .is_some_and(|range| range.end > length);
             for (key, property) in &mut self.properties.listed {
                 charge(budget, key.len())?;
                 if canonical_array_index_key(key).is_some_and(|index| index >= length) {
+                    changed |= property.key_presence() != KeyPresence::Absent;
                     *property = strength.replace(property, Property::Absent, budget)?;
                 }
+            }
+            if changed {
+                self.properties.shape.changed();
             }
             self.properties.indexed.truncate(length, strength, budget)?;
             self.properties.replace(
@@ -2032,7 +2072,9 @@ impl Environment {
         &'a self,
         locations: &Locations,
         budget: &WorkBudget,
-        mut visit: impl FnMut(Option<&'a OwnData>) -> Result<PrototypeVisit, BudgetExceeded>,
+        mut visit: impl FnMut(
+            Option<(AllocationId, &'a OwnData)>,
+        ) -> Result<PrototypeVisit, BudgetExceeded>,
     ) -> Result<bool, BudgetExceeded> {
         charge(budget, locations.len())?;
         if locations.is_empty() {
@@ -2048,7 +2090,7 @@ impl Environment {
             let Some(data) = self.allocations.get(&id) else {
                 return Ok(false);
             };
-            match visit(Some(data))? {
+            match visit(Some((id, data)))? {
                 PrototypeVisit::Stop => continue,
                 PrototypeVisit::Unknown => return Ok(false),
                 PrototypeVisit::Follow => {}
@@ -2095,7 +2137,7 @@ impl Environment {
             }
         }
         self.visit_prototype_paths(locations, budget, |data| {
-            let Some(data) = data else {
+            let Some((_, data)) = data else {
                 visit(ResolvedDescriptor::Absent)?;
                 return Ok(PrototypeVisit::Stop);
             };
@@ -2212,7 +2254,7 @@ impl Environment {
         };
         let mut keys = HashSet::new();
         let complete = self.visit_prototype_paths(locations, budget, |data| {
-            let Some(data) = data else {
+            let Some((_, data)) = data else {
                 return Ok(PrototypeVisit::Stop);
             };
             if data.properties.has_unlisted_enumerable_keys(budget)? {
@@ -2572,6 +2614,112 @@ mod tests {
                 Ok(false)
             }
         }
+    }
+
+    #[test]
+    fn enumeration_order_and_revisions_preserve_only_structurally_stable_paths(
+    ) -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("ordered-key-shapes");
+        let mut heap = Environment::new();
+        let mut prototype = OwnData::new(AllocationKind::Ordinary);
+        prototype.set_literal_prototype(Some(Fact::Primitive(Value::Null)));
+        prototype.define_accessor("x".into());
+        prototype.define_data("z".into(), None);
+        let prototype = heap.allocate(0, prototype, &budget)?;
+
+        let mut data = OwnData::new(AllocationKind::Ordinary);
+        data.set_literal_prototype(Some(prototype));
+        data.define_data("b".into(), None);
+        data.define_hidden_data("x".into(), None);
+        data.define_data("10".into(), None);
+        data.define_data("2".into(), None);
+        data.define_data("b".into(), Some(Fact::Primitive(Value::Number(1.0))));
+        data.define_data("a".into(), None);
+        let source = heap.allocate(1, data, &budget)?;
+        let plan = heap
+            .enumeration_plan(&source, &budget)?
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(plan.keys, ["2", "10", "b", "a", "z"]);
+        assert!(plan.unchanged(&heap, &budget)?);
+
+        let mut value_update = heap.clone();
+        let target = Rc::from([1]);
+        let value = Fact::Primitive(Value::Number(7.0));
+        assert!(value_update.write_normal(&target, "b", Some(&value), &budget)?);
+        assert!(plan.unchanged(&value_update, &budget)?);
+        let mut joined = heap.clone();
+        joined.join(&value_update, 2, &budget)?;
+        assert!(plan.unchanged(&joined, &budget)?);
+
+        let mut added = value_update.clone();
+        assert!(added.write_normal(&target, "new", Some(&value), &budget)?);
+        assert!(plan.unchanged(&added, &budget)?);
+        let mut joined_add = value_update.clone();
+        joined_add.join(&added, 2, &budget)?;
+        assert!(plan.unchanged(&joined_add, &budget)?);
+        let mut inherited_add = value_update.clone();
+        assert!(inherited_add.write_normal(&Rc::from([0]), "new", Some(&value), &budget)?);
+        assert!(!plan.unchanged(&inherited_add, &budget)?);
+
+        let mut changed = value_update;
+        let Access::Normal(deletion) = changed.plan_delete(&target, "a", Some(false), &budget)?
+        else {
+            unreachable!()
+        };
+        assert!(changed.apply_delete(&deletion, "a", &budget)?);
+        assert!(changed.write_normal(&target, "a", None, &budget)?);
+        let restored = changed
+            .enumeration_plan(&source, &budget)?
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(restored.keys, plan.keys);
+        assert!(!plan.unchanged(&changed, &budget)?);
+        joined.join(&changed, 2, &budget)?;
+        assert!(!plan.unchanged(&joined, &budget)?);
+        Ok(())
+    }
+
+    #[test]
+    fn enumeration_shared_prototype_dag_proof_does_not_expand_paths() -> Result<(), BudgetExceeded>
+    {
+        let unlimited = WorkBudget::unlimited("enumeration-dag-setup");
+        let mut heap = Environment::new();
+        let mut previous = Fact::Primitive(Value::Null);
+        // 2^20 possible prototype routes, but only 40 allocation nodes.
+        for layer in 0..20 {
+            let first = layer * 2;
+            for id in first..first + 2 {
+                let mut data = OwnData::new(AllocationKind::Ordinary);
+                data.set_literal_prototype(Some(previous.clone()));
+                data.define_data(format!("k{layer}"), None);
+                if id == first {
+                    data.define_hidden_data("shadow".into(), None);
+                } else {
+                    data.define_data("shadow".into(), None);
+                }
+                heap.allocate(id, data, &unlimited)?;
+            }
+            previous = Fact::Objects(Rc::from([first, first + 1]));
+        }
+        let mut root = OwnData::new(AllocationKind::Ordinary);
+        root.set_literal_prototype(Some(previous));
+        root.define_hidden_data("shadow".into(), None);
+        let source = heap.allocate(40, root, &unlimited)?;
+        let budget = WorkBudget::new(
+            "enumeration-dag-proof",
+            work_budget::BudgetLimits::work(40_000),
+        );
+        let plan = heap
+            .enumeration_plan(&source, &budget)?
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            plan.keys,
+            (0..20)
+                .rev()
+                .map(|layer| format!("k{layer}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(plan.unchanged(&heap, &budget)?);
+        Ok(())
     }
 
     #[test]
