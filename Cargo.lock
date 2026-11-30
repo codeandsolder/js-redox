@@ -1643,7 +1643,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rolldown_redox"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=1d9291acad27e78cf704c431b20ad51f0f464012#1d9291acad27e78cf704c431b20ad51f0f464012"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=e1c7026596c757ab072721db6526c7ec0e30a2f3#e1c7026596c757ab072721db6526c7ec0e30a2f3"
 dependencies = [
  "memchr",
  "oxc_allocator",
@@ -1869,7 +1869,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "string_wizard"
 version = "1.2.12-redox.1"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=1d9291acad27e78cf704c431b20ad51f0f464012#1d9291acad27e78cf704c431b20ad51f0f464012"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=e1c7026596c757ab072721db6526c7ec0e30a2f3#e1c7026596c757ab072721db6526c7ec0e30a2f3"
 dependencies = [
  "memchr",
  "regex",
