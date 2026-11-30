@@ -20,13 +20,69 @@ use work_budget::{BudgetExceeded, WorkBudget};
 
 const MAX_ACTIVATIONS: usize = 256;
 
-struct ReturnSummary {
-    value: Option<Fact>,
+/// A caller selects the information it needs from a function's normal
+/// result. Interpret each exit in that domain before joining its heap;
+/// an ordinary value and a protocol-method classification lose different
+/// information when their alternatives disagree.
+pub(super) trait ReturnDomain: Default {
+    fn classify(
+        value: Option<Fact>,
+        environment: &Environment,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded>;
+    fn root(&self) -> Option<&Fact>;
+    fn join(self, other: Self, budget: &WorkBudget) -> Result<Self, BudgetExceeded>;
+}
+
+impl ReturnDomain for Option<Fact> {
+    fn classify(
+        value: Option<Fact>,
+        _environment: &Environment,
+        _budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        Ok(value)
+    }
+
+    fn root(&self) -> Option<&Fact> {
+        self.as_ref()
+    }
+
+    fn join(self, other: Self, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        match (self, other) {
+            (Some(left), Some(right)) => left.join(&right, budget),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl ReturnDomain for Option<super::heap::MethodCandidates> {
+    fn classify(
+        value: Option<Fact>,
+        environment: &Environment,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        environment.classify_method(value.as_ref(), budget)
+    }
+
+    fn root(&self) -> Option<&Fact> {
+        self.as_ref()?.callable.as_ref()
+    }
+
+    fn join(self, other: Self, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        match (self, other) {
+            (Some(left), Some(right)) => left.join(right, budget).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+struct ReturnSummary<D> {
+    value: D,
     environment: Environment,
 }
 
-struct ActivationSummary {
-    normal: Option<ReturnSummary>,
+struct ActivationSummary<D> {
+    normal: Option<ReturnSummary<D>>,
     throws: Vec<super::flow::Path>,
 }
 
@@ -346,12 +402,12 @@ impl<'ast> Analyzer<'_, 'ast> {
         }
     }
 
-    fn summarize_activation(
+    fn summarize_activation<D: ReturnDomain>(
         &mut self,
         mut flow: super::flow::Flow,
         environment: &Environment,
         entry: usize,
-    ) -> Option<ActivationSummary> {
+    ) -> Option<ActivationSummary<D>> {
         use super::flow::{CompletionValue, Transfer};
         if flow.unproved {
             return None;
@@ -370,18 +426,30 @@ impl<'ast> Analyzer<'_, 'ast> {
         if !flow.abrupt.is_empty() {
             return None;
         }
-        let mut returned = returned.into_iter();
-        let normal = if let Some(mut summary) = returned.next() {
-            for path in returned {
-                self.heap_result(summary.join_at_activation_exit(&path, entry, self.budget))?;
+        let mut normal: Option<ReturnSummary<D>> = None;
+        for path in returned {
+            let fact = self.heap_result(path.value.into_fact(self.budget))?;
+            let value = self.heap_result(D::classify(fact, &path.environment, self.budget))?;
+            if let Some(previous) = normal.take() {
+                let mut joined = previous.environment;
+                self.heap_result(joined.join_activation_exits(
+                    &path.environment,
+                    previous.value.root(),
+                    value.root(),
+                    entry,
+                    self.budget,
+                ))?;
+                normal = Some(ReturnSummary {
+                    value: self.heap_result(previous.value.join(value, self.budget))?,
+                    environment: joined,
+                });
+            } else {
+                normal = Some(ReturnSummary {
+                    value,
+                    environment: path.environment,
+                });
             }
-            Some(ReturnSummary {
-                value: self.heap_result(summary.value.into_fact(self.budget))?,
-                environment: summary.environment,
-            })
-        } else {
-            None
-        };
+        }
         Some(ActivationSummary { normal, throws })
     }
 
@@ -625,14 +693,15 @@ impl<'ast> Analyzer<'_, 'ast> {
         if self.activation_depth == 0 {
             self.activation_fuel = MAX_ACTIVATIONS;
         }
-        match activations {
+        let fact = match activations {
             CallTargets::Single(activation) => {
                 self.run_activation(&activation, arguments, receiver, environment)
             }
             CallTargets::Alternatives(activations) => {
                 self.run_alternatives(activations, &arguments, receiver.as_ref(), environment)
             }
-        }
+        };
+        Evaluation { fact, inert: false }
     }
 
     /// Invoke a captured local method with already evaluated arguments.
@@ -644,6 +713,17 @@ impl<'ast> Analyzer<'_, 'ast> {
         arguments: Vec<Option<Fact>>,
         environment: &mut Environment,
     ) -> Option<Evaluation> {
+        let fact = self.invoke_local_method_result(callee, receiver, arguments, environment)?;
+        Some(Evaluation { fact, inert: false })
+    }
+
+    pub(super) fn invoke_local_method_result<D: ReturnDomain>(
+        &mut self,
+        callee: &Fact,
+        receiver: &Fact,
+        arguments: Vec<Option<Fact>>,
+        environment: &mut Environment,
+    ) -> Option<D> {
         let activations = self.captured_activations(callee, environment)?;
         if !self.can_enter() {
             return None;
@@ -666,19 +746,20 @@ impl<'ast> Analyzer<'_, 'ast> {
     /// All candidate calls start after the same argument evaluation.
     /// Allocation identities born in one alternative cannot be present
     /// in another; pre-fork identities must agree across every outcome.
-    fn run_alternatives(
+    fn run_alternatives<D: ReturnDomain>(
         &mut self,
         activations: Vec<Activation<'_>>,
         arguments: &[Option<Fact>],
         receiver: Option<&Fact>,
         environment: &mut Environment,
-    ) -> Evaluation {
+    ) -> D {
         if activations.is_empty() || activations.len() > self.activation_fuel {
-            return self.barrier(environment);
+            self.invalidate(environment);
+            return D::default();
         }
         let base = environment.clone();
         let first_new = self.next_identity;
-        let mut result = None::<Evaluation>;
+        let mut result: Option<D> = None;
         for activation in activations {
             let charge = arguments
                 .iter()
@@ -686,7 +767,8 @@ impl<'ast> Analyzer<'_, 'ast> {
                 .chain(receiver)
                 .try_for_each(|fact| super::heap::charge(self.budget, fact.clone_weight()));
             if self.heap_result(charge).is_none() {
-                return self.barrier(environment);
+                self.invalidate(environment);
+                return D::default();
             }
             let mut alternative = base.clone();
             let next = self.run_activation(
@@ -698,16 +780,16 @@ impl<'ast> Analyzer<'_, 'ast> {
             if !alternative.reachable() {
                 continue;
             }
-            if let Some(previous) = &mut result {
+            if let Some(previous) = result.take() {
                 if !self.join_heap(environment, &alternative, first_new) {
-                    return self.barrier(environment);
+                    self.invalidate(environment);
+                    return D::default();
                 }
-                previous.fact = match (previous.fact.as_ref(), next.fact.as_ref()) {
-                    (Some(left), Some(right)) => {
-                        self.heap_result(left.join(right, self.budget)).flatten()
-                    }
-                    _ => None,
+                let Some(joined) = self.heap_result(previous.join(next, self.budget)) else {
+                    self.invalidate(environment);
+                    return D::default();
                 };
+                result = Some(joined);
             } else {
                 *environment = alternative;
                 result = Some(next);
@@ -719,21 +801,22 @@ impl<'ast> Analyzer<'_, 'ast> {
         result.unwrap_or_default()
     }
 
-    fn run_activation(
+    fn run_activation<D: ReturnDomain>(
         &mut self,
         activation: &Activation<'_>,
         arguments: Vec<Option<Fact>>,
         receiver: Option<Fact>,
         environment: &mut Environment,
-    ) -> Evaluation {
+    ) -> D {
         if !environment.reachable() {
-            return Evaluation::default();
+            return D::default();
         }
         if !self.can_enter()
             || self.activation_fuel == 0
             || self.heap_result(self.budget.consume(1)).is_none()
         {
-            return self.barrier(environment);
+            self.invalidate(environment);
+            return D::default();
         }
         self.activation_fuel -= 1;
         let before_effect = self.opaque_generation;
@@ -745,7 +828,8 @@ impl<'ast> Analyzer<'_, 'ast> {
             |(origin, _)| self.scope_instances.select(origin, self.budget),
         );
         let Some(selected) = self.heap_result(selected) else {
-            return self.barrier(environment);
+            self.invalidate(environment);
+            return D::default();
         };
         let observations = self.begin_observations(false);
         let disposes = self.bindings.scope_may_dispose(activation.scope);
@@ -767,7 +851,7 @@ impl<'ast> Analyzer<'_, 'ast> {
         } else {
             None
         };
-        let summary = flow.and_then(|flow| self.summarize_activation(flow, &candidate, entry));
+        let summary = flow.and_then(|flow| self.summarize_activation::<D>(flow, &candidate, entry));
         self.leave_instance(ticket, &mut candidate);
         self.activation_depth -= 1;
         for ticket in selected.into_iter().rev() {
@@ -782,26 +866,24 @@ impl<'ast> Analyzer<'_, 'ast> {
             )
             .is_none()
         {
-            return self.barrier(environment);
+            self.invalidate(environment);
+            return D::default();
         }
         if let Some(mut summary) = summary {
             for path in &mut summary.throws {
                 path.environment.leave_activation(environment);
             }
             if self.record_expression_throws(summary.throws).is_none() {
-                return self.barrier(environment);
+                self.invalidate(environment);
+                return D::default();
             }
             if let Some(mut normal) = summary.normal {
                 normal.environment.leave_activation(environment);
                 *environment = normal.environment;
-                // Do not erase an invocation even when its result is known.
-                return Evaluation {
-                    fact: normal.value,
-                    inert: false,
-                };
+                return normal.value;
             }
             environment.terminate();
-            return Evaluation::default();
+            return D::default();
         }
         if activation.publish_context {
             self.unobserved(match activation.body {
@@ -814,6 +896,7 @@ impl<'ast> Analyzer<'_, 'ast> {
             // A failed activation cannot be omitted from their agreement.
             self.loop_failed = true;
         }
-        self.barrier(environment)
+        self.invalidate(environment);
+        D::default()
     }
 }

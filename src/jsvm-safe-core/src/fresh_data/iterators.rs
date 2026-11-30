@@ -46,19 +46,7 @@ impl Analyzer<'_, '_> {
             ReadPlan::Value(methods) => return Some(methods),
             ReadPlan::Call { getters, data } => (getters, data),
         };
-        self.execute_getters(
-            getters,
-            data,
-            environment,
-            |analyzer, previous, value, candidate| {
-                let methods = analyzer
-                    .heap_result(candidate.classify_method(value.as_ref(), analyzer.budget))??;
-                match previous {
-                    Some(previous) => analyzer.heap_result(previous.join(methods, analyzer.budget)),
-                    None => Some(methods),
-                }
-            },
-        )
+        self.execute_getters(getters, data.map(Some), environment)?
     }
 
     /// Call the required method on every possible callable path; missing

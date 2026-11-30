@@ -682,17 +682,7 @@ impl Analyzer<'_, '_> {
             heap::ReadPlan::Value(fact) => return Some(Evaluation { fact, inert }),
             heap::ReadPlan::Call { getters, data } => (getters, data),
         };
-        let result =
-            self.execute_getters(getters, data, environment, |analyzer, previous, next, _| {
-                Some(match previous {
-                    Some(Some(left)) => match next {
-                        Some(right) => analyzer.heap_result(left.join(&right, analyzer.budget))?,
-                        None => None,
-                    },
-                    Some(None) => None,
-                    None => next,
-                })
-            });
+        let result = self.execute_getters(getters, data, environment);
         if self.failure.is_some() || (result.is_none() && environment.reachable()) {
             return None;
         }
@@ -706,26 +696,21 @@ impl Analyzer<'_, '_> {
     /// its normal result before joining reaching heaps. Callability and
     /// ordinary value reads need different result domains, but share the
     /// same invocation and exception semantics.
-    fn execute_getters<T>(
+    fn execute_getters<D: activation::ReturnDomain>(
         &mut self,
         getters: Vec<heap::AccessorCall>,
-        data: Option<T>,
+        data: Option<D>,
         environment: &mut Environment,
-        mut reduce: impl FnMut(&mut Self, Option<T>, Option<Fact>, &Environment) -> Option<T>,
-    ) -> Option<T> {
+    ) -> Option<D> {
         if data.is_none() {
             if let [getter] = getters.as_slice() {
-                let result = self.invoke_local_method(
+                let result = self.invoke_local_method_result(
                     &getter.callee,
                     &getter.receiver,
                     Vec::new(),
                     environment,
                 )?;
-                return if environment.reachable() {
-                    reduce(self, None, result.fact, environment)
-                } else {
-                    None
-                };
+                return environment.reachable().then_some(result);
             }
         }
         let base = environment.clone();
@@ -737,22 +722,29 @@ impl Analyzer<'_, '_> {
         for getter in getters {
             let mut candidate = base.clone();
             let next = self
-                .invoke_local_method(&getter.callee, &getter.receiver, Vec::new(), &mut candidate)
-                .unwrap_or_else(|| self.barrier(&mut candidate));
+                .invoke_local_method_result(
+                    &getter.callee,
+                    &getter.receiver,
+                    Vec::new(),
+                    &mut candidate,
+                )
+                .unwrap_or_else(|| {
+                    self.invalidate(&mut candidate);
+                    D::default()
+                });
             if self.failure.is_some() {
                 return None;
             }
             if !candidate.reachable() {
                 continue;
             }
-            let reduced = reduce(self, result, next.fact, &candidate);
-            // Even an unclassifiable normal getter result reaches the caller.
-            // Join its heap before declining the proof, rather than silently
-            // treating an opaque result as an abrupt completion.
             if !self.join_heap(environment, &candidate, first_new) {
                 return None;
             }
-            result = Some(reduced?);
+            result = Some(match result {
+                Some(previous) => self.heap_result(previous.join(next, self.budget))?,
+                None => next,
+            });
         }
         result
     }
@@ -2120,6 +2112,24 @@ mod tests {
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn activation_result_domains_preserve_method_return_alternatives() -> Result<(), BudgetExceeded>
+    {
+        assert_intrinsic_failures(&[
+            ("function f(flag){let o={__proto__:null,get [Symbol.iterator](){if(flag)return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}};return null;}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=7;if(flag)return function(){return {__proto__:null,done:false,value:n}};return 9;}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=0;try{if(flag)return function(){return {__proto__:null,done:false,value:n}};return null;}finally{n=7;}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){r[0]=7;return {}};return null;}}}};let r=[7];let [x]=o;return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){r[0]=9;return {}};return null;}}}};let r=[7];let [x]=o;return r[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){return {}};return 9;}}}};let r=[7];try{let [x]=o;r[0]=8;}catch{}return r[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return null;}}}};let []=o;let r=[7];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 8;}};return o.x;}", &[]),
+            ("function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 7;}};return o.x;}", &[("o.x","7")]),
+            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return unknown();}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
+        ])
     }
 
     #[test]
