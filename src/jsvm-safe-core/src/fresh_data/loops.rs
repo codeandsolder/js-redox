@@ -311,10 +311,16 @@ impl Analyzer<'_, '_> {
             return Some(Flow::no_paths());
         }
         let source = source?;
-        if self.heap_result(environment.definitely_empty_enumeration(&source, self.budget))? {
-            return Some(Flow::normal(CompletionValue::undefined()));
-        }
-        let plan = self.heap_result(environment.enumeration_plan(&source, self.budget))??;
+        let plan = self.heap_result(environment.enumeration_plan(&source, self.budget))?;
+        let Some(plan) = plan else {
+            return if self
+                .heap_result(environment.definitely_empty_enumeration(&source, self.budget))?
+            {
+                Some(Flow::normal(CompletionValue::undefined()))
+            } else {
+                None
+            };
+        };
         // The RHS may be a temporary object or an object whose last
         // lexical alias is reassigned in the body. Preserve the enumeration
         // receiver and all prototype identities across statement collection.

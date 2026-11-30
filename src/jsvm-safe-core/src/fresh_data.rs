@@ -1961,7 +1961,7 @@ mod tests {
             ("function f(){let r=[''];for(var k=(r[0]='x') in {__proto__:null,a:1,b:2})r[0]+=k;return r[0];}", &[("r[0]",r#""xab""#)]),
             ("let r=[''],k;for(k in {__proto__:null,a:1,b:2})r[0]+=k;r[0];", &[("r[0]",r#""ab""#)]),
             ("let r=[''];for(r[0] in {__proto__:null,a:1,b:2}){}r[0];", &[("r[0]",r#""b""#)]),
-            ("let r=[''];for(const {length:n} in {__proto__:null,abc:1,x:2})r[0]+=n;r[0];", &[("r[0]",r#""31""#)]),
+            ("let r=[''];for(const { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;r[0];", &[("r[0]",r#""31""#)]),
             ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o={__proto__:null};r[0]+=k;}r[0];", &[("r[0]",r#""ab""#)]),
             ("function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,x:7,y:8},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}", &[("r[0]",r#""xy""#)]),
             ("function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,y:8,x:7},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}", &[]),
@@ -1972,6 +1972,10 @@ mod tests {
             ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;break;}r[0];", &[("r[0]",r#""a""#)]),
             ("let r=[0];try{for(null.x in {__proto__:null,a:1})r[0]=9;}catch{}r[0];", &[("r[0]","0")]),
             ("let r=[0];try{for(let k in {__proto__:null,a:1,b:2}){r[0]=7;throw 1;}}catch{}r[0];", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,a:1,b:2},r=[0];for(let k in o){if(flag){delete o.b;r[0]=7;break;}r[0]=7;}return r[0];}", &[("r[0]","7")]),
+            ("let o={__proto__:null,a:1,b:2},p={ __proto__: null },r=[0];for(let k in o){p[k]=7;r[0]++;}r[0];p.a;p.b;", &[("r[0]","2"),("p.a","7"),("p.b","7")]),
+            ("let r=[''];for(let k in {__proto__:null,a:1,b:2}){for(let j in {__proto__:null,x:1,y:2})r[0]+=(k+j);}r[0];", &[("r[0]",r#""axaybxby""#)]),
+            ("function f(){let r=[''];for(var { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;return r[0];}", &[("r[0]",r#""31""#)]),
         ])
     }
 

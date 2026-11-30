@@ -1247,7 +1247,7 @@ fn depythonify_safe_deob_ordered_enumeration_runtime_equivalence() -> Result<()>
         "function f(){let r=[''];for(var k=(r[0]='x') in {__proto__:null,a:1,b:2})r[0]+=k;return r[0];}f();",
         "let r=[''],k;for(k in {__proto__:null,a:1,b:2})r[0]+=k;r[0];",
         "let r=[''];for(r[0] in {__proto__:null,a:1,b:2}){}r[0];",
-        "let r=[''];for(const {length:n} in {__proto__:null,abc:1,x:2})r[0]+=n;r[0];",
+        "let r=[''];for(const { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;r[0];",
         "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o={__proto__:null};r[0]+=k;}r[0];",
         "function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,x:7,y:8},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}[f(true),f(false)];",
         "function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,y:8,x:7},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}[f(true),f(false)];",
@@ -1267,6 +1267,10 @@ fn depythonify_safe_deob_ordered_enumeration_runtime_equivalence() -> Result<()>
         "function f(){let r=[''];try{throw 'x'}catch(k){for(var k in {__proto__:null,a:1,b:2})r[0]+=k;}return [r[0],k];}f();",
         "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){if(k==='a'){delete o.b;o.b=2;}r[0]+=k;}r[0];",
         "let o={__proto__:null,a:1,b:2},r=[''];outer:for(let k in o){try{r[0]+=k;continue outer;}finally{r[0]+='!';}}r[0];",
+        "function f(flag){let o={__proto__:null,a:1,b:2},r=[0];for(let k in o){if(flag){delete o.b;r[0]=7;break;}r[0]=7;}return r[0];}[f(true),f(false)];",
+        "let o={__proto__:null,a:1,b:2},p={ __proto__: null },r=[0];for(let k in o){p[k]=7;r[0]++;}[r[0],p.a,p.b];",
+        "let r=[''];for(let k in {__proto__:null,a:1,b:2}){for(let j in {__proto__:null,x:1,y:2})r[0]+=(k+j);}r[0];",
+        "function f(){let r=[''];for(var { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;return [r[0],n];}f();",
     ];
     script_eval_runtime_equivalence(&sources, "ordered-enumeration")
 }
