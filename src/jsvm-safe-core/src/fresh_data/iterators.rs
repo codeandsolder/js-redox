@@ -66,7 +66,7 @@ impl Analyzer<'_, '_> {
         if methods.missing || methods.invalid {
             self.intrinsic_throw_path(environment)?;
         }
-        self.invoke_protocol_method(callee, receiver, environment)
+        self.invoke_local_method(callee, receiver, Vec::new(), environment)
     }
 
     fn require_protocol_object(
@@ -185,7 +185,8 @@ impl Analyzer<'_, '_> {
             .missing
             .then(|| (environment.clone(), self.next_identity));
         if let Some(callee) = &methods.callable {
-            let result = self.invoke_protocol_method(callee, &iterator.receiver, environment)?;
+            let result =
+                self.invoke_local_method(callee, &iterator.receiver, Vec::new(), environment)?;
             if require_object {
                 let object = self.require_protocol_object(result.fact, environment);
                 if environment.reachable() {
