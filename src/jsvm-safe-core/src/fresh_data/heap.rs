@@ -21,7 +21,7 @@ pub(super) fn charge(budget: &WorkBudget, units: usize) -> Result<(), BudgetExce
 
 mod shape;
 pub(super) use shape::EnumerationPlan;
-use shape::{KeyPresence, KeyShape};
+use shape::{KeyChange, KeyPresence, KeyShape};
 
 pub(super) type AllocationId = usize;
 pub(super) type Locations = Rc<[AllocationId]>;
@@ -716,8 +716,11 @@ impl Properties {
     }
 
     fn insert(&mut self, key: String, property: Property) {
-        let before = self.get(&key).key_presence();
-        self.shape.insert(&key, before, property.key_presence());
+        let previous = self.get(&key);
+        let before = previous.key_presence();
+        let change = KeyChange::replacement(previous, &property);
+        self.shape
+            .insert(&key, before, property.key_presence(), change);
         self.listed.insert(key, property);
     }
 
@@ -730,14 +733,13 @@ impl Properties {
     ) -> Result<(), BudgetExceeded> {
         charge(budget, key.len().saturating_add(next.clone_weight()))?;
         let previous = self.get(key);
+        let change = KeyChange::replacement(previous, &next);
+        let before = previous.key_presence();
         let replacement = strength.replace(previous, next, budget)?;
-        self.shape.charge_insert(
-            key,
-            previous.key_presence(),
-            replacement.key_presence(),
-            budget,
-        )?;
-        self.insert(key.to_owned(), replacement);
+        let after = replacement.key_presence();
+        self.shape.charge_insert(key, before, after, budget)?;
+        self.shape.insert(key, before, after, change);
+        self.listed.insert(key.to_owned(), replacement);
         Ok(())
     }
 

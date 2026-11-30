@@ -38,6 +38,40 @@ impl Property {
     }
 }
 
+/// Classify the concrete replacement operation before joining a possible
+/// receiver's old and new states. A maybe-present enumerable property
+/// assigned another enumerable value can only be added or overwritten,
+/// even if its joined descriptor remains maybe-present.
+#[derive(Clone, Copy)]
+pub(super) enum KeyChange {
+    Stable,
+    Addition,
+    Structural,
+}
+
+impl KeyChange {
+    pub(super) fn replacement(before: &Property, next: &Property) -> Self {
+        match (before, next) {
+            (Property::Absent, Property::Absent) => Self::Stable,
+            (Property::Absent, _) => Self::Addition,
+            (Property::MaybeData(old), Property::Data(new))
+                if old.enumerable == new.enumerable && old.enumerable != Enumerable::Maybe =>
+            {
+                Self::Addition
+            }
+            _ => {
+                let before = before.key_presence();
+                let next = next.key_presence();
+                if before == next && before != KeyPresence::Unknown {
+                    Self::Stable
+                } else {
+                    Self::Structural
+                }
+            }
+        }
+    }
+}
+
 /// Non-index strings use chronological creation order. The revision is
 /// independent of values: even a delete/reinsert restoring identical
 /// descriptors changes the identity of the shape. A retained enumeration
@@ -83,14 +117,17 @@ impl KeyShape {
         self.changed();
     }
 
-    pub(super) fn insert(&mut self, key: &str, before: KeyPresence, after: KeyPresence) {
-        if before == after && before != KeyPresence::Unknown {
-            return;
-        }
-        if before == KeyPresence::Absent {
-            self.added();
-        } else {
-            self.changed();
+    pub(super) fn insert(
+        &mut self,
+        key: &str,
+        before: KeyPresence,
+        after: KeyPresence,
+        change: KeyChange,
+    ) {
+        match change {
+            KeyChange::Stable => return,
+            KeyChange::Addition => self.added(),
+            KeyChange::Structural => self.changed(),
         }
         if canonical_array_index_key(key).is_some() {
             return;
