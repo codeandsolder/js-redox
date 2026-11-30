@@ -377,6 +377,50 @@ impl EnumerationPlan {
 }
 
 impl Environment {
+    /// Snapshot ordinary own keys, including hidden keys. `CopyDataProperties`
+    /// rechecks enumerability after earlier getters have executed; additions
+    /// to the source after this snapshot are never copied.
+    pub(in crate::fresh_data) fn own_key_snapshot(
+        &self,
+        id: AllocationId,
+        excluded: &HashSet<String>,
+        budget: &WorkBudget,
+    ) -> Result<Option<Vec<String>>, BudgetExceeded> {
+        let Some(data) = self.allocations.get(&id) else {
+            return Ok(None);
+        };
+        let Some(keys) = data.properties.ordered_keys(budget)? else {
+            return Ok(None);
+        };
+        let mut result = Vec::with_capacity(keys.len());
+        for (key, _) in keys {
+            charge(budget, key.len())?;
+            if !excluded.contains(key) {
+                result.push(key.to_owned());
+            }
+        }
+        Ok(Some(result))
+    }
+
+    /// The current own descriptor, not the inherited descriptor, decides
+    /// whether a key from the snapshot is still eligible for copying.
+    pub(in crate::fresh_data) fn own_copy_presence(
+        &self,
+        id: AllocationId,
+        key: &str,
+        budget: &WorkBudget,
+    ) -> Result<Option<bool>, BudgetExceeded> {
+        charge(budget, key.len())?;
+        Ok(self
+            .allocations
+            .get(&id)
+            .and_then(|data| match data.property(key).key_presence() {
+                KeyPresence::Absent | KeyPresence::Hidden => Some(false),
+                KeyPresence::Enumerable => Some(true),
+                KeyPresence::Unknown => None,
+            }))
+    }
+
     /// Extract each reachable own-key shape once. A single prototype
     /// path needs one linear traversal; alternative paths use polynomial
     /// membership and adjacent-order proofs rather than expanding a DAG.

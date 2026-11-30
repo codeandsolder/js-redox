@@ -1171,18 +1171,8 @@ impl OwnData {
         Ok(properties.data_only().then_some(properties))
     }
 
-    /// `CopyDataProperties` ignores inherited data, uses own enumerability,
-    /// and defines rather than sets the destination's property. We can
-    /// model it only if all possible source descriptors are data/absent.
-    pub(super) fn spread(
-        &mut self,
-        environment: &Environment,
-        source: &Fact,
-        budget: &WorkBudget,
-    ) -> Result<bool, BudgetExceeded> {
-        self.spread_excluding(environment, source, &HashSet::new(), budget)
-    }
-
+    /// Fast bulk copy of data-only descriptors, without executing user code.
+    /// Accessor-bearing snapshots are interpreted in the shared evaluator.
     pub(super) fn spread_excluding(
         &mut self,
         environment: &Environment,
@@ -1195,6 +1185,43 @@ impl OwnData {
         };
         self.properties.copy_from(&properties, budget)?;
         Ok(true)
+    }
+
+    /// The destination is still under construction, not exposed to getters.
+    /// Forked source alternatives therefore share its prototype but join
+    /// independently defined properties and creation order.
+    pub(super) fn copy_target(&self, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        self.properties.charge_clone(budget)?;
+        Ok(self.clone())
+    }
+
+    pub(super) fn join_copy_target(
+        &mut self,
+        other: &Self,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.properties.join(&other.properties, budget)
+    }
+
+    /// `CopyDataProperties` uses `CreateDataProperty`, never a setter on the
+    /// destination. A maybe-present source key may leave the old property.
+    pub(super) fn define_copied_key(
+        &mut self,
+        key: &str,
+        value: Option<Fact>,
+        present: bool,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.properties.replace(
+            key,
+            Property::data(value),
+            if present {
+                Strength::Strong
+            } else {
+                Strength::Weak
+            },
+            budget,
+        )
     }
 
     fn is_length(&self, key: &str) -> bool {
