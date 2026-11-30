@@ -81,21 +81,13 @@ impl<'a> ObjectPatternSource<'a> {
         environment: &mut Environment,
     ) -> Option<Evaluation> {
         let mut data = OwnData::new(AllocationKind::Ordinary);
-        let copied = if let (Some(source), Some(excluded)) = (self.value, &self.excluded) {
-            analyzer.heap_result(data.spread_excluding(
-                environment,
-                source,
-                excluded,
-                analyzer.budget,
-            ))?
-        } else {
-            false
-        };
-        if !copied {
-            analyzer.invalidate(environment);
-            analyzer.heap_result(data.define_unknown_key(true, None, analyzer.budget))?;
-        }
-        Some(analyzer.allocate(environment, data, copied))
+        let inert = analyzer.copy_data_properties(
+            &mut data,
+            self.value,
+            self.excluded.as_ref(),
+            environment,
+        )?;
+        Some(analyzer.allocate(environment, data, inert))
     }
 }
 
