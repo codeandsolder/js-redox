@@ -5,7 +5,7 @@
 use super::{
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::{MethodCandidates, ReadPlan},
-    Access, AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Value,
+    AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Value,
 };
 
 /// The iterator object and the next method captured by `GetIterator`.
@@ -58,7 +58,7 @@ impl Analyzer<'_, '_> {
                     None => Some(methods),
                 }
             },
-        )?
+        )
     }
 
     /// Call the required method on every possible callable path; missing
