@@ -1315,6 +1315,7 @@ impl LookupKey<'_> {
 
 /// A descriptor resolution distinguishes the ordinary missing-key result
 /// from an opaque descriptor and from a known throwing intrinsic accessor.
+#[derive(Clone, Copy)]
 enum ResolvedDescriptor<'a> {
     Absent,
     Data(&'a DataDescriptor),

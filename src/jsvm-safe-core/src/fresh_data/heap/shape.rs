@@ -437,7 +437,7 @@ impl Environment {
             return Ok(None);
         };
         let mut result = Vec::with_capacity(keys.len());
-        for (key, _) in keys {
+        for (key, ()) in keys {
             charge(budget, key.len())?;
             if !excluded.contains(key) {
                 result.push(key.to_owned());
