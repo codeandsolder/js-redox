@@ -22,6 +22,16 @@ pub(super) enum KeyPresence {
 }
 
 impl Property {
+    /// Presence is independent of the enumerable attribute.
+    fn own_presence(&self) -> Option<bool> {
+        match self {
+            Self::Absent => Some(false),
+            Self::Data(_) | Self::Restricted | Self::PresentOpaque(_) => Some(true),
+            Self::Accessor(accessor) if !accessor.absent => Some(true),
+            Self::MaybeData(_) | Self::Opaque | Self::Accessor(_) => None,
+        }
+    }
+
     pub(super) fn key_presence(&self) -> KeyPresence {
         let enumerable = match self {
             Self::Absent => return KeyPresence::Absent,
@@ -268,28 +278,46 @@ impl Properties {
     ) -> Result<(), BudgetExceeded> {
         // CopyDataProperties defines keys in source own-key order. Existing
         // destination keys keep their creation position; only new names append.
-        let mut order = self.shape.names.take();
-        if let (Some(names), Some(source)) = (&mut order, &other.shape.names) {
-            if !matches!(other.unlisted, Property::Absent) {
-                order = None;
-            } else if names.is_empty() {
-                *names = Rc::clone(source);
+        self.shape.changed();
+        let Some(mut names) = self.shape.names.take() else {
+            return Ok(());
+        };
+        if !matches!(other.unlisted, Property::Absent) {
+            return Ok(());
+        }
+        if let Some(source) = &other.shape.names {
+            if names.is_empty() {
+                names = Rc::clone(source);
             } else {
                 for key in source.iter() {
                     charge(budget, key.len())?;
-                    if self.get(key).key_presence() == KeyPresence::Absent {
-                        if Rc::strong_count(names) > 1 {
-                            charge_names(names, budget)?;
+                    match self.get(key).own_presence() {
+                        Some(true) => {}
+                        Some(false) => {
+                            if Rc::strong_count(&names) > 1 {
+                                charge_names(&names, budget)?;
+                            }
+                            Rc::make_mut(&mut names).push(key.clone());
                         }
-                        Rc::make_mut(names).push(key.clone());
+                        None => return Ok(()),
                     }
                 }
             }
         } else {
-            order = None;
+            // Unknown source order cannot change destination creation order
+            // when every possible copied named key already exists there.
+            charge(budget, other.listed.capacity())?;
+            for (key, property) in &other.listed {
+                charge(budget, key.len())?;
+                if canonical_array_index_key(key).is_none()
+                    && property.may_enumerate()
+                    && self.get(key).own_presence() != Some(true)
+                {
+                    return Ok(());
+                }
+            }
         }
-        self.shape.names = order;
-        self.shape.changed();
+        self.shape.names = Some(names);
         Ok(())
     }
 
