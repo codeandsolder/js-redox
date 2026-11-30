@@ -13,8 +13,16 @@ use super::{
 /// only on an abrupt close. Unknown protocol records remain opaque.
 pub(super) struct ProtocolIterator {
     receiver: Fact,
-    next: MethodCandidates,
+    next: Vec<ProtocolMethod>,
     remaining: usize,
+}
+
+/// A method lookup is tied to the receiver on which it was performed.
+/// Neither captured data methods nor getter-produced methods may be
+/// invoked on another receiver in the source identity union.
+struct ProtocolMethod {
+    receiver: Fact,
+    candidates: MethodCandidates,
 }
 
 pub(super) enum IteratorStep {
@@ -35,36 +43,131 @@ pub(super) struct IteratorCollection {
 }
 
 impl Analyzer<'_, '_> {
+    /// Evaluate disjoint protocol alternatives against the same starting
+    /// heap. An opaque normal path cannot be mistaken for a proved throw.
+    fn protocol_alternatives<I, T>(
+        &mut self,
+        alternatives: I,
+        environment: &mut Environment,
+        mut evaluate: impl FnMut(&mut Self, I::Item, &mut Environment) -> Option<T>,
+    ) -> Option<Vec<T>>
+    where
+        I: ExactSizeIterator,
+    {
+        self.heap_result(super::heap::charge(self.budget, alternatives.len()))?;
+        let mut results = Vec::new();
+        if alternatives.len() == 1 {
+            for alternative in alternatives {
+                let value = evaluate(self, alternative, environment);
+                if environment.reachable() {
+                    results.push(value?);
+                }
+            }
+            return Some(results);
+        }
+        let base = environment.clone();
+        let first_new = self.next_identity;
+        environment.terminate();
+        for alternative in alternatives {
+            let mut candidate = base.clone();
+            let value = evaluate(self, alternative, &mut candidate);
+            if self.failure.is_some() {
+                return None;
+            }
+            if !candidate.reachable() {
+                continue;
+            }
+            let Some(value) = value else {
+                // There may be normal and exceptional outcomes, including
+                // effects not expressible in this local interpreter.
+                *environment = base;
+                self.invalidate(environment);
+                return None;
+            };
+            if !self.join_heap(environment, &candidate, first_new) {
+                return None;
+            }
+            results.push(value);
+        }
+        Some(results)
+    }
+
+    fn protocol_method(
+        &mut self,
+        receiver: Fact,
+        key: Option<&str>,
+        environment: &mut Environment,
+    ) -> Option<ProtocolMethod> {
+        let access = self.heap_result(environment.method_plan(&receiver, key, self.budget))?;
+        let candidates = match self.access_normal(access, environment)? {
+            ReadPlan::Value(methods) => methods,
+            ReadPlan::Call { getters, data } => {
+                self.execute_getters(getters, data.map(Some), environment)??
+            }
+        };
+        Some(ProtocolMethod {
+            receiver,
+            candidates,
+        })
+    }
+
     fn protocol_methods(
         &mut self,
         source: &Fact,
         key: Option<&str>,
         environment: &mut Environment,
-    ) -> Option<MethodCandidates> {
-        let access = self.heap_result(environment.method_plan(source, key, self.budget))?;
-        let (getters, data) = match self.access_normal(access, environment)? {
-            ReadPlan::Value(methods) => return Some(methods),
-            ReadPlan::Call { getters, data } => (getters, data),
-        };
-        self.execute_getters(getters, data.map(Some), environment)?
+    ) -> Option<Vec<ProtocolMethod>> {
+        if let Fact::Objects(locations) = source {
+            self.protocol_alternatives(
+                locations
+                    .iter()
+                    .map(|&id| Fact::Objects(std::rc::Rc::from([id]))),
+                environment,
+                |analyzer, receiver, candidate| analyzer.protocol_method(receiver, key, candidate),
+            )
+        } else {
+            let receiver = self.heap_result(source.copy(self.budget))?;
+            self.protocol_alternatives(
+                std::iter::once(receiver),
+                environment,
+                |analyzer, receiver, candidate| analyzer.protocol_method(receiver, key, candidate),
+            )
+        }
     }
 
-    /// Call the required method on every possible callable path; missing
-    /// and noncallable alternatives throw before any invocation.
-    fn required_method(
+    /// Both iterator acquisition and stepping require an object result.
+    /// Check the result on each receiver/method path before joining.
+    fn required_object_method(
         &mut self,
-        methods: &MethodCandidates,
-        receiver: &Fact,
+        methods: &[ProtocolMethod],
         environment: &mut Environment,
-    ) -> Option<Evaluation> {
-        let Some(callee) = &methods.callable else {
-            self.intrinsic_throw(environment)?;
-            return Some(Evaluation::default());
-        };
-        if methods.missing || methods.invalid {
-            self.intrinsic_throw_path(environment)?;
-        }
-        self.invoke_local_method(callee, receiver, Vec::new(), environment)
+    ) -> Option<Fact> {
+        let values = self.protocol_alternatives(
+            methods.iter(),
+            environment,
+            |analyzer, method, candidate| {
+                let methods = &method.candidates;
+                let Some(callee) = &methods.callable else {
+                    analyzer.intrinsic_throw(candidate)?;
+                    return None;
+                };
+                if methods.missing || methods.invalid {
+                    analyzer.intrinsic_throw_path(candidate)?;
+                }
+                let result = analyzer.invoke_local_method(
+                    callee,
+                    &method.receiver,
+                    Vec::new(),
+                    candidate,
+                )?;
+                analyzer.require_protocol_object(result.fact, candidate)
+            },
+        )?;
+        let mut values = values.into_iter();
+        let first = values.next()?;
+        values.try_fold(first, |left, right| {
+            self.heap_result(left.join(&right, self.budget))?
+        })
     }
 
     fn require_protocol_object(
@@ -96,8 +199,7 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(IteratorRecord::Done);
         }
-        let receiver = self.required_method(&methods?, source, environment)?.fact;
-        let receiver = self.require_protocol_object(receiver, environment);
+        let receiver = self.required_object_method(&methods?, environment);
         if !environment.reachable() {
             return Some(IteratorRecord::Done);
         }
@@ -141,10 +243,7 @@ impl Analyzer<'_, '_> {
         } else {
             self.heap_result(self.budget.consume(1))?;
         }
-        let result = self
-            .required_method(&iterator.next, &iterator.receiver, environment)?
-            .fact;
-        let result = self.require_protocol_object(result, environment);
+        let result = self.required_object_method(&iterator.next, environment);
         if !environment.reachable() {
             return Some(IteratorStep::Done);
         }
@@ -176,6 +275,21 @@ impl Analyzer<'_, '_> {
             return Some(());
         }
         let methods = methods?;
+        self.protocol_alternatives(
+            methods.iter(),
+            environment,
+            |analyzer, method, candidate| analyzer.close_method(method, require_object, candidate),
+        )?;
+        Some(())
+    }
+
+    fn close_method(
+        &mut self,
+        method: &ProtocolMethod,
+        require_object: bool,
+        environment: &mut Environment,
+    ) -> Option<()> {
+        let methods = &method.candidates;
         if methods.invalid {
             self.intrinsic_throw_path(environment)?;
         }
@@ -184,7 +298,7 @@ impl Analyzer<'_, '_> {
             .then(|| (environment.clone(), self.next_identity));
         if let Some(callee) = &methods.callable {
             let result =
-                self.invoke_local_method(callee, &iterator.receiver, Vec::new(), environment)?;
+                self.invoke_local_method(callee, &method.receiver, Vec::new(), environment)?;
             if require_object {
                 let object = self.require_protocol_object(result.fact, environment);
                 if environment.reachable() {
