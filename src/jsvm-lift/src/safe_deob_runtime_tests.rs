@@ -1230,6 +1230,47 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_local_iterator_protocol_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true}}}}},r=[7];for(let x of o)r[0]=9;r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;this.next=0;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>3,value:this.i}},return(){r[0]=99;return {}}}}},r=[0];outer:for(let x of o){if(x===2)continue outer;r[0]+=x;}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];outer:for(let x of o){r[0]=x;break outer;}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0],f,g;for(let x of o){if(x===1)f=()=>[x];else g=()=>[x];}let a=f(),b=g();a[0];b[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:{__proto__:null,n:this.i}}}}}},r=[0];for(const {n} of o)r[0]+=n;r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(r[0] of o){break;}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return 7}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next:7}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return 7},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true,get value(){throw 1}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7];try{for(let x of o){throw 1;}}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{for(let x of o){break;}}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}},r=[7];try{for(null.x of o){r[0]=9;}}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return:7}}},r=[7];try{for(let x of o){break;}}catch{}r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;unknown();break;}r[0];",
+        "let r=[0];for(let x of [1,2])r[0]+=x;r[0];",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){events.push('close');throw 2}}}};try{for(let x of o){throw 1;}}catch(e){e;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){events.push('close');throw 2}}}};try{for(let x of o){break;}}catch(e){e;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){events.push('close');return 2}}}};try{for(let x of o){throw 1;}}catch(e){e;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){events.push('close');return 2}}}};try{for(let x of o){break;}}catch(e){e.name;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){events.push('close');return {}}}}};try{for(let x of o){}}catch(e){e;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,get done(){throw 1}}},return(){events.push('close');return {}}}}};try{for(let x of o){}}catch(e){e;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,get value(){throw 1}}},return(){events.push('close');return {}}}}};try{for(let x of o){}}catch(e){e;}",
+        "let Symbol={iterator:'not-a-symbol'},o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};try{for(let x of o){break;}}catch(e){e.name;}",
+        "let Symbol={iterator:'next'},o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};try{for(let x of o){break;}}catch(e){e.name;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};for(let x of o){x;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return {}}}}};for(let x of o){x;break;}",
+        "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return {}}}}};function f(){for(let x of o){return x;}}f();",
+    ];
+    script_eval_runtime_equivalence(&sources, "local-iterator-protocol")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_ordered_enumeration_runtime_equivalence() -> Result<()> {
     let sources = [
         "let r=[0];for(let k in { __proto__: null,z:1,2:2,1:3,a:4})r[0]+=k;r[0];",

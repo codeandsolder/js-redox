@@ -2,11 +2,12 @@
 use super::{
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::EnumerationPlan,
+    iterators::{IteratorStep, ProtocolIterator},
     Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
 };
 use oxc_ast::ast::{
-    DoWhileStatement, Expression, ForInStatement, ForStatement, ForStatementInit, ForStatementLeft,
-    Statement, VariableDeclarationKind, WhileStatement,
+    DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
+    ForStatementLeft, Statement, VariableDeclarationKind, WhileStatement,
 };
 use oxc_span::GetSpan;
 use oxc_syntax::scope::ScopeId;
@@ -16,6 +17,7 @@ use work_budget::{BudgetExceeded, WorkBudget};
 pub(super) enum Loop<'a, 'ast> {
     For(&'a ForStatement<'ast>),
     ForIn(&'a ForInStatement<'ast>),
+    ForOf(&'a ForOfStatement<'ast>),
     While(&'a WhileStatement<'ast>),
     DoWhile(&'a DoWhileStatement<'ast>),
 }
@@ -25,6 +27,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
         match statement {
             Statement::ForStatement(statement) => Some(Self::For(statement)),
             Statement::ForInStatement(statement) => Some(Self::ForIn(statement)),
+            Statement::ForOfStatement(statement) => Some(Self::ForOf(statement)),
             Statement::WhileStatement(statement) => Some(Self::While(statement)),
             Statement::DoWhileStatement(statement) => Some(Self::DoWhile(statement)),
             _ => None,
@@ -35,6 +38,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
         match self {
             Self::For(statement) => statement.scope_id.get(),
             Self::ForIn(statement) => statement.scope_id.get(),
+            Self::ForOf(statement) => statement.scope_id.get(),
             Self::While(_) | Self::DoWhile(_) => None,
         }
     }
@@ -43,6 +47,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
         match self {
             Self::For(statement) => &statement.body,
             Self::ForIn(statement) => &statement.body,
+            Self::ForOf(statement) => &statement.body,
             Self::While(statement) => &statement.body,
             Self::DoWhile(statement) => &statement.body,
         }
@@ -51,7 +56,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
     const fn test(self) -> Option<&'a Expression<'ast>> {
         match self {
             Self::For(statement) => statement.test.as_ref(),
-            Self::ForIn(_) => None,
+            Self::ForIn(_) | Self::ForOf(_) => None,
             Self::While(statement) => Some(&statement.test),
             Self::DoWhile(statement) => Some(&statement.test),
         }
@@ -214,14 +219,12 @@ impl Analyzer<'_, '_> {
         })
     }
 
-    fn bind_enumerated_key(
+    fn bind_iteration_value(
         &mut self,
         left: &ForStatementLeft<'_>,
-        key: &str,
+        value: Option<Fact>,
         environment: &mut Environment,
     ) -> Option<()> {
-        self.heap_result(super::heap::charge(self.budget, key.len()))?;
-        let value = Fact::Primitive(Value::String(key.to_owned()));
         if let ForStatementLeft::VariableDeclaration(declaration) = left {
             let [declarator] = declaration.declarations.as_slice() else {
                 return None;
@@ -236,31 +239,33 @@ impl Analyzer<'_, '_> {
             {
                 return None;
             }
-            self.bind_pattern(&declarator.id, Some(value), environment)
+            self.bind_pattern(&declarator.id, value, environment)
         } else {
-            self.assign_iteration_target(left.as_assignment_target()?, &value, environment)
+            self.assign_iteration_target(left.as_assignment_target()?, value.as_ref(), environment)
         }
     }
 
-    fn enumerate_body(
+    fn iteration_body(
         &mut self,
-        node: &ForInStatement<'_>,
-        key: &str,
+        left: &ForStatementLeft<'_>,
+        body: &Statement<'_>,
+        scope: Option<ScopeId>,
+        value: Option<Fact>,
         environment: &mut Environment,
     ) -> Option<Flow> {
-        // Lexical for-in bindings have a fresh, initially uninitialized
+        // Lexical iteration bindings have a fresh, initially uninitialized
         // environment per iteration. Closures retain that exact instance.
-        let ticket = if matches!(&node.left, ForStatementLeft::VariableDeclaration(declaration)
+        let ticket = if matches!(left, ForStatementLeft::VariableDeclaration(declaration)
             if matches!(declaration.kind, VariableDeclarationKind::Let | VariableDeclarationKind::Const))
         {
-            Some(self.enter_empty_instance(node.scope_id.get()?, environment)?)
+            Some(self.enter_empty_instance(scope?, environment)?)
         } else {
             None
         };
         let flow = self.capture_expression_exceptions(environment, |analyzer, environment| {
-            analyzer.bind_enumerated_key(&node.left, key, environment)?;
+            analyzer.bind_iteration_value(left, value, environment)?;
             if environment.reachable() {
-                analyzer.statement(&node.body, environment)
+                analyzer.statement(body, environment)
             } else {
                 Some(Flow::no_paths())
             }
@@ -279,7 +284,15 @@ impl Analyzer<'_, '_> {
         let mut run = LoopRun::new();
         for key in &plan.keys {
             self.consume_iteration()?;
-            let body = self.enumerate_body(node, key, environment)?;
+            self.heap_result(super::heap::charge(self.budget, key.len()))?;
+            let value = Fact::Primitive(Value::String(key.to_owned()));
+            let body = self.iteration_body(
+                &node.left,
+                &node.body,
+                node.scope_id.get(),
+                Some(value),
+                environment,
+            )?;
             if body.unproved || self.loop_failed {
                 return None;
             }
@@ -333,14 +346,88 @@ impl Analyzer<'_, '_> {
         })
     }
 
+    fn execute_for_of(
+        &mut self,
+        node: &ForOfStatement<'_>,
+        iterator: &ProtocolIterator,
+        labels: &[Transfer],
+        environment: &mut Environment,
+    ) -> Option<Flow> {
+        let mut run = LoopRun::new();
+        while run.flow.normal.is_some() {
+            self.consume_iteration()?;
+            let step = self.protocol_step(iterator, environment)?;
+            if !environment.reachable() {
+                run.flow.normal = None;
+                break;
+            }
+            let IteratorStep::Value(value) = step else {
+                self.heap_result(run.record_test_exit(environment, self.budget))?;
+                break;
+            };
+            // Assignment and body exceptions close the record; exceptions
+            // from next/done/value above do not. Include opaque exceptional
+            // alternatives here rather than letting them skip cleanup.
+            let mut body = self.protected_region(environment, |analyzer, environment| {
+                analyzer.iteration_body(
+                    &node.left,
+                    &node.body,
+                    node.scope_id.get(),
+                    value,
+                    environment,
+                )
+            })?;
+            if self.loop_failed {
+                return None;
+            }
+            self.close_iteration_transfers(iterator, &mut body, labels)?;
+            self.heap_result(run.accept_body(body, labels, environment, self.budget))?;
+            if run.flow.normal.is_some() && !self.collect_heap(environment) {
+                return None;
+            }
+        }
+        self.heap_result(run.finish(environment, self.budget))
+    }
+
+    fn simulate_for_of(
+        &mut self,
+        node: &ForOfStatement<'_>,
+        labels: &[Transfer],
+        environment: &mut Environment,
+    ) -> Option<Flow> {
+        // Async iterator acquisition/await has additional suspension and
+        // promise effects, outside this synchronous protocol model.
+        if node.r#await {
+            return None;
+        }
+        let source = self.expression(&node.right, environment).fact;
+        if !environment.reachable() {
+            return Some(Flow::no_paths());
+        }
+        let Some(iterator) = self.acquire_protocol(&source?, environment)? else {
+            return Some(Flow::no_paths());
+        };
+        // The iterator and captured next method are temporary roots even
+        // if user code overwrites every lexical alias to them.
+        let floor = environment.protect_before(self.next_identity);
+        let result = self.execute_for_of(node, &iterator, labels, environment);
+        environment.protect_before(floor);
+        result.map(|mut flow| {
+            flow.restore_floor(floor);
+            flow
+        })
+    }
+
     fn simulate_loop(
         &mut self,
         node: Loop<'_, '_>,
         labels: &[Transfer],
         environment: &mut Environment,
     ) -> Option<Flow> {
-        if let Loop::ForIn(statement) = node {
-            return self.simulate_for_in(statement, labels, environment);
+        match node {
+            Loop::ForIn(statement) => return self.simulate_for_in(statement, labels, environment),
+            Loop::ForOf(statement) => return self.simulate_for_of(statement, labels, environment),
+            _ => {}
         }
         if let Loop::For(statement) = node {
             self.for_initializer(statement, environment)?;
@@ -491,7 +578,7 @@ impl Analyzer<'_, '_> {
         if let Some(flow) = flow {
             *environment = candidate;
             Some(flow)
-        } else if matches!(node, Loop::ForIn(_)) {
+        } else if matches!(node, Loop::ForIn(_) | Loop::ForOf(_)) {
             // Even when a positive enumeration cannot be certified, its
             // acquisition prefix may throw or prove an empty enumeration.
             self.enumeration_statement(statement, environment)

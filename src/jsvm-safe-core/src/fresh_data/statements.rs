@@ -342,11 +342,9 @@ impl Analyzer<'_, '_> {
             Statement::ForStatement(_)
             | Statement::WhileStatement(_)
             | Statement::DoWhileStatement(_)
-            | Statement::ForInStatement(_) => {
+            | Statement::ForInStatement(_)
+            | Statement::ForOfStatement(_) => {
                 return self.bounded_loop(statement, &[], environment)
-            }
-            Statement::ForOfStatement(_) => {
-                return self.enumeration_statement(statement, environment);
             }
             Statement::IfStatement(branch) => return self.if_statement(branch, environment),
             Statement::SwitchStatement(switch) => {

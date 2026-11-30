@@ -642,6 +642,33 @@ impl<'ast> Analyzer<'_, 'ast> {
         }
     }
 
+    /// Invoke an already captured local method. Protocol operations have
+    /// no source-level CallExpression or argument evaluation to replay.
+    pub(super) fn invoke_protocol_method(
+        &mut self,
+        callee: &Fact,
+        receiver: &Fact,
+        environment: &mut Environment,
+    ) -> Option<Option<Fact>> {
+        let activations = self.captured_activations(callee, environment)?;
+        if !self.can_enter() {
+            return None;
+        }
+        if self.activation_depth == 0 {
+            self.activation_fuel = MAX_ACTIVATIONS;
+        }
+        let receiver = self.heap_result(receiver.copy(self.budget))?;
+        let result = match activations {
+            CallTargets::Single(activation) => {
+                self.run_activation(&activation, Vec::new(), Some(receiver), environment)
+            }
+            CallTargets::Alternatives(activations) => {
+                self.run_alternatives(activations, &[], Some(&receiver), environment)
+            }
+        };
+        Some(result.fact)
+    }
+
     /// All candidate calls start after the same argument evaluation.
     /// Allocation identities born in one alternative cannot be present
     /// in another; pre-fork identities must agree across every outcome.
