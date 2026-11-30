@@ -1818,6 +1818,39 @@ mod tests {
     }
 
     #[test]
+    fn method_factories_preserve_exports_dependencies_and_property_identity(
+    ) -> Result<(), BudgetExceeded> {
+        let source = r#"
+            webpackJsonp([1], {
+                ["m" + "ain"](module,exports,require) {
+                    exports.answer = require(2);
+                    require.d(exports,{extra(){return 1;}});
+                },
+                2: (module,exports) => { exports.other = 1; },
+                __proto__(module,exports) { exports.proto = 1; }
+            });
+        "#;
+        let budget = WorkBudget::unlimited("method-factories");
+        let report = analyze_bundle_source(source, "method-webpack", &budget)?;
+        let Some(bundle) = report
+            .bundles
+            .iter()
+            .find(|bundle| bundle.kind == "webpack_jsonp_call")
+        else {
+            unreachable!("expected method factory inventory: {report:#?}");
+        };
+        assert_eq!(bundle.modules.len(), 3);
+        assert_eq!(bundle.modules[0].id, "main");
+        assert!(bundle.modules[0].method);
+        assert_eq!(bundle.modules[0].dependencies, ["2"]);
+        assert_eq!(bundle.modules[0].export_names, ["answer", "extra"]);
+        assert!(!bundle.modules[1].method);
+        assert_eq!(bundle.modules[2].id, "__proto__");
+        assert!(bundle.modules[2].method);
+        Ok(())
+    }
+
+    #[test]
     fn ambiguous_module_slots_and_impossible_array_lengths_are_rejected(
     ) -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("canonical-module-rejections");
@@ -1826,6 +1859,8 @@ mod tests {
             "webpackJsonp([1],{[(-0)]:function(){},0:function(){}});",
             "webpackJsonp([1],{__proto__:function(){},1:function(){}});",
             "webpackJsonp([1],{[/x/]:function(){},1:function(){}});",
+            "webpackJsonp([1],{get a(){return ()=>1;},1(){}});",
+            "webpackJsonp([1],{set a(v){},1(){}});",
             "webpackChunkExample.push([[1],Array(4294967296).concat([function(){}])]);",
             "webpackChunkExample.push([[1],Array(4294967295).concat([function(){}])]);",
         ] {
