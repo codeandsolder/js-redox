@@ -1,5 +1,5 @@
-//! Reconstruct statement-level control flow when the value of a JavaScript
-//! expression is discarded. No temporary identifiers and no special helper
+//! Reconstruct statement-level control flow with explicit demand for the
+//! expression's completion value. No temporary identifiers or special helper
 //! names: only move operations between expression, block and if statements.
 //!
 //! The returned source is a block to avoid accidentally introducing a string
@@ -53,8 +53,8 @@ struct Lowered {
 }
 
 impl Lowered {
-    fn push_expression(&mut self, expression: &Expression<'_>, source: &str) {
-        if !inert_evaluation(expression) {
+    fn push_expression(&mut self, expression: &Expression<'_>, source: &str, live: bool) {
+        if live || !inert_evaluation(expression) {
             self.statements
                 .push(format!("({});", fragment(source, expression.span())));
         }
@@ -69,24 +69,39 @@ impl Lowered {
         scoping: &Scoping,
         bindings: &BindingFacts,
         depth: usize,
+        live: bool,
     ) -> Option<()> {
-        self.structured = true;
         let and = logical.operator.as_str() == "&&";
         if let Some(truthy) = known_bool(&logical.left) {
-            if truthy == and {
-                self.emit(&logical.right, source, scoping, bindings, depth + 1)?;
-            }
+            self.structured = true;
+            return self.emit(
+                if truthy == and {
+                    &logical.right
+                } else {
+                    &logical.left
+                },
+                source,
+                scoping,
+                bindings,
+                depth + 1,
+                live,
+            );
+        }
+        if live {
+            // A short-circuit result is the actual LHS value, not its
+            // truthiness. Without a value capture, keep the expression.
+            self.statements
+                .push(format!("({});", fragment(source, logical.span)));
             return Some(());
         }
+        self.structured = true;
         if inert_evaluation(&logical.right) {
-            // The result is discarded; this RHS is pure, so only
-            // the LHS's evaluation may have effects or throw.
-            return self.emit(&logical.left, source, scoping, bindings, depth + 1);
+            return self.emit(&logical.left, source, scoping, bindings, depth + 1, false);
         }
         let mut branch = Self::default();
-        branch.emit(&logical.right, source, scoping, bindings, depth + 1)?;
+        branch.emit(&logical.right, source, scoping, bindings, depth + 1, false)?;
         if branch.statements.is_empty() {
-            return self.emit(&logical.left, source, scoping, bindings, depth + 1);
+            return self.emit(&logical.left, source, scoping, bindings, depth + 1, false);
         }
         let test = fragment(source, logical.left.span());
         let test = if and {
@@ -108,6 +123,7 @@ impl Lowered {
         scoping: &Scoping,
         bindings: &BindingFacts,
         depth: usize,
+        live: bool,
     ) -> Option<()> {
         self.structured = true;
         if let Some(truthy) = known_bool(&conditional.test) {
@@ -121,6 +137,7 @@ impl Lowered {
                 scoping,
                 bindings,
                 depth + 1,
+                live,
             );
         }
         let mut yes = Self::default();
@@ -131,10 +148,25 @@ impl Lowered {
             scoping,
             bindings,
             depth + 1,
+            live,
         )?;
-        no.emit(&conditional.alternate, source, scoping, bindings, depth + 1)?;
+        no.emit(
+            &conditional.alternate,
+            source,
+            scoping,
+            bindings,
+            depth + 1,
+            live,
+        )?;
         if yes.statements.is_empty() && no.statements.is_empty() {
-            return self.emit(&conditional.test, source, scoping, bindings, depth + 1);
+            return self.emit(
+                &conditional.test,
+                source,
+                scoping,
+                bindings,
+                depth + 1,
+                false,
+            );
         }
         let test = fragment(source, conditional.test.span());
         let body = match (yes.statements.is_empty(), no.statements.is_empty()) {
@@ -158,63 +190,70 @@ impl Lowered {
         scoping: &Scoping,
         bindings: &BindingFacts,
         depth: usize,
+        live: bool,
     ) -> Option<()> {
         if depth > 96 {
             return None;
         }
         match expr {
-            Expression::ParenthesizedExpression(paren) => {
-                self.emit(&paren.expression, source, scoping, bindings, depth + 1)
-            }
+            Expression::ParenthesizedExpression(paren) => self.emit(
+                &paren.expression,
+                source,
+                scoping,
+                bindings,
+                depth + 1,
+                live,
+            ),
             Expression::SequenceExpression(sequence) => {
                 self.structured = true;
-                for item in &sequence.expressions {
-                    self.emit(item, source, scoping, bindings, depth + 1)?;
+                let (last, prefix) = sequence.expressions.split_last()?;
+                for item in prefix {
+                    self.emit(item, source, scoping, bindings, depth + 1, false)?;
                 }
-                Some(())
+                self.emit(last, source, scoping, bindings, depth + 1, live)
             }
             Expression::LogicalExpression(logical)
                 if matches!(logical.operator.as_str(), "&&" | "||") =>
             {
-                self.emit_logical(logical, source, scoping, bindings, depth)
+                self.emit_logical(logical, source, scoping, bindings, depth, live)
             }
             Expression::ConditionalExpression(conditional) => {
-                self.emit_conditional(conditional, source, scoping, bindings, depth)
+                self.emit_conditional(conditional, source, scoping, bindings, depth, live)
             }
             Expression::AssignmentExpression(assign) if assign.operator.as_str() == "=" => {
                 // LHS reference evaluation may be moved past RHS prefixes
                 // only for a stable lexical identifier: a member's getter,
                 // computed key, or a dynamic `with` lookup can have effects.
                 let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left else {
-                    self.push_expression(expr, source);
+                    self.push_expression(expr, source, live);
                     return Some(());
                 };
                 let Some(reference_id) = id.reference_id.get() else {
-                    self.push_expression(expr, source);
+                    self.push_expression(expr, source, live);
                     return Some(());
                 };
                 if bindings
                     .fixed_assignment_reference(scoping, reference_id)
                     .is_none()
                 {
-                    self.push_expression(expr, source);
+                    self.push_expression(expr, source, live);
                     return Some(());
                 }
                 let Some(sequence) = sequence_rhs(&assign.right) else {
-                    self.push_expression(expr, source);
+                    self.push_expression(expr, source, live);
                     return Some(());
                 };
                 let Some((last, prefixes)) = sequence.expressions.split_last() else {
-                    self.push_expression(expr, source);
+                    self.push_expression(expr, source, live);
                     return Some(());
                 };
                 if prefixes.is_empty() || name_inference_hazard(last) {
-                    self.push_expression(expr, source);
+                    self.push_expression(expr, source, live);
                     return Some(());
                 }
                 self.structured = true;
                 for prefix in prefixes {
-                    self.emit(prefix, source, scoping, bindings, depth + 1)?;
+                    self.emit(prefix, source, scoping, bindings, depth + 1, false)?;
                 }
                 // With a proved lexical identifier and no anonymous
                 // name-inference hazard, an assignment is valid statement
@@ -228,7 +267,7 @@ impl Lowered {
                 Some(())
             }
             _ => {
-                self.push_expression(expr, source);
+                self.push_expression(expr, source, live);
                 Some(())
             }
         }
@@ -302,8 +341,9 @@ fn conditional_assignment_branch(
 
 /// Recover nested conditional assignments as ordinary if/else control flow.
 /// Only a function/block sibling statement with a statically resolved
-/// identifier target can be rewritten: no member/computed/dynamic reference,
-/// script/eval completion or unbraced statement body may change.
+/// identifier target can be rewritten: no member/computed/dynamic reference
+/// or unbraced statement body may change. Every arm produces the original
+/// assignment result, so the selected completion is retained even in eval.
 ///
 /// Comments inside test/arm expressions remain in original source fragments.
 /// Refuse comments at changed operator/parentheses boundaries, since their
@@ -380,8 +420,9 @@ pub fn lower_conditional_assignment(
     conditional_assignment_branch(&assignment.right, target, source, 0)
 }
 
-/// Peel a comma sequence off the object *of an assignment target* only
-/// when the entire assignment is a discarded sibling expression statement.
+/// Peel a comma sequence off the object *of an assignment target* when
+/// the entire assignment is a sibling expression statement. Its final
+/// assignment expression still supplies the original completion value.
 ///
 /// `((first(), second(), object).field = rhs)` evaluates each prefix and
 /// performs `GetValue` before it obtains the object used for the property
@@ -393,7 +434,7 @@ pub fn lower_conditional_assignment(
 /// target reference must be evaluated before the RHS, and its object/key can
 /// run arbitrary user code (including proxy traps, getters and direct eval).
 /// Call only for an expression already occupying a function/block statement
-/// list, never an unbraced if/loop/label or script/eval top level.
+/// list, never an unbraced if/loop/label.
 pub fn lower_member_object_sequence(
     statement: &ExpressionStatement<'_>,
     source: &str,
@@ -700,12 +741,20 @@ pub fn lower(
     source: &str,
     scoping: &Scoping,
     bindings: &BindingFacts,
+    completion_live: bool,
 ) -> Option<String> {
     if simple_guarded_call(&statement.expression) {
         return None;
     }
     let mut lowered = Lowered::default();
-    lowered.emit(&statement.expression, source, scoping, bindings, 0)?;
+    lowered.emit(
+        &statement.expression,
+        source,
+        scoping,
+        bindings,
+        0,
+        completion_live,
+    )?;
     if !lowered.structured {
         return None;
     }
@@ -725,7 +774,8 @@ mod tests {
     }
 
     #[test]
-    fn root_script_expression_lowering_requires_dead_completion() -> Result<(), BudgetExceeded> {
+    fn root_script_expression_lowering_preserves_demanded_completion() -> Result<(), BudgetExceeded>
+    {
         let overwritten = "var flag=choice; (flag && (emit('A'),emit('B')),emit('C'));42;";
         let lowered = deobfuscate(
             overwritten,
@@ -757,7 +807,7 @@ mod tests {
         .unwrap_or_else(|| unreachable!());
         assert_eq!(
             preserved.transforms.get("effect_statement_lowering"),
-            None,
+            Some(&1),
             "{:?}: {}",
             preserved.transforms,
             preserved.source
@@ -791,7 +841,7 @@ mod tests {
         )?
         .unwrap_or_else(|| unreachable!());
         assert!(
-            !result.transforms.contains_key("if_test_sequence_lowering"),
+            result.transforms.contains_key("if_test_sequence_lowering"),
             "{:?}: {}",
             result.transforms,
             result.source
@@ -821,7 +871,7 @@ mod tests {
         )?
         .unwrap_or_else(|| unreachable!());
         assert!(
-            !result
+            result
                 .transforms
                 .contains_key("assignment_conditional_lowering"),
             "{:?}: {}",
@@ -832,8 +882,142 @@ mod tests {
     }
 
     #[test]
+    fn live_statement_lowering_requires_value_preserving_routes() -> Result<(), BudgetExceeded> {
+        for (source, kind, expected) in [
+            (
+                "choice?(emit('Y'),2):(emit('N'),4);",
+                "effect_statement_lowering",
+                true,
+            ),
+            (
+                "(emit('P'),choice&&emit('Y'));",
+                "effect_statement_lowering",
+                true,
+            ),
+            ("choice&&(emit('Y'),2);", "effect_statement_lowering", false),
+            ("choice||(emit('N'),4);", "effect_statement_lowering", false),
+            ("choice??(emit('N'),4);", "effect_statement_lowering", false),
+            (
+                "(emit('P'),choice?void 0:-0);",
+                "effect_statement_lowering",
+                true,
+            ),
+            (
+                "choice?(emit('P'),{}):(emit('N'),[]);",
+                "effect_statement_lowering",
+                true,
+            ),
+            (
+                "let obj={};((emit('P'),obj).value=emit('V'));",
+                "member_object_sequence_lowering",
+                true,
+            ),
+            (
+                "let x; x=choice?function(){}:()=>1;",
+                "assignment_conditional_lowering",
+                false,
+            ),
+            (
+                "let x; x=choice?2:4;",
+                "assignment_conditional_lowering",
+                true,
+            ),
+            (
+                "let x; x=(emit('P'),choice);",
+                "effect_statement_lowering",
+                true,
+            ),
+            (
+                "if((emit('P'),choice)){let unused=1;}",
+                "if_test_sequence_lowering",
+                true,
+            ),
+            (
+                "outer:{7;if((emit('P'),choice))break outer;}",
+                "if_test_sequence_lowering",
+                true,
+            ),
+            (
+                "if((emit('P'),choice)<2)emit('Y');",
+                "if_guard_binary_left_sequence_lowering",
+                true,
+            ),
+            (
+                "let o={ a: 1 };if((emit('P'),o).a===1)emit('Y');",
+                "if_guard_member_prefix_lowering",
+                true,
+            ),
+            (
+                "if(choice<(emit('P'),2))emit('Y');",
+                "if_binary_rhs_effect_lifting",
+                true,
+            ),
+            (
+                "if(choice<(eval('var x=2'),2))emit('Y');",
+                "if_binary_rhs_effect_lifting",
+                false,
+            ),
+        ] {
+            let result = deobfuscate(
+                source,
+                16,
+                &WorkBudget::unlimited("live-statement-lowering"),
+            )?
+            .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                result.transforms.contains_key(kind),
+                expected,
+                "{source}: {:?}: {}",
+                result.transforms,
+                result.source
+            );
+        }
+        Ok(())
+    }
+
+    const LIVE_COMPLETION_FIXTURES: &[&str] = &[
+        "var flag=choice; (flag && (emit('A'),emit('B')),emit('C')); 42;",
+        "var flag=choice; (flag && (emit('A'),emit('B')),emit('C'));",
+        "var flag=choice; try {(flag && (emit('A'),emit('B')),emit('C'));}finally{emit('F');} 42;",
+        "var flag=choice; if(flag) {(emit('A'),emit('B'));}else{emit('N');} 42;",
+        "var flag=choice; (flag && (emit('A'),emit('B')),eval(\"emit('E')\")); 42;",
+        "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N'); 42;",
+        "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N');",
+        "let state; state=choice ? (emit('Y'),2) : (emit('N'),4); 42;",
+        "let state; state=choice ? (emit('Y'),2) : (emit('N'),4);",
+        "var obj={}; ((emit('P'),obj).value=emit('V')); 42;",
+        "var obj={}; ((emit('P'),obj).value=emit('V'));",
+        "choice?(emit('Y'),2):(emit('N'),4);",
+        "(emit('P'),choice&&emit('Y'));",
+        "choice&&(emit('Y'),2);",
+        "choice||(emit('N'),4);",
+        "choice??(emit('N'),4);",
+        "(emit('P'),choice?void 0:-0);",
+        "choice?(emit('P'),{}):(emit('N'),[]);",
+        "let x; x=(emit('P'),choice);",
+        "let x; x=choice?2:4;",
+        "7;if((emit('P'),choice)){let unused=1;}",
+        "outer:{7;if((emit('P'),choice))break outer;}",
+        "outer:{7;if((emit('P'),choice)) {9;break outer;}else{let x=1;}}",
+        "outer:for(let i=0;i<2;i++){if((emit('P'),choice))continue outer;3;}",
+        "outer:for(let i=0;i<2;i++){try{7;if((emit('P'),choice))break outer;}finally{emit('F');}}",
+        "switch(1){case 1:7;if((emit('P'),choice))break;else{let x=1;}}",
+        "if((emit('P'),choice)<2)emit('Y');",
+        "let o={ a: 1 };if((emit('P'),o).a===1)emit('Y');",
+        "if(choice<(emit('P'),2))emit('Y');",
+        "try{if((emit('P'),choice?1():false))emit('Y');}catch(e){emit(e.name);}",
+        "let x;try{x=choice?(emit('P'),1()):4;}catch(e){emit(e.name);}",
+        "const x=1;try{x=choice?(emit('P'),2):(emit('N'),4);}catch(e){emit(e.name);}",
+        "let obj={set x(v){emit('set'+v)}};((emit('P'),obj).x=choice?7:9);",
+        "let x; x=choice?function(){}:()=>1; x.name;",
+        "choice?(emit('P'),eval('7;{}')):(emit('N'),eval('7;if(false){}'));",
+        "let obj={get x(){emit('get');return 2}};if((emit('P'),obj).x<(emit('Q'),3))emit('Y');",
+        "if(choice<(eval('var x=2'),2))emit('Y');",
+    ];
+
+    #[test]
     #[ignore = "requires Node; compare script and direct-eval completion before/after source lowering"]
-    fn script_and_eval_completion_match_after_demand_gated_lowering(
+    fn script_and_eval_completion_match_after_value_preserving_lowering(
     ) -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
 
@@ -858,6 +1042,7 @@ try {
   console.log(JSON.stringify({
     type:result===undefined?'undefined':typeof result,
     value:result===undefined?null:result,
+    negativeZero:Object.is(result,-0),
     events
   }));
 } catch(e) {
@@ -875,20 +1060,8 @@ try {
             Ok(serde_json::from_slice(&result.stdout)?)
         }
 
-        let fixtures = [
-            "var flag=choice; (flag && (emit('A'),emit('B')),emit('C')); 42;",
-            "var flag=choice; (flag && (emit('A'),emit('B')),emit('C'));",
-            "var flag=choice; try {(flag && (emit('A'),emit('B')),emit('C'));}finally{emit('F');} 42;",
-            "var flag=choice; if(flag) {(emit('A'),emit('B'));}else{emit('N');} 42;",
-            "var flag=choice; (flag && (emit('A'),emit('B')),eval(\"emit('E')\")); 42;",
-            "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N'); 42;",
-            "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N');",
-            "let state; state=choice ? (emit('Y'),2) : (emit('N'),4); 42;",
-            "let state; state=choice ? (emit('Y'),2) : (emit('N'),4);",
-            "var obj={}; ((emit('P'),obj).value=emit('V')); 42;",
-        ];
         let mut lowered = 0;
-        for source in fixtures {
+        for &source in LIVE_COMPLETION_FIXTURES {
             let result = deobfuscate(source, 16, &WorkBudget::unlimited("script-eval-oracle"))?
                 .ok_or_else(|| std::io::Error::other("valid input must produce recovery"))?;
             lowered += result
@@ -1493,9 +1666,8 @@ try {
     }
 
     #[test]
-    fn refuses_unbraced_nested_if_and_script_level_test_splitting() -> Result<(), BudgetExceeded> {
+    fn refuses_unbraced_nested_if_test_splitting() -> Result<(), BudgetExceeded> {
         let inputs = [
-            "if((effect(),ready))run();",
             "function f(ready){if(ready)if((effect(),ready))run();}",
             "function f(ready){while(ready)if((effect(),ready))run();}",
             "function f(ready){label:if((effect(),ready))run();}",
@@ -1532,7 +1704,11 @@ try {
     fn top_level_expression_completion_remains_observable() -> Result<(), BudgetExceeded> {
         let source = "(sideEffect(), 42);";
         let output = rewritten(source)?;
-        assert_eq!(output, source);
+        assert!(output.contains("(42);"), "{output}");
+        assert!(
+            matches!((output.find("sideEffect()"), output.find("(42);")), (Some(effect), Some(value)) if effect < value),
+            "{output}"
+        );
         Ok(())
     }
 

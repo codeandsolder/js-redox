@@ -616,12 +616,8 @@ impl Collector<'_, '_> {
         }
         for statement in statements {
             if let Statement::IfStatement(branch) = statement {
-                // Lifting the leading test operand into a sibling statement
-                // introduces another Completion Record. It is only safe if
-                // the enclosing if's completion value is not demanded.
-                if self.completion.needs_value(branch.span) {
-                    continue;
-                }
+                // The retained if supplies UpdateEmpty(undefined), including
+                // jump completions, so test prefixes cannot leak their values.
                 if let Some(code) = effect_statements::lower_if_test(branch, self.source) {
                     self.push(branch.span, code, "if_test_sequence_lowering");
                 } else if let Some(code) =
@@ -647,11 +643,8 @@ impl Collector<'_, '_> {
         }
         for statement in statements {
             if let Statement::ExpressionStatement(expression) = statement {
-                // Replacing an assignment expression with if/else statements
-                // preserves its side effects, but not its expression result.
-                if self.completion.needs_value(expression.span) {
-                    continue;
-                }
+                // Each selected assignment arm is value-producing; member
+                // prefix extraction also retains the final assignment.
                 if let Some(code) = effect_statements::lower_conditional_assignment(
                     expression,
                     self.source,
@@ -1598,13 +1591,9 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span, ";".to_owned(), "remove_inert_literal_statement");
             return;
         }
-        // Completion demand, not function nesting, determines whether an
-        // expression statement's result may be discarded. A preceding
-        // script/eval expression overwritten by a later value is eligible;
-        // a final expression, or one flowing through a branch/jump, is not.
-        // The lowered block contains only statements, no new bindings.
+        // Preserve the demanded terminal value while lowering discarded
+        // prefixes. The lowered block introduces no bindings.
         if self.allow_effect_statements
-            && !live
             && effectful_constant::fold(&it.expression, self.source).is_none()
         {
             // A known-result effectful expression can eliminate enormous
@@ -1616,6 +1605,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 self.source,
                 self.scoping,
                 &self.constants.initialization,
+                live,
             ) {
                 self.push(it.span, replacement, "effect_statement_lowering");
                 return;

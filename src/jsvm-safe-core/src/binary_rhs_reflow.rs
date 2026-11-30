@@ -254,12 +254,25 @@ mod tests {
             "function f(o){if(o.value<(side(),2)){function nested(){return 1;}}}",
             "function f(o,flag){if(flag&&(o.value<(side(),2)))ok();}",
             "function f(o,flag){if(flag?(o.value<(side(),2)):false)ok();}",
-            "if(o.value<(side(),2))ok();",
         ];
         for source in sources {
             let (out, count) = rewritten(source)?;
             assert_eq!(count, 0, "{source} -> {out}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn captures_top_level_binary_operand_before_effects() -> Result<(), BudgetExceeded> {
+        let (out, count) = rewritten("if(o.value<(side(),2))ok();")?;
+        assert_eq!(count, 1, "{out}");
+        assert!(
+            matches!(
+                (out.find("o.value"), out.find("side()"), out.rfind("if")),
+                (Some(left), Some(effect), Some(branch)) if left < effect && effect < branch
+            ),
+            "{out}"
+        );
         Ok(())
     }
 
