@@ -1240,8 +1240,8 @@ fn depythonify_safe_deob_activation_result_domains_runtime_equivalence() -> Resu
         "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){r[0]=9;return {}};return null;}}}};let r=[7];let [x]=o;return r[0];}[f(true),f(false)];",
         "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){return {}};return 9;}}}};let r=[7];try{let [x]=o;r[0]=8;}catch{}return r[0];}[f(true),f(false)];",
         "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return null;}}}};let []=o;let r=[7];return r[0];}[f(true),f(false)];",
-        "function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 8;}};return o.x;}[f(true),f(false)];",
-        "function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 7;}};return o.x;}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 8;}};let r=[o.x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 7;}};let r=[o.x];return r[0];}[f(true),f(false)];",
         "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return unknown();}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}[f(true,()=>()=>({done:false,value:8})),f(false,()=>()=>({done:false,value:8}))];",
     ];
     script_eval_runtime_equivalence_checked(&sources, "activation-result-domains", |_, _| {})
