@@ -2640,7 +2640,7 @@ mod tests {
             ),
             (
                 "let a=[7];try{({get x(){a[0]=9;throw 1}}).x;}catch{}a[0];",
-                &[],
+                &[("a[0]", "9")],
             ),
             ("let a=[7];try{new (unknown)(a[0]=9);}catch{}a[0];", &[]),
         ])
