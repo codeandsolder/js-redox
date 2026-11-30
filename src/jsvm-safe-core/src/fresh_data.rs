@@ -682,21 +682,52 @@ impl Analyzer<'_, '_> {
             heap::ReadPlan::Value(fact) => return Some(Evaluation { fact, inert }),
             heap::ReadPlan::Call { getters, data } => (getters, data),
         };
+        let result =
+            self.execute_getters(getters, data, environment, |analyzer, previous, next, _| {
+                Some(match previous {
+                    Some(Some(left)) => match next {
+                        Some(right) => analyzer.heap_result(left.join(&right, analyzer.budget))?,
+                        None => None,
+                    },
+                    Some(None) => None,
+                    None => next,
+                })
+            })?;
+        Some(Evaluation {
+            fact: result.flatten(),
+            inert: false,
+        })
+    }
+
+    /// Execute each possible getter against its actual receiver and reduce
+    /// its normal result before joining reaching heaps. Callability and
+    /// ordinary value reads need different result domains, but share the
+    /// same invocation and exception semantics.
+    fn execute_getters<T>(
+        &mut self,
+        getters: Vec<heap::AccessorCall>,
+        data: Option<T>,
+        environment: &mut Environment,
+        mut reduce: impl FnMut(&mut Self, Option<T>, Option<Fact>, &Environment) -> Option<T>,
+    ) -> Option<Option<T>> {
         if data.is_none() {
             if let [getter] = getters.as_slice() {
-                let mut result = self.invoke_local_method(
+                let result = self.invoke_local_method(
                     &getter.callee,
                     &getter.receiver,
                     Vec::new(),
                     environment,
                 )?;
-                result.inert = false;
-                return Some(result);
+                return if environment.reachable() {
+                    reduce(self, None, result.fact, environment).map(Some)
+                } else {
+                    Some(None)
+                };
             }
         }
         let base = environment.clone();
         let first_new = self.next_identity;
-        let mut result = data.map(|data| data.fact);
+        let mut result = data;
         if result.is_none() {
             environment.terminate();
         }
@@ -711,21 +742,12 @@ impl Analyzer<'_, '_> {
             if !candidate.reachable() {
                 continue;
             }
-            result = Some(match result {
-                Some(previous) => match (previous.as_ref(), next.fact.as_ref()) {
-                    (Some(left), Some(right)) => self.heap_result(left.join(right, self.budget))?,
-                    _ => None,
-                },
-                None => next.fact,
-            });
+            result = Some(reduce(self, result, next.fact, &candidate)?);
             if !self.join_heap(environment, &candidate, first_new) {
                 return None;
             }
         }
-        Some(Evaluation {
-            fact: result.flatten(),
-            inert: false,
-        })
+        Some(result)
     }
 
     fn member(
@@ -1402,27 +1424,26 @@ impl Analyzer<'_, '_> {
                     };
                     let value = self.expression(&property.value, environment);
                     inert &= value.inert;
-                    let is_data = property.kind == PropertyKind::Init;
-                    let Some(key) = key else {
+                    if property.kind != PropertyKind::Init {
                         if self
-                            .heap_result(data.define_unknown_key(is_data, value.fact, self.budget))
+                            .heap_result(data.define_literal_accessor(
+                                key,
+                                value.fact,
+                                property.kind == PropertyKind::Get,
+                                self.budget,
+                            ))
                             .is_none()
                         {
                             return self.barrier(environment);
                         }
-                        continue;
-                    };
-                    if is_prototype_setter(property, &key) {
-                        data.set_literal_prototype(value.fact);
-                    } else if is_data {
-                        data.define_data(key, value.fact);
+                    } else if let Some(key) = key {
+                        if is_prototype_setter(property, &key) {
+                            data.set_literal_prototype(value.fact);
+                        } else {
+                            data.define_data(key, value.fact);
+                        }
                     } else if self
-                        .heap_result(data.define_literal_accessor(
-                            key,
-                            value.fact,
-                            property.kind == PropertyKind::Get,
-                            self.budget,
-                        ))
+                        .heap_result(data.define_unknown_key(value.fact, self.budget))
                         .is_none()
                     {
                         return self.barrier(environment);
@@ -2092,6 +2113,25 @@ mod tests {
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn computed_accessor_protocol_preserves_method_alternatives() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}}};let r=[...o];r[0];r[1];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r.length","2")]),
+            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:true}}}}}};let r=[7];for(let x of o)r[0]=9;r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,get [Symbol.iterator](){return 7}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,get [Symbol.iterator](){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,set [Symbol.iterator](v){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
+            ("let p={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:this.x}} ,x:7}}}},o={__proto__:p};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}},...(flag?{next: null}:{})}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
+            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){return function(){return {}}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
+            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}}};let f=(x)=>[x],r=f(...o);r[0];", &[("r[0]","7")]),
+            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];[r[0]]=o;r[0];", &[("r[0]","7")]),
+        ])
     }
 
     #[test]

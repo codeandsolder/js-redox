@@ -4,7 +4,7 @@
 //! nevertheless a fresh ordinary allocation after successful exhaustion.
 use super::{
     flow::{CompletionValue, Flow, Path, Transfer},
-    heap::MethodCandidates,
+    heap::{MethodCandidates, ReadPlan},
     Access, AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Value,
 };
 
@@ -41,14 +41,24 @@ impl Analyzer<'_, '_> {
         key: Option<&str>,
         environment: &mut Environment,
     ) -> Option<MethodCandidates> {
-        let access = self.heap_result(environment.method_candidates(source, key, self.budget))?;
-        if matches!(access, Access::Opaque) {
-            // An ordinary named method can itself be supplied by a getter.
-            // Unknown well-known symbol identity is still not guessed.
-            let value = self.read_descriptor(source, key?, environment)?.fact;
-            return self.heap_result(environment.classify_method(value.as_ref(), self.budget))?;
-        }
-        self.access_normal(access, environment)
+        let access = self.heap_result(environment.method_plan(source, key, self.budget))?;
+        let (getters, data) = match self.access_normal(access, environment)? {
+            ReadPlan::Value(methods) => return Some(methods),
+            ReadPlan::Call { getters, data } => (getters, data),
+        };
+        self.execute_getters(
+            getters,
+            data,
+            environment,
+            |analyzer, previous, value, candidate| {
+                let methods = analyzer
+                    .heap_result(candidate.classify_method(value.as_ref(), analyzer.budget))??;
+                match previous {
+                    Some(previous) => analyzer.heap_result(previous.join(methods, analyzer.budget)),
+                    None => Some(methods),
+                }
+            },
+        )?
     }
 
     /// Call the required method on every possible callable path; missing

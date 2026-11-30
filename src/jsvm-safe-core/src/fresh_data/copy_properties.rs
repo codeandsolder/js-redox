@@ -63,7 +63,7 @@ impl Analyzer<'_, '_> {
 
     fn opaque_copy(&mut self, target: &mut OwnData, environment: &mut Environment) -> Option<bool> {
         self.invalidate(environment);
-        self.heap_result(target.define_unknown_key(true, None, self.budget))?;
+        self.heap_result(target.define_unknown_key(None, self.budget))?;
         Some(false)
     }
 

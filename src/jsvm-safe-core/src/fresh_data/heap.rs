@@ -662,6 +662,22 @@ impl IndexedProperties {
         operation: impl Fn(&Property, &Property) -> Property,
         budget: &WorkBudget,
     ) -> Result<Self, BudgetExceeded> {
+        self.try_combine(
+            other,
+            |left, right| {
+                left.charge_pair(right, budget)?;
+                Ok(operation(left, right))
+            },
+            budget,
+        )
+    }
+
+    fn try_combine(
+        &self,
+        other: &Self,
+        operation: impl Fn(&Property, &Property) -> Result<Property, BudgetExceeded>,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
         if self.ranges.is_empty() && other.ranges.is_empty() {
             return Ok(Self::default());
         }
@@ -671,8 +687,7 @@ impl IndexedProperties {
             let (left, left_end) = self.at(index, &mut left_cursor);
             let (right, right_end) = other.at(index, &mut right_cursor);
             let end = left_end.min(right_end);
-            left.charge_pair(right, budget)?;
-            let property = operation(left, right);
+            let property = operation(left, right)?;
             if !matches!(property, Property::Absent) {
                 if let Some(last) = result.ranges.last_mut() {
                     if last.end == index && last.property.same_descriptor(&property, budget)? {
@@ -865,17 +880,35 @@ impl Properties {
         definition: &Property,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
+        self.define_unknown_with(
+            |previous| {
+                previous.charge_pair(definition, budget)?;
+                Ok(previous.join(definition))
+            },
+            budget,
+        )
+    }
+
+    /// The computed key may alias any existing descriptor or be a new key.
+    /// Apply the definition only on that alternative, retaining the original
+    /// on the others, including the unlisted symbol and index summaries.
+    fn define_unknown_with(
+        &mut self,
+        operation: impl Fn(&Property) -> Result<Property, BudgetExceeded>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
         self.shape.unknown();
         charge(budget, self.listed.capacity())?;
         for property in self.listed.values_mut() {
-            property.charge_pair(definition, budget)?;
-            *property = property.join(definition);
+            *property = operation(property)?;
         }
-        self.unlisted.charge_pair(definition, budget)?;
-        self.unlisted = self.unlisted.join(definition);
-        charge(budget, definition.clone_weight())?;
-        let unknown = IndexedProperties::tail(0, definition.clone());
-        self.indexed = self.indexed.combine(&unknown, Property::join, budget)?;
+        self.unlisted = operation(&self.unlisted)?;
+        // A nonempty partition forces a visit to every gap, even if the
+        // old array-index summary was empty.
+        let partition = IndexedProperties::tail(0, Property::Opaque);
+        self.indexed =
+            self.indexed
+                .try_combine(&partition, |previous, _| operation(previous), budget)?;
         Ok(())
     }
 
@@ -1034,32 +1067,42 @@ impl OwnData {
 
     pub(super) fn define_literal_accessor(
         &mut self,
-        key: String,
+        key: Option<String>,
         value: Option<Fact>,
         getter: bool,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        // DefineProperty updates one endpoint of an existing accessor,
-        // but converts a data or absent descriptor to a new accessor.
-        let other = match self.property(&key) {
-            Property::Accessor(accessor) => accessor.other_endpoint(getter, budget)?,
-            Property::Opaque | Property::PresentOpaque(_) => AccessorEndpoint::Unknown,
-            _ => AccessorEndpoint::missing(),
+        let endpoint = AccessorEndpoint::defined(value);
+        let definition = |previous: &Property| {
+            let other = match previous {
+                Property::Accessor(accessor) => accessor.other_endpoint(getter, budget)?,
+                Property::Opaque | Property::PresentOpaque(_) => AccessorEndpoint::Unknown,
+                _ => AccessorEndpoint::missing(),
+            };
+            charge(budget, endpoint.weight())?;
+            let endpoint = endpoint.clone();
+            let (get, set) = if getter {
+                (endpoint, other)
+            } else {
+                (other, endpoint)
+            };
+            Ok(Property::Accessor(Box::new(AccessorProperty::exact(
+                AccessorDescriptor { get, set },
+            ))))
         };
-        let value = AccessorEndpoint::defined(value);
-        let (get, set) = if getter {
-            (value, other)
+        if let Some(key) = key {
+            let next = definition(self.property(&key))?;
+            self.properties.insert(key, next);
+            Ok(())
         } else {
-            (other, value)
-        };
-        self.properties.insert(
-            key,
-            Property::Accessor(Box::new(AccessorProperty::exact(AccessorDescriptor {
-                get,
-                set,
-            }))),
-        );
-        Ok(())
+            self.properties.define_unknown_with(
+                |previous| {
+                    let next = definition(previous)?;
+                    Strength::Weak.replace(previous, next, budget)
+                },
+                budget,
+            )
+        }
     }
 
     pub(super) fn set_literal_prototype(&mut self, value: Option<Fact>) {
@@ -1087,16 +1130,11 @@ impl OwnData {
     /// previous descriptor instead of conflating unknown values with accessors.
     pub(super) fn define_unknown_key(
         &mut self,
-        is_data: bool,
         value: Option<Fact>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        let definition = if is_data {
-            Property::data(value)
-        } else {
-            Property::PresentOpaque(Enumerable::Yes)
-        };
-        self.properties.define_unknown(&definition, budget)
+        self.properties
+            .define_unknown(&Property::data(value), budget)
     }
 
     /// Array spread cannot overwrite any of the already created prefix
@@ -1572,61 +1610,92 @@ impl LookupValues {
     }
 }
 
-pub(super) struct DataRead {
-    pub(super) fact: Option<Fact>,
+/// The same descriptor traversal can collect ordinary values or partition
+/// them by callability. The latter must not collapse callable/nullish
+/// alternatives into an unknown ordinary value before GetMethod.
+trait ReadValues: Default {
+    type Output;
+
+    fn insert(
+        &mut self,
+        environment: &Environment,
+        value: Option<&Fact>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded>;
+
+    fn collect(self, budget: &WorkBudget) -> Result<Option<Self::Output>, BudgetExceeded>;
 }
 
-pub(super) enum ReadPlan {
-    Value(Option<Fact>),
+impl ReadValues for LookupValues {
+    type Output = Option<Fact>;
+
+    fn insert(
+        &mut self,
+        _environment: &Environment,
+        value: Option<&Fact>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.add(value, budget)
+    }
+
+    fn collect(self, budget: &WorkBudget) -> Result<Option<Self::Output>, BudgetExceeded> {
+        self.finish(budget).map(Some)
+    }
+}
+
+pub(super) enum ReadPlan<T = Option<Fact>> {
+    Value(T),
     Call {
         getters: Vec<AccessorCall>,
-        data: Option<DataRead>,
+        data: Option<T>,
     },
 }
 
-struct ReadResolution {
-    data: Option<DataRead>,
+struct ReadResolution<T> {
+    data: Option<T>,
     getter: Option<Fact>,
     throws: bool,
 }
 
-impl ReadResolution {
-    fn for_receiver(self, receiver: Fact) -> Access<ReadPlan> {
+impl<T> ReadResolution<T> {
+    fn for_receiver(self, receiver: Fact) -> Access<ReadPlan<T>> {
         let normal = match self.getter {
             Some(callee) => Some(ReadPlan::Call {
                 getters: vec![AccessorCall { receiver, callee }],
                 data: self.data,
             }),
-            None => self.data.map(|data| ReadPlan::Value(data.fact)),
+            None => self.data.map(ReadPlan::Value),
         };
         Access::from_paths(normal, self.throws)
     }
 }
 
 #[derive(Default)]
-struct ReadCollector {
-    data: LookupValues,
+struct ReadCollector<D> {
+    data: Option<D>,
     getters: LookupValues,
     throws: bool,
     opaque: bool,
 }
 
-impl ReadCollector {
+impl<D: ReadValues> ReadCollector<D> {
     fn add(
         &mut self,
         descriptor: ResolvedDescriptor<'_>,
-        bindings: &CellStore,
+        environment: &Environment,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         let undefined = Fact::Primitive(Value::Undefined);
         match descriptor {
-            ResolvedDescriptor::Absent => self.data.add(Some(&undefined), budget)?,
-            ResolvedDescriptor::Data(value) => self.data.add(value.value(bindings), budget)?,
+            ResolvedDescriptor::Absent => self.add_data(Some(&undefined), environment, budget)?,
+            ResolvedDescriptor::Data(value) => {
+                self.add_data(value.value(&environment.bindings), environment, budget)?
+            }
             ResolvedDescriptor::Accessor(accessor) => match &accessor.get {
                 AccessorEndpoint::Unknown => self.opaque = true,
                 AccessorEndpoint::Known { callee, missing } => {
                     if *missing {
-                        self.data.add(Some(&undefined), budget)?;
+                        self.add_data(Some(&undefined), environment, budget)?;
                     }
                     if let Some(getter) = callee {
                         self.getters.add(Some(getter), budget)?;
@@ -1639,16 +1708,32 @@ impl ReadCollector {
         Ok(())
     }
 
-    fn finish(self, budget: &WorkBudget) -> Result<Option<ReadResolution>, BudgetExceeded> {
+    fn add_data(
+        &mut self,
+        value: Option<&Fact>,
+        environment: &Environment,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.data
+            .get_or_insert_with(D::default)
+            .insert(environment, value, budget)
+    }
+
+    fn finish(
+        self,
+        budget: &WorkBudget,
+    ) -> Result<Option<ReadResolution<D::Output>>, BudgetExceeded> {
         if self.opaque {
             return Ok(None);
         }
-        let data = if matches!(self.data, LookupValues::Unseen) {
-            None
-        } else {
-            Some(DataRead {
-                fact: self.data.finish(budget)?,
-            })
+        let data = match self.data {
+            Some(data) => {
+                let Some(data) = data.collect(budget)? else {
+                    return Ok(None);
+                };
+                Some(data)
+            }
+            None => None,
         };
         Ok(Some(ReadResolution {
             data,
@@ -1732,6 +1817,35 @@ impl MethodCandidateBuilder {
             self.candidates.callable = Some(Fact::Objects(locations.into()));
         }
         Ok(Some(self.candidates))
+    }
+}
+
+impl ReadValues for MethodCandidateBuilder {
+    type Output = MethodCandidates;
+
+    fn insert(
+        &mut self,
+        environment: &Environment,
+        value: Option<&Fact>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.add(environment, value, budget)
+    }
+
+    fn collect(self, budget: &WorkBudget) -> Result<Option<Self::Output>, BudgetExceeded> {
+        self.finish(budget)
+    }
+}
+
+impl MethodCandidates {
+    pub(super) fn join(mut self, other: Self, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        self.missing |= other.missing;
+        self.invalid |= other.invalid;
+        self.callable = match (self.callable, other.callable) {
+            (Some(left), Some(right)) => left.join(&right, budget)?,
+            (left, right) => left.or(right),
+        };
+        Ok(self)
     }
 }
 
@@ -2497,43 +2611,6 @@ impl Environment {
         })
     }
 
-    /// Property reads resolve the same descriptors as attribute queries,
-    /// but restricted intrinsic accessors throw instead of returning data.
-    fn visit_resolved_data(
-        &self,
-        locations: &Locations,
-        key: LookupKey<'_>,
-        budget: &WorkBudget,
-        mut visit: impl FnMut(Option<&Fact>) -> Result<(), BudgetExceeded>,
-    ) -> Result<Access<()>, BudgetExceeded> {
-        let undefined = Fact::Primitive(Value::Undefined);
-        let mut found = false;
-        let mut throws = false;
-        let mut opaque = false;
-        let complete = self.visit_resolved_descriptors(locations, key, budget, |descriptor| {
-            match descriptor {
-                ResolvedDescriptor::Absent => {
-                    visit(Some(&undefined))?;
-                    found = true;
-                }
-                ResolvedDescriptor::Data(value) => {
-                    visit(value.value(&self.bindings))?;
-                    found = true;
-                }
-                ResolvedDescriptor::Restricted => throws = true,
-                ResolvedDescriptor::Accessor(_) | ResolvedDescriptor::PresentOpaque(_) => {
-                    opaque = true;
-                }
-            }
-            Ok(())
-        })?;
-        Ok(if complete && !opaque {
-            Access::from_paths(found.then_some(()), throws)
-        } else {
-            Access::Opaque
-        })
-    }
-
     /// `HasProperty` needs descriptor presence, not `GetValue`. A getter
     /// (including an intrinsic throwing accessor) can be known to exist
     /// without being called. Uncertain ordinary presence is still inert;
@@ -2623,12 +2700,12 @@ impl Environment {
     /// symbol identity contributes the unlisted descriptor's alternatives:
     /// success can select a known local callable even if absence is also
     /// possible. Never identify an ambient expression with @@iterator.
-    pub(super) fn method_candidates(
+    pub(super) fn method_plan(
         &self,
         source: &Fact,
         key: Option<&str>,
         budget: &WorkBudget,
-    ) -> Result<Access<MethodCandidates>, BudgetExceeded> {
+    ) -> Result<Access<ReadPlan<MethodCandidates>>, BudgetExceeded> {
         let Fact::Objects(locations) = source else {
             return Ok(if source.is_nullish() {
                 Access::Throw
@@ -2636,17 +2713,11 @@ impl Environment {
                 Access::Opaque
             });
         };
-        let mut builder = MethodCandidateBuilder::default();
-        let resolved = self.visit_resolved_data(
+        self.object_read_plan::<MethodCandidateBuilder>(
             locations,
             key.map_or(LookupKey::UntrackedSymbol, LookupKey::String),
             budget,
-            |value| builder.add(self, value, budget),
-        )?;
-        let Some(candidates) = builder.finish(budget)? else {
-            return Ok(Access::Opaque);
-        };
-        resolved.try_map(|()| Ok(candidates))
+        )
     }
 
     pub(super) fn classify_method(
@@ -2666,10 +2737,11 @@ impl Environment {
         source: &Fact,
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
-        Ok(match self.method_candidates(source, None, budget)? {
+        Ok(match self.method_plan(source, None, budget)? {
             Access::Throw => true,
-            Access::Normal(methods) | Access::NormalOrThrow(methods) => methods.callable.is_none(),
-            Access::Opaque => false,
+            Access::Normal(ReadPlan::Value(methods))
+            | Access::NormalOrThrow(ReadPlan::Value(methods)) => methods.callable.is_none(),
+            _ => false,
         })
     }
 
@@ -2683,7 +2755,9 @@ impl Environment {
         budget: &WorkBudget,
     ) -> Result<Access<ReadPlan>, BudgetExceeded> {
         match receiver {
-            Fact::Objects(locations) => self.object_read_plan(locations, key, budget),
+            Fact::Objects(locations) => {
+                self.object_read_plan::<LookupValues>(locations, LookupKey::String(key), budget)
+            }
             Fact::Primitive(Value::String(text)) => {
                 read_string_own(text, key, budget)?.try_map(|fact| Ok(ReadPlan::Value(fact)))
             }
@@ -2691,13 +2765,13 @@ impl Environment {
         }
     }
 
-    fn object_read_plan(
+    fn object_read_plan<D: ReadValues>(
         &self,
         locations: &Locations,
-        key: &str,
+        key: LookupKey<'_>,
         budget: &WorkBudget,
-    ) -> Result<Access<ReadPlan>, BudgetExceeded> {
-        let Some(resolution) = self.resolve_read(locations, key, budget)? else {
+    ) -> Result<Access<ReadPlan<D::Output>>, BudgetExceeded> {
+        let Some(resolution) = self.resolve_read::<D>(locations, key, budget)? else {
             return Ok(Access::Opaque);
         };
         if resolution.getter.is_none() || locations.len() == 1 {
@@ -2709,7 +2783,7 @@ impl Environment {
         charge(budget, locations.len())?;
         for &id in locations.iter() {
             let receiver = Rc::from([id]);
-            let Some(path) = self.resolve_read(&receiver, key, budget)? else {
+            let Some(path) = self.resolve_read::<LookupValues>(&receiver, key, budget)? else {
                 return Ok(Access::Opaque);
             };
             if let Some(callee) = path.getter {
@@ -2728,19 +2802,16 @@ impl Environment {
         ))
     }
 
-    fn resolve_read(
+    fn resolve_read<D: ReadValues>(
         &self,
         locations: &Locations,
-        key: &str,
+        key: LookupKey<'_>,
         budget: &WorkBudget,
-    ) -> Result<Option<ReadResolution>, BudgetExceeded> {
-        let mut collector = ReadCollector::default();
-        let complete = self.visit_resolved_descriptors(
-            locations,
-            LookupKey::String(key),
-            budget,
-            |descriptor| collector.add(descriptor, &self.bindings, budget),
-        )?;
+    ) -> Result<Option<ReadResolution<D::Output>>, BudgetExceeded> {
+        let mut collector = ReadCollector::<D>::default();
+        let complete = self.visit_resolved_descriptors(locations, key, budget, |descriptor| {
+            collector.add(descriptor, self, budget)
+        })?;
         if !complete {
             return Ok(None);
         }
@@ -2760,7 +2831,7 @@ impl Environment {
                 may_skip: true,
             });
         };
-        let mut collector = ReadCollector::default();
+        let mut collector = ReadCollector::<LookupValues>::default();
         let mut may_skip = false;
         let mut eligible = false;
         let absent = source.property(key).visit_own_descriptors(|descriptor| {
@@ -2768,7 +2839,7 @@ impl Environment {
             may_skip |= enumerable != Enumerable::Yes;
             if enumerable != Enumerable::No {
                 eligible = true;
-                collector.add(descriptor, &self.bindings, budget)?;
+                collector.add(descriptor, self, budget)?;
             }
             Ok(())
         })?;
@@ -3272,7 +3343,7 @@ mod tests {
 
         let mut unknown = OwnData::new(AllocationKind::Ordinary);
         unknown.set_literal_prototype(Some(null.clone()));
-        unknown.define_unknown_key(true, Some(Fact::Primitive(Value::Number(7.0))), &budget)?;
+        unknown.define_unknown_key(Some(Fact::Primitive(Value::Number(7.0))), &budget)?;
         let unknown = heap.allocate(4, unknown, &budget)?;
         assert!(!heap.definitely_empty_enumeration(&unknown, &budget)?);
 
