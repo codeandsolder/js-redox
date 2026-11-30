@@ -1230,6 +1230,25 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_iterator_receiver_method_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,get next(){return function(){return {__proto__:null,done:false,value:this.n}}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){let p={__proto__:null,next(){return {__proto__:null,done:false,value:this.n}}},q={__proto__:null,next(){return {__proto__:null,done:false,value:this.n-2}}};return flag?{__proto__:p,n:7}:{__proto__:q,n:9}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o=flag?{__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}:{__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return 9}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:0}},return(){r[0]=this.n;return {}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:0}},return(){r[0]=this.n-2;return {}}}}};let r=[0];let [x]=o;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next:0,get return(){return function(){r[0]=this.n;return {}}}}:{__proto__:null,n:9,next:null,return(){r[0]=this.n-2;return {}}}}};let r=[0];let []=o;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n}}}}};let [x]=o,r=[x];return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let r=[0];for(let x of o){r[0]=x;break;}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){throw 1}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return {}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}[f(true),f(false)];",
+        "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return unknown()}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}[f(true,()=>({done:false,value:8})),f(false,()=>({done:false,value:8}))];",
+    ];
+    script_eval_runtime_equivalence_checked(&sources, "iterator-receiver-method", |_, _| {})
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_activation_result_domains_runtime_equivalence() -> Result<()> {
     let sources = [
         "function f(flag){let o={__proto__:null,get [Symbol.iterator](){if(flag)return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}};return null;}};let [x]=o,r=[x];return r[0];}[f(true),(()=>{try{f(false)}catch(e){return e.name}})()];",
