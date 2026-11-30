@@ -1296,6 +1296,43 @@ fn call_to_sink(
     Ok(None)
 }
 
+fn function_to_sink(
+    function: &oxc_ast::ast::Function<'_>,
+    sink: Sink,
+    evaluator: &Evaluator<'_, '_, '_>,
+    state: &mut EvalState,
+) -> Result<Option<RecoveredByteArtifact>, BudgetExceeded> {
+    *state = EvalState::default();
+    let Some(body) = &function.body else {
+        return Ok(None);
+    };
+    statements_to_sink(&body.statements, sink, evaluator, state)
+}
+
+fn object_to_sink(
+    object: &oxc_ast::ast::ObjectExpression<'_>,
+    sink: Sink,
+    evaluator: &Evaluator<'_, '_, '_>,
+    state: &mut EvalState,
+) -> Result<Option<RecoveredByteArtifact>, BudgetExceeded> {
+    for item in &object.properties {
+        match item {
+            ObjectPropertyKind::ObjectProperty(property)
+                if span_contains(property.value.span(), sink.span) =>
+            {
+                return expression_to_sink(&property.value, sink, evaluator, state);
+            }
+            ObjectPropertyKind::MethodProperty(method)
+                if span_contains(method.value.span, sink.span) =>
+            {
+                return function_to_sink(&method.value, sink, evaluator, state);
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 fn expression_to_sink(
     expression: &Expression<'_>,
     sink: Sink,
@@ -1372,34 +1409,9 @@ fn expression_to_sink(
             }
             Ok(None)
         }
-        Expression::ObjectExpression(object) => {
-            for item in &object.properties {
-                match item {
-                    ObjectPropertyKind::ObjectProperty(property)
-                        if span_contains(property.value.span(), sink.span) =>
-                    {
-                        return expression_to_sink(&property.value, sink, evaluator, state);
-                    }
-                    ObjectPropertyKind::MethodProperty(method)
-                        if span_contains(method.value.span, sink.span) =>
-                    {
-                        *state = EvalState::default();
-                        let Some(body) = &method.value.body else {
-                            return Ok(None);
-                        };
-                        return statements_to_sink(&body.statements, sink, evaluator, state);
-                    }
-                    _ => {}
-                }
-            }
-            Ok(None)
-        }
+        Expression::ObjectExpression(object) => object_to_sink(object, sink, evaluator, state),
         Expression::FunctionExpression(function) => {
-            *state = EvalState::default();
-            let Some(body) = function.body.as_ref() else {
-                return Ok(None);
-            };
-            statements_to_sink(&body.statements, sink, evaluator, state)
+            function_to_sink(function, sink, evaluator, state)
         }
         Expression::ArrowFunctionExpression(function) => {
             let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &function.body else {
@@ -1474,11 +1486,7 @@ fn statement_to_sink(
             Ok(None)
         }
         Statement::FunctionDeclaration(function) => {
-            *state = EvalState::default();
-            let Some(body) = function.body.as_ref() else {
-                return Ok(None);
-            };
-            statements_to_sink(&body.statements, sink, evaluator, state)
+            function_to_sink(function, sink, evaluator, state)
         }
         Statement::ReturnStatement(statement) => {
             let Some(argument) = statement
