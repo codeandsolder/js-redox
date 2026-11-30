@@ -22,12 +22,17 @@ pub(super) enum KeyPresence {
 }
 
 impl Property {
-    pub(super) const fn key_presence(&self) -> KeyPresence {
+    pub(super) fn key_presence(&self) -> KeyPresence {
         let enumerable = match self {
             Self::Absent => return KeyPresence::Absent,
             Self::Restricted => return KeyPresence::Hidden,
             Self::Data(data) => data.enumerable,
-            Self::Accessor(_) => Enumerable::Yes,
+            Self::Accessor(accessor) => {
+                if accessor.absent {
+                    return KeyPresence::Unknown;
+                }
+                accessor.enumerability()
+            }
             Self::PresentOpaque(enumerable) => *enumerable,
             Self::MaybeData(_) | Self::Opaque => return KeyPresence::Unknown,
         };
