@@ -764,8 +764,26 @@ fn depythonify_safe_deob_reaching_heap_dispatch_runtime_equivalence() -> Result<
         "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[1]:var hidden=42;break;case a[0]:7;break;}break;}typeof hidden;",
         "let a=[[],[]];for(let state=a[1];true;){switch(state){default:23;case a[0]:31;break;case a[1]:44;break;}break;}",
         "let a=[[],[]],f=[null];for(let state=a[0],i=0;i<1;f[0]=()=>i,i++){switch(state){case a[0]:-0;continue;}break;}f[0]();",
+        "let a=[[],[]];7;for(let state=a[0];false;){switch(state){case a[0]:9;break;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:state=a[1];3;continue;case a[1]:var x;break;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){42;switch(state){case a[0]:state=a[1];3;continue;case a[1]:;break;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:3;case a[1]:var x;break;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:try{3;}finally{9;}break;}break;}",
+        "let a=[[],[]];for(let state=a[0],i=0;i<1;i++){switch(state){case a[0]:-0;continue;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:if(false)9;break;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:try{throw 7;}catch(e){e;}finally{9;}break;}break;}",
+        "let a=[[],[]];outer:for(let state=a[0];true;){switch(state){case a[0]:3;break outer;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:eval('state');break;}break;}",
+        "let a=[[],[]];for(let state=a[0];true;){switch(state){case (events.push('label'),a[0]):7;break;}break;}",
     ];
-    script_runtime_equivalence(&sources, "reaching-heap-dispatch", false)
+    script_eval_runtime_equivalence_checked(&sources, "reaching-heap-dispatch", |index, result| {
+        assert_eq!(
+            count(&result.report, "reaching_heap_dispatch") > 0,
+            index < sources.len() - 3,
+            "fixture {index}: {}",
+            result.source
+        );
+    })
 }
 
 #[test]
