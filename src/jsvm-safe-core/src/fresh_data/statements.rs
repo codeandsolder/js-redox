@@ -1,7 +1,7 @@
 //! Ordered statement evaluation with explicit normal and abrupt completions.
 use super::{
     flow::{CompletionValue, Flow, Transfer},
-    Analyzer, Environment, Fact, Value,
+    Analyzer, Environment,
 };
 use oxc_ast::ast::{
     BlockStatement, Declaration, Expression, ForStatementLeft, IfStatement, Statement,
