@@ -13,7 +13,7 @@ use super::{
 /// The next property is not re-read between steps; return is looked up
 /// only on an abrupt close. Unknown protocol records remain opaque.
 pub(super) struct ProtocolIterator {
-    next: Vec<ProtocolMethod>,
+    next: Vec<Option<ProtocolMethod>>,
     remaining: usize,
 }
 
@@ -77,6 +77,7 @@ impl ReturnDomain for Option<ProtocolObjects> {
 pub(super) enum IteratorStep {
     Done,
     Value(Option<Fact>),
+    Mixed(Option<Fact>),
     Opaque,
 }
 
@@ -252,7 +253,7 @@ impl Analyzer<'_, '_> {
             return Some(IteratorRecord::Done);
         }
         Some(IteratorRecord::Known(ProtocolIterator {
-            next: next?,
+            next: next?.into_iter().map(Some).collect(),
             remaining: super::loops::MAX_ITERATIONS,
         }))
     }
@@ -289,8 +290,12 @@ impl Analyzer<'_, '_> {
             iterator.next.iter().enumerate(),
             environment,
             |analyzer, (index, method), candidate| {
-                let result = analyzer.required_object_method(method, candidate)?;
-                let step = analyzer.protocol_result_step(&result, read_value, candidate)?;
+                let step = if let Some(method) = method {
+                    let result = analyzer.required_object_method(method, candidate)?;
+                    analyzer.protocol_result_step(&result, read_value, candidate)?
+                } else {
+                    IteratorStep::Done
+                };
                 Some((index, step))
             },
         )?;
@@ -298,29 +303,41 @@ impl Analyzer<'_, '_> {
             return Some(IteratorStep::Done);
         }
 
-        // A failed next/done/value path cannot take another step or close.
-        // Keep only the captured records with a reaching normal result.
-        let mut reaching = steps.iter().map(|(index, _)| *index).peekable();
+        // A failed step cannot take another step or close. An exhausted
+        // alternative reaches the continuation, but no longer has a method
+        // to invoke. All exhausted alternatives share the same no-op state
+        // after their reaching heaps have been joined.
+        let mut reaching = steps.iter().peekable();
         let mut index = 0;
-        iterator.next.retain(|_| {
-            let keep = reaching.peek() == Some(&index);
-            if keep {
-                let _ = reaching.next();
-            }
+        let mut exhausted = false;
+        iterator.next.retain_mut(|method| {
+            let step = reaching.next_if(|(at, _)| *at == index);
             index += 1;
-            keep
+            match step {
+                Some((_, IteratorStep::Done)) if !exhausted => {
+                    exhausted = true;
+                    *method = None;
+                    true
+                }
+                Some((_, IteratorStep::Value(_))) => true,
+                _ => false,
+            }
         });
 
-        let mut steps = steps.into_iter().map(|(_, step)| step);
-        let first = steps.next()?;
-        steps.try_fold(first, |left, right| match (left, right) {
-            (IteratorStep::Done, IteratorStep::Done) => Some(IteratorStep::Done),
-            (IteratorStep::Value(left), IteratorStep::Value(right)) => self
-                .heap_result(left.join(right, self.budget))
-                .map(IteratorStep::Value),
-            // A mixed done/value result needs a disjunctive continuation,
-            // not an invented common iterator state.
+        let mut values = steps.into_iter().filter_map(|(_, step)| match step {
+            IteratorStep::Value(value) => Some(value),
             _ => None,
+        });
+        let Some(first) = values.next() else {
+            return Some(IteratorStep::Done);
+        };
+        let value = values.try_fold(first, |left, right| {
+            self.heap_result(left.join(right, self.budget))
+        })?;
+        Some(if exhausted {
+            IteratorStep::Mixed(value)
+        } else {
+            IteratorStep::Value(value)
         })
     }
 
@@ -356,6 +373,9 @@ impl Analyzer<'_, '_> {
             iterator.next.iter(),
             environment,
             |analyzer, next, candidate| {
+                let Some(next) = next else {
+                    return Some(());
+                };
                 let receiver = analyzer.heap_result(next.receiver.copy(analyzer.budget))?;
                 let method = analyzer.protocol_method(receiver, Some("return"), candidate)?;
                 analyzer.close_method(&method, require_object, candidate)
@@ -557,6 +577,9 @@ impl Analyzer<'_, '_> {
         let fact = match self.step_record(iterator, read_value, environment)? {
             IteratorStep::Done => Some(Fact::Primitive(Value::Undefined)),
             IteratorStep::Value(value) => value,
+            IteratorStep::Mixed(value) => {
+                self.heap_result(value.join(Some(Fact::Primitive(Value::Undefined)), self.budget))?
+            }
             IteratorStep::Opaque => None,
         };
         Some(Evaluation { fact, inert: false })
@@ -588,7 +611,13 @@ impl Analyzer<'_, '_> {
                     self.heap_result(self.budget.consume(1))?;
                     values.push(value);
                 }
-                IteratorStep::Opaque => {
+                step @ (IteratorStep::Mixed(_) | IteratorStep::Opaque) => {
+                    // A variable-length collection needs its own array
+                    // shape alternatives. Retain the common prefix and
+                    // invalidate effects of the unmodeled remaining steps.
+                    if matches!(step, IteratorStep::Mixed(_)) {
+                        self.invalidate(environment);
+                    }
                     *iterator = IteratorRecord::Done;
                     return Some(IteratorCollection {
                         values,

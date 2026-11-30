@@ -368,7 +368,7 @@ impl Analyzer<'_, '_> {
                     self.heap_result(run.record_test_exit(environment, self.budget))?;
                     break;
                 }
-                IteratorStep::Opaque => return None,
+                IteratorStep::Mixed(_) | IteratorStep::Opaque => return None,
             };
             // Assignment and body exceptions close the record; exceptions
             // from next/done/value above do not. Include opaque exceptional
