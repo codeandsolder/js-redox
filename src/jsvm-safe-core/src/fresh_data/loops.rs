@@ -288,8 +288,8 @@ impl Analyzer<'_, '_> {
                 break;
             }
             // Only a continuing path needs the next-key guarantee. Value
-            // writes do not affect it; deletions, additions (including
-            // delete/reinsert) or opaque mutations invalidate it.
+            // writes and additions to root-only receivers do not affect
+            // it; removals, prototype additions and opaque mutations do.
             if !self.heap_result(plan.unchanged(environment, self.budget))?
                 || !self.collect_heap(environment)
             {

@@ -1271,6 +1271,11 @@ fn depythonify_safe_deob_ordered_enumeration_runtime_equivalence() -> Result<()>
         "let o={__proto__:null,a:1,b:2},p={ __proto__: null },r=[0];for(let k in o){p[k]=7;r[0]++;}[r[0],p.a,p.b];",
         "let r=[''];for(let k in {__proto__:null,a:1,b:2}){for(let j in {__proto__:null,x:1,y:2})r[0]+=(k+j);}r[0];",
         "function f(){let r=[''];for(var { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;return [r[0],n];}f();",
+        "function f(flag){let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){if(flag)o.c=3;r[0]+=k;}return [r[0],o.c];}[f(true),f(false)];",
+        "let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){if(k==='a')o.b=9;r[0]+=k;}[r[0],o.b];",
+        "let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){p.c=3;r[0]+=k;}r[0];",
+        "function f(flag){let p={__proto__:null,a:1,b:2},o={ __proto__: p },r=[''];for(let k in flag?p:o){p.c=3;r[0]+=k;}return r[0];}[f(true),f(false)];",
+        "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;delete o.c;r[0]+=k;}r[0];",
     ];
     script_eval_runtime_equivalence(&sources, "ordered-enumeration")
 }

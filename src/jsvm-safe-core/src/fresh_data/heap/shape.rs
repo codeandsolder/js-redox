@@ -46,6 +46,7 @@ impl Property {
 pub(super) struct KeyShape {
     names: Option<Rc<Vec<String>>>,
     revision: Rc<()>,
+    root_revision: Rc<()>,
 }
 
 impl Default for KeyShape {
@@ -53,17 +54,28 @@ impl Default for KeyShape {
         Self {
             names: Some(Rc::default()),
             revision: Rc::new(()),
+            root_revision: Rc::new(()),
         }
     }
 }
 
 impl KeyShape {
-    pub(super) fn changed(&mut self) {
+    fn revise(revision: &mut Rc<()>) {
         // No retained shape witness can distinguish changes to an
         // exclusively owned revision.
-        if Rc::strong_count(&self.revision) > 1 {
-            self.revision = Rc::new(());
+        if Rc::strong_count(revision) > 1 {
+            *revision = Rc::new(());
         }
+    }
+
+    fn added(&mut self) {
+        // Own-key snapshots ignore additions to the enumerated root.
+        Self::revise(&mut self.revision);
+    }
+
+    pub(super) fn changed(&mut self) {
+        self.added();
+        Self::revise(&mut self.root_revision);
     }
 
     pub(super) fn unknown(&mut self) {
@@ -75,7 +87,11 @@ impl KeyShape {
         if before == after && before != KeyPresence::Unknown {
             return;
         }
-        self.changed();
+        if before == KeyPresence::Absent {
+            self.added();
+        } else {
+            self.changed();
+        }
         if canonical_array_index_key(key).is_some() {
             return;
         }
@@ -115,6 +131,9 @@ impl KeyShape {
     }
 
     pub(super) fn join(&mut self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        if !Rc::ptr_eq(&self.root_revision, &other.root_revision) {
+            Self::revise(&mut self.root_revision);
+        }
         if Rc::ptr_eq(&self.revision, &other.revision) {
             return Ok(());
         }
@@ -129,7 +148,7 @@ impl KeyShape {
         } else {
             self.names = None;
         }
-        self.changed();
+        self.added();
         Ok(())
     }
 }
@@ -267,12 +286,35 @@ impl Properties {
     }
 }
 
-/// A complete ordinary enumeration sequence and the shape identities of
-/// every possible object/prototype involved. Values may change freely.
-/// Structural mutations invalidate the specification's exact-order guarantee.
+/// A root's own keys are snapshotted before the first yielded key.
+/// Additions to that root alone are permitted; additions anywhere in a
+/// possible prototype chain, removals and attribute changes are not.
+#[derive(Clone, Copy)]
+enum EnumerationRole {
+    Root,
+    Prototype,
+}
+
+impl EnumerationRole {
+    const fn revision(self, shape: &KeyShape) -> &Rc<()> {
+        match self {
+            Self::Root => &shape.root_revision,
+            Self::Prototype => &shape.revision,
+        }
+    }
+}
+
+struct ShapeWitness {
+    id: AllocationId,
+    role: EnumerationRole,
+    revision: Rc<()>,
+}
+
+/// Complete ordinary enumeration sequence and mutation witnesses for all
+/// possible receiver/prototype identities.
 pub(in crate::fresh_data) struct EnumerationPlan {
     pub(in crate::fresh_data) keys: Vec<String>,
-    revisions: Vec<(AllocationId, Rc<()>)>,
+    revisions: Vec<ShapeWitness>,
 }
 
 impl EnumerationPlan {
@@ -282,11 +324,16 @@ impl EnumerationPlan {
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
         charge(budget, self.revisions.len())?;
-        Ok(self.revisions.iter().all(|(id, revision)| {
+        Ok(self.revisions.iter().all(|witness| {
             environment
                 .allocations
-                .get(id)
-                .is_some_and(|data| Rc::ptr_eq(revision, &data.properties.shape.revision))
+                .get(&witness.id)
+                .is_some_and(|data| {
+                    Rc::ptr_eq(
+                        &witness.revision,
+                        witness.role.revision(&data.properties.shape),
+                    )
+                })
         }))
     }
 }
@@ -304,7 +351,7 @@ impl Environment {
             return Ok(None);
         };
         let mut ordered = HashMap::new();
-        let mut revisions = Vec::new();
+        let mut inherited = HashSet::new();
         let mut alternatives = locations.len() != 1;
         let complete = self.visit_prototype_paths(locations, budget, |data| {
             let Some((id, data)) = data else {
@@ -313,9 +360,11 @@ impl Environment {
             let Some(keys) = data.properties.ordered_keys(budget)? else {
                 return Ok(PrototypeVisit::Unknown);
             };
-            alternatives |=
-                matches!(&data.prototype, Prototype::Objects(prototypes) if prototypes.len() > 1);
-            revisions.push((id, Rc::clone(&data.properties.shape.revision)));
+            if let Prototype::Objects(prototypes) = &data.prototype {
+                charge(budget, prototypes.len())?;
+                alternatives |= prototypes.len() > 1;
+                inherited.extend(prototypes.iter().copied());
+            }
             ordered.insert(id, keys);
             Ok(PrototypeVisit::Follow)
         })?;
@@ -337,6 +386,23 @@ impl Environment {
                 .map(|key| key.len().saturating_add(1))
                 .fold(0usize, usize::saturating_add),
         )?;
+        charge(budget, ordered.capacity())?;
+        let mut revisions = Vec::with_capacity(ordered.len());
+        for &id in ordered.keys() {
+            let Some(data) = self.allocations.get(&id) else {
+                return Ok(None);
+            };
+            let role = if inherited.contains(&id) {
+                EnumerationRole::Prototype
+            } else {
+                EnumerationRole::Root
+            };
+            revisions.push(ShapeWitness {
+                id,
+                role,
+                revision: Rc::clone(role.revision(&data.properties.shape)),
+            });
+        }
         Ok(Some(EnumerationPlan {
             keys: expected.into_iter().map(str::to_owned).collect(),
             revisions,

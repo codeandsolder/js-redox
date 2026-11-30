@@ -1967,7 +1967,7 @@ mod tests {
             ("function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,y:8,x:7},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}", &[]),
             ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;}r[0];", &[]),
             ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;o.b=2;r[0]+=k;}r[0];", &[]),
-            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;r[0]+=k;}r[0];", &[]),
+            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;r[0]+=k;}r[0];", &[("r[0]",r#""ab""#)]),
             ("let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){delete p.b;r[0]+=k;}r[0];", &[]),
             ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;break;}r[0];", &[("r[0]",r#""a""#)]),
             ("let r=[0];try{for(null.x in {__proto__:null,a:1})r[0]=9;}catch{}r[0];", &[("r[0]","0")]),
@@ -1976,6 +1976,12 @@ mod tests {
             ("let o={__proto__:null,a:1,b:2},p={ __proto__: null },r=[0];for(let k in o){p[k]=7;r[0]++;}r[0];p.a;p.b;", &[("r[0]","2"),("p.a","7"),("p.b","7")]),
             ("let r=[''];for(let k in {__proto__:null,a:1,b:2}){for(let j in {__proto__:null,x:1,y:2})r[0]+=(k+j);}r[0];", &[("r[0]",r#""axaybxby""#)]),
             ("function f(){let r=[''];for(var { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;return r[0];}", &[("r[0]",r#""31""#)]),
+
+            ("function f(flag){let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){if(flag)o.c=3;r[0]+=k;}return r[0];}", &[("r[0]",r#""ab""#)]),
+            ("let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){if(k==='a')o.b=9;r[0]+=k;}r[0];", &[("r[0]",r#""ab""#)]),
+            ("let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){p.c=3;r[0]+=k;}r[0];", &[]),
+            ("function f(flag){let p={__proto__:null,a:1,b:2},o={ __proto__: p },r=[''];for(let k in flag?p:o){p.c=3;r[0]+=k;}return r[0];}", &[]),
+            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;delete o.c;r[0]+=k;}r[0];", &[]),
         ])
     }
 

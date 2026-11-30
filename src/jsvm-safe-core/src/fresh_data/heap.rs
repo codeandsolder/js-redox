@@ -2649,6 +2649,16 @@ mod tests {
         joined.join(&value_update, 2, &budget)?;
         assert!(plan.unchanged(&joined, &budget)?);
 
+        let mut added = value_update.clone();
+        assert!(added.write_normal(&target, "new", Some(&value), &budget)?);
+        assert!(plan.unchanged(&added, &budget)?);
+        let mut joined_add = value_update.clone();
+        joined_add.join(&added, 2, &budget)?;
+        assert!(plan.unchanged(&joined_add, &budget)?);
+        let mut inherited_add = value_update.clone();
+        assert!(inherited_add.write_normal(&Rc::from([0]), "new", Some(&value), &budget)?);
+        assert!(!plan.unchanged(&inherited_add, &budget)?);
+
         let mut changed = value_update;
         let Access::Normal(deletion) = changed.plan_delete(&target, "a", Some(false), &budget)?
         else {
