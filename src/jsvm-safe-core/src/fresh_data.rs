@@ -692,7 +692,10 @@ impl Analyzer<'_, '_> {
                     Some(None) => None,
                     None => next,
                 })
-            })?;
+            });
+        if self.failure.is_some() || (result.is_none() && environment.reachable()) {
+            return None;
+        }
         Some(Evaluation {
             fact: result.flatten(),
             inert: false,
@@ -709,7 +712,7 @@ impl Analyzer<'_, '_> {
         data: Option<T>,
         environment: &mut Environment,
         mut reduce: impl FnMut(&mut Self, Option<T>, Option<Fact>, &Environment) -> Option<T>,
-    ) -> Option<Option<T>> {
+    ) -> Option<T> {
         if data.is_none() {
             if let [getter] = getters.as_slice() {
                 let result = self.invoke_local_method(
@@ -719,9 +722,9 @@ impl Analyzer<'_, '_> {
                     environment,
                 )?;
                 return if environment.reachable() {
-                    reduce(self, None, result.fact, environment).map(Some)
+                    reduce(self, None, result.fact, environment)
                 } else {
-                    Some(None)
+                    None
                 };
             }
         }
@@ -742,12 +745,16 @@ impl Analyzer<'_, '_> {
             if !candidate.reachable() {
                 continue;
             }
-            result = Some(reduce(self, result, next.fact, &candidate)?);
+            let reduced = reduce(self, result, next.fact, &candidate);
+            // Even an unclassifiable normal getter result reaches the caller.
+            // Join its heap before declining the proof, rather than silently
+            // treating an opaque result as an abrupt completion.
             if !self.join_heap(environment, &candidate, first_new) {
                 return None;
             }
+            result = Some(reduced?);
         }
-        Some(result)
+        result
     }
 
     fn member(
@@ -2124,7 +2131,7 @@ mod tests {
             ("let o={__proto__:null,get [Symbol.iterator](){return 7}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,get [Symbol.iterator](){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,set [Symbol.iterator](v){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let p={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:this.x}} ,x:7}}}},o={__proto__:p};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
+            ("let p={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:this.x}} ,x:7}}}},o={__proto__: p};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
             ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
             ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}},...(flag?{next: null}:{})}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
             ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){return function(){return {}}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
@@ -2136,6 +2143,7 @@ mod tests {
             ("function f(k){let o={__proto__:null,get [k](){return 9},x:7};return o.x;}", &[("o.x","7")]),
             ("function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
             ("function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
+            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,get next(){return unknown()}}:{__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
         ])
     }
 
