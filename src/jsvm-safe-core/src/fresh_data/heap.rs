@@ -2327,7 +2327,7 @@ impl Environment {
             |value| {
                 match value {
                     Some(Fact::Primitive(Value::Null | Value::Undefined)) => {
-                        candidates.missing = true
+                        candidates.missing = true;
                     }
                     Some(Fact::Primitive(_)) => candidates.invalid = true,
                     Some(Fact::Objects(ids)) => {

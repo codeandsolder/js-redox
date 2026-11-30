@@ -588,11 +588,7 @@ impl<'ast> Analyzer<'_, 'ast> {
             self.arguments(&call.arguments, environment);
             return self.barrier(environment);
         };
-        if call
-            .arguments
-            .iter()
-            .any(|argument| argument.as_expression().is_none())
-            || !self.can_enter()
+        if !self.can_enter()
             || matches!(&activations, CallTargets::Single(activation) if activation.reflective && self.bindings.implicit_arguments_exposed(activation.scope))
         {
             self.arguments(&call.arguments, environment);
@@ -601,20 +597,17 @@ impl<'ast> Analyzer<'_, 'ast> {
 
         // Resolve the callee first, then evaluate each argument exactly once.
         // The scalar fast path and full heap path use these same values.
-        let mut arguments = Vec::with_capacity(call.arguments.len());
-        let mut inert = true;
-        for argument in &call.arguments {
-            let Some(expression) = argument.as_expression() else {
-                self.unobserved(call.span);
-                return self.barrier(environment);
-            };
-            let result = self.expression(expression, environment);
-            if !environment.reachable() {
-                return Evaluation::default();
-            }
-            inert &= result.inert;
-            arguments.push(result.fact);
+        let evaluated = self.evaluate_arguments(&call.arguments, true, environment);
+        if !environment.reachable() {
+            return Evaluation::default();
         }
+        let Some(super::EvaluatedArguments {
+            values: Some(arguments),
+            inert,
+        }) = evaluated
+        else {
+            return self.barrier(environment);
+        };
         if let Some(symbol) = named {
             if let Some(function) = self.pure_functions.get(&symbol) {
                 let values = arguments.iter().map(|fact| match fact {
@@ -643,13 +636,13 @@ impl<'ast> Analyzer<'_, 'ast> {
     }
 
     /// Invoke an already captured local method. Protocol operations have
-    /// no source-level CallExpression or argument evaluation to replay.
+    /// no source-level `CallExpression` or argument evaluation to replay.
     pub(super) fn invoke_protocol_method(
         &mut self,
         callee: &Fact,
         receiver: &Fact,
         environment: &mut Environment,
-    ) -> Option<Option<Fact>> {
+    ) -> Option<Evaluation> {
         let activations = self.captured_activations(callee, environment)?;
         if !self.can_enter() {
             return None;
@@ -666,7 +659,7 @@ impl<'ast> Analyzer<'_, 'ast> {
                 self.run_alternatives(activations, &[], Some(&receiver), environment)
             }
         };
-        Some(result.fact)
+        Some(result)
     }
 
     /// All candidate calls start after the same argument evaluation.

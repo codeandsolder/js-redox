@@ -2,7 +2,7 @@
 use super::{
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::EnumerationPlan,
-    iterators::{IteratorStep, ProtocolIterator},
+    iterators::{IteratorRecord, IteratorStep, ProtocolIterator},
     Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
 };
 use oxc_ast::ast::{
@@ -12,6 +12,8 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use oxc_syntax::scope::ScopeId;
 use work_budget::{BudgetExceeded, WorkBudget};
+
+pub(super) const MAX_ITERATIONS: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub(super) enum Loop<'a, 'ast> {
@@ -349,21 +351,24 @@ impl Analyzer<'_, '_> {
     fn execute_for_of(
         &mut self,
         node: &ForOfStatement<'_>,
-        iterator: &ProtocolIterator,
+        iterator: &mut ProtocolIterator,
         labels: &[Transfer],
         environment: &mut Environment,
     ) -> Option<Flow> {
         let mut run = LoopRun::new();
         while run.flow.normal.is_some() {
-            self.consume_iteration()?;
-            let step = self.protocol_step(iterator, environment)?;
+            let step = self.protocol_step(iterator, true, environment)?;
             if !environment.reachable() {
                 run.flow.normal = None;
                 break;
             }
-            let IteratorStep::Value(value) = step else {
-                self.heap_result(run.record_test_exit(environment, self.budget))?;
-                break;
+            let value = match step {
+                IteratorStep::Value(value) => value,
+                IteratorStep::Done => {
+                    self.heap_result(run.record_test_exit(environment, self.budget))?;
+                    break;
+                }
+                IteratorStep::Opaque => return None,
             };
             // Assignment and body exceptions close the record; exceptions
             // from next/done/value above do not. Include opaque exceptional
@@ -404,13 +409,15 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(Flow::no_paths());
         }
-        let Some(iterator) = self.acquire_protocol(&source?, environment)? else {
-            return Some(Flow::no_paths());
+        let mut iterator = match self.acquire_protocol(&source?, environment)? {
+            IteratorRecord::Known(iterator) => iterator,
+            IteratorRecord::Done => return Some(Flow::no_paths()),
+            IteratorRecord::Opaque => return None,
         };
         // The iterator and captured next method are temporary roots even
         // if user code overwrites every lexical alias to them.
         let floor = environment.protect_before(self.next_identity);
-        let result = self.execute_for_of(node, &iterator, labels, environment);
+        let result = self.execute_for_of(node, &mut iterator, labels, environment);
         environment.protect_before(floor);
         result.map(|mut flow| {
             flow.restore_floor(floor);
@@ -534,7 +541,7 @@ impl Analyzer<'_, '_> {
             .collect::<Vec<_>>();
         let outermost = self.loop_fuel.is_none();
         if outermost {
-            self.loop_fuel = Some(4096);
+            self.loop_fuel = Some(MAX_ITERATIONS);
         }
         let mut candidate = environment.clone();
         let observations = self.begin_observations(true);
