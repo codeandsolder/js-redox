@@ -670,27 +670,54 @@ impl Analyzer<'_, '_> {
     ) -> Option<Evaluation> {
         let access = self.heap_result(environment.read_plan(receiver, key, self.budget))?;
         let inert = !access.may_throw();
-        let (getter, data) = match self.access_normal(access, environment)? {
+        let (getters, data) = match self.access_normal(access, environment)? {
             heap::ReadPlan::Value(fact) => return Some(Evaluation { fact, inert }),
-            heap::ReadPlan::Call { getter, data } => (getter, data),
+            heap::ReadPlan::Call { getters, data } => (getters, data),
         };
-        let skipped = data.map(|data| (environment.clone(), self.next_identity, data.fact));
-        let mut result = self.invoke_local_method(&getter, receiver, Vec::new(), environment)?;
-        result.inert = false;
-        if let Some((skipped, first_new, data)) = skipped {
-            if environment.reachable() {
-                result.fact = match (result.fact.as_ref(), data.as_ref()) {
+        if data.is_none() {
+            if let [getter] = getters.as_slice() {
+                let mut result = self.invoke_local_method(
+                    &getter.callee,
+                    &getter.receiver,
+                    Vec::new(),
+                    environment,
+                )?;
+                result.inert = false;
+                return Some(result);
+            }
+        }
+        let base = environment.clone();
+        let first_new = self.next_identity;
+        let mut result = data.map(|data| data.fact);
+        if result.is_none() {
+            environment.terminate();
+        }
+        for getter in getters {
+            let mut candidate = base.clone();
+            let next = self
+                .invoke_local_method(&getter.callee, &getter.receiver, Vec::new(), &mut candidate)
+                .unwrap_or_else(|| self.barrier(&mut candidate));
+            if self.failure.is_some() {
+                return None;
+            }
+            if !candidate.reachable() {
+                continue;
+            }
+            result = Some(match result {
+                Some(previous) => match (previous.as_ref(), next.fact.as_ref()) {
                     (Some(left), Some(right)) => self.heap_result(left.join(right, self.budget))?,
                     _ => None,
-                };
-            } else {
-                result.fact = data;
-            }
-            if !self.join_heap(environment, &skipped, first_new) {
+                },
+                None => next.fact,
+            });
+            if !self.join_heap(environment, &candidate, first_new) {
                 return None;
             }
         }
-        Some(result)
+        Some(Evaluation {
+            fact: result.flatten(),
+            inert: false,
+        })
     }
 
     fn member(
@@ -2124,6 +2151,21 @@ mod tests {
             ("let n=0,o={set x(v){n=v}};for(let i=0;i<256;i++){let a=[i];}o.x=7;let r=[n];r[0];", &[("r[0]","7")]),
             ("let a=[7],o={get x(){a[0]=9;throw 1},set x(v){a[0]=v}};try{o.x+=4;}catch{}a[0];", &[("a[0]","9")]),
             ("let a=[7],o={set x(v){a[0]=9;throw 1}};try{o.x=(a[0]=4);}catch{}a[0];", &[("a[0]","9")]),
+        ])
+    }
+
+    #[test]
+    fn accessor_reads_preserve_receiver_descriptor_correlation() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let p={__proto__:null,get x(){return this.v}},q={__proto__:null,get x(){return this.v-1}},a={__proto__:p,v:7},b={__proto__:q,v:8},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,x:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v}},o=flag?a:b,r=[o.x];return r[0];}", &[]),
+            ("function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;return 0}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b,r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","0"),("r[1]","7")]),
+            ("function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;throw 1}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b;try{o.x;}catch{}let r=[n];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let p={__proto__:null,get x(){return this.v}},a={__proto__:p,v:7},b={__proto__:p,v:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o?.x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b;let {x}=o,r=[x];return r[0];}", &[("r[0]","7")]),
         ])
     }
 
