@@ -1245,6 +1245,11 @@ fn depythonify_safe_deob_computed_accessor_protocol_runtime_equivalence() -> Res
         "function f(flag){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}f(false);",
         "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}}};let f=(x)=>[x],r=f(...o);r[0];",
         "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];[r[0]]=o;r[0];",
+        "function f(k){let o={__proto__:null,x:7,get [k](){return 7}};return o.x;}[f('x'),f('y')];",
+        "function f(k){let o={__proto__:null,x:7,get [k](){return 9}};return o.x;}[f('x'),f('y')];",
+        "function f(k){let o={__proto__:null,get [k](){return 9},x:7};return o.x;}[f('x'),f('y')];",
+        "function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}[f(globalThis.Symbol),f({iterator:'other'})];",
+        "function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}[f(globalThis.Symbol),f({iterator:'other'})];",
     ];
     script_eval_runtime_equivalence_checked(&sources, "computed-accessor-protocol", |_, _| {})
 }
