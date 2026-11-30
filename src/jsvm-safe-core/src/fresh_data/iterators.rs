@@ -81,6 +81,32 @@ pub(super) enum IteratorStep {
     Opaque,
 }
 
+impl IteratorStep {
+    fn join(
+        self,
+        other: Self,
+        budget: &work_budget::WorkBudget,
+    ) -> Result<Option<Self>, work_budget::BudgetExceeded> {
+        Ok(Some(match (self, other) {
+            (Self::Opaque, _) | (_, Self::Opaque) => return Ok(None),
+            (Self::Done, Self::Done) => Self::Done,
+            (Self::Done, Self::Value(value) | Self::Mixed(value))
+            | (Self::Value(value) | Self::Mixed(value), Self::Done) => Self::Mixed(value),
+            (Self::Value(left), Self::Value(right)) => Self::Value(left.join(right, budget)?),
+            (Self::Mixed(left), Self::Value(right) | Self::Mixed(right))
+            | (Self::Value(left), Self::Mixed(right)) => Self::Mixed(left.join(right, budget)?),
+        }))
+    }
+
+    const fn may_be_done(&self) -> bool {
+        matches!(self, Self::Done | Self::Mixed(_))
+    }
+
+    const fn may_yield(&self) -> bool {
+        matches!(self, Self::Value(_) | Self::Mixed(_))
+    }
+}
+
 pub(super) enum IteratorRecord {
     Done,
     Opaque,
@@ -303,41 +329,35 @@ impl Analyzer<'_, '_> {
             return Some(IteratorStep::Done);
         }
 
-        // A failed step cannot take another step or close. An exhausted
-        // alternative reaches the continuation, but no longer has a method
-        // to invoke. All exhausted alternatives share the same no-op state
-        // after their reaching heaps have been joined.
+        // A failed step cannot take another step or close. A mixed
+        // result retains its captured method on the yielding alternative
+        // and contributes one shared no-op exhausted alternative.
         let mut reaching = steps.iter().peekable();
         let mut index = 0;
         let mut exhausted = false;
-        iterator.next.retain_mut(|method| {
+        iterator.next.retain(|_| {
             let step = reaching.next_if(|(at, _)| *at == index);
             index += 1;
-            match step {
-                Some((_, IteratorStep::Done)) if !exhausted => {
-                    exhausted = true;
-                    *method = None;
-                    true
-                }
-                Some((_, IteratorStep::Value(_))) => true,
-                _ => false,
-            }
+            step.is_some_and(|(_, step)| {
+                exhausted |= step.may_be_done();
+                step.may_yield()
+            })
         });
+        if exhausted {
+            self.heap_result(self.budget.consume(1))?;
+            iterator.next.push(None);
+        }
 
-        let mut values = steps.into_iter().filter_map(|(_, step)| match step {
-            IteratorStep::Value(value) => Some(value),
-            _ => None,
-        });
-        let Some(first) = values.next() else {
-            return Some(IteratorStep::Done);
-        };
-        let value = values.try_fold(first, |left, right| {
-            self.heap_result(left.join(right, self.budget))
-        })?;
-        Some(if exhausted {
-            IteratorStep::Mixed(value)
-        } else {
-            IteratorStep::Value(value)
+        self.join_iterator_steps(steps.into_iter().map(|(_, step)| step))
+    }
+
+    fn join_iterator_steps(
+        &mut self,
+        mut steps: impl Iterator<Item = IteratorStep>,
+    ) -> Option<IteratorStep> {
+        let first = steps.next()?;
+        steps.try_fold(first, |left, right| {
+            self.heap_result(left.join(right, self.budget))?
         })
     }
 
@@ -347,10 +367,56 @@ impl Analyzer<'_, '_> {
         read_value: bool,
         environment: &mut Environment,
     ) -> Option<IteratorStep> {
-        let done = self.protocol_read(result, "done", environment)?.fact;
-        if !environment.reachable() || done?.truthy() {
+        // A result object is itself a receiver. Do not mix the done
+        // descriptor of one object with the value descriptor of another.
+        let steps =
+            self.protocol_receivers(result, environment, |analyzer, receiver, candidate| {
+                analyzer.protocol_receiver_step(&receiver, read_value, candidate)
+            })?;
+        if !environment.reachable() {
             return Some(IteratorStep::Done);
         }
+        self.join_iterator_steps(steps.into_iter())
+    }
+
+    fn protocol_receiver_step(
+        &mut self,
+        result: &Fact,
+        read_value: bool,
+        environment: &mut Environment,
+    ) -> Option<IteratorStep> {
+        let done = self.protocol_read(result, "done", environment)?.fact;
+        if !environment.reachable() {
+            return Some(IteratorStep::Done);
+        }
+        match done {
+            Some(done) if done.truthy() => Some(IteratorStep::Done),
+            Some(_) => self.protocol_yield(result, read_value, environment),
+            None => {
+                // A successfully read but unknown value may be truthy or
+                // falsy. Evaluate value only on the latter alternative.
+                let steps = self.protocol_alternatives(
+                    [true, false].into_iter(),
+                    environment,
+                    |analyzer, done, candidate| {
+                        if done {
+                            Some(IteratorStep::Done)
+                        } else {
+                            analyzer.protocol_yield(result, read_value, candidate)
+                        }
+                    },
+                )?;
+                self.join_iterator_steps(steps.into_iter())
+            }
+        }
+    }
+
+    fn protocol_yield(
+        &mut self,
+        result: &Fact,
+        read_value: bool,
+        environment: &mut Environment,
+    ) -> Option<IteratorStep> {
         let value = if read_value {
             self.protocol_read(result, "value", environment)?.fact
         } else {
