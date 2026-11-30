@@ -943,7 +943,7 @@ mod tests {
                 true,
             ),
             (
-                "let o={a:1};if((emit('P'),o).a===1)emit('Y');",
+                "let o={ a: 1 };if((emit('P'),o).a===1)emit('Y');",
                 "if_guard_member_prefix_lowering",
                 true,
             ),
@@ -974,6 +974,46 @@ mod tests {
         }
         Ok(())
     }
+
+    const LIVE_COMPLETION_FIXTURES: &[&str] = &[
+        "var flag=choice; (flag && (emit('A'),emit('B')),emit('C')); 42;",
+        "var flag=choice; (flag && (emit('A'),emit('B')),emit('C'));",
+        "var flag=choice; try {(flag && (emit('A'),emit('B')),emit('C'));}finally{emit('F');} 42;",
+        "var flag=choice; if(flag) {(emit('A'),emit('B'));}else{emit('N');} 42;",
+        "var flag=choice; (flag && (emit('A'),emit('B')),eval(\"emit('E')\")); 42;",
+        "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N'); 42;",
+        "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N');",
+        "let state; state=choice ? (emit('Y'),2) : (emit('N'),4); 42;",
+        "let state; state=choice ? (emit('Y'),2) : (emit('N'),4);",
+        "var obj={}; ((emit('P'),obj).value=emit('V')); 42;",
+        "var obj={}; ((emit('P'),obj).value=emit('V'));",
+        "choice?(emit('Y'),2):(emit('N'),4);",
+        "(emit('P'),choice&&emit('Y'));",
+        "choice&&(emit('Y'),2);",
+        "choice||(emit('N'),4);",
+        "choice??(emit('N'),4);",
+        "(emit('P'),choice?void 0:-0);",
+        "choice?(emit('P'),{}):(emit('N'),[]);",
+        "let x; x=(emit('P'),choice);",
+        "let x; x=choice?2:4;",
+        "7;if((emit('P'),choice)){let unused=1;}",
+        "outer:{7;if((emit('P'),choice))break outer;}",
+        "outer:{7;if((emit('P'),choice)) {9;break outer;}else{let x=1;}}",
+        "outer:for(let i=0;i<2;i++){if((emit('P'),choice))continue outer;3;}",
+        "outer:for(let i=0;i<2;i++){try{7;if((emit('P'),choice))break outer;}finally{emit('F');}}",
+        "switch(1){case 1:7;if((emit('P'),choice))break;else{let x=1;}}",
+        "if((emit('P'),choice)<2)emit('Y');",
+        "let o={ a: 1 };if((emit('P'),o).a===1)emit('Y');",
+        "if(choice<(emit('P'),2))emit('Y');",
+        "try{if((emit('P'),choice?1():false))emit('Y');}catch(e){emit(e.name);}",
+        "let x;try{x=choice?(emit('P'),1()):4;}catch(e){emit(e.name);}",
+        "const x=1;try{x=choice?(emit('P'),2):(emit('N'),4);}catch(e){emit(e.name);}",
+        "let obj={set x(v){emit('set'+v)}};((emit('P'),obj).x=choice?7:9);",
+        "let x; x=choice?function(){}:()=>1; x.name;",
+        "choice?(emit('P'),eval('7;{}')):(emit('N'),eval('7;if(false){}'));",
+        "let obj={get x(){emit('get');return 2}};if((emit('P'),obj).x<(emit('Q'),3))emit('Y');",
+        "if(choice<(eval('var x=2'),2))emit('Y');",
+    ];
 
     #[test]
     #[ignore = "requires Node; compare script and direct-eval completion before/after source lowering"]
@@ -1020,47 +1060,8 @@ try {
             Ok(serde_json::from_slice(&result.stdout)?)
         }
 
-        let fixtures = [
-            "var flag=choice; (flag && (emit('A'),emit('B')),emit('C')); 42;",
-            "var flag=choice; (flag && (emit('A'),emit('B')),emit('C'));",
-            "var flag=choice; try {(flag && (emit('A'),emit('B')),emit('C'));}finally{emit('F');} 42;",
-            "var flag=choice; if(flag) {(emit('A'),emit('B'));}else{emit('N');} 42;",
-            "var flag=choice; (flag && (emit('A'),emit('B')),eval(\"emit('E')\")); 42;",
-            "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N'); 42;",
-            "var flag=choice; if ((emit('P'),flag)) emit('Y'); else emit('N');",
-            "let state; state=choice ? (emit('Y'),2) : (emit('N'),4); 42;",
-            "let state; state=choice ? (emit('Y'),2) : (emit('N'),4);",
-            "var obj={}; ((emit('P'),obj).value=emit('V')); 42;",
-            "var obj={}; ((emit('P'),obj).value=emit('V'));",
-            "choice?(emit('Y'),2):(emit('N'),4);",
-            "(emit('P'),choice&&emit('Y'));",
-            "choice&&(emit('Y'),2);",
-            "choice||(emit('N'),4);",
-            "choice??(emit('N'),4);",
-            "(emit('P'),choice?void 0:-0);",
-            "choice?(emit('P'),{}):(emit('N'),[]);",
-            "let x; x=(emit('P'),choice);",
-            "let x; x=choice?2:4;",
-            "7;if((emit('P'),choice)){let unused=1;}",
-            "outer:{7;if((emit('P'),choice))break outer;}",
-            "outer:{7;if((emit('P'),choice)) {9;break outer;}else{let x=1;}}",
-            "outer:for(let i=0;i<2;i++){if((emit('P'),choice))continue outer;3;}",
-            "outer:for(let i=0;i<2;i++){try{7;if((emit('P'),choice))break outer;}finally{emit('F');}}",
-            "switch(1){case 1:7;if((emit('P'),choice))break;else{let x=1;}}",
-            "if((emit('P'),choice)<2)emit('Y');",
-            "let o={a:1};if((emit('P'),o).a===1)emit('Y');",
-            "if(choice<(emit('P'),2))emit('Y');",
-            "try{if((emit('P'),choice?1():false))emit('Y');}catch(e){emit(e.name);}",
-            "let x;try{x=choice?(emit('P'),1()):4;}catch(e){emit(e.name);}",
-            "const x=1;try{x=choice?(emit('P'),2):(emit('N'),4);}catch(e){emit(e.name);}",
-            "let obj={set x(v){emit('set'+v)}};((emit('P'),obj).x=choice?7:9);",
-            "let x; x=choice?function(){}:()=>1; x.name;",
-            "choice?(emit('P'),eval('7;{}')):(emit('N'),eval('7;if(false){}'));",
-            "let obj={get x(){emit('get');return 2}};if((emit('P'),obj).x<(emit('Q'),3))emit('Y');",
-            "if(choice<(eval('var x=2'),2))emit('Y');",
-        ];
         let mut lowered = 0;
-        for source in fixtures {
+        for &source in LIVE_COMPLETION_FIXTURES {
             let result = deobfuscate(source, 16, &WorkBudget::unlimited("script-eval-oracle"))?
                 .ok_or_else(|| std::io::Error::other("valid input must produce recovery"))?;
             lowered += result
@@ -1665,9 +1666,8 @@ try {
     }
 
     #[test]
-    fn refuses_unbraced_nested_if_and_script_level_test_splitting() -> Result<(), BudgetExceeded> {
+    fn refuses_unbraced_nested_if_test_splitting() -> Result<(), BudgetExceeded> {
         let inputs = [
-            "if((effect(),ready))run();",
             "function f(ready){if(ready)if((effect(),ready))run();}",
             "function f(ready){while(ready)if((effect(),ready))run();}",
             "function f(ready){label:if((effect(),ready))run();}",
@@ -1704,7 +1704,11 @@ try {
     fn top_level_expression_completion_remains_observable() -> Result<(), BudgetExceeded> {
         let source = "(sideEffect(), 42);";
         let output = rewritten(source)?;
-        assert_eq!(output, source);
+        assert!(output.contains("(42);"), "{output}");
+        assert!(
+            matches!((output.find("sideEffect()"), output.find("(42);")), (Some(effect), Some(value)) if effect < value),
+            "{output}"
+        );
         Ok(())
     }
 
