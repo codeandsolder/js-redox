@@ -540,6 +540,108 @@ impl Property {
     }
 }
 
+/// Presence and enumeration attributes are independent of property values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyPresence {
+    Absent,
+    Hidden,
+    Enumerable,
+    Unknown,
+}
+
+impl Property {
+    const fn key_presence(&self) -> KeyPresence {
+        let enumerable = match self {
+            Self::Absent => return KeyPresence::Absent,
+            Self::Restricted => return KeyPresence::Hidden,
+            Self::Data(data) => data.enumerable,
+            Self::PresentOpaque(enumerable) => *enumerable,
+            Self::MaybeData(_) | Self::Opaque => return KeyPresence::Unknown,
+        };
+        match enumerable {
+            Enumerable::Yes => KeyPresence::Enumerable,
+            Enumerable::No => KeyPresence::Hidden,
+            Enumerable::Maybe => KeyPresence::Unknown,
+        }
+    }
+}
+
+/// Non-index strings use chronological creation order. The revision is
+/// independent of values: even a delete/reinsert restoring identical
+/// descriptors changes the identity of the shape. A retained enumeration
+/// plan can therefore detect transient structural mutations.
+#[derive(Clone)]
+struct KeyShape {
+    names: Option<Vec<String>>,
+    revision: Rc<()>,
+}
+
+impl Default for KeyShape {
+    fn default() -> Self {
+        Self {
+            names: Some(Vec::new()),
+            revision: Rc::new(()),
+        }
+    }
+}
+
+impl KeyShape {
+    fn changed(&mut self) {
+        // No retained shape witness can distinguish changes to an
+        // exclusively owned revision.
+        if Rc::strong_count(&self.revision) > 1 {
+            self.revision = Rc::new(());
+        }
+    }
+
+    fn unknown(&mut self) {
+        self.names = None;
+        self.changed();
+    }
+
+    fn insert(&mut self, key: &str, before: KeyPresence, after: KeyPresence) {
+        if before == after && before != KeyPresence::Unknown {
+            return;
+        }
+        self.changed();
+        if canonical_array_index_key(key).is_some() {
+            return;
+        }
+        if before == KeyPresence::Unknown || after == KeyPresence::Unknown {
+            self.names = None;
+        } else if let Some(names) = &mut self.names {
+            if before == KeyPresence::Absent {
+                names.push(key.to_owned());
+            } else if after == KeyPresence::Absent {
+                names.retain(|name| name != key);
+            }
+        }
+    }
+
+    fn charge_clone(&self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        if let Some(names) = &self.names {
+            charge(budget, names.len())?;
+            for name in names {
+                charge(budget, name.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn join(&mut self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        if Rc::ptr_eq(&self.revision, &other.revision) {
+            return Ok(());
+        }
+        self.charge_clone(budget)?;
+        other.charge_clone(budget)?;
+        if self.names != other.names {
+            self.names = None;
+        }
+        self.changed();
+        Ok(())
+    }
+}
+
 /// Sparse, disjoint half-open ranges of possible own array-index descriptors.
 /// Gaps are absent. The upper endpoint excludes 2^32 - 1, which is an
 /// ordinary string key rather than an array index.
@@ -675,6 +777,7 @@ struct Properties {
     listed: HashMap<String, Property>,
     unlisted: Property,
     indexed: IndexedProperties,
+    shape: KeyShape,
 }
 
 impl Default for Properties {
@@ -683,6 +786,7 @@ impl Default for Properties {
             listed: HashMap::new(),
             unlisted: Property::Absent,
             indexed: IndexedProperties::default(),
+            shape: KeyShape::default(),
         }
     }
 }
@@ -710,6 +814,8 @@ impl Properties {
     }
 
     fn insert(&mut self, key: String, property: Property) {
+        let before = self.get(&key).key_presence();
+        self.shape.insert(&key, before, property.key_presence());
         self.listed.insert(key, property);
     }
 
@@ -721,7 +827,15 @@ impl Properties {
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         charge(budget, key.len().saturating_add(next.clone_weight()))?;
-        let replacement = strength.replace(self.get(key), next, budget)?;
+        let previous = self.get(key);
+        let replacement = strength.replace(previous, next, budget)?;
+        if previous.key_presence() != KeyPresence::Absent
+            && replacement.key_presence() == KeyPresence::Absent
+            && canonical_array_index_key(key).is_none()
+        {
+            // Removing a named key scans the chronological key list.
+            self.shape.charge_clone(budget)?;
+        }
         self.insert(key.to_owned(), replacement);
         Ok(())
     }
@@ -732,7 +846,8 @@ impl Properties {
             charge(budget, key.len().saturating_add(property.clone_weight()))?;
         }
         charge(budget, self.unlisted.clone_weight())?;
-        self.indexed.charge_clone(budget)
+        self.indexed.charge_clone(budget)?;
+        self.shape.charge_clone(budget)
     }
 
     fn data_only(&self) -> bool {
@@ -752,7 +867,15 @@ impl Properties {
     /// by an explicit descriptor. Count those keys rather than expanding the
     /// interval; the exact descriptors are visited separately by enumeration.
     fn has_unlisted_enumerable_keys(&self, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
-        if self.unlisted.may_enumerate() {
+        self.has_unlisted_keys(budget, Property::may_enumerate)
+    }
+
+    fn has_unlisted_keys(
+        &self,
+        budget: &WorkBudget,
+        includes: impl Fn(&Property) -> bool,
+    ) -> Result<bool, BudgetExceeded> {
+        if includes(&self.unlisted) {
             return Ok(true);
         }
         charge(budget, self.indexed.ranges.len())?;
@@ -760,7 +883,7 @@ impl Properties {
             .indexed
             .ranges
             .iter()
-            .filter(|range| range.property.may_enumerate())
+            .filter(|range| includes(&range.property))
             .map(|range| u64::from(range.end - range.start))
             .sum::<u64>();
         if remaining == 0 {
@@ -772,8 +895,7 @@ impl Properties {
         charge(budget, self.listed.capacity())?;
         for key in self.listed.keys() {
             charge(budget, key.len())?;
-            if canonical_array_index_key(key)
-                .is_some_and(|index| self.indexed.get(index).may_enumerate())
+            if canonical_array_index_key(key).is_some_and(|index| includes(self.indexed.get(index)))
             {
                 remaining -= 1;
             }
@@ -781,11 +903,68 @@ impl Properties {
         Ok(remaining != 0)
     }
 
+    /// OwnPropertyKeys order for a complete descriptor shape: canonical
+    /// indices ascending, then non-index strings in creation order.
+    /// Symbol keys are not string enumeration candidates.
+    fn ordered_keys(
+        &self,
+        budget: &WorkBudget,
+    ) -> Result<Option<Vec<(String, bool)>>, BudgetExceeded> {
+        if self.has_unlisted_keys(budget, |property| !matches!(property, Property::Absent))? {
+            return Ok(None);
+        }
+        let Some(names) = &self.shape.names else {
+            return Ok(None);
+        };
+        charge(budget, self.listed.capacity())?;
+        let mut indexed = Vec::new();
+        let mut named_count = 0;
+        for (key, property) in &self.listed {
+            charge(budget, key.len())?;
+            let enumerable = match property.key_presence() {
+                KeyPresence::Absent => continue,
+                KeyPresence::Hidden => false,
+                KeyPresence::Enumerable => true,
+                KeyPresence::Unknown => return Ok(None),
+            };
+            if let Some(index) = canonical_array_index_key(key) {
+                indexed.push((index, key.clone(), enumerable));
+            } else {
+                named_count += 1;
+            }
+        }
+        if named_count != names.len() {
+            return Ok(None);
+        }
+        charge(
+            budget,
+            indexed
+                .len()
+                .saturating_mul(usize::try_from(indexed.len().bit_width()).unwrap_or(usize::MAX)),
+        )?;
+        indexed.sort_unstable_by_key(|(index, _, _)| *index);
+        let mut result = indexed
+            .into_iter()
+            .map(|(_, key, enumerable)| (key, enumerable))
+            .collect::<Vec<_>>();
+        for key in names {
+            charge(budget, key.len())?;
+            let enumerable = match self.get(key).key_presence() {
+                KeyPresence::Hidden => false,
+                KeyPresence::Enumerable => true,
+                _ => return Ok(None),
+            };
+            result.push((key.clone(), enumerable));
+        }
+        Ok(Some(result))
+    }
+
     fn define_unknown(
         &mut self,
         definition: &Property,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
+        self.shape.unknown();
         charge(budget, self.listed.capacity())?;
         for property in self.listed.values_mut() {
             property.charge_pair(definition, budget)?;
@@ -833,10 +1012,30 @@ impl Properties {
     }
 
     fn join(&mut self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        self.shape.join(&other.shape, budget)?;
         self.combine(other, budget, Property::join)
     }
 
     fn copy_from(&mut self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        // CopyDataProperties defines keys in source own-key order. Existing
+        // destination keys keep their creation position; only new names append.
+        let mut order = self.shape.names.take();
+        if let (Some(names), Some(source)) = (&mut order, &other.shape.names) {
+            if matches!(other.unlisted, Property::Absent) {
+                for key in source {
+                    charge(budget, key.len())?;
+                    if self.get(key).key_presence() == KeyPresence::Absent {
+                        names.push(key.clone());
+                    }
+                }
+            } else {
+                order = None;
+            }
+        } else {
+            order = None;
+        }
+        self.shape.names = order;
+        self.shape.changed();
         self.combine(other, budget, |previous, source| {
             source.copied_over(previous)
         })
@@ -915,6 +1114,7 @@ impl OwnData {
         let mut data = Self::new(AllocationKind::Callable);
         // Function-specific own descriptors (name, length, prototype,
         // arguments and caller) are not ordinary writable literal slots.
+        data.properties.shape.unknown();
         data.properties.unlisted = Property::Opaque;
         data.properties.indexed = IndexedProperties::tail(0, Property::Opaque);
         data.closure = origin;
@@ -988,6 +1188,7 @@ impl OwnData {
     /// Array spread cannot overwrite any of the already created prefix
     /// elements. Unknown later indices are data or absent, never accessors.
     pub(super) fn unknown_array_tail(&mut self, start: u32) {
+        self.properties.shape.changed();
         self.properties.indexed = IndexedProperties::tail(start, Property::maybe_data(None));
     }
 
@@ -1014,7 +1215,7 @@ impl OwnData {
         }
         for key in excluded {
             charge(budget, key.len())?;
-            properties.insert(key.clone(), Property::Absent);
+            properties.listed.insert(key.clone(), Property::Absent);
         }
         for property in properties
             .listed
@@ -1035,6 +1236,25 @@ impl OwnData {
             .indexed
             .ranges
             .retain(|range| !matches!(range.property, Property::Absent));
+        // Filter hidden/excluded names in one pass. A possible name has
+        // no exact creation order after a conditional copy.
+        if let Some(names) = &mut properties.shape.names {
+            let mut exact = true;
+            names.retain(
+                |key| match properties.listed.get(key).map(Property::key_presence) {
+                    Some(KeyPresence::Enumerable) => true,
+                    Some(KeyPresence::Absent) => false,
+                    _ => {
+                        exact = false;
+                        false
+                    }
+                },
+            );
+            if !exact {
+                properties.shape.names = None;
+            }
+        }
+        properties.shape.changed();
         Ok(properties.data_only().then_some(properties))
     }
 
@@ -1101,11 +1321,21 @@ impl OwnData {
             };
             // Truncation changes only the removed indices and length.
             charge(budget, self.properties.listed.capacity())?;
+            let mut changed = self
+                .properties
+                .indexed
+                .ranges
+                .last()
+                .is_some_and(|range| range.end > length);
             for (key, property) in &mut self.properties.listed {
                 charge(budget, key.len())?;
                 if canonical_array_index_key(key).is_some_and(|index| index >= length) {
+                    changed |= property.key_presence() != KeyPresence::Absent;
                     *property = strength.replace(property, Property::Absent, budget)?;
                 }
+            }
+            if changed {
+                self.properties.shape.changed();
             }
             self.properties.indexed.truncate(length, strength, budget)?;
             self.properties.replace(
@@ -1185,6 +1415,30 @@ enum PrototypeVisit {
     Stop,
     Follow,
     Unknown,
+}
+
+/// A complete ordinary enumeration sequence and the shape identities of
+/// every possible object/prototype involved. Values may change freely.
+/// Structural mutations invalidate the specification's exact-order guarantee.
+pub(super) struct EnumerationPlan {
+    pub(super) keys: Vec<String>,
+    revisions: Vec<(AllocationId, Rc<()>)>,
+}
+
+impl EnumerationPlan {
+    pub(super) fn unchanged(
+        &self,
+        environment: &Environment,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        charge(budget, self.revisions.len())?;
+        Ok(self.revisions.iter().all(|(id, revision)| {
+            environment
+                .allocations
+                .get(id)
+                .is_some_and(|data| Rc::ptr_eq(revision, &data.properties.shape.revision))
+        }))
+    }
 }
 
 /// A modeled operation may have ordinary and intrinsic-throw outcomes.
@@ -2032,7 +2286,9 @@ impl Environment {
         &'a self,
         locations: &Locations,
         budget: &WorkBudget,
-        mut visit: impl FnMut(Option<&'a OwnData>) -> Result<PrototypeVisit, BudgetExceeded>,
+        mut visit: impl FnMut(
+            Option<(AllocationId, &'a OwnData)>,
+        ) -> Result<PrototypeVisit, BudgetExceeded>,
     ) -> Result<bool, BudgetExceeded> {
         charge(budget, locations.len())?;
         if locations.is_empty() {
@@ -2048,7 +2304,7 @@ impl Environment {
             let Some(data) = self.allocations.get(&id) else {
                 return Ok(false);
             };
-            match visit(Some(data))? {
+            match visit(Some((id, data)))? {
                 PrototypeVisit::Stop => continue,
                 PrototypeVisit::Unknown => return Ok(false),
                 PrototypeVisit::Follow => {}
@@ -2095,7 +2351,7 @@ impl Environment {
             }
         }
         self.visit_prototype_paths(locations, budget, |data| {
-            let Some(data) = data else {
+            let Some((_, data)) = data else {
                 visit(ResolvedDescriptor::Absent)?;
                 return Ok(PrototypeVisit::Stop);
             };
@@ -2196,6 +2452,94 @@ impl Environment {
         })
     }
 
+    /// Compute the ordered string-key sequence on every possible
+    /// prototype path. Shared shapes are extracted once; divergent paths
+    /// must agree on emitted keys, including hidden-key shadowing.
+    pub(super) fn enumeration_plan(
+        &self,
+        source: &Fact,
+        budget: &WorkBudget,
+    ) -> Result<Option<EnumerationPlan>, BudgetExceeded> {
+        let Fact::Objects(locations) = source else {
+            return Ok(None);
+        };
+        let mut ordered = HashMap::new();
+        let mut revisions = Vec::new();
+        let complete = self.visit_prototype_paths(locations, budget, |data| {
+            let Some((id, data)) = data else {
+                return Ok(PrototypeVisit::Stop);
+            };
+            let Some(keys) = data.properties.ordered_keys(budget)? else {
+                return Ok(PrototypeVisit::Unknown);
+            };
+            revisions.push((id, Rc::clone(&data.properties.shape.revision)));
+            ordered.insert(id, keys);
+            Ok(PrototypeVisit::Follow)
+        })?;
+        if !complete {
+            return Ok(None);
+        }
+        let mut pending = locations
+            .iter()
+            .map(|&id| (id, HashSet::new(), Vec::new()))
+            .collect::<Vec<_>>();
+        let mut expected = None;
+        while let Some((id, mut seen, mut keys)) = pending.pop() {
+            charge(budget, 1)?;
+            let (Some(own), Some(data)) = (ordered.get(&id), self.allocations.get(&id)) else {
+                return Ok(None);
+            };
+            for (key, enumerable) in own {
+                charge(budget, key.len().saturating_add(1))?;
+                if seen.insert(key.as_str()) && *enumerable {
+                    keys.push(key.as_str());
+                }
+            }
+            match &data.prototype {
+                Prototype::Null => {
+                    if let Some(expected) = &expected {
+                        charge(
+                            budget,
+                            keys.iter()
+                                .map(|key| key.len().saturating_add(1))
+                                .fold(0usize, usize::saturating_add),
+                        )?;
+                        if expected != &keys {
+                            return Ok(None);
+                        }
+                    } else {
+                        expected = Some(keys);
+                    }
+                }
+                Prototype::Objects(prototypes) => {
+                    let Some((&last, rest)) = prototypes.split_last() else {
+                        return Ok(None);
+                    };
+                    for &prototype in rest {
+                        charge(budget, seen.capacity().saturating_add(keys.len()))?;
+                        pending.push((prototype, seen.clone(), keys.clone()));
+                    }
+                    pending.push((last, seen, keys));
+                }
+                Prototype::Unknown => return Ok(None),
+            }
+        }
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        charge(
+            budget,
+            expected
+                .iter()
+                .map(|key| key.len().saturating_add(1))
+                .fold(0usize, usize::saturating_add),
+        )?;
+        Ok(Some(EnumerationPlan {
+            keys: expected.into_iter().map(str::to_owned).collect(),
+            revisions,
+        }))
+    }
+
     /// For-in does not read property values. Prove an empty enumeration
     /// from a complete ordinary prototype graph and the effective
     /// enumerability of every candidate string key. A definite hidden
@@ -2212,7 +2556,7 @@ impl Environment {
         };
         let mut keys = HashSet::new();
         let complete = self.visit_prototype_paths(locations, budget, |data| {
-            let Some(data) = data else {
+            let Some((_, data)) = data else {
                 return Ok(PrototypeVisit::Stop);
             };
             if data.properties.has_unlisted_enumerable_keys(budget)? {

@@ -90,15 +90,29 @@ impl BindingFacts {
         }
     }
 
-    fn record_iteration_binding(&mut self, left: &ForStatementLeft<'_>, body: Span) {
+    fn record_iteration_binding(
+        &mut self,
+        left: &ForStatementLeft<'_>,
+        body: Span,
+        scope: Option<ScopeId>,
+    ) {
         if let ForStatementLeft::VariableDeclaration(declaration) = left {
-            if matches!(
-                declaration.kind,
-                VariableDeclarationKind::Let | VariableDeclarationKind::Const
-            ) {
-                for declarator in &declaration.declarations {
-                    self.record_pattern(&declarator.id, body);
+            match declaration.kind {
+                VariableDeclarationKind::Let | VariableDeclarationKind::Const => {
+                    for declarator in &declaration.declarations {
+                        self.record_pattern(&declarator.id, body);
+                    }
                 }
+                VariableDeclarationKind::Var => {
+                    // A var enumeration binding performs ResolveBinding
+                    // on every assignment, even without a head initializer.
+                    if let Some(scope) = scope {
+                        for declarator in &declaration.declarations {
+                            self.var_initializer_scopes.insert(declarator.span, scope);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1040,12 +1054,12 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_for_in_statement(&mut self, node: &ForInStatement<'a>) {
-        self.record_iteration_binding(&node.left, node.body.span());
+        self.record_iteration_binding(&node.left, node.body.span(), node.scope_id.get());
         walk::walk_for_in_statement(self, node);
     }
 
     fn visit_for_of_statement(&mut self, node: &ForOfStatement<'a>) {
-        self.record_iteration_binding(&node.left, node.body.span());
+        self.record_iteration_binding(&node.left, node.body.span(), node.scope_id.get());
         walk::walk_for_of_statement(self, node);
     }
 

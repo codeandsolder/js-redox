@@ -1767,6 +1767,26 @@ mod tests {
             ),
             ("7;while(false){}", "while(false){}", Some("void 0")),
             (
+                "7;for(let k in { __proto__: null }){}",
+                "for(let k in { __proto__: null }){}",
+                Some("void 0"),
+            ),
+            (
+                "for(let k in {__proto__:null,a:1,b:2}){k;}",
+                "for(let k in {__proto__:null,a:1,b:2}){k;}",
+                Some("\"b\""),
+            ),
+            (
+                "for(let k in {__proto__:null,a:1,b:2}){k;break;}",
+                "for(let k in {__proto__:null,a:1,b:2}){k;break;}",
+                Some("\"a\""),
+            ),
+            (
+                "for(let k in {__proto__:null,a:1,b:2}){if(k==='a'){3;continue;}}",
+                "for(let k in {__proto__:null,a:1,b:2}){if(k==='a'){3;continue;}}",
+                Some("void 0"),
+            ),
+            (
                 "let i=0;do{3;i++;continue;}while(i<2);",
                 "do{3;i++;continue;}while(i<2);",
                 Some("1"),
@@ -1923,6 +1943,39 @@ mod tests {
     }
 
     #[test]
+    fn ordered_enumeration_preserves_keys_values_and_iteration_instances(
+    ) -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("let r=[0];for(let k in { __proto__: null,z:1,2:2,1:3,a:4})r[0]+=k;r[0];", &[("r[0]",r#""012za""#)]),
+            ("let o={ __proto__: null,b:1,a:2};o.b=9;let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""ba""#)]),
+            ("let o={ __proto__: null,b:1,a:2};delete o.b;o.b=9;let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""ab""#)]),
+            ("let p={ __proto__: null,z:1,b:2,1:3},o={__proto__:p,b:4,2:5,a:6};let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""2ba1z""#)]),
+            ("let p={b:1,2:2,a:3},o={__proto__:null,z:4,...p,b:5,c:6};let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""2zbac""#)]),
+            ("let r=[''];for(const k in {__proto__:null,4294967295:1,1:2,'01':3,4294967294:4})r[0]+=(k+',');r[0];", &[("r[0]",r#""1,4294967294,4294967295,01,""#)]),
+            ("let o={__proto__:null,get a(){throw 1},b:2},r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""ab""#)]),
+            ("let o={__proto__:null,a:1,b:2},r=[0];for(let k in o){o[k]++;r[0]++;}r[0];o.a;o.b;", &[("r[0]","2"),("o.a","2"),("o.b","3")]),
+            ("let r=[''];outer:for(let k in {__proto__:null,a:1,b:2,c:3}){if(k==='b')continue outer;r[0]+=k;}r[0];", &[("r[0]",r#""ac""#)]),
+            ("let r=[''];outer:for(let k in {__proto__:null,a:1,b:2,c:3}){r[0]+=k;if(k==='b')break outer;}r[0];", &[("r[0]",r#""ab""#)]),
+            ("let r=[0],f,g;for(let k in {__proto__:null,a:1,b:2}){if(k==='a')f=()=>[k];else g=()=>[k];}let a=f(),b=g();a[0];b[0];", &[("a[0]",r#""a""#),("b[0]",r#""b""#)]),
+            ("function f(){let r=[''];for(var k in {__proto__:null,a:1,b:2})r[0]+=k;return r[0];}", &[("r[0]",r#""ab""#)]),
+            ("function f(){let r=[''];for(var k=(r[0]='x') in {__proto__:null,a:1,b:2})r[0]+=k;return r[0];}", &[("r[0]",r#""xab""#)]),
+            ("let r=[''],k;for(k in {__proto__:null,a:1,b:2})r[0]+=k;r[0];", &[("r[0]",r#""ab""#)]),
+            ("let r=[''];for(r[0] in {__proto__:null,a:1,b:2}){}r[0];", &[("r[0]",r#""b""#)]),
+            ("let r=[''];for(const {length:n} in {__proto__:null,abc:1,x:2})r[0]+=n;r[0];", &[("r[0]",r#""31""#)]),
+            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o={__proto__:null};r[0]+=k;}r[0];", &[("r[0]",r#""ab""#)]),
+            ("function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,x:7,y:8},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}", &[("r[0]",r#""xy""#)]),
+            ("function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,y:8,x:7},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}", &[]),
+            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;}r[0];", &[]),
+            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;o.b=2;r[0]+=k;}r[0];", &[]),
+            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;r[0]+=k;}r[0];", &[]),
+            ("let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){delete p.b;r[0]+=k;}r[0];", &[]),
+            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;break;}r[0];", &[("r[0]",r#""a""#)]),
+            ("let r=[0];try{for(null.x in {__proto__:null,a:1})r[0]=9;}catch{}r[0];", &[("r[0]","0")]),
+            ("let r=[0];try{for(let k in {__proto__:null,a:1,b:2}){r[0]=7;throw 1;}}catch{}r[0];", &[("r[0]","7")]),
+        ])
+    }
+
+    #[test]
     fn empty_enumeration_preserves_complete_prototype_shapes() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             ("let a=[7],o={ __proto__: null };for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
@@ -1934,11 +1987,11 @@ mod tests {
             ("let a=[0],p={ __proto__: null };for(let k in (a[0]=7,{ __proto__: p })){a[0]=9;}a[0];", &[("a[0]", "7")]),
             ("let a=[7],o={ __proto__: null };outer:for(a[(a[0]=9,0)] in o){a[0]=8;break outer;}a[0];", &[("a[0]", "7")]),
             ("let a=[7],o={};for(let k in o){a[0]=9;}a[0];", &[]),
-            ("let a=[7],p={__proto__:null,x:1},o={ __proto__: p };for(let k in o){a[0]=9;}a[0];", &[]),
-            ("let a=[7],o={__proto__:null,get x(){throw 1}};for(let k in o){a[0]=9;}a[0];", &[]),
+            ("let a=[7],p={__proto__:null,x:1},o={ __proto__: p };for(let k in o){a[0]=9;}a[0];", &[("a[0]", "9")]),
+            ("let a=[7],o={__proto__:null,get x(){throw 1}};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "9")]),
             ("let o={__proto__:null,[Symbol.iterator]:7},a=[7];for(let k in o){a[0]=9;}a[0];", &[]),
             ("function f(flag){let a=[7],p={ __proto__: null },q={__proto__:null,x:1},o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}", &[]),
-            ("let a=[7],o={__proto__:null,...[1]};for(let k in o){a[0]=9;}a[0];", &[]),
+            ("let a=[7],o={__proto__:null,...[1]};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "9")]),
             ("let a=[1,2],o={__proto__:null,...a};o.length;o[0];o[1];", &[("o.length", "void 0"), ("o[0]", "1"), ("o[1]", "2")]),
             ("let a=[];a.length=7;let o={__proto__:null,...a};o.length;for(let k in o){a[0]=9;}a.length;", &[("o.length", "void 0"), ("a.length", "7")]),
         ])

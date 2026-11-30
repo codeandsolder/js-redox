@@ -26,8 +26,15 @@ pub fn canonical_array_index(value: &Value) -> Option<u32> {
 }
 
 pub fn canonical_array_index_key(key: &str) -> Option<u32> {
-    let index = key.parse::<u32>().ok()?;
-    (index != u32::MAX && index.to_string() == key).then_some(index)
+    // Canonical indices use ASCII decimal without signs or leading zeroes.
+    // Avoid allocating a decimal string for each property-key classification.
+    match key.as_bytes() {
+        [b'0'] => Some(0),
+        [b'1'..=b'9', ..] if key.len() <= 10 => {
+            key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
+        }
+        _ => None,
+    }
 }
 
 /// Convert an Oxc JavaScript string literal into Rust UTF-8.

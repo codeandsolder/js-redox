@@ -218,11 +218,32 @@ impl Analyzer<'_, '_> {
         Some(flow)
     }
 
+    /// Annex B permits an initializer in a sloppy var for-in head.
+    /// Its declaration/assignment runs before the RHS, even when the
+    /// source is nullish. Ordinary iteration bindings have no initializer.
+    pub(super) fn enumeration_initializer(
+        &mut self,
+        left: &ForStatementLeft<'_>,
+        environment: &mut Environment,
+    ) {
+        match left {
+            ForStatementLeft::VariableDeclaration(declaration)
+                if declaration
+                    .declarations
+                    .iter()
+                    .any(|declarator| declarator.init.is_some()) =>
+            {
+                self.declaration(declaration, environment);
+            }
+            _ => {}
+        }
+    }
+
     /// The RHS is evaluated once, inside the loop's head lexical
     /// environment, before enumeration/iterator acquisition and any LHS
     /// assignment. Prove only the outcomes that do not enter the body.
     /// Successful arbitrary iterators/enumerators remain opaque.
-    fn enumeration_statement(
+    pub(super) fn enumeration_statement(
         &mut self,
         statement: &Statement<'_>,
         environment: &mut Environment,
@@ -235,20 +256,7 @@ impl Analyzer<'_, '_> {
             _ => return Some(self.opaque_statement(statement, environment)),
         };
         let ticket = self.enter_instance(scope, environment);
-        // Annex B permits an initializer in a sloppy var for-in head.
-        // Its declaration/assignment runs before the RHS, even when the
-        // source is nullish. Ordinary iteration bindings have no initializer.
-        match left {
-            ForStatementLeft::VariableDeclaration(declaration)
-                if declaration
-                    .declarations
-                    .iter()
-                    .any(|declarator| declarator.init.is_some()) =>
-            {
-                self.declaration(declaration, environment);
-            }
-            _ => {}
-        }
+        self.enumeration_initializer(left, environment);
         let source = self.expression(right, environment).fact;
         // The RHS value is still a temporary root. Classify its acquisition
         // before any scope-exit heap collection; neither classification
@@ -333,10 +341,11 @@ impl Analyzer<'_, '_> {
             Statement::BlockStatement(block) => return self.block_statement(block, environment),
             Statement::ForStatement(_)
             | Statement::WhileStatement(_)
-            | Statement::DoWhileStatement(_) => {
+            | Statement::DoWhileStatement(_)
+            | Statement::ForInStatement(_) => {
                 return self.bounded_loop(statement, &[], environment)
             }
-            Statement::ForInStatement(_) | Statement::ForOfStatement(_) => {
+            Statement::ForOfStatement(_) => {
                 return self.enumeration_statement(statement, environment);
             }
             Statement::IfStatement(branch) => return self.if_statement(branch, environment),

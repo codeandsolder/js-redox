@@ -1230,6 +1230,49 @@ fn depythonify_safe_deob_interprocedural_exception_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_ordered_enumeration_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "let r=[0];for(let k in { __proto__: null,z:1,2:2,1:3,a:4})r[0]+=k;r[0];",
+        "let o={ __proto__: null,b:1,a:2};o.b=9;let r=[''];for(let k in o)r[0]+=k;r[0];",
+        "let o={ __proto__: null,b:1,a:2};delete o.b;o.b=9;let r=[''];for(let k in o)r[0]+=k;r[0];",
+        "let p={ __proto__: null,z:1,b:2,1:3},o={__proto__:p,b:4,2:5,a:6};let r=[''];for(let k in o)r[0]+=k;r[0];",
+        "let p={b:1,2:2,a:3},o={__proto__:null,z:4,...p,b:5,c:6};let r=[''];for(let k in o)r[0]+=k;r[0];",
+        "let r=[''];for(const k in {__proto__:null,4294967295:1,1:2,'01':3,4294967294:4})r[0]+=(k+',');r[0];",
+        "let o={__proto__:null,get a(){events.push('getter');throw 1},b:2},r=[''];for(let k in o)r[0]+=k;r[0];",
+        "let o={__proto__:null,a:1,b:2},r=[0];for(let k in o){o[k]++;r[0]++;}[r[0],o.a,o.b];",
+        "let r=[''];outer:for(let k in {__proto__:null,a:1,b:2,c:3}){if(k==='b')continue outer;r[0]+=k;}r[0];",
+        "let r=[''];outer:for(let k in {__proto__:null,a:1,b:2,c:3}){r[0]+=k;if(k==='b')break outer;}r[0];",
+        "let r=[0],f,g;for(let k in {__proto__:null,a:1,b:2}){if(k==='a')f=()=>[k];else g=()=>[k];}let a=f(),b=g();[a[0],b[0]];",
+        "function f(){let r=[''];for(var k in {__proto__:null,a:1,b:2})r[0]+=k;return [r[0],k];}f();",
+        "function f(){let r=[''];for(var k=(r[0]='x') in {__proto__:null,a:1,b:2})r[0]+=k;return r[0];}f();",
+        "let r=[''],k;for(k in {__proto__:null,a:1,b:2})r[0]+=k;r[0];",
+        "let r=[''];for(r[0] in {__proto__:null,a:1,b:2}){}r[0];",
+        "let r=[''];for(const {length:n} in {__proto__:null,abc:1,x:2})r[0]+=n;r[0];",
+        "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o={__proto__:null};r[0]+=k;}r[0];",
+        "function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,x:7,y:8},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}[f(true),f(false)];",
+        "function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,y:8,x:7},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}[f(true),f(false)];",
+        "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;}r[0];",
+        "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;o.b=2;r[0]+=k;}r[0];",
+        "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;r[0]+=k;}r[0];",
+        "let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){delete p.b;r[0]+=k;}r[0];",
+        "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;break;}r[0];",
+        "let r=[0];try{for(null.x in {__proto__:null,a:1})r[0]=9;}catch(e){events.push(e.name)}r[0];",
+        "let r=[0];try{for(let k in {__proto__:null,a:1,b:2}){r[0]=7;throw 1;}}catch(e){events.push(e)}r[0];",
+        "7;for(let k in { __proto__: null }){}",
+        "for(let k in {__proto__:null,a:1,b:2}){k;}",
+        "for(let k in {__proto__:null,a:1,b:2}){k;break;}",
+        "for(let k in {__proto__:null,a:1,b:2}){if(k==='a'){3;continue;}}",
+        "let r=[0];for(let k in new Proxy({a:1},{ownKeys(t){r[0]++;return ['a']}})){r[0]++;}r[0];",
+        "Object.prototype.z=1;let r=[''];for(let k in {a:1})r[0]+=k;r[0];",
+        "function f(){let r=[''];try{throw 'x'}catch(k){for(var k in {__proto__:null,a:1,b:2})r[0]+=k;}return [r[0],k];}f();",
+        "let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){if(k==='a'){delete o.b;o.b=2;}r[0]+=k;}r[0];",
+        "let o={__proto__:null,a:1,b:2},r=[''];outer:for(let k in o){try{r[0]+=k;continue outer;}finally{r[0]+='!';}}r[0];",
+    ];
+    script_eval_runtime_equivalence(&sources, "ordered-enumeration")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_property_presence_runtime_equivalence() -> Result<()> {
     let sources = [
         "let o={ __proto__: null,x:7};['x' in o,'y' in o];",
