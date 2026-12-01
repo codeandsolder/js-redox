@@ -734,6 +734,20 @@ impl BindingFacts {
                 .all(|&reference| !scoping.get_reference(reference).is_write())
     }
 
+    /// One initialized lexical cell retains its value within the lifetime
+    /// of that cell. Unlike ordinary static-write stability, this excludes
+    /// hoisted var initializers (which may execute repeatedly) and live
+    /// module imports. Mutable ambient or exported cells are not private.
+    /// The caller still proves initialization at the actual read.
+    #[must_use = "Use stable cell evidence only at a proved initialized read"]
+    pub fn binding_has_stable_cell_value(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+        let flags = scoping.symbol_flags(symbol);
+        !flags.is_import()
+            && !self.is_hoisted_var(symbol)
+            && (flags.is_const_variable() || self.is_private(scoping, symbol))
+            && self.binding_has_stable_value(scoping, symbol)
+    }
+
     /// Identify a stable simple initializer's binding, not its heap contents.
     /// Mutable bindings must be private and free of all known reassignment,
     /// including mapped arguments and direct eval. A var initializer also
