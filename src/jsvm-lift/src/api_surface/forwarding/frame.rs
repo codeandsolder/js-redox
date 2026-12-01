@@ -2,8 +2,8 @@
 use super::super::{
     callables::ForwardedValue, expression_symbol, global_path, literal_data_key, static_string,
     unparenthesized, xhr_binding_is_not_reassigned, ApiBindingWitness, BTreeSet, Expression,
-    GetSpan, ObjectPropertyKind, PropertyKind, ProvenConstantEnvironment, Result, Scoping, Span,
-    SymbolId, Visit, WorkBudget,
+    GetSpan, ObjectPropertyKind, ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, Visit,
+    WorkBudget,
 };
 use super::values::{known_array, ArgumentList, ValueBuilder, ValueFrame};
 use super::FrameContext;
@@ -285,13 +285,11 @@ fn confined_reference(
             }
             AstKind::ArrayExpression(_) if !dispatch_member => in_materialized_array = true,
             AstKind::ObjectExpression(_) if !dispatch_member => in_materialized_array = false,
-            AstKind::ObjectProperty(property)
-                if !dispatch_member && property.kind == PropertyKind::Init && !property.method =>
-            {
-                if property.computed && property.key.span() == current {
+            AstKind::ObjectProperty(property) if !dispatch_member => {
+                if property.key.is_computed() && property.key.span() == current {
                     requirements.primitive = true;
                 } else if property.value.span() != current
-                    || (!property.computed
+                    || (!property.key.is_computed()
                         && literal_data_key(property, |expr| {
                             constants.exact_primitive(expr, scoping)
                         })

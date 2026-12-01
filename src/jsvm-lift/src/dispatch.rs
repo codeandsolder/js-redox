@@ -203,25 +203,20 @@ pub fn detect_object_handler_table(
     }
     let mut function_values = 0usize;
     let mut async_function_values = 0usize;
-    for property in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = property else {
-            continue;
+    for item in &object.properties {
+        let asynchronous = match item {
+            ObjectPropertyKind::ObjectProperty(property) => match &property.value {
+                Expression::FunctionExpression(function) => function.r#async,
+                Expression::ArrowFunctionExpression(function) => function.r#async,
+                _ => continue,
+            },
+            ObjectPropertyKind::MethodProperty(method) if !method.kind.is_accessor() => {
+                method.value.r#async
+            }
+            _ => continue,
         };
-        match &property.value {
-            Expression::FunctionExpression(function) => {
-                function_values += 1;
-                if function.r#async {
-                    async_function_values += 1;
-                }
-            }
-            Expression::ArrowFunctionExpression(function) => {
-                function_values += 1;
-                if function.r#async {
-                    async_function_values += 1;
-                }
-            }
-            _ => {}
-        }
+        function_values += 1;
+        async_function_values += usize::from(asynchronous);
     }
     if function_values < 8 || function_values * 2 < properties {
         return None;
@@ -370,11 +365,22 @@ mod tests {
                 a: function(){}, b: function(){}, c: function(){}, d: function(){},
                 e: function(){}, f: function(){}, g: function(){}, h: function(){}
             };
+            const methodHandlers = {
+                a(){}, b(){}, c(){}, d(){}, e(){}, f(){}, g(){}, async h(){},
+                get i(){return ()=>1;}, set j(v){}
+            };
+            const accessorOnly = {
+                get a(){}, get b(){}, get c(){}, get d(){},
+                set e(v){}, set f(v){}, set g(v){}, set h(v){}
+            };
             const arrayHandlers = [()=>0, ()=>1, ()=>2, ()=>3];
         ";
         let result = scan(source);
-        assert_eq!(result.objects.len(), 1);
+        assert_eq!(result.objects.len(), 2);
         assert_eq!(result.objects[0].function_values, 8);
+        assert_eq!(result.objects[1].properties, 10);
+        assert_eq!(result.objects[1].function_values, 8);
+        assert_eq!(result.objects[1].async_function_values, 1);
         assert_eq!(result.arrays.len(), 1);
         assert_eq!(result.arrays[0].function_values, 4);
     }

@@ -4087,6 +4087,7 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
                         ObjectPropertyKind::ObjectProperty(property) => {
                             owners.extend(self.value_owners(&property.value, kind));
                         }
+                        ObjectPropertyKind::MethodProperty(_) => {}
                         ObjectPropertyKind::SpreadProperty(spread) => {
                             owners.extend(self.value_owners(&spread.argument, kind));
                         }

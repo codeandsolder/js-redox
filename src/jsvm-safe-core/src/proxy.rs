@@ -2,7 +2,7 @@ use crate::binding_facts::BindingFacts;
 use crate::value_eval::{eval, exact_property_key, is_prototype_setter, Value};
 use crate::{direct_identifier_name, reference_is_statically_resolved_read};
 use oxc_ast::ast::{
-    BindingPattern, ComputedMemberExpression, Expression, PropertyKind, Statement,
+    BindingPattern, ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
     StaticMemberExpression,
 };
 use oxc_ast_visit::{walk, Visit};
@@ -204,33 +204,32 @@ fn analyze_proxy_object(
 ) -> HashMap<String, ProxyProperty> {
     let mut properties = HashMap::new();
     for item in &object.properties {
-        let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) = item else {
-            // A spread can overwrite any earlier own key.
+        let Some(key) = item.key().and_then(|key| exact_property_key(key, eval)) else {
+            // A spread or unknown key can overwrite any earlier own key.
             properties.clear();
             continue;
         };
-        let key = exact_property_key(&prop.key, prop.computed, eval);
-        let Some(key) = key else {
-            properties.clear();
-            continue;
-        };
-        if is_prototype_setter(prop, &key) {
-            // The special colon-form prototype setter does not write an own property.
+        if matches!(item, ObjectPropertyKind::ObjectProperty(property) if is_prototype_setter(property, &key))
+        {
             continue;
         }
-        // Later definitions replace earlier facts, including accessors and
-        // unmodeled values. Never retain a stale value after a key collision.
+        // Later definitions replace earlier facts, including accessors.
         properties.remove(&key);
-        if prop.kind != PropertyKind::Init {
-            continue;
-        }
-        if let Some(value) = eval(&prop.value) {
-            properties.insert(key, ProxyProperty::Literal(value));
-            continue;
-        }
-        let proxy = match &prop.value {
-            Expression::FunctionExpression(function) => analyze_proxy_function(function),
-            Expression::ArrowFunctionExpression(function) => analyze_proxy_arrow(function),
+        let proxy = match item {
+            ObjectPropertyKind::ObjectProperty(property) => {
+                if let Some(value) = eval(&property.value) {
+                    properties.insert(key, ProxyProperty::Literal(value));
+                    continue;
+                }
+                match &property.value {
+                    Expression::FunctionExpression(function) => analyze_proxy_function(function),
+                    Expression::ArrowFunctionExpression(function) => analyze_proxy_arrow(function),
+                    _ => None,
+                }
+            }
+            ObjectPropertyKind::MethodProperty(method) if !method.kind.is_accessor() => {
+                analyze_proxy_function(&method.value)
+            }
             _ => None,
         };
         if let Some(proxy) = proxy {

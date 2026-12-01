@@ -2476,11 +2476,7 @@ fn numeric_object_values(
         let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(property) = item else {
             return None;
         };
-        if property.kind != oxc_ast::ast::PropertyKind::Init
-            || property.computed
-            || property.method
-            || property.shorthand
-        {
+        if property.key.is_computed() || property.shorthand {
             return None;
         }
         let key = literal_property_key(&property.key)?;

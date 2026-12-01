@@ -2171,22 +2171,20 @@ impl SequentialExceptionScan<'_> {
         // before a subsequent object entry executes.
         let mut states = incoming;
         for entry in &object.properties {
+            if let Some(key) = entry.key().and_then(|key| key.as_expression()) {
+                states = self.expression(key, states)?;
+                self.roots.extend(states.iter().copied());
+            }
             match entry {
                 oxc_ast::ast::ObjectPropertyKind::SpreadProperty(spread) => {
                     states = self.expression(&spread.argument, states)?;
                     self.roots.extend(states.iter().copied());
                 }
                 oxc_ast::ast::ObjectPropertyKind::ObjectProperty(property) => {
-                    if property.computed {
-                        states = self.expression(property.key.as_expression()?, states)?;
-                        self.roots.extend(states.iter().copied());
-                    }
-                    // For accessors and methods this evaluates a
-                    // function expression, not its body. Lexical
-                    // capture is separately rejected by the
-                    // confined_exception_state proof.
                     states = self.expression(&property.value, states)?;
                 }
+                // Method creation does not evaluate the deferred body.
+                oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => {}
             }
         }
         Some(states)

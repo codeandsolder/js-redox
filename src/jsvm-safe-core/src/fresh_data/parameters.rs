@@ -23,14 +23,12 @@ fn pattern_has_expression(pattern: &BindingPattern<'_>) -> bool {
         BindingPattern::BindingIdentifier(_) => false,
         BindingPattern::AssignmentPattern(_) => true,
         BindingPattern::ObjectPattern(pattern) => {
-            pattern
-                .properties
-                .iter()
-                .any(|property| property.computed || pattern_has_expression(&property.value))
-                || pattern
-                    .rest
-                    .as_ref()
-                    .is_some_and(|rest| pattern_has_expression(&rest.argument))
+            pattern.properties.iter().any(|property| {
+                property.key.is_computed() || pattern_has_expression(&property.value)
+            }) || pattern
+                .rest
+                .as_ref()
+                .is_some_and(|rest| pattern_has_expression(&rest.argument))
         }
         BindingPattern::ArrayPattern(pattern) => {
             pattern
@@ -166,7 +164,7 @@ impl Analyzer<'_, '_> {
             if !environment.reachable() {
                 return Some(());
             }
-            let key = self.pattern_key(&property.key, property.computed, environment);
+            let key = self.pattern_key(&property.key, environment);
             if !environment.reachable() {
                 return Some(());
             }

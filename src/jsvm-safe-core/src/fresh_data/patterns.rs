@@ -100,13 +100,10 @@ impl Analyzer<'_, '_> {
     pub(super) fn pattern_key(
         &mut self,
         key: &PropertyKey<'_>,
-        computed: bool,
         environment: &mut Environment,
     ) -> Evaluation {
-        if computed {
-            let key = key
-                .as_expression()
-                .map_or_default(|key| self.key(key, environment));
+        if let Some(expression) = key.as_expression() {
+            let key = self.key(expression, environment);
             // ToPropertyKey precedes target-reference evaluation. If a
             // conversion can invoke user code, invalidate before resolving
             // any target (not merely when reading the source property).
@@ -229,7 +226,7 @@ impl Analyzer<'_, '_> {
                 Some((key, destination, property.init.as_ref()))
             }
             AssignmentTargetProperty::AssignmentTargetPropertyProperty(property) => {
-                let key = self.pattern_key(&property.name, property.computed, environment);
+                let key = self.pattern_key(&property.name, environment);
                 if !environment.reachable() {
                     return None;
                 }
