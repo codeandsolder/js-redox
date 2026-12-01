@@ -6,7 +6,9 @@ mod bitwise_algebra;
 mod bitwise_ast;
 mod bitwise_effects;
 mod browser_legacy;
+mod callable_observation;
 mod completion;
+mod constant_environment;
 mod control_flow;
 mod decoder;
 mod decoder_encoding;
@@ -34,6 +36,7 @@ pub use browser_legacy::{
     recover_browser_legacy_call_assignments, BrowserLegacyCallAssignmentRecovery,
     BrowserLegacyOpaqueSpan,
 };
+pub use constant_environment::ProvenConstantEnvironment;
 use control_flow::collect_reference_spans;
 use decoder::{analyze_decoders, decoder_call_rewrite, static_decoder_pass, Decoder};
 pub use decoder_encoding::decode_standard_base64;
@@ -44,7 +47,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ComputedMemberExpression,
     Expression, ExpressionStatement, IfStatement, LogicalExpression, Statement,
-    StaticMemberExpression, UnaryExpression, VariableDeclarationKind, WithStatement,
+    StaticMemberExpression, UnaryExpression, WithStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
@@ -67,8 +70,7 @@ pub use string_exposure::{
 };
 use string_exposure::{static_array_lookup_text, static_readonly_arrays};
 use value_eval::{
-    eval, eval_binary_expression, eval_logical, eval_unary, eval_with_resolver, js_to_uint32,
-    known_bool, Value,
+    eval, eval_binary_expression, eval_logical, eval_unary, js_to_uint32, known_bool, Value,
 };
 pub use value_eval::{
     eval as eval_static_primitive, eval_with_resolver as eval_static_primitive_with_resolver,
@@ -175,96 +177,6 @@ fn direct_identifier_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
-/// Immutable primitive bindings indexed by semantic identity and proven
-/// initialization regions, shared by reconstruction and source analysis.
-#[derive(Debug)]
-pub struct ProvenConstantEnvironment {
-    bindings: HashMap<SymbolId, Value>,
-    initialization: binding_facts::BindingFacts,
-}
-
-struct ConstValueCollector<'s, 'c> {
-    scoping: &'c Scoping,
-    constants: &'s mut ProvenConstantEnvironment,
-}
-
-impl<'a> Visit<'a> for ConstValueCollector<'_, '_> {
-    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'a>) {
-        if it.kind == VariableDeclarationKind::Const {
-            for declaration in &it.declarations {
-                let BindingPattern::BindingIdentifier(id) = &declaration.id else {
-                    continue;
-                };
-                let Some(symbol) = id.symbol_id.get() else {
-                    continue;
-                };
-                let Some(init) = &declaration.init else {
-                    continue;
-                };
-                if let Some(value) = self.constants.exact_primitive(init, self.scoping) {
-                    self.constants.bindings.insert(symbol, value);
-                }
-            }
-        }
-        walk::walk_variable_declaration(self, it);
-    }
-}
-
-impl ProvenConstantEnvironment {
-    #[must_use = "Use the returned environment to justify constant substitutions"]
-    pub fn collect(program: &oxc_ast::ast::Program<'_>, scoping: &Scoping) -> Self {
-        let mut constants = Self {
-            bindings: HashMap::new(),
-            initialization: binding_facts::BindingFacts::analyze(program, scoping),
-        };
-        // An initializer can only consume facts proved available at that
-        // source position. These dependencies are already in source order;
-        // repeatedly walking the entire AST cannot establish new dominance.
-        ConstValueCollector {
-            scoping,
-            constants: &mut constants,
-        }
-        .visit_program(program);
-        constants
-    }
-
-    /// Resolve a lexical primitive only when its initialization is proved
-    /// for this exact reference, including across later-created closures.
-    #[must_use = "Use the returned value only when identifier resolution is proven"]
-    pub fn resolve_identifier(
-        &self,
-        id: &oxc_ast::ast::IdentifierReference<'_>,
-        scoping: &Scoping,
-    ) -> Option<StaticPrimitiveValue> {
-        let symbol =
-            self.initialization
-                .initialized_reference(scoping, id.reference_id.get()?, id.span)?;
-        self.bindings.get(&symbol).cloned()
-    }
-
-    #[must_use = "Use the returned primitive only when its value is proven"]
-    pub fn exact_primitive(
-        &self,
-        expr: &Expression<'_>,
-        scoping: &Scoping,
-    ) -> Option<StaticPrimitiveValue> {
-        eval_with_resolver(expr, &|reference| {
-            let Expression::Identifier(id) = reference else {
-                return None;
-            };
-            self.resolve_identifier(id, scoping)
-        })
-    }
-
-    #[must_use = "Use the returned string only when its value is proven"]
-    pub fn exact_string(&self, expr: &Expression<'_>, scoping: &Scoping) -> Option<String> {
-        match self.exact_primitive(expr, scoping)? {
-            Value::String(value) => Some(value),
-            _ => None,
-        }
-    }
-}
-
 fn array_element(el: &ArrayExpressionElement<'_>) -> Option<Value> {
     match el {
         ArrayExpressionElement::StringLiteral(v) => string_literal_value(v).map(Value::String),
@@ -274,50 +186,6 @@ fn array_element(el: &ArrayExpressionElement<'_>) -> Option<Value> {
         ArrayExpressionElement::UnaryExpression(v) => eval_unary(v),
         _ => None,
     }
-}
-
-struct StableVarNumberCollector<'c> {
-    scoping: &'c Scoping,
-    facts: &'c binding_facts::BindingFacts,
-    candidates: HashMap<SymbolId, i64>,
-}
-
-impl<'a> Visit<'a> for StableVarNumberCollector<'_> {
-    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'a>) {
-        if it.kind == VariableDeclarationKind::Var {
-            for declaration in &it.declarations {
-                let Some(symbol) = self.facts.stable_var_initializer(self.scoping, declaration)
-                else {
-                    continue;
-                };
-                let Some(init) = &declaration.init else {
-                    continue;
-                };
-                let Some(Value::Number(number)) = eval(init) else {
-                    continue;
-                };
-                let Some(number) = exact_i64(number) else {
-                    continue;
-                };
-                self.candidates.insert(symbol, number);
-            }
-        }
-        walk::walk_variable_declaration(self, it);
-    }
-}
-
-fn collect_stable_var_numbers(
-    program: &oxc_ast::ast::Program<'_>,
-    scoping: &Scoping,
-    facts: &binding_facts::BindingFacts,
-) -> HashMap<SymbolId, i64> {
-    let mut collector = StableVarNumberCollector {
-        scoping,
-        facts,
-        candidates: HashMap::new(),
-    };
-    collector.visit_program(program);
-    collector.candidates
 }
 
 pub(crate) fn expression_integer(expr: &Expression<'_>) -> Option<i64> {
@@ -517,6 +385,7 @@ struct Collector<'s, 'c> {
     fresh_data: &'c fresh_data::FreshDataReads,
     decoders: &'c HashMap<SymbolId, Decoder>,
     constants: &'c ProvenConstantEnvironment,
+    invocation_only_scopes: &'c HashSet<ScopeId>,
     shorthand_spans: &'c HashSet<(u32, u32)>,
     proxies: &'c HashMap<SymbolId, ProxyObject>,
     pure_functions: &'c HashMap<SymbolId, PureFunction>,
@@ -1327,7 +1196,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             }
             if let Some(text) = self
                 .constants
-                .resolve_identifier(id, self.scoping)
+                .rewrite_identifier(id, self.scoping, self.invocation_only_scopes)
                 .and_then(|value| value.render_expression())
             {
                 self.push(id.span, text, "const_propagate");
@@ -2040,7 +1909,10 @@ fn transform_once(
     let semantic = semantic_ret.semantic;
     let scoping = semantic.scoping();
 
-    let constants = ProvenConstantEnvironment::collect(&program, scoping);
+    let constants = ProvenConstantEnvironment::collect(&program, scoping, budget)?;
+    let invocation_only_scopes =
+        callable_observation::CallableUses::collect(&program, scoping, &constants.initialization)
+            .invocation_only_scopes(budget)?;
     let arrays = static_readonly_arrays(&program, scoping, &constants.initialization);
     let pure_functions = collect_pure_functions(&program, scoping, &constants.initialization);
     let fresh_data = fresh_data::FreshDataReads::analyze(
@@ -2051,14 +1923,14 @@ fn transform_once(
         budget,
     )?;
     budget.checkpoint()?;
-    let reference_spans = collect_reference_spans(&program);
+    let reference_spans = &constants.reference_spans;
     budget.checkpoint()?;
     let decoder_analysis = analyze_decoders(
         source,
         &program,
         scoping,
         &constants.initialization,
-        &reference_spans,
+        reference_spans,
         budget,
     )?;
     budget.checkpoint()?;
@@ -2072,13 +1944,11 @@ fn transform_once(
     let from_char_code_aliases =
         collect_from_char_code_aliases(&program, scoping, &constants.initialization);
     budget.checkpoint()?;
-    let stable_var_numbers =
-        collect_stable_var_numbers(&program, scoping, &constants.initialization);
     let selector_dispatchers = collect_selector_dispatchers(
         &program,
         scoping,
         &constants.initialization,
-        &stable_var_numbers,
+        &constants.stable_var_numbers,
     );
     budget.checkpoint()?;
     let numeric_state_risks = NumericStateAliasRisks::analyze(&program);
@@ -2100,13 +1970,14 @@ fn transform_once(
         fresh_data: &fresh_data,
         decoders: &decoders,
         constants: &constants,
+        invocation_only_scopes: &invocation_only_scopes,
         shorthand_spans: &shorthand_spans,
         proxies: &proxies,
         pure_functions: &pure_functions,
         from_char_code_aliases: &from_char_code_aliases,
         selector_dispatchers: &selector_dispatchers,
         external_arithmetic_entries: HashMap::new(),
-        reference_spans: &reference_spans,
+        reference_spans,
         protected_spans: &protected_spans,
         // Only dynamic scopes or arguments aliases in the *relevant lexical
         // function* can expose otherwise dead local state writes. Nonlocal
@@ -2380,15 +2251,9 @@ mod tests {
         deobfuscate_with_source_mode as deobfuscate_with_source_mode_budgeted,
         expose_static_strings as expose_static_strings_budgeted,
         recover_static_decoders as recover_static_decoders_budgeted, safe_source_rejection,
-        ProvenConstantEnvironment, SafeSourceMode, SafeSourceRecovery, SafeSourceRejection,
-        SafeTransformResult, StaticDecoderRecoveryResult, StaticStringExposureResult,
+        SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, SafeTransformResult,
+        StaticDecoderRecoveryResult, StaticStringExposureResult,
     };
-    use oxc_allocator::Allocator;
-    use oxc_ast::ast::{CallExpression, Expression};
-    use oxc_ast_visit::{walk, Visit};
-    use oxc_semantic::{Scoping, SemanticBuilder};
-    use oxc_span::SourceType;
-    use rolldown_redox::ecmascript::parse_program;
 
     use work_budget::WorkBudget;
 
@@ -3197,7 +3062,8 @@ mod tests {
         assert!(
             compact.contains("state==1")
                 || compact.contains("state=1;}returnvalue;")
-                || compact.contains("log.push(value);}returnvalue;"),
+                || compact.contains("log.push(value);}returnvalue;")
+                || compact.contains("log.push(\"inner\");}returnvalue;"),
             "original return binding must survive: {}",
             result.source
         );
@@ -7574,6 +7440,39 @@ mod tests {
     }
 
     #[test]
+    fn extended_capture_rewrites_respect_callable_value_observations() {
+        for source in [
+            "function outer(){let x=7;return ()=>x}outer();",
+            "function outer(){let x=7;const f=()=>x;return f}outer();",
+            "function outer(){let x=7;function f(){return x;}sink(f);}outer();",
+            "function outer(){let x=7;const f=()=>x;const g=f;return g;}outer();",
+            "function outer(){let x=7;const f=()=>x;return f.toString();}outer();",
+            "function outer(){function f(){return x;}const x=7;return f;}outer();",
+            "1;for(;;){let secret=7;events.push(()=>secret);break;} events[0]();",
+        ] {
+            let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
+            assert!(
+                !result.transforms.contains_key("const_propagate"),
+                "{source} -> {}",
+                result.source
+            );
+        }
+        for source in [
+            "function outer(){let x=7;return (()=>x)()}outer();",
+            "function outer(){let x=7;const f=()=>x;const g=f;return g();}outer();",
+            "function outer(){function f(){return x;}let x=7;return f();}outer();",
+            "function outer(){let x=7;let f;f=function(){return x;};return f();}outer();",
+        ] {
+            let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
+            assert!(
+                result.transforms.contains_key("const_propagate"),
+                "{source} -> {}",
+                result.source
+            );
+        }
+    }
+
+    #[test]
     fn lexical_constant_resolution_respects_eval_created_variable_environments() {
         for source in [
             "const x=7;const f=()=>{eval('var x=9');return x};f();",
@@ -7666,70 +7565,6 @@ mod tests {
             result.transforms.contains_key("pure_function_eval"),
             "{}",
             result.source
-        );
-    }
-
-    #[test]
-    fn proven_constant_environment_respects_identity_and_declaration_order() {
-        struct Probe<'c> {
-            scoping: &'c Scoping,
-            constants: &'c ProvenConstantEnvironment,
-            values: Vec<Option<String>>,
-        }
-        impl<'a> Visit<'a> for Probe<'_> {
-            fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-                if matches!(&call.callee, Expression::Identifier(id) if id.name == "sink") {
-                    self.values.push(
-                        call.arguments
-                            .first()
-                            .and_then(|argument| argument.as_expression())
-                            .and_then(|expression| {
-                                self.constants.exact_string(expression, self.scoping)
-                            }),
-                    );
-                }
-                walk::walk_call_expression(self, call);
-            }
-        }
-
-        let source = r#"
-            const scheme = "https://";
-            const host = "api.example.test";
-            const exact = scheme + host;
-            sink(exact);
-            sink(later);
-            const later = "https://later.example.test";
-            let mutable = "https://mutable.example.test";
-            sink(mutable);
-            function nested() {
-                const exact = "https://nested.example.test";
-                sink(exact);
-            }
-        "#;
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::unambiguous());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let scoping = semantic.semantic.scoping();
-        let constants = ProvenConstantEnvironment::collect(&parsed.program, scoping);
-
-        let mut probe = Probe {
-            scoping,
-            constants: &constants,
-            values: Vec::new(),
-        };
-        probe.visit_program(&parsed.program);
-        assert_eq!(
-            probe.values,
-            [
-                Some("https://api.example.test".to_string()),
-                None,
-                None,
-                Some("https://nested.example.test".to_string()),
-            ]
         );
     }
 
@@ -9391,59 +9226,6 @@ console.log(d(0x10,"k"),d(0x11,"k"));
     }
 
     #[test]
-    fn proven_constants_fail_closed_on_lone_surrogate_strings() {
-        struct Probe<'c> {
-            scoping: &'c Scoping,
-            constants: &'c ProvenConstantEnvironment,
-            values: Vec<Option<String>>,
-        }
-        impl<'a> Visit<'a> for Probe<'_> {
-            fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-                if matches!(&call.callee, Expression::Identifier(id) if id.name == "sink") {
-                    self.values.push(
-                        call.arguments
-                            .first()
-                            .and_then(|argument| argument.as_expression())
-                            .and_then(|expression| {
-                                self.constants.exact_string(expression, self.scoping)
-                            }),
-                    );
-                }
-                walk::walk_call_expression(self, call);
-            }
-        }
-
-        let source = r#"
-            const normal = "hello";
-            const lone = "\uD800";
-            const cooked = `world`;
-            sink(normal);
-            sink(lone);
-            sink(cooked);
-        "#;
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::unambiguous());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let scoping = semantic.semantic.scoping();
-        let constants = ProvenConstantEnvironment::collect(&parsed.program, scoping);
-
-        let mut probe = Probe {
-            scoping,
-            constants: &constants,
-            values: Vec::new(),
-        };
-        probe.visit_program(&parsed.program);
-        assert_eq!(
-            probe.values,
-            [Some("hello".to_string()), None, Some("world".to_string())]
-        );
-    }
-
-    #[test]
     fn completion_requires_an_observed_no_op_iteration() {
         let source = "sink(1 + 2);";
         let zero = deobfuscate(source, 0).unwrap_or_else(|| unreachable!());
@@ -9603,16 +9385,16 @@ mod fixture_regressions {
         let result = checked(source);
         assert_eq!(
             result.transforms.get("selector_dispatch_specialize"),
-            Some(&6)
+            Some(&7)
         );
-        assert!(result.source.contains("dispatch(42, 9, 4)"));
+        assert!(!result.source.contains("dispatch(42, 9, 4)"));
         assert_eq!(result.source.matches("ambiguous(1, 4)").count(), 2);
     }
 
     #[test]
     fn selector_projection_preserves_activation_and_argument_effects() {
         for (source, expected) in [
-            ("function outer(){let x=7;function f(s){if(s===0)return x;return 0;}function inner(){let x=9;return f(0);}return inner();}outer();", 0),
+            ("function outer(){let x=7;function f(s){if(s===0)return x;return 0;}function inner(){let x=9;return f(0);}return inner();}outer();", 1),
             ("function outer(){let n=0;function f(s){if(++n&&s===1)return 1;if(s===0)return 2;return 3;}return [f(0),n];}outer();", 0),
             ("function outer(){function f(s,s){if(s===0)return 1;if(s===1)return 2;return 3;}return f(0,1);}outer();", 1),
             ("function f(s){if(s===0)return 1;return 2;}globalThis.f=()=>9;f(0);", 0),

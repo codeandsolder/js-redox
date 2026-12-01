@@ -1123,7 +1123,7 @@ fn analyze_validated_program<'a>(
 ) -> Result<ApiSurfaceAnalysis> {
     let scoping = semantic.scoping();
     budget.checkpoint()?;
-    let constants = ProvenConstantEnvironment::collect(program, scoping);
+    let constants = ProvenConstantEnvironment::collect(program, scoping, budget)?;
     budget.checkpoint()?;
 
     let mut callables = CallableIndex::collect(program, source, scoping, &constants);

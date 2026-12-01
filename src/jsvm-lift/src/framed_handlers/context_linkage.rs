@@ -1,0 +1,543 @@
+//! Source-level linkage of generated functions and their bound context objects.
+//!
+//! Allocation sites and property assignments describe syntax and lexical value
+//! identity, not a reaching heap or an assertion that the operations execute.
+use crate::{
+    global_builtin::{collect_global_aliases, global_constructor, GlobalAliases},
+    sha256_hex,
+};
+use anyhow::{ensure, Result};
+use jsvm_safe_core::{exact_computed_property_key, ProvenConstantEnvironment};
+use oxc_allocator::Allocator;
+use oxc_ast::{
+    ast::{Argument, Expression, Function, MemberExpression},
+    AstKind,
+};
+use oxc_semantic::{AstNodes, Semantic, SemanticBuilder};
+use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::{node::NodeId, symbol::SymbolId};
+use rolldown_redox::ecmascript::parse_program;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use work_budget::{BudgetExceeded, WorkBudget};
+
+type Coordinates = [u32; 2];
+
+const fn coordinates(span: Span) -> Coordinates {
+    [span.start, span.end]
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AllocationKind {
+    ArrayLiteral,
+    ObjectLiteral,
+}
+
+#[derive(Debug, Serialize)]
+struct Allocation {
+    span: Coordinates,
+    kind: AllocationKind,
+    enclosing_function: Option<Coordinates>,
+    direct_assignments: Vec<SlotAssignment>,
+}
+
+#[derive(Debug, Serialize)]
+struct SlotAssignment {
+    assignment_span: Coordinates,
+    property: Option<String>,
+    key_span: Coordinates,
+    value_span: Coordinates,
+    operator: String,
+    constant_value: Option<String>,
+    callable_span: Option<Coordinates>,
+    enclosing_function: Option<Coordinates>,
+}
+
+#[derive(Debug, Serialize)]
+struct BoundArgument {
+    index: usize,
+    span: Coordinates,
+    allocation_span: Option<Coordinates>,
+}
+
+#[derive(Debug, Serialize)]
+struct BindSite {
+    creation_span: Coordinates,
+    body_argument_span: Coordinates,
+    bind_span: Coordinates,
+    installer_span: Option<Coordinates>,
+    assignment_span: Option<Coordinates>,
+    assignment_target_span: Option<Coordinates>,
+    arguments: Vec<BoundArgument>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeneratedContextReport {
+    schema: &'static str,
+    source_sha256: String,
+    interpretation: &'static str,
+    bind_sites: Vec<BindSite>,
+    allocations: Vec<Allocation>,
+}
+
+#[derive(Clone, Copy)]
+enum Resolved<'a> {
+    Expression(&'a Expression<'a>),
+    Hoisted(&'a Function<'a>),
+}
+
+struct OriginIndex<'s, 'a> {
+    semantic: &'s Semantic<'a>,
+    constants: &'s ProvenConstantEnvironment,
+    globals: &'s GlobalAliases,
+    initializers: HashMap<SymbolId, &'a Expression<'a>>,
+    functions: HashMap<SymbolId, &'a Function<'a>>,
+}
+
+impl<'s, 'a> OriginIndex<'s, 'a> {
+    fn new(
+        semantic: &'s Semantic<'a>,
+        constants: &'s ProvenConstantEnvironment,
+        globals: &'s GlobalAliases,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        let mut initializers = HashMap::new();
+        let mut functions = HashMap::new();
+        let facts = constants.binding_facts();
+        let scoping = semantic.scoping();
+        let mut poller = work_budget::BudgetPoller::new(budget, 256);
+        for node in semantic.nodes().iter() {
+            if !poller.poll(1) {
+                break;
+            }
+            match node.kind() {
+                AstKind::VariableDeclaration(declaration) => {
+                    for declarator in &declaration.declarations {
+                        if let (Some(symbol), Some(initializer)) = (
+                            facts.stable_initializer_symbol(scoping, declaration.kind, declarator),
+                            &declarator.init,
+                        ) {
+                            initializers.insert(symbol, initializer);
+                        }
+                    }
+                }
+                AstKind::Function(function) if function.is_declaration() => {
+                    if let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                        functions.insert(symbol, function);
+                    }
+                }
+                _ => {}
+            }
+        }
+        poller.finish()?;
+        Ok(Self {
+            semantic,
+            constants,
+            globals,
+            initializers,
+            functions,
+        })
+    }
+
+    /// Follow stable simple bindings across lexical scopes. Every alias
+    /// edge requires initialization at that exact occurrence; names and
+    /// textual declaration order alone cannot establish an origin.
+    fn resolve(
+        &self,
+        mut expression: &'a Expression<'a>,
+        budget: &WorkBudget,
+    ) -> Result<Option<Resolved<'a>>, BudgetExceeded> {
+        let scoping = self.semantic.scoping();
+        let facts = self.constants.binding_facts();
+        let mut seen = HashSet::new();
+        loop {
+            budget.checkpoint()?;
+            expression = expression.without_parentheses();
+            let Expression::Identifier(identifier) = expression else {
+                return Ok(Some(Resolved::Expression(expression)));
+            };
+            let Some(reference) = identifier.reference_id.get() else {
+                return Ok(None);
+            };
+            let Some(symbol) = facts.resolved_symbol(scoping, reference) else {
+                return Ok(facts
+                    .proves_global_reference(scoping, reference)
+                    .then_some(Resolved::Expression(expression)));
+            };
+            if !seen.insert(symbol) {
+                return Ok(None);
+            }
+            if let Some(function) = self.functions.get(&symbol) {
+                let Some(scope) = function.scope_id.get() else {
+                    return Ok(None);
+                };
+                return Ok(
+                    (facts.hoisted_callable_at(scoping, expression, scope) == Some(symbol))
+                        .then_some(Resolved::Hoisted(function)),
+                );
+            }
+            let Some(initializer) = self.initializers.get(&symbol) else {
+                return Ok(None);
+            };
+            if self
+                .constants
+                .initialized_binding_read(expression, scoping, budget)?
+                != Some(symbol)
+            {
+                return Ok(None);
+            }
+            expression = initializer;
+        }
+    }
+
+    fn generated(
+        &self,
+        receiver: &'a Expression<'a>,
+        budget: &WorkBudget,
+    ) -> Result<Option<(Span, Span)>, BudgetExceeded> {
+        let Some(Resolved::Expression(expression)) = self.resolve(receiver, budget)? else {
+            return Ok(None);
+        };
+        let (callee, arguments) = match expression {
+            Expression::NewExpression(new) => (&new.callee, new.arguments.as_slice()),
+            Expression::CallExpression(call) if !call.optional => {
+                (&call.callee, call.arguments.as_slice())
+            }
+            _ => return Ok(None),
+        };
+        // One argument is the body source for Function(body), not a
+        // parameter string. Other constructor signatures are not this ABI.
+        let [body] = arguments else {
+            return Ok(None);
+        };
+        let Some(body) = body.as_expression() else {
+            return Ok(None);
+        };
+        let Some(Resolved::Expression(callee)) = self.resolve(callee, budget)? else {
+            return Ok(None);
+        };
+        Ok(
+            global_constructor(self.semantic.scoping(), self.globals, callee, "Function")
+                .map(|_| (expression.span(), body.span())),
+        )
+    }
+
+    fn allocation(
+        &self,
+        expression: &'a Expression<'a>,
+        budget: &WorkBudget,
+    ) -> Result<Option<(Span, NodeId, AllocationKind)>, BudgetExceeded> {
+        Ok(match self.resolve(expression, budget)? {
+            Some(Resolved::Expression(Expression::ArrayExpression(array))) => Some((
+                array.span,
+                array.node_id.get(),
+                AllocationKind::ArrayLiteral,
+            )),
+            Some(Resolved::Expression(Expression::ObjectExpression(object))) => Some((
+                object.span,
+                object.node_id.get(),
+                AllocationKind::ObjectLiteral,
+            )),
+            _ => None,
+        })
+    }
+
+    fn callable(
+        &self,
+        expression: &'a Expression<'a>,
+        budget: &WorkBudget,
+    ) -> Result<Option<Coordinates>, BudgetExceeded> {
+        Ok(match self.resolve(expression, budget)? {
+            Some(Resolved::Hoisted(function)) => Some(coordinates(function.span)),
+            Some(Resolved::Expression(Expression::FunctionExpression(function))) => {
+                Some(coordinates(function.span))
+            }
+            Some(Resolved::Expression(Expression::ArrowFunctionExpression(function))) => {
+                Some(coordinates(function.span))
+            }
+            _ => None,
+        })
+    }
+
+    fn property(&self, member: &MemberExpression<'_>) -> (Option<String>, Span) {
+        match member {
+            MemberExpression::StaticMemberExpression(member) => {
+                (Some(member.property.name.to_string()), member.property.span)
+            }
+            MemberExpression::ComputedMemberExpression(member) => (
+                exact_computed_property_key(&member.expression, |expression| {
+                    self.constants
+                        .exact_primitive(expression, self.semantic.scoping())
+                }),
+                member.expression.span(),
+            ),
+            MemberExpression::PrivateFieldExpression(member) => (None, member.field.span),
+        }
+    }
+
+    fn constant(&self, expression: &Expression<'_>) -> Option<String> {
+        self.constants
+            .exact_primitive(expression, self.semantic.scoping())
+            .and_then(|value| value.render_expression())
+    }
+}
+
+fn enclosing_function(nodes: &AstNodes<'_>, id: NodeId) -> Option<Coordinates> {
+    nodes
+        .ancestor_kinds(id)
+        .find_map(|ancestor| match ancestor {
+            AstKind::Function(function) => Some(coordinates(function.span)),
+            AstKind::ArrowFunctionExpression(function) => Some(coordinates(function.span)),
+            _ => None,
+        })
+}
+
+fn assignment_destination(
+    nodes: &AstNodes<'_>,
+    id: NodeId,
+    span: Span,
+) -> Option<(Coordinates, Coordinates)> {
+    let parent = nodes
+        .ancestor_kinds(id)
+        .find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_)))?;
+    let AstKind::AssignmentExpression(assignment) = parent else {
+        return None;
+    };
+    (assignment.operator.as_str() == "=" && assignment.right.without_parentheses().span() == span)
+        .then(|| {
+            (
+                coordinates(assignment.span),
+                coordinates(assignment.left.span()),
+            )
+        })
+}
+
+fn bind_sites(
+    index: &OriginIndex<'_, '_>,
+    budget: &WorkBudget,
+) -> Result<(Vec<BindSite>, BTreeMap<Coordinates, Allocation>), BudgetExceeded> {
+    let nodes = index.semantic.nodes();
+    let mut sites = Vec::new();
+    let mut allocations = BTreeMap::new();
+    let mut poller = work_budget::BudgetPoller::new(budget, 256);
+    for node in nodes.iter() {
+        if !poller.poll(1) {
+            break;
+        }
+        let AstKind::CallExpression(call) = node.kind() else {
+            continue;
+        };
+        let Some(member) = call.callee.without_parentheses().as_member_expression() else {
+            continue;
+        };
+        if call.optional
+            || member.optional()
+            || call.arguments.len() < 2
+            || call.arguments.iter().any(Argument::is_spread)
+            || index.property(member).0.as_deref() != Some("bind")
+        {
+            continue;
+        }
+        let Some((creation, body)) = index.generated(member.object(), budget)? else {
+            continue;
+        };
+        let mut arguments = Vec::new();
+        for (position, argument) in call.arguments.iter().skip(1).enumerate() {
+            let allocation_span = match argument.as_expression() {
+                Some(expression) => index.allocation(expression, budget)?,
+                None => None,
+            }
+            .map(|(span, node_id, kind)| {
+                let key = coordinates(span);
+                allocations.entry(key).or_insert_with(|| Allocation {
+                    span: key,
+                    kind,
+                    enclosing_function: enclosing_function(nodes, node_id),
+                    direct_assignments: Vec::new(),
+                });
+                key
+            });
+            arguments.push(BoundArgument {
+                index: position,
+                span: coordinates(argument.span()),
+                allocation_span,
+            });
+        }
+        let destination = assignment_destination(nodes, node.id(), call.span);
+        sites.push(BindSite {
+            creation_span: coordinates(creation),
+            body_argument_span: coordinates(body),
+            bind_span: coordinates(call.span),
+            installer_span: enclosing_function(nodes, node.id()),
+            assignment_span: destination.map(|(span, _)| span),
+            assignment_target_span: destination.map(|(_, span)| span),
+            arguments,
+        });
+    }
+    poller.finish()?;
+    Ok((sites, allocations))
+}
+
+fn slot_assignments(
+    index: &OriginIndex<'_, '_>,
+    allocations: &mut BTreeMap<Coordinates, Allocation>,
+    budget: &WorkBudget,
+) -> Result<(), BudgetExceeded> {
+    let nodes = index.semantic.nodes();
+    let mut poller = work_budget::BudgetPoller::new(budget, 256);
+    for node in nodes.iter() {
+        if !poller.poll(1) {
+            break;
+        }
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            continue;
+        };
+        let Some(member) = assignment.left.as_member_expression() else {
+            continue;
+        };
+        let Some((span, _, _)) = index.allocation(member.object(), budget)? else {
+            continue;
+        };
+        let Some(allocation) = allocations.get_mut(&coordinates(span)) else {
+            continue;
+        };
+        let (property, key_span) = index.property(member);
+        // Only a simple assignment's RHS describes the value supplied to
+        // the property write. Compound assignments must remain distinct.
+        let simple = assignment.operator.as_str() == "=";
+        let callable_span = if simple {
+            index.callable(&assignment.right, budget)?
+        } else {
+            None
+        };
+        allocation.direct_assignments.push(SlotAssignment {
+            assignment_span: coordinates(assignment.span),
+            property,
+            key_span: coordinates(key_span),
+            value_span: coordinates(assignment.right.span()),
+            operator: assignment.operator.as_str().to_owned(),
+            constant_value: if simple {
+                index.constant(&assignment.right)
+            } else {
+                None
+            },
+            callable_span,
+            enclosing_function: enclosing_function(nodes, node.id()),
+        });
+    }
+    poller.finish()
+}
+
+/// Inventory Function(body) construction, bound allocation origins and direct
+/// property assignment sites under explicitly stated intrinsic assumptions.
+///
+/// # Errors
+/// Invalid JavaScript or exhausted analysis budget yields no partial report.
+pub fn analyze_generated_contexts(
+    source: &str,
+    budget: &WorkBudget,
+) -> Result<GeneratedContextReport> {
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::unambiguous());
+    ensure!(parsed.is_clean(), "invalid generated context source");
+    let built = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    ensure!(
+        built.diagnostics.is_empty(),
+        "invalid generated context lexical semantics"
+    );
+    let semantic = &built.semantic;
+    let constants =
+        ProvenConstantEnvironment::collect(&parsed.program, semantic.scoping(), budget)?;
+    let globals = collect_global_aliases(&parsed.program, semantic.scoping(), budget)?;
+    let index = OriginIndex::new(semantic, &constants, &globals, budget)?;
+    let (bind_sites, mut allocations) = bind_sites(&index, budget)?;
+    if !allocations.is_empty() {
+        slot_assignments(&index, &mut allocations, budget)?;
+    }
+    Ok(GeneratedContextReport {
+        schema: "js-generated-context-linkage/v1",
+        source_sha256: sha256_hex(source.as_bytes()),
+        interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
+        bind_sites,
+        allocations: allocations.into_values().collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_captured_computed_slots_and_generated_aliases() -> Result<()> {
+        let source = r"
+            function outer(){
+                var a=3,b=a+2;
+                function constructor(memory){
+                    function helper(){return memory[0]}
+                    var context=[], alias=context;
+                    alias[b]=helper;
+                    context[a+1]=function(){return 1};
+                    context[2]=a*4;
+                    context[unknown]=memory;
+                    return function(body){
+                        var create=Function, generated=new create(body), copy=generated;
+                        memory[0]=copy['bind'](null,alias);
+                    };
+                }
+                return constructor;
+            }";
+        let report = analyze_generated_contexts(source, &WorkBudget::unlimited("test"))?;
+        assert_eq!(report.bind_sites.len(), 1);
+        assert_eq!(report.allocations.len(), 1);
+        let allocation = &report.allocations[0];
+        let site = &report.bind_sites[0];
+        assert_eq!(site.arguments[0].allocation_span, Some(allocation.span));
+        assert_eq!(allocation.direct_assignments.len(), 4);
+        let slots = &allocation.direct_assignments;
+        assert_eq!(slots[0].property.as_deref(), Some("5"));
+        assert!(slots[0].callable_span.is_some());
+        assert_eq!(slots[1].property.as_deref(), Some("4"));
+        assert!(slots[1].callable_span.is_some());
+        assert_eq!(slots[2].constant_value.as_deref(), Some("12"));
+        assert!(slots[3].property.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_assignment_sites_without_conflating_mutated_or_uninitialized_origins() -> Result<()>
+    {
+        let source = r"
+            function outer(body){
+                const context={};
+                context[1]=()=>0;
+                context[1]+=2;
+                const f=Function(body);
+                f.bind(null,context);
+                { const context=[]; context[7]=3; }
+                let changed=[]; changed=other; f.bind(null,changed);
+                f.bind(null,later); var later=[];
+                const local=Function(body); local.bind(null,...args);
+                function shadow(Function){new Function(body).bind(null,context)}
+                function bad(){var g=Function(body);g=other;g.bind(null,context)}
+                return ()=>{context[4]=9;};
+            }";
+        let report = analyze_generated_contexts(source, &WorkBudget::unlimited("test"))?;
+        assert_eq!(report.bind_sites.len(), 3);
+        assert_eq!(report.allocations.len(), 1);
+        assert!(report.bind_sites[1].arguments[0].allocation_span.is_none());
+        assert!(report.bind_sites[2].arguments[0].allocation_span.is_none());
+        let slots = &report.allocations[0].direct_assignments;
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[1].operator, "+=");
+        assert!(slots[1].constant_value.is_none());
+        assert_ne!(
+            slots[2].enclosing_function,
+            report.allocations[0].enclosing_function
+        );
+        Ok(())
+    }
+}

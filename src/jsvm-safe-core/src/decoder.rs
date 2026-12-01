@@ -2,7 +2,6 @@ use crate::decoder_encoding::{
     decode_fixed_base64_utf16, decode_lower_alphabet_base64_rc4, decode_lower_alphabet_base64_uri,
     decode_standard_base64_latin1,
 };
-mod callable_observation;
 mod fixed_base64_proof;
 mod rotation_proof;
 
@@ -18,6 +17,7 @@ use crate::{
     statically_unresolved_global_reference, string_literal_value, symbol_has_only_read_references,
     template_element_value,
 };
+use crate::{callable_observation::CallableUses, control_flow::assignment_identifier};
 use fixed_base64_proof::prove_fixed_base64_algorithm;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Expression, Statement, VariableDeclarationKind,
@@ -202,25 +202,6 @@ fn static_string_split(expression: &Expression<'_>) -> Option<LocalStaticArrayIn
         values,
         span: call.span,
     })
-}
-
-fn assignment_identifier<'a>(
-    expression: &'a Expression<'a>,
-) -> Option<(
-    &'a oxc_ast::ast::IdentifierReference<'a>,
-    &'a Expression<'a>,
-)> {
-    let Expression::AssignmentExpression(assignment) = unparenthesized(expression) else {
-        return None;
-    };
-    if assignment.operator.as_str() != "=" {
-        return None;
-    }
-    let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left
-    else {
-        return None;
-    };
-    Some((target, &assignment.right))
 }
 
 /// Ordinary, argument-free calls used by a self-installing provider.
@@ -2846,9 +2827,9 @@ fn retain_unobservable_installations(
         })
         .collect::<Vec<_>>();
     if !installations.is_empty() {
-        let uses = callable_observation::CallableUses::collect(program, context);
+        let uses = CallableUses::collect(program, context.scoping, context.facts);
         for (symbol, installation) in installations {
-            if !uses.installation_unobservable(symbol, installation)? {
+            if !uses.installation_unobservable(symbol, installation, context.budget)? {
                 decoders.remove(&symbol);
             }
         }

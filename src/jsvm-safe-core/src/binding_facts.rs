@@ -327,12 +327,26 @@ impl BindingFacts {
         declarator: &VariableDeclarator<'_>,
         identifier: &oxc_ast::ast::BindingIdentifier<'_>,
     ) -> Option<SymbolId> {
+        let symbol = self.var_initializer_binding_identity(scoping, declarator, identifier)?;
+        self.has_declarative_storage(scoping, symbol)
+            .then_some(symbol)
+    }
+
+    /// Identify the declared var cell reached by the initializer lookup.
+    /// Unlike `var_initializer_target`, this does not prove declarative
+    /// storage: a script-global property may still have observable accessors.
+    /// Consumers must separately establish the storage guarantees they need.
+    pub(crate) fn var_initializer_binding_identity(
+        &self,
+        scoping: &Scoping,
+        declarator: &VariableDeclarator<'_>,
+        identifier: &oxc_ast::ast::BindingIdentifier<'_>,
+    ) -> Option<SymbolId> {
         let scope = *self.var_initializer_scopes.get(&declarator.span)?;
         let symbol = scoping
             .scope_ancestors(scope)
             .find_map(|ancestor| scoping.get_binding(ancestor, identifier.name))?;
         (identifier.symbol_id.get() == Some(symbol)
-            && self.has_declarative_storage(scoping, symbol)
             && self.proves_reference_identity(scoping, symbol, scope))
         .then_some(symbol)
     }
@@ -719,7 +733,38 @@ impl BindingFacts {
                 .all(|&reference| !scoping.get_reference(reference).is_write())
     }
 
-    /// A single literal var initializer can establish a two-value
+    /// Identify a stable simple initializer's binding, not its heap contents.
+    /// Mutable bindings must be private and free of all known reassignment,
+    /// including mapped arguments and direct eval. A var initializer also
+    /// requires the actual executing assignment target to match its declaration.
+    #[must_use = "Use the initializer symbol only after proving the read is initialized"]
+    pub fn stable_initializer_symbol(
+        &self,
+        scoping: &Scoping,
+        kind: VariableDeclarationKind,
+        declarator: &VariableDeclarator<'_>,
+    ) -> Option<SymbolId> {
+        declarator.init.as_ref()?;
+        let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+            return None;
+        };
+        let symbol = id.symbol_id.get()?;
+        match kind {
+            VariableDeclarationKind::Const => Some(symbol),
+            VariableDeclarationKind::Let
+                if self.is_private(scoping, symbol)
+                    && self.binding_has_stable_value(scoping, symbol) =>
+            {
+                Some(symbol)
+            }
+            VariableDeclarationKind::Var if self.is_private(scoping, symbol) => {
+                self.stable_var_initializer(scoping, declarator)
+            }
+            _ => None,
+        }
+    }
+
+    /// A single static var initializer can establish a two-value
     /// domain (undefined before execution, the initializer afterward).
     /// Parameters, implicit arguments, dynamic targets and function
     /// redeclarations do not have that initialization semantics.
@@ -790,7 +835,8 @@ impl BindingFacts {
     /// Resolve an invocation to the already instantiated lexical function.
     /// A body's declaration does not exist in its owner's separate
     /// parameter environment, including closures created in defaults.
-    pub(crate) fn hoisted_callable_at(
+    #[must_use = "Use the callable only when lexical instantiation is proven"]
+    pub fn hoisted_callable_at(
         &self,
         scoping: &Scoping,
         expression: &Expression<'_>,

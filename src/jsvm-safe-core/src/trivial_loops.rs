@@ -500,7 +500,7 @@ mod tests {
     fn removes_unreachable_body_without_hoisted_binding() -> Result<(), BudgetExceeded> {
         let result = rewritten("function f(){let x=2;while(false){x=9;}return x;}")?;
         assert!(!result.contains("while"), "{result}");
-        assert!(result.contains("return x"), "{result}");
+        assert!(result.contains("return 2"), "{result}");
 
         let hoisted = rewritten("function f(){while(false){var x=9;}return typeof x;}")?;
         assert!(hoisted.contains("while(false)"), "{hoisted}");
