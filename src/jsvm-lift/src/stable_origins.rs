@@ -72,7 +72,7 @@ impl<'s, 'a> StableOrigins<'s, 'a> {
         &self,
         mut expression: &'a Expression<'a>,
         budget: &WorkBudget,
-        mut initialized: impl FnMut(&Expression<'_>, SymbolId) -> Result<bool, BudgetExceeded>,
+        mut prove_read: impl FnMut(&Expression<'_>, SymbolId) -> Result<bool, BudgetExceeded>,
     ) -> Result<Option<ResolvedOrigin<'a>>, BudgetExceeded> {
         let mut seen = HashSet::new();
         loop {
@@ -106,7 +106,7 @@ impl<'s, 'a> StableOrigins<'s, 'a> {
             let Some(initializer) = self.initializers.get(&symbol) else {
                 return Ok(None);
             };
-            if !initialized(expression, symbol)? {
+            if !prove_read(expression, symbol)? {
                 return Ok(None);
             }
             expression = initializer;

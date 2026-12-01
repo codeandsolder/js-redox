@@ -269,7 +269,6 @@ impl GeneratedContextReport {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct OriginIndex<'s, 'a> {
     pub(super) semantic: &'s Semantic<'a>,
     pub(super) constants: &'s ProvenConstantEnvironment,
