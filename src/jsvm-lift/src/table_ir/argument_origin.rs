@@ -45,22 +45,28 @@ fn exposes_receiver(kind: AstKind<'_>, span: Span) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentProperty {
+    Index(u64),
+    Length,
+}
+
 // The specified argument is assumed present, hence preceding indices
 // are own data too. Only those indices and the own length are admitted.
 fn computed_key(
     member: &oxc_ast::ast::ComputedMemberExpression<'_>,
     index: u32,
-) -> Option<Option<u64>> {
+) -> Option<ArgumentProperty> {
     if let Some(key) = crate::ast_utils::numeric_u64(&member.expression) {
-        return (key <= u64::from(index)).then_some(Some(key));
+        return (key <= u64::from(index)).then_some(ArgumentProperty::Index(key));
     }
     let name = member.static_property_name()?;
     let text = name.as_str()?;
     if text == "length" {
-        return Some(None);
+        return Some(ArgumentProperty::Length);
     }
     let key = text.parse::<u64>().ok()?;
-    (key <= u64::from(index) && key.to_string() == text).then_some(Some(key))
+    (key <= u64::from(index) && key.to_string() == text).then_some(ArgumentProperty::Index(key))
 }
 
 /// Audit all references, including nested arrows which capture the outer
@@ -123,7 +129,7 @@ pub(super) fn analyze(
                     && !member.optional
                     && member.property.name == "length" =>
             {
-                None
+                ArgumentProperty::Length
             }
             _ => return Ok(ArgumentOrigin::Unavailable("arguments_object_escape")),
         };
@@ -140,7 +146,7 @@ pub(super) fn analyze(
                 "arguments_slot_mutation_or_receiver_escape",
             ));
         }
-        if key == Some(u64::from(index)) {
+        if key == ArgumentProperty::Index(u64::from(index)) {
             reads.insert(kind.span());
         }
     }
