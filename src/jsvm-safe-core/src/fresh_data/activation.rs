@@ -142,7 +142,7 @@ impl<D: ReturnDomain> ExitCollector for Vec<ReturnSummary<D>> {
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         budget.consume(1)?;
-        Vec::push(self, exit);
+        Self::push(self, exit);
         Ok(())
     }
 
