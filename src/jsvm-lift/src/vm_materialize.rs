@@ -11,7 +11,7 @@ use std::{
 use work_budget::WorkBudget;
 
 const SWITCH_IR_SCHEMA: &str = "jsvm-switch-ir/v0";
-const TABLE_IR_SCHEMA: &str = "jsvm-table-ir/v0";
+const TABLE_IR_SCHEMA: &str = "jsvm-table-ir/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterializeSummary {
@@ -74,6 +74,8 @@ struct TableIrDocument {
 struct TableVm {
     dispatcher_function_id: String,
     handler_table: String,
+    handler_table_start: u32,
+    handler_table_end: u32,
     handler_count: usize,
     architecture: String,
     producer_method: Option<String>,
@@ -341,7 +343,10 @@ fn render_table_pseudocode(vm: &TableVm, provenance: &Map<String, Value>) -> Str
         "This is analyst-oriented approximate semantics, NOT an executable replacement.".to_owned(),
         String::new(),
         format!("resource: {url}"),
-        format!("handler table: {}", vm.handler_table),
+        format!(
+            "handler table: {} ({}..{})",
+            vm.handler_table, vm.handler_table_start, vm.handler_table_end
+        ),
         format!("dispatcher: {}", vm.dispatcher_function_id),
         format!("architecture: {}", vm.architecture),
         format!("handlers: {}", vm.handlers.len()),
@@ -578,6 +583,8 @@ fn materialize_table_vms(
             "provenance": provenance,
             "dispatcher_function_id": vm.dispatcher_function_id,
             "handler_table": vm.handler_table,
+            "handler_table_start": vm.handler_table_start,
+            "handler_table_end": vm.handler_table_end,
             "handler_count": vm.handler_count,
             "architecture": vm.architecture,
             "producer_method": vm.producer_method,
@@ -758,6 +765,8 @@ mod tests {
                 "vms": [{
                     "dispatcher_function_id": "fn:2",
                     "handler_table": "handlers",
+                    "handler_table_start": 90,
+                    "handler_table_end": 130,
                     "handler_count": 1,
                     "architecture": "function_table",
                     "producer_method": null,

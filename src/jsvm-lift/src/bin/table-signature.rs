@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
 use jsvm_lift::effect_shape::{analyze_program, PropertyMode};
+use jsvm_lift::table_vm::TableVmAnalysis;
 use oxc_allocator::Allocator;
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{fs, path::PathBuf};
 
 #[derive(ClapParser, Debug)]
@@ -14,32 +15,6 @@ struct Args {
     scan: PathBuf,
     #[arg(long)]
     output: Option<PathBuf>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScanReport {
-    handler_function_tables: Vec<HandlerTable>,
-    table_vms: Vec<TableVm>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HandlerTable {
-    binding: String,
-    start: u32,
-    end: u32,
-    handlers: Vec<HandlerSlot>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HandlerSlot {
-    key: String,
-    start: u32,
-    end: u32,
-}
-
-#[derive(Debug, Deserialize)]
-struct TableVm {
-    handler_table: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,24 +58,30 @@ fn main() -> Result<()> {
         .with_context(|| format!("reading {}", args.source.display()))?;
     let scan_text = fs::read_to_string(&args.scan)
         .with_context(|| format!("reading {}", args.scan.display()))?;
-    let report: ScanReport = serde_json::from_str(scan_text.trim())
+    let report: TableVmAnalysis = serde_json::from_str(scan_text.trim())
         .with_context(|| format!("parsing {}", args.scan.display()))?;
 
     let active: std::collections::HashSet<_> = report
         .table_vms
         .iter()
-        .map(|v| v.handler_table.as_str())
+        .map(|v| {
+            (
+                v.handler_table.as_str(),
+                v.handler_table_start,
+                v.handler_table_end,
+            )
+        })
         .collect();
 
     let mut handlers = Vec::new();
     for table in report
         .handler_function_tables
         .iter()
-        .filter(|table| active.contains(table.binding.as_str()))
+        .filter(|table| active.contains(&(table.binding.as_str(), table.start, table.end)))
     {
         for slot in &table.handlers {
             let start = slot.start as usize;
-            let end = (slot.end as usize).min(source.len());
+            let end = slot.end as usize;
             let Some(raw) = source.get(start..end) else {
                 continue;
             };

@@ -24,12 +24,12 @@ use oxc_ast::{
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, Span};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandlerFunctionSlot {
     pub key: String,
     pub start: u32,
@@ -38,7 +38,7 @@ pub struct HandlerFunctionSlot {
     pub r#async: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetailedHandlerTableCandidate {
     pub binding: String,
     pub start: u32,
@@ -90,7 +90,7 @@ impl DetailedHandlerTableCandidate {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ByteTransducerCandidate {
     pub function_id: String,
     pub binding: Option<String>,
@@ -107,16 +107,20 @@ pub struct ByteTransducerCandidate {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableVmCandidate {
     pub dispatcher_function_id: String,
     pub handler_table: String,
+    pub handler_table_start: u32,
+    pub handler_table_end: u32,
     pub handler_count: usize,
     pub handler_index: String,
     pub dispatcher_start: u32,
     pub dispatcher_end: u32,
     pub producer_method: Option<String>,
     pub linked_transducer_function_id: Option<String>,
+    pub linked_transducer_start: Option<u32>,
+    pub linked_transducer_end: Option<u32>,
     pub architecture: String,
 }
 
@@ -126,7 +130,7 @@ pub struct TableVmCandidate {
 /// This is deliberately NOT a confirmed handler dispatch: the accessor may return
 /// a wrapper/projection rather than the originally installed function, and a CFG
 /// path does not prove that branch is feasible at runtime.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LazyRegistryIndirectCallCandidate {
     pub table_binding: String,
     pub table_handler_count: usize,
@@ -144,7 +148,7 @@ pub struct LazyRegistryIndirectCallCandidate {
     pub exact_key: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TableVmAnalysis {
     pub handler_function_tables: Vec<DetailedHandlerTableCandidate>,
     pub byte_transducers: Vec<ByteTransducerCandidate>,
@@ -1275,13 +1279,17 @@ impl<'s> Analyzer<'s> {
 
         Some(TableVmCandidate {
             dispatcher_function_id: function.id.clone(),
-            handler_table: call.table.clone(),
+            handler_table: table.binding.clone(),
+            handler_table_start: table.start,
+            handler_table_end: table.end,
             handler_count: table.function_values,
             handler_index: call.index.clone(),
             dispatcher_start: call.start,
             dispatcher_end: call.end,
             producer_method: producer.map(|producer| producer.method.clone()),
             linked_transducer_function_id: linked.map(|transducer| transducer.function_id.clone()),
+            linked_transducer_start: linked.map(|transducer| transducer.start),
+            linked_transducer_end: linked.map(|transducer| transducer.end),
             architecture: if linked.is_some() {
                 "stateful-byte-transducer+function-table".into()
             } else {
