@@ -2,7 +2,7 @@
 use super::{
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::EnumerationPlan,
-    iterators::{IteratorRecord, IteratorStep, ProtocolIterator},
+    iterators::{IteratorPath, IteratorRecord},
     Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
 };
 use oxc_ast::ast::{
@@ -351,47 +351,78 @@ impl Analyzer<'_, '_> {
     fn execute_for_of(
         &mut self,
         node: &ForOfStatement<'_>,
-        iterator: &mut ProtocolIterator,
+        paths: Vec<IteratorPath>,
         labels: &[Transfer],
         environment: &mut Environment,
     ) -> Option<Flow> {
-        let mut run = LoopRun::new();
-        while run.flow.normal.is_some() {
-            let step = self.protocol_step(iterator, true, environment)?;
-            if !environment.reachable() {
-                run.flow.normal = None;
-                break;
-            }
-            let value = match step {
-                IteratorStep::Value(value) => value,
-                IteratorStep::Done => {
-                    self.heap_result(run.record_test_exit(environment, self.budget))?;
-                    break;
+        // Keep the loop's completion accumulator with its actual record
+        // and reaching heap. Only paths leaving the loop are joined.
+        let mut pending = paths
+            .into_iter()
+            .map(|path| (path, CompletionValue::undefined()))
+            .collect::<Vec<_>>();
+        let mut exits = Flow::no_paths();
+        environment.terminate();
+        while let Some((path, inherited)) = pending.pop() {
+            self.heap_result(self.budget.consume(1))?;
+            for (mut path, value) in self.advance_iterator_path(path, true)? {
+                match &path.record {
+                    IteratorRecord::Done => {
+                        self.heap_result(exits.merge_normal(
+                            Path {
+                                value: inherited.clone(),
+                                environment: path.environment,
+                            },
+                            environment,
+                            self.budget,
+                        ))?;
+                    }
+                    IteratorRecord::Opaque => return None,
+                    IteratorRecord::Known(iterator) => {
+                        // Only the yielded path evaluates the assignment
+                        // and body. Their abrupt transfers close this
+                        // exact record; step exceptions never close.
+                        let mut body = self.protected_region(
+                            &mut path.environment,
+                            |analyzer, environment| {
+                                analyzer.iteration_body(
+                                    &node.left,
+                                    &node.body,
+                                    node.scope_id.get(),
+                                    value,
+                                    environment,
+                                )
+                            },
+                        )?;
+                        if self.loop_failed {
+                            return None;
+                        }
+                        self.close_iteration_transfers(iterator, &mut body, labels)?;
+                        let mut run = LoopRun {
+                            flow: Flow::normal(inherited.clone()),
+                            normal_exit: None,
+                        };
+                        self.heap_result(run.accept_body(
+                            body,
+                            labels,
+                            &mut path.environment,
+                            self.budget,
+                        ))?;
+                        if let Some(exit) = run.normal_exit {
+                            self.heap_result(exits.merge_normal(exit, environment, self.budget))?;
+                        }
+                        if let Some(value) = run.flow.normal.take() {
+                            if !self.collect_heap(&mut path.environment) {
+                                return None;
+                            }
+                            pending.push((path, value));
+                        }
+                        self.heap_result(exits.merge_abrupt(run.flow, self.budget))?;
+                    }
                 }
-                IteratorStep::Mixed(_) | IteratorStep::Opaque => return None,
-            };
-            // Assignment and body exceptions close the record; exceptions
-            // from next/done/value above do not. Include opaque exceptional
-            // alternatives here rather than letting them skip cleanup.
-            let mut body = self.protected_region(environment, |analyzer, environment| {
-                analyzer.iteration_body(
-                    &node.left,
-                    &node.body,
-                    node.scope_id.get(),
-                    value,
-                    environment,
-                )
-            })?;
-            if self.loop_failed {
-                return None;
-            }
-            self.close_iteration_transfers(iterator, &mut body, labels)?;
-            self.heap_result(run.accept_body(body, labels, environment, self.budget))?;
-            if run.flow.normal.is_some() && !self.collect_heap(environment) {
-                return None;
             }
         }
-        self.heap_result(run.finish(environment, self.budget))
+        Some(exits)
     }
 
     fn simulate_for_of(
@@ -409,15 +440,14 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(Flow::no_paths());
         }
-        let mut iterator = match self.acquire_protocol(&source?, environment)? {
-            IteratorRecord::Known(iterator) => iterator,
-            IteratorRecord::Done => return Some(Flow::no_paths()),
-            IteratorRecord::Opaque => return None,
-        };
-        // The iterator and captured next method are temporary roots even
-        // if user code overwrites every lexical alias to them.
-        let floor = environment.protect_before(self.next_identity);
-        let result = self.execute_for_of(node, &mut iterator, labels, environment);
+        environment.track_paths(self.next_identity);
+        let mut paths = self.acquire_iterator_paths(source.as_ref(), environment)?;
+        let first_body = self.next_identity;
+        let floor = environment.protect_before(first_body);
+        for path in &mut paths {
+            path.environment.protect_before(first_body);
+        }
+        let result = self.execute_for_of(node, paths, labels, environment);
         environment.protect_before(floor);
         result.map(|mut flow| {
             flow.restore_floor(floor);
