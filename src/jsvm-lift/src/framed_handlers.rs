@@ -5,6 +5,7 @@
 //! JavaScript substrings, resynchronization, or execution of the payload.
 mod byte_packing;
 mod context_linkage;
+mod cursor_effect;
 mod materialize;
 mod operand_reader;
 mod reader_consumption;

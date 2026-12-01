@@ -137,7 +137,7 @@ impl Comparison {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum LimitOrigin {
     Literal {
@@ -151,7 +151,7 @@ enum LimitOrigin {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct Limit {
     minimum: i64,
     maximum: i64,
@@ -159,7 +159,7 @@ struct Limit {
     binding_spans: Vec<[u32; 2]>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct InductionProof {
     loop_span: [u32; 2],
     induction_binding_span: [u32; 2],

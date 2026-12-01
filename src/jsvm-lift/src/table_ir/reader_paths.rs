@@ -28,6 +28,9 @@ pub(super) struct MatchedCall {
 #[derive(Debug, Serialize)]
 struct ReaderPathObservation {
     matched_calls: Vec<MatchedCall>,
+    cursor_effect_calls: Vec<MatchedCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certified_forward_paths: Option<PathSummary>,
     unclassified_context_calls: Vec<DirectCall>,
     other_immediate_call_spans: Vec<[u32; 2]>,
     #[serde(flatten)]
@@ -127,28 +130,58 @@ fn unsupported_event(
         })
 }
 
+struct CallPartition {
+    readers: Vec<MatchedCall>,
+    effects: Vec<MatchedCall>,
+    unclassified: Vec<DirectCall>,
+}
+
 fn partition_calls(
     calls: Vec<DirectCall>,
     readers: &BTreeMap<String, ReaderSpec>,
-) -> (Vec<MatchedCall>, Vec<DirectCall>) {
-    let mut matched = Vec::new();
-    let mut unclassified = Vec::new();
+    effects: &BTreeMap<String, usize>,
+) -> CallPartition {
+    let mut result = CallPartition {
+        readers: Vec::new(),
+        effects: Vec::new(),
+        unclassified: Vec::new(),
+    };
     for call in calls {
-        let width = match call.path.as_slice() {
-            [property] if call.arguments.is_empty() && !call.has_spread => readers.get(property),
-            _ => None,
-        };
-        if let Some(reader) = width {
-            matched.push(MatchedCall {
-                span: call.span,
-                property: call.path[0].clone(),
-                width: reader.width,
-            });
-        } else {
-            unclassified.push(call);
+        if let [property] = call.path.as_slice() {
+            if !call.has_spread {
+                if let Some(reader) = readers.get(property).filter(|_| call.arguments.is_empty()) {
+                    result.readers.push(MatchedCall {
+                        span: call.span,
+                        property: property.clone(),
+                        width: reader.width,
+                    });
+                    continue;
+                }
+                if let Some(&width) = effects.get(property) {
+                    result.effects.push(MatchedCall {
+                        span: call.span,
+                        property: property.clone(),
+                        width,
+                    });
+                    continue;
+                }
+            }
         }
+        result.unclassified.push(call);
     }
-    (matched, unclassified)
+    result
+}
+
+fn add_weight(
+    weights: &mut HashMap<BlockNodeId, u64>,
+    block: BlockNodeId,
+    width: usize,
+) -> Result<()> {
+    let cost = weights.entry(block).or_default();
+    *cost = cost
+        .checked_add(u64::try_from(width)?)
+        .context("reader call weight overflow")?;
+    Ok(())
 }
 
 fn observe(
@@ -157,15 +190,25 @@ fn observe(
     function: &Function<'_>,
     context: ContextObservation,
     readers: &BTreeMap<String, ReaderSpec>,
+    effects: &BTreeMap<String, usize>,
     budget: &WorkBudget,
 ) -> Result<ReaderPathObservation> {
-    let (matched_calls, unclassified_context_calls) = partition_calls(context.calls, readers);
+    let CallPartition {
+        readers: matched_calls,
+        effects: cursor_effect_calls,
+        unclassified: unclassified_context_calls,
+    } = partition_calls(context.calls, readers, effects);
     let mut pending = matched_calls
         .iter()
-        .map(|call| (call.span, call.width))
+        .map(|call| (call.span, (call.width, true)))
+        .chain(
+            cursor_effect_calls
+                .iter()
+                .map(|call| (call.span, (call.width, false))),
+        )
         .collect::<HashMap<_, _>>();
     ensure!(
-        pending.len() == matched_calls.len(),
+        pending.len() == matched_calls.len() + cursor_effect_calls.len(),
         "duplicate reader call coordinates"
     );
     let context_spans = unclassified_context_calls
@@ -173,6 +216,8 @@ fn observe(
         .map(|call| call.span)
         .collect::<HashSet<_>>();
     let mut weights = HashMap::<BlockNodeId, u64>::new();
+    let mut effect_weights = HashMap::<BlockNodeId, u64>::new();
+    let mut unsupported_effect = None;
     let mut loops = Vec::new();
     let mut other_immediate_call_spans = Vec::new();
     let mut unsupported = if function.r#async || function.generator {
@@ -205,14 +250,24 @@ fn observe(
             }
             AstKind::ForStatement(statement) => loops.push(statement),
             AstKind::CallExpression(_) => {
-                if let Some(width) = pending.remove(&span) {
+                if let Some((width, reader)) = pending.remove(&span) {
                     if let Some(reason) = unsupported_event(semantic, node.id(), node.span()) {
-                        unsupported.get_or_insert(reason);
+                        if reader {
+                            unsupported.get_or_insert(reason);
+                        } else {
+                            unsupported_effect.get_or_insert(reason);
+                        }
                     }
-                    let cost = weights.entry(nodes.cfg_id(node.id())).or_default();
-                    *cost = cost
-                        .checked_add(u64::try_from(width)?)
-                        .context("reader call weight overflow")?;
+                    let block = nodes.cfg_id(node.id());
+                    add_weight(
+                        if reader {
+                            &mut weights
+                        } else {
+                            &mut effect_weights
+                        },
+                        block,
+                        width,
+                    )?;
                 } else if !context_spans.contains(&span) {
                     other_immediate_call_spans.push(span);
                 }
@@ -227,45 +282,77 @@ fn observe(
         pending.is_empty(),
         "reader call missing from immediate semantic AST"
     );
-    let paths = if let Some(reason) = unsupported {
-        PathSummary {
-            bounds: PathCosts::Unavailable { reason },
-            structural_bounds: None,
-            counted_loops: Vec::new(),
-        }
-    } else {
+    let candidates = if unsupported.is_none()
+        && (!matched_calls.is_empty() || !cursor_effect_calls.is_empty())
+    {
         let scope = function
             .scope_id
             .get()
             .context("missing isolated function scope")?;
-        let candidates = if matched_calls.is_empty() {
-            Vec::new()
-        } else {
-            counted_loops::discover(
-                semantic,
-                facts,
-                scope,
-                &mut loops,
-                &matched_calls,
-                readers,
-                budget,
-            )?
-        };
-        summarize_paths(semantic, root, &weights, candidates, budget)?
+        counted_loops::discover(
+            semantic,
+            facts,
+            scope,
+            &mut loops,
+            &matched_calls,
+            readers,
+            budget,
+        )?
+    } else {
+        Vec::new()
+    };
+    let paths = summarize_if_supported(semantic, root, &weights, &candidates, unsupported, budget)?;
+    let certified_forward_paths = if cursor_effect_calls.is_empty() {
+        None
+    } else {
+        for (block, width) in weights {
+            let cost = effect_weights.entry(block).or_default();
+            *cost = cost
+                .checked_add(width)
+                .context("combined forward cost overflow")?;
+        }
+        Some(summarize_if_supported(
+            semantic,
+            root,
+            &effect_weights,
+            &candidates,
+            unsupported.or(unsupported_effect),
+            budget,
+        )?)
     };
     Ok(ReaderPathObservation {
         matched_calls,
+        cursor_effect_calls,
+        certified_forward_paths,
         unclassified_context_calls,
         other_immediate_call_spans,
         paths,
     })
 }
 
+fn summarize_if_supported(
+    semantic: &Semantic<'_>,
+    root: NodeId,
+    weights: &HashMap<BlockNodeId, u64>,
+    candidates: &[counted_loops::Candidate],
+    unsupported: Option<&'static str>,
+    budget: &WorkBudget,
+) -> Result<PathSummary> {
+    if let Some(reason) = unsupported {
+        return Ok(PathSummary {
+            bounds: PathCosts::Unavailable { reason },
+            structural_bounds: None,
+            counted_loops: Vec::new(),
+        });
+    }
+    summarize_paths(semantic, root, weights, candidates, budget)
+}
+
 fn summarize_paths(
     semantic: &Semantic<'_>,
     root: NodeId,
     weights: &HashMap<BlockNodeId, u64>,
-    candidates: Vec<counted_loops::Candidate>,
+    candidates: &[counted_loops::Candidate],
     budget: &WorkBudget,
 ) -> Result<PathSummary> {
     let cfg = semantic.cfg().context("missing isolated handler CFG")?;
@@ -281,8 +368,8 @@ fn summarize_paths(
         budget,
     )?;
     let mut proofs = candidates
-        .into_iter()
-        .map(|candidate| (candidate.region.header, candidate.proof))
+        .iter()
+        .map(|candidate| (candidate.region.header, candidate.proof.clone()))
         .collect::<HashMap<_, _>>();
     let counted_loops = analysis
         .regions
@@ -311,6 +398,7 @@ pub fn analyze_reader_paths(
     source: &str,
     argument: u32,
     readers: &BTreeMap<String, ReaderSpec>,
+    effects: &BTreeMap<String, usize>,
     budget: &WorkBudget,
 ) -> Result<ReaderPathReport> {
     ensure!(
@@ -323,7 +411,7 @@ pub fn analyze_reader_paths(
         budget,
         true,
         |semantic, facts, function, context| {
-            observe(semantic, facts, function, context, readers, budget)
+            observe(semantic, facts, function, context, readers, effects, budget)
         },
     )?;
     Ok(ReaderPathReport {
@@ -373,6 +461,7 @@ mod tests {
             &source,
             0,
             &readers,
+            &BTreeMap::new(),
             &WorkBudget::unlimited("test"),
         )?)?)
     }
