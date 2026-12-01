@@ -2,7 +2,7 @@
 //!
 //! These are syntactic observations, not proofs of runtime handler effects.
 //! Role assignment remains a separate heuristic over this inventory.
-use super::{ByteTransducer, PropertyStats};
+use super::{ByteTransducerCandidate, PropertyStats};
 use anyhow::{Context, Result};
 use jsvm_safe_core::{BindingFacts, ReferenceIdentity};
 use oxc_ast::{
@@ -111,7 +111,7 @@ impl<'a> HandlerIndex<'a> {
     /// same-spelled lookup in this transition or function is not evidence.
     fn stream_binding(
         &self,
-        transducer: &ByteTransducer,
+        transducer: &ByteTransducerCandidate,
         scoping: &Scoping,
         facts: &BindingFacts,
     ) -> Option<Binding> {
@@ -428,7 +428,7 @@ impl<'s, 'a> EvidenceContext<'s, 'a> {
         index: &'s HandlerIndex<'a>,
         scoping: &'s Scoping,
         facts: &'s BindingFacts,
-        transducer: Option<&ByteTransducer>,
+        transducer: Option<&ByteTransducerCandidate>,
     ) -> Self {
         let stream =
             transducer.and_then(|candidate| index.stream_binding(candidate, scoping, facts));
@@ -607,7 +607,7 @@ mod tests {
                 let span = index
                     .lookups
                     .values()
-                    .filter(|lookup| {
+                    .find(|lookup| {
                         reader.start <= lookup.span.start
                             && lookup.span.end <= reader.end
                             && matches!(
@@ -620,9 +620,8 @@ mod tests {
                             )
                     })
                     .map(|lookup| lookup.span)
-                    .next()
                     .context("nested transition lookup")?;
-                Ok(ByteTransducer {
+                Ok(ByteTransducerCandidate {
                     function_id: String::new(),
                     start: span.start,
                     end: span.end,
@@ -634,6 +633,8 @@ mod tests {
                     state_target: "this.state".into(),
                     state_result_index: 0,
                     opcode_result_index: 1,
+                    result_binding: String::new(),
+                    preview: String::new(),
                 })
             })
             .transpose()?;

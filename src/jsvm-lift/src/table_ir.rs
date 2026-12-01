@@ -8,70 +8,19 @@ use oxc_ast::ast::{Expression, Statement};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
 };
 
 use crate::semantic_ir::{classify_effect, IrOp};
+use crate::table_vm::{
+    ByteTransducerCandidate, DetailedHandlerTableCandidate, HandlerFunctionSlot, TableVmAnalysis,
+    TableVmCandidate,
+};
 
 use work_budget::WorkBudget;
-
-#[derive(Debug, Deserialize)]
-struct ScanReport {
-    #[serde(default)]
-    handler_function_tables: Vec<HandlerTable>,
-    #[serde(default)]
-    byte_transducers: Vec<ByteTransducer>,
-    #[serde(default)]
-    table_vms: Vec<TableVm>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HandlerTable {
-    binding: String,
-    start: u32,
-    end: u32,
-    function_values: usize,
-    handlers: Vec<HandlerSlot>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HandlerSlot {
-    key: String,
-    start: u32,
-    end: u32,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct ByteTransducer {
-    function_id: String,
-    start: u32,
-    end: u32,
-    binding: Option<String>,
-    transition_table: String,
-    state_source: String,
-    byte_stream: String,
-    pc_source: String,
-    state_target: String,
-    state_result_index: usize,
-    opcode_result_index: usize,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct TableVm {
-    dispatcher_function_id: String,
-    handler_table: String,
-    handler_table_start: u32,
-    handler_table_end: u32,
-    handler_count: usize,
-    producer_method: Option<String>,
-    linked_transducer_function_id: Option<String>,
-    linked_transducer_start: Option<u32>,
-    linked_transducer_end: Option<u32>,
-    architecture: String,
-}
 
 #[derive(Debug, Default, Clone, Serialize)]
 struct MethodStats {
@@ -122,7 +71,7 @@ struct TableVmIr {
     handler_count: usize,
     architecture: String,
     producer_method: Option<String>,
-    linked_transducer: Option<ByteTransducer>,
+    linked_transducer: Option<ByteTransducerCandidate>,
     role_bindings: BTreeMap<String, String>,
     method_bindings: BTreeMap<String, String>,
     property_stats: BTreeMap<String, PropertyStats>,
@@ -154,11 +103,11 @@ fn this_property(raw: &str) -> Option<String> {
     handler_ast::member_key(member)
 }
 
-fn state_property(transducer: Option<&ByteTransducer>) -> Option<String> {
+fn state_property(transducer: Option<&ByteTransducerCandidate>) -> Option<String> {
     this_property(&transducer?.state_target)
 }
 
-fn pc_property(transducer: Option<&ByteTransducer>) -> Option<String> {
+fn pc_property(transducer: Option<&ByteTransducerCandidate>) -> Option<String> {
     this_property(&transducer?.pc_source)
 }
 
@@ -181,7 +130,7 @@ where
 
 fn infer_roles(
     stats: &BTreeMap<String, PropertyStats>,
-    transducer: Option<&ByteTransducer>,
+    transducer: Option<&ByteTransducerCandidate>,
 ) -> BTreeMap<String, String> {
     let mut roles = BTreeMap::new();
     let mut used = HashSet::new();
@@ -338,7 +287,10 @@ fn infer_method_bindings(
     out
 }
 
-fn matching_table<'a>(report: &'a ScanReport, vm: &TableVm) -> Option<&'a HandlerTable> {
+fn matching_table<'a>(
+    report: &'a TableVmAnalysis,
+    vm: &TableVmCandidate,
+) -> Option<&'a DetailedHandlerTableCandidate> {
     report.handler_function_tables.iter().find(|table| {
         table.binding == vm.handler_table
             && table.function_values == vm.handler_count
@@ -349,7 +301,7 @@ fn matching_table<'a>(report: &'a ScanReport, vm: &TableVm) -> Option<&'a Handle
 
 fn lift_handler(
     source: &str,
-    slot: &HandlerSlot,
+    slot: &HandlerFunctionSlot,
     evidence: &HandlerEvidence,
     roles: &BTreeMap<String, String>,
     methods: &BTreeMap<String, String>,
@@ -390,8 +342,8 @@ struct AnalysisIndex<'s, 'a> {
 
 fn lift_table_vm(
     source: &str,
-    report: &ScanReport,
-    vm: &TableVm,
+    report: &TableVmAnalysis,
+    vm: &TableVmCandidate,
     analysis: &AnalysisIndex<'_, '_>,
     budget: &WorkBudget,
 ) -> Result<TableVmIr> {
@@ -455,7 +407,7 @@ fn lift_table_vm(
 
 fn lift_table_vms(
     source: &str,
-    report: &ScanReport,
+    report: &TableVmAnalysis,
     budget: &WorkBudget,
 ) -> Result<Vec<TableVmIr>> {
     budget.checkpoint()?;
@@ -557,7 +509,7 @@ mod tests {
         assert!(parsed.is_clean());
         let budget = WorkBudget::unlimited("test");
         let analysis = crate::table_vm::analyze(source, &parsed.program, &budget)?;
-        let report: ScanReport = serde_json::from_value(serde_json::to_value(analysis)?)?;
+        let report: TableVmAnalysis = serde_json::from_value(serde_json::to_value(analysis)?)?;
         let lifted = lift_table_vms(source, &report, &budget)?;
         assert_eq!(lifted.len(), 2);
         let vm = lifted

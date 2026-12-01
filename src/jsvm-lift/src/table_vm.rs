@@ -24,12 +24,12 @@ use oxc_ast::{
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, Span};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandlerFunctionSlot {
     pub key: String,
     pub start: u32,
@@ -38,7 +38,7 @@ pub struct HandlerFunctionSlot {
     pub r#async: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetailedHandlerTableCandidate {
     pub binding: String,
     pub start: u32,
@@ -90,7 +90,7 @@ impl DetailedHandlerTableCandidate {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ByteTransducerCandidate {
     pub function_id: String,
     pub binding: Option<String>,
@@ -107,7 +107,7 @@ pub struct ByteTransducerCandidate {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableVmCandidate {
     pub dispatcher_function_id: String,
     pub handler_table: String,
@@ -130,7 +130,7 @@ pub struct TableVmCandidate {
 /// This is deliberately NOT a confirmed handler dispatch: the accessor may return
 /// a wrapper/projection rather than the originally installed function, and a CFG
 /// path does not prove that branch is feasible at runtime.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LazyRegistryIndirectCallCandidate {
     pub table_binding: String,
     pub table_handler_count: usize,
@@ -148,7 +148,7 @@ pub struct LazyRegistryIndirectCallCandidate {
     pub exact_key: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TableVmAnalysis {
     pub handler_function_tables: Vec<DetailedHandlerTableCandidate>,
     pub byte_transducers: Vec<ByteTransducerCandidate>,
