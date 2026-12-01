@@ -19,7 +19,7 @@ use work_budget::WorkBudget;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum PathCosts {
+pub enum PathCosts {
     Bounded { minimum: u64, maximum: u64 },
     UnboundedInCfg { minimum: u64 },
     NoNormalCompletion,
@@ -168,7 +168,7 @@ fn finite_longest_path(
 /// Bound costs of normal entry-to-return CFG paths. The caller must map
 /// each complete event to the correct basic block and exclude constructs
 /// whose execution is not represented by this CFG (e.g. optional chains).
-pub(crate) fn normal_path_costs(
+pub fn normal_path_costs(
     cfg: &ControlFlowGraph,
     entry: BlockNodeId,
     weights: &HashMap<BlockNodeId, u64>,
@@ -200,8 +200,9 @@ pub(crate) fn normal_path_costs(
         .context("CFG path cost overflow")?;
     let maximum = finite_longest_path(&graph, start, sink, &active, budget)?;
     budget.checkpoint()?;
-    Ok(match maximum {
-        Some(maximum) => PathCosts::Bounded { minimum, maximum },
-        None => PathCosts::UnboundedInCfg { minimum },
-    })
+    Ok(
+        maximum.map_or(PathCosts::UnboundedInCfg { minimum }, |maximum| {
+            PathCosts::Bounded { minimum, maximum }
+        }),
+    )
 }

@@ -25,8 +25,9 @@ pub struct HandlerReaderPathsReport {
 }
 
 /// Analyze direct certified-reader call costs in explicitly supplied isolated
-/// wrappers, against one selected generated-function bind site. Source and
-/// callable coordinates are preserved; no installed-handler or reaching-heap
+/// wrappers, against one selected generated-function bind site.
+///
+/// Source and callable coordinates are preserved; no installed-handler or reaching-heap
 /// claim is made. Unclassified effects are not treated as zero-byte effects.
 ///
 /// # Errors

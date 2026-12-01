@@ -24,7 +24,7 @@ struct MatchedCall {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct ReaderPathObservation {
+struct ReaderPathObservation {
     matched_calls: Vec<MatchedCall>,
     unclassified_context_calls: Vec<DirectCall>,
     other_immediate_call_spans: Vec<[u32; 2]>,
@@ -32,8 +32,8 @@ pub(crate) struct ReaderPathObservation {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ReaderPathReport {
-    pub(crate) source_sha256: String,
+pub struct ReaderPathReport {
+    source_sha256: String,
     #[serde(flatten)]
     observation: Observation<ReaderPathObservation>,
 }
@@ -163,7 +163,7 @@ fn observe(
     })
 }
 
-pub(crate) fn analyze_reader_paths(
+pub fn analyze_reader_paths(
     source: &str,
     argument: u32,
     widths: &BTreeMap<String, usize>,
