@@ -813,7 +813,7 @@ fn detect_direct_table_decoder<'a>(
 }
 
 /// Resolve decoder candidates against one shared semantic snapshot.
-pub(crate) fn direct_table_decoder_signals<'a>(program: &Program<'a>) -> Vec<StructuralSignal> {
+pub(crate) fn direct_table_decoder_signals(program: &Program<'_>) -> Vec<StructuralSignal> {
     let built = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_cfg(true)
