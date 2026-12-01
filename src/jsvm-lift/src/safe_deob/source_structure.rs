@@ -25,6 +25,17 @@ pub struct SourceStructure {
     pub block_statements: u64,
     pub empty_statements: u64,
     pub sequence_expressions: u64,
+    pub maximum_sequence_length: usize,
+    /// Number of BindingIdentifier AST occurrences, not unique spellings or symbols.
+    pub binding_identifiers: u64,
+    /// Binding identifier occurrences whose spelling is at most three Unicode characters.
+    /// This is a syntactic proxy for minification, not a judgment of name quality.
+    pub short_binding_identifiers: u64,
+    /// IdentifierReference AST occurrences, including unresolved references.
+    pub identifier_references: u64,
+    pub short_identifier_references: u64,
+    /// Number of consecutive if nodes connected by direct alternate edges.
+    pub maximum_else_if_chain: usize,
     pub conditional_expressions: u64,
     pub logical_expressions: u64,
     pub switch_statements: u64,
@@ -53,6 +64,7 @@ struct StructureVisitor {
     profile: SourceStructure,
     depth: usize,
     outer_depths: Vec<usize>,
+    pending_else_if: BTreeMap<u32, usize>,
 }
 
 const fn control_node(kind: AstKind<'_>) -> bool {
@@ -130,7 +142,32 @@ impl<'a> Visit<'a> for StructureVisitor {
             }
             AstKind::BlockStatement(_) => self.profile.block_statements += 1,
             AstKind::EmptyStatement(_) => self.profile.empty_statements += 1,
-            AstKind::SequenceExpression(_) => self.profile.sequence_expressions += 1,
+            AstKind::SequenceExpression(sequence) => {
+                self.profile.sequence_expressions += 1;
+                self.profile.maximum_sequence_length = self
+                    .profile
+                    .maximum_sequence_length
+                    .max(sequence.expressions.len());
+            }
+            AstKind::BindingIdentifier(id) => {
+                self.profile.binding_identifiers += 1;
+                self.profile.short_binding_identifiers += u64::from(id.name.chars().count() <= 3);
+            }
+            AstKind::IdentifierReference(id) => {
+                self.profile.identifier_references += 1;
+                self.profile.short_identifier_references += u64::from(id.name.chars().count() <= 3);
+            }
+            AstKind::IfStatement(statement) => {
+                let length = self
+                    .pending_else_if
+                    .remove(&statement.span.start)
+                    .unwrap_or(1);
+                self.profile.maximum_else_if_chain = self.profile.maximum_else_if_chain.max(length);
+                if let Some(Statement::IfStatement(alternate)) = &statement.alternate {
+                    self.pending_else_if
+                        .insert(alternate.span.start, length + 1);
+                }
+            }
             AstKind::ConditionalExpression(_) => self.profile.conditional_expressions += 1,
             AstKind::LogicalExpression(_) => self.profile.logical_expressions += 1,
             AstKind::SwitchStatement(_) => self.profile.switch_statements += 1,
@@ -179,6 +216,7 @@ fn measure(source: &str, source_type: SourceType, budget: &WorkBudget) -> Result
         profile: SourceStructure::default(),
         depth: 0,
         outer_depths: Vec::new(),
+        pending_else_if: BTreeMap::new(),
     };
     visitor.visit_program(&parsed.program);
     visitor.poller.finish()?;
@@ -252,6 +290,23 @@ mod tests {
             bail!("structural measurement exceeded its allowance without reporting an error");
         };
         assert!(work_budget::find_budget_exceeded(error.as_ref()).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn measures_names_sequences_and_only_direct_else_if_chains() -> Result<()> {
+        let source = "let a=1, descriptive=2; function f(x){return (a,x,descriptive);} if(a){}else if(descriptive){if(a){}}else if(a){}else{if(a){}}";
+        let profile = measure(
+            source,
+            SourceType::cjs(),
+            &WorkBudget::unlimited("structure"),
+        )?;
+        assert_eq!(profile.binding_identifiers, 4);
+        assert_eq!(profile.short_binding_identifiers, 3);
+        assert_eq!(profile.identifier_references, 8);
+        assert_eq!(profile.short_identifier_references, 6);
+        assert_eq!(profile.maximum_sequence_length, 3);
+        assert_eq!(profile.maximum_else_if_chain, 3);
         Ok(())
     }
 

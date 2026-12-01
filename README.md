@@ -172,7 +172,7 @@ cargo +1.100.0 run -p jsvm-lift --bin corpus-eval -- \
   --report /path/to/report.json
 ```
 
-The evaluator uses a temporary directory for syntax-check inputs and leaves only the explicitly requested report behind. Public metadata can therefore remain in Git while private sample bytes live elsewhere.
+The evaluator includes the safe-deobfuscation structural inventory for each analyzed sample: original and recovered AST counts, short binding/reference counts, maximum sequence length, and maximum direct else-if chain length. Short names are a syntactic proxy, not a measure of semantic naming quality. The evaluator uses a temporary directory for syntax-check inputs and leaves only the explicitly requested report behind. Public metadata can therefore remain in Git while private sample bytes live elsewhere.
 
 ## Suspicious-structure triage
 
@@ -284,7 +284,7 @@ The directory contract is intentionally simple:
   public names, import specifiers, object-property keys and export aliases,
   uses the existing captured module resolver rather than guessing URLs, and
   does not rewrite the shared formatter cache or exact deobfuscated source.
-  For an individual file, use `js-format --semantic-names INPUT OUTPUT`.
+  For an individual file, use `js-format --semantic-names INPUT OUTPUT --report REPORT.json` to obtain the initial presentation-pass counts and input/output SHA-256 hashes. The report counts accepted binding renames and intrinsic alias substitutions, separately from proof-checked recovery.
 - `src/_modules/` contains explicit Webpack/Next modules from chunk/direct-table shapes plus named factories recovered from global AMD `define("name", [...], factory)` and structurally proven member-loader calls such as `LWR.define(...)`, `Ya.define(...)`, or local `.define + .require/.loadModules` loaders.
 - `src/_dynamic_deobfuscated/` contains proven safe recovery of generated-code children; exact recovered bytes remain the fallback when validation refuses a child.
 - `src/_dynamic/` contains formatted analyst views of generated-code children after the selected safe stage.
