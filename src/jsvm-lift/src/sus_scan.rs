@@ -178,6 +178,7 @@ fn capped_u32(value: usize, cap: u32) -> u32 {
 struct Collector<'s> {
     source: &'s str,
     blob_min_len: usize,
+    has_decoder_primitive: bool,
     signals: Vec<RawSignal>,
 }
 
@@ -779,6 +780,7 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.has_decoder_primitive |= structures::decode_primitive(it);
         self.record_call(it);
         walk::walk_call_expression(self, it);
     }
@@ -1345,10 +1347,27 @@ fn analyze_program(
     let mut collector = Collector {
         source,
         blob_min_len: options.blob_min_len,
+        has_decoder_primitive: false,
         signals: Vec::new(),
     };
     if !fatal_error {
         collector.visit_program(program);
+        if collector.has_decoder_primitive
+            && collector
+                .signals
+                .iter()
+                .any(|signal| signal.kind == "indexed_lookup")
+        {
+            for signal in structures::direct_table_decoder_signals(program) {
+                collector.push(
+                    signal.kind,
+                    signal.weight,
+                    signal.span,
+                    signal.subject,
+                    signal.detail,
+                );
+            }
+        }
     }
     if !opaque_parse_spans.is_empty() {
         collector
@@ -1666,7 +1685,7 @@ pub fn build_report(
         .sum();
     let total_actionable_signals = files.iter().map(|file| file.actionable_signal_count).sum();
     Ok(SusScanReport {
-        schema: "js-sus-scan/v8",
+        schema: "js-sus-scan/v9",
         window_bytes: options.window_bytes,
         min_score: options.min_score,
         min_signals: options.min_signals,
@@ -1972,6 +1991,36 @@ mod tests {
             &options,
         )?;
         assert!(actionable_kind_count(&direct, "direct_table_decoder") >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_table_decoder_resolves_bindings_and_reaching_values() -> Result<()> {
+        let options = options();
+        let cases = [
+            ("const t=['QQ==']; function f(i){ return atob(t[i]); }", 1),
+            ("const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }", 1),
+            ("const t=['QQ==']; const f=i=>atob(t[i]);", 1),
+            ("const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}", 1),
+            ("const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}", 1),
+            ("function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}", 0),
+            ("const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }", 0),
+            ("const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}", 0),
+            ("const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}", 0),
+            ("const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}", 0),
+            ("const t=['QQ==']; function f(i){return atob(()=>t[i]);}", 0),
+            ("const t=['QQ==']; function f(i,atob){return atob(t[i]);}", 0),
+            ("const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}", 1),
+            ("const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}", 0),
+        ];
+        for (source, expected) in cases {
+            let report = analyze_source(source, std::path::Path::new("decoder.js"), &options)?;
+            assert_eq!(
+                actionable_kind_count(&report, "direct_table_decoder"),
+                expected,
+                "{source}"
+            );
+        }
         Ok(())
     }
 

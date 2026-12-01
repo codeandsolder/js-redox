@@ -1,12 +1,16 @@
-use crate::numeric::exact_i64;
+use crate::{cfg_order::prove_event_completion_before_event, numeric::exact_i64};
+use jsvm_safe_core::{BindingFacts, ReferenceIdentity};
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
-    Expression, Function, FunctionBody, ObjectExpression, ObjectPropertyKind, Statement,
+    Expression, FormalParameters, Function, FunctionBody, ObjectExpression, ObjectPropertyKind,
+    Program, Statement,
 };
+use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
+use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::Span;
-use oxc_syntax::scope::ScopeFlags;
-use std::collections::{HashMap, HashSet};
+use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
+use std::collections::HashSet;
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -37,11 +41,7 @@ const CALL_DETECTORS: &[CallDetector] = &[
 
 const OBJECT_DETECTORS: &[ObjectDetector] = &[detect_operator_proxy_table];
 
-const FUNCTION_DETECTORS: &[FunctionDetector] = &[
-    detect_direct_table_decoder,
-    detect_mba_helper,
-    detect_selector_dispatcher,
-];
+const FUNCTION_DETECTORS: &[FunctionDetector] = &[detect_mba_helper, detect_selector_dispatcher];
 
 pub fn call_signals(call: &CallExpression<'_>) -> Vec<StructuralSignal> {
     CALL_DETECTORS
@@ -523,153 +523,333 @@ fn function_subject(function: &Function<'_>) -> Option<String> {
     function.id.as_ref().map(|id| id.name.to_string())
 }
 
-fn decode_primitive(call: &CallExpression<'_>) -> bool {
+pub(crate) fn decode_primitive(call: &CallExpression<'_>) -> bool {
     matches!(
-        direct_identifier(&call.callee),
+        direct_identifier(call.callee.without_parentheses()),
         Some("atob" | "decodeURIComponent" | "unescape")
     )
 }
 
-struct DirectDecodedLookupProbe<'p> {
-    index_param: &'p str,
-    tables: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LookupTable {
+    Lexical(SymbolId),
+    Global(String),
 }
 
-impl<'a> Visit<'a> for DirectDecodedLookupProbe<'_> {
-    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {
-        // A lookup inside a nested callback is not data flow into the decoder call.
+struct DecoderContext<'s, 'a> {
+    semantic: &'s Semantic<'a>,
+    facts: &'s BindingFacts,
+    index: SymbolId,
+}
+
+impl<'a> DecoderContext<'_, 'a> {
+    fn table_lookup(
+        &self,
+        member: &oxc_ast::ast::ComputedMemberExpression<'_>,
+    ) -> Option<LookupTable> {
+        // Match the exact indexed-lookup shape recorded by the raw scanner.
+        let Expression::Identifier(index) = &member.expression else {
+            return None;
+        };
+        let Expression::Identifier(table) = &member.object else {
+            return None;
+        };
+        let scoping = self.semantic.scoping();
+        if self
+            .facts
+            .resolved_symbol(scoping, index.reference_id.get()?)
+            != Some(self.index)
+        {
+            return None;
+        }
+        match self
+            .facts
+            .resolve_reference(scoping, table.reference_id.get()?)
+        {
+            ReferenceIdentity::Lexical(symbol) => Some(LookupTable::Lexical(symbol)),
+            ReferenceIdentity::Global => Some(LookupTable::Global(table.name.to_string())),
+            ReferenceIdentity::Dynamic => None,
+        }
+    }
+
+    fn alias_definition(
+        &self,
+        identifier: &oxc_ast::ast::IdentifierReference<'_>,
+    ) -> Option<(SymbolId, &'a Expression<'a>)> {
+        let scoping = self.semantic.scoping();
+        let symbol = self
+            .facts
+            .resolved_symbol(scoping, identifier.reference_id.get()?)?;
+        let owner = |symbol| {
+            scoping
+                .scope_ancestors(scoping.symbol_scope_id(symbol))
+                .find(|scope| scoping.scope_flags(*scope).is_function())
+        };
+        if owner(symbol) != owner(self.index) {
+            return None;
+        }
+        let reference = scoping.get_reference(identifier.reference_id.get()?);
+        if !reference.is_read()
+            || reference.is_write()
+            || !scoping.symbol_redeclarations(symbol).is_empty()
+        {
+            return None;
+        }
+        let nodes = self.semantic.nodes();
+        let declaration = nodes.kind(scoping.symbol_declaration(symbol));
+        // A stable initializer must have executed before this read, rather
+        // than merely appearing earlier in the file.
+        if self.facts.binding_has_stable_value(scoping, symbol) {
+            let AstKind::VariableDeclarator(declarator) = declaration else {
+                return None;
+            };
+            let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+                return None;
+            };
+            if binding.symbol_id.get() != Some(symbol)
+                || self.facts.initialized_reference(
+                    scoping,
+                    identifier.reference_id.get()?,
+                    identifier.span,
+                ) != Some(symbol)
+            {
+                return None;
+            }
+            return Some((symbol, declarator.init.as_ref()?));
+        }
+
+        // A unique explicit assignment can initialize a temporary or a
+        // scratch parameter. Require normal-completion dominance, not the
+        // visitor's traversal order (which crosses unrelated branches).
+        if !self.facts.binding_unmodified_by_eval(scoping, symbol)
+            || scoping.symbol_flags(symbol).is_const_variable()
+        {
+            return None;
+        }
+        let mut writes = scoping
+            .get_resolved_references(symbol)
+            .filter(|r| r.is_write());
+        let write = writes.next()?;
+        if writes.next().is_some() {
+            return None;
+        }
+        let AstKind::IdentifierReference(target) = nodes.kind(write.node_id()) else {
+            return None;
+        };
+        let assignment = nodes.ancestor_kinds(write.node_id()).find_map(|kind| {
+            let AstKind::AssignmentExpression(assignment) = kind else {
+                return None;
+            };
+            let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(left) = &assignment.left
+            else {
+                return None;
+            };
+            (left.span == target.span && assignment.operator.as_str() == "=").then_some(assignment)
+        })?;
+        if self
+            .facts
+            .resolved_symbol(scoping, target.reference_id.get()?)
+            != Some(symbol)
+            || (assignment.span.start <= identifier.span.start
+                && identifier.span.end <= assignment.span.end)
+            || !prove_event_completion_before_event(self.semantic, assignment.span, identifier.span)
+        {
+            return None;
+        }
+        Some((symbol, &assignment.right))
+    }
+}
+
+/// Follow possible value dependencies of a decode argument, including stable
+/// aliases. Discarded sequence items, conditional tests and deferred bodies
+/// are not value dependencies of the argument.
+struct DirectDecodedLookupProbe<'s, 'a> {
+    context: &'s DecoderContext<'s, 'a>,
+    visited: HashSet<SymbolId>,
+    tables: Vec<LookupTable>,
+}
+
+impl<'a> Visit<'a> for DirectDecodedLookupProbe<'_, 'a> {
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        match expression {
+            Expression::Identifier(identifier) => {
+                if let Some((symbol, value)) = self.context.alias_definition(identifier) {
+                    if self.visited.insert(symbol) {
+                        self.visit_expression(value);
+                    }
+                }
+            }
+            Expression::SequenceExpression(sequence) => {
+                if let Some(last) = sequence.expressions.last() {
+                    self.visit_expression(last);
+                }
+            }
+            Expression::ConditionalExpression(conditional) => {
+                self.visit_expression(&conditional.consequent);
+                self.visit_expression(&conditional.alternate);
+            }
+            Expression::UnaryExpression(unary)
+                if matches!(unary.operator.as_str(), "void" | "delete") => {}
+            Expression::AssignmentExpression(assignment) if assignment.operator.as_str() == "=" => {
+                self.visit_expression(&assignment.right);
+            }
+            Expression::FunctionExpression(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::ClassExpression(_) => {}
+            _ => walk::walk_expression(self, expression),
+        }
     }
 
     fn visit_computed_member_expression(
         &mut self,
-        it: &oxc_ast::ast::ComputedMemberExpression<'a>,
+        member: &oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
-        if direct_identifier(&it.expression) == Some(self.index_param) {
-            if let Some(table) = direct_identifier(&it.object) {
-                self.tables.push(table.to_string());
-            }
+        if let Some(table) = self.context.table_lookup(member) {
+            self.tables.push(table);
+        } else {
+            walk::walk_computed_member_expression(self, member);
         }
-        walk::walk_computed_member_expression(self, it);
     }
 }
 
-struct DirectTableDecoderProbe<'p> {
-    index_param: &'p str,
-    table: Option<String>,
+struct DirectTableDecoderProbe<'s, 'a> {
+    context: &'s DecoderContext<'s, 'a>,
+    table: Option<LookupTable>,
     table_conflict: bool,
     indexed_uses: usize,
     decode_calls: usize,
-    lookup_aliases: HashMap<String, String>,
 }
 
-impl DirectTableDecoderProbe<'_> {
-    fn record_table(&mut self, table: &str) {
-        self.indexed_uses += 1;
-        match &self.table {
-            None => self.table = Some(table.to_string()),
-            Some(existing) if existing == table => {}
-            Some(_) => self.table_conflict = true,
-        }
-    }
+impl<'a> Visit<'a> for DirectTableDecoderProbe<'_, 'a> {
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {}
+    fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {}
 
-    fn table_lookup(&self, expression: &Expression<'_>) -> Option<String> {
-        let Expression::ComputedMemberExpression(member) = expression else {
-            return None;
-        };
-        (direct_identifier(&member.expression) == Some(self.index_param))
-            .then(|| direct_identifier(&member.object))
-            .flatten()
-            .map(str::to_string)
-    }
-}
-
-impl<'a> Visit<'a> for DirectTableDecoderProbe<'_> {
-    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {
-        // Nested functions do not execute as part of the candidate decoder.
-    }
-
-    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if it.operator.as_str() == "=" {
-            if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(alias) = &it.left {
-                let name = alias.name.to_string();
-                if let Some(table) = self.table_lookup(&it.right) {
-                    self.lookup_aliases.insert(name, table);
-                } else {
-                    self.lookup_aliases.remove(&name);
-                }
-            }
-        }
-        walk::walk_assignment_expression(self, it);
-    }
-
-    fn visit_variable_declarator(&mut self, it: &oxc_ast::ast::VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(alias), Some(init)) = (&it.id, &it.init) {
-            if let Some(table) = self.table_lookup(init) {
-                self.lookup_aliases.insert(alias.name.to_string(), table);
-            }
-        }
-        walk::walk_variable_declarator(self, it);
-    }
-
-    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if decode_primitive(it) {
-            let mut tables = Vec::new();
-            for argument in &it.arguments {
-                let Some(expression) = argument.as_expression() else {
-                    continue;
-                };
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        let scoping = self.context.semantic.scoping();
+        if decode_primitive(call) {
+            let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+                return;
+            };
+            if callee.reference_id.get().is_some_and(|reference| {
+                self.context
+                    .facts
+                    .proves_global_reference(scoping, reference)
+            }) {
                 let mut lookup = DirectDecodedLookupProbe {
-                    index_param: self.index_param,
+                    context: self.context,
+                    visited: HashSet::new(),
                     tables: Vec::new(),
                 };
-                lookup.visit_expression(expression);
-                tables.extend(lookup.tables);
-                if let Some(alias) = direct_identifier(expression) {
-                    if let Some(table) = self.lookup_aliases.get(alias) {
-                        tables.push(table.clone());
+                for argument in &call.arguments {
+                    if let Some(expression) = argument.as_expression() {
+                        lookup.visit_expression(expression);
+                    }
+                }
+                if !lookup.tables.is_empty() {
+                    self.decode_calls += 1;
+                    for table in lookup.tables {
+                        self.indexed_uses += 1;
+                        match &self.table {
+                            None => self.table = Some(table),
+                            Some(existing) if *existing == table => {}
+                            Some(_) => self.table_conflict = true,
+                        }
                     }
                 }
             }
-            if !tables.is_empty() {
-                self.decode_calls += 1;
-                for table in tables {
-                    self.record_table(&table);
-                }
-            }
         }
-        walk::walk_call_expression(self, it);
+        walk::walk_call_expression(self, call);
     }
 }
 
-fn detect_direct_table_decoder(function: &Function<'_>) -> Option<StructuralSignal> {
-    let params = simple_function_params(function)?;
-    if params.is_empty() || params.len() > 2 || function.span.size() > 4096 {
+fn detect_direct_table_decoder<'a>(
+    semantic: &Semantic<'a>,
+    facts: &BindingFacts,
+    params: &FormalParameters<'a>,
+    visit_body: impl FnOnce(&mut DirectTableDecoderProbe<'_, 'a>),
+    span: Span,
+) -> Option<StructuralSignal> {
+    if params.items.is_empty()
+        || params.items.len() > 2
+        || params.rest.is_some()
+        || span.size() > 4096
+    {
         return None;
     }
-    let body = function.body.as_ref()?;
+    let BindingPattern::BindingIdentifier(index) = &params.items.first()?.pattern else {
+        return None;
+    };
+    let context = DecoderContext {
+        semantic,
+        facts,
+        index: index.symbol_id.get()?,
+    };
     let mut probe = DirectTableDecoderProbe {
-        index_param: &params[0],
+        context: &context,
         table: None,
         table_conflict: false,
         indexed_uses: 0,
         decode_calls: 0,
-        lookup_aliases: HashMap::new(),
     };
-    probe.visit_function_body(body);
+    visit_body(&mut probe);
     if probe.table_conflict || probe.indexed_uses == 0 || probe.decode_calls == 0 {
         return None;
     }
-    let table = probe.table?;
+    let table = match probe.table? {
+        LookupTable::Lexical(symbol) => semantic.scoping().symbol_name(symbol).to_owned(),
+        LookupTable::Global(name) => name,
+    };
     Some(StructuralSignal {
         kind: "direct_table_decoder",
         weight: 12 + capped_u32(probe.decode_calls, 4),
-        span: function.span,
+        span,
         subject: Some(table.clone()),
         detail: format!(
             "{} indexed table use(s) through parameter {}; {} decode primitive call(s) [{table}]",
-            probe.indexed_uses, params[0], probe.decode_calls
+            probe.indexed_uses, index.name, probe.decode_calls
         ),
     })
+}
+
+/// Resolve decoder candidates against one shared semantic snapshot.
+pub(crate) fn direct_table_decoder_signals<'a>(program: &Program<'a>) -> Vec<StructuralSignal> {
+    let built = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_cfg(true)
+        .with_check_syntax_error(true)
+        .build(program);
+    if !built.diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let semantic = &built.semantic;
+    let facts = BindingFacts::analyze(program, semantic.scoping());
+    semantic
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.kind() {
+            AstKind::Function(function) if !function.generator && !function.r#async => {
+                let body = function.body.as_ref()?;
+                detect_direct_table_decoder(
+                    semantic,
+                    &facts,
+                    &function.params,
+                    |probe| probe.visit_function_body(body),
+                    function.span,
+                )
+            }
+            AstKind::ArrowFunctionExpression(arrow) if !arrow.r#async => {
+                detect_direct_table_decoder(
+                    semantic,
+                    &facts,
+                    &arrow.params,
+                    |probe| probe.visit_arrow_function_body(&arrow.body),
+                    arrow.span,
+                )
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Default)]
