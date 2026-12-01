@@ -162,9 +162,11 @@ fn validated_wrapper(body: &[u8], encoding: BodyEncoding) -> Option<String> {
     semantic.diagnostics.is_empty().then_some(wrapper)
 }
 
-/// Traverse a matching prefix of records. A malformed body is preserved as
-/// bytes but does not produce a JavaScript wrapper. Repeated keys preserve
-/// their original occurrences rather than implying one installed handler.
+/// Traverse a matching prefix of records.
+///
+/// A malformed body is preserved as bytes but does not produce a JavaScript
+/// wrapper. Repeated keys preserve their original occurrences rather than
+/// implying one installed handler.
 /// # Errors
 /// Returns an error for an invalid layout or exhausted work budget.
 pub fn extract_handler_prefix(
