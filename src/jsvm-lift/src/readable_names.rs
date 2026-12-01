@@ -335,6 +335,16 @@ fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
     }
 }
 
+fn assignment_property_name<'a>(target: &'a AssignmentTarget<'_>) -> Option<&'a str> {
+    match target {
+        AssignmentTarget::StaticMemberExpression(member) => Some(member.property.name.as_str()),
+        AssignmentTarget::ComputedMemberExpression(member) => {
+            member.static_property_name()?.as_str()
+        }
+        _ => None,
+    }
+}
+
 fn property_binding_identifier<'a, 'ast>(
     property: &'a BindingProperty<'ast>,
 ) -> Option<&'a oxc_ast::ast::BindingIdentifier<'ast>> {
@@ -704,16 +714,7 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         if assignment.operator == oxc_syntax::operator::AssignmentOperator::Assign {
             if let Expression::Identifier(id) = assignment.right.without_parentheses() {
-                let name = match &assignment.left {
-                    AssignmentTarget::StaticMemberExpression(member) => {
-                        Some(member.property.name.as_str())
-                    }
-                    AssignmentTarget::ComputedMemberExpression(member) => {
-                        member.static_property_name().and_then(|name| name.as_str())
-                    }
-                    _ => None,
-                };
-                if let Some(name) = name {
+                if let Some(name) = assignment_property_name(&assignment.left) {
                     self.record_named_role(id, name, RoleKind::Property);
                 }
             }
@@ -1468,7 +1469,7 @@ function second(a) { return {responseCode: (a)}; }
         for source in [
             "function f(a) { return {responseCode: a, statusText: a}; }",
             "const a = 1; export {a as responseCode, a as statusText};",
-            "function f(a) { const result = {responseCode:a}; a = 2; return result; }",
+            "function f(a) { const result = {responseCode: a}; a = 2; return result; }",
             "const result = {responseCode: a};",
             "const a = 1; export {other as responseCode} from './other.js'; consume(a);",
             "function f(a) { return {__proto__: a}; }",
@@ -1525,7 +1526,7 @@ function second(a) { return {responseCode: (a)}; }
 
     #[test]
     fn parenthesized_eval_prevents_lexical_renames() {
-        let source = "function f(a) { (eval)('a'); return {responseCode:a}; }";
+        let source = "function f(a) { (eval)('a'); return {responseCode: a}; }";
         assert_eq!(named(source), source);
     }
 
