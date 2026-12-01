@@ -326,6 +326,30 @@ fn iife_target<'a>(
     })
 }
 
+/// A plain one-argument method invocation on an exact lexical receiver.
+fn unary_member_argument<'a>(
+    expression: &'a Expression<'a>,
+    property: &str,
+    scoping: &Scoping,
+) -> Option<(SymbolId, &'a Expression<'a>)> {
+    let Expression::CallExpression(call) = unparenthesized(expression) else {
+        return None;
+    };
+    let [argument] = call.arguments.as_slice() else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) else {
+        return None;
+    };
+    if call.optional || member.optional || member.property.name.as_str() != property {
+        return None;
+    }
+    Some((
+        statically_resolved_identifier_symbol(&member.object, scoping)?,
+        argument.as_expression()?,
+    ))
+}
+
 struct FixedBase64Eval<'c> {
     bindings: LocalBindings<'c>,
     values: HashMap<SymbolId, FixedBase64Value>,
@@ -347,46 +371,11 @@ impl FixedBase64Eval<'_> {
     }
 
     fn sextet(&mut self, expression: &Expression<'_>) -> Option<FixedBase64Value> {
-        let Expression::CallExpression(index_call) = unparenthesized(expression) else {
-            return None;
-        };
-        if index_call.optional
-            || index_call.arguments.len() != 1
-            || index_call.arguments[0].is_spread()
-        {
-            return None;
-        }
-        let Expression::StaticMemberExpression(index_member) = unparenthesized(&index_call.callee)
-        else {
-            return None;
-        };
-        if index_member.optional || index_member.property.name.as_str() != "indexOf" {
-            return None;
-        }
-        let alphabet =
-            statically_resolved_identifier_symbol(&index_member.object, self.bindings.scoping)?;
-        let char_call = index_call.arguments[0].as_expression()?;
-        let Expression::CallExpression(char_call) = unparenthesized(char_call) else {
-            return None;
-        };
-        if char_call.optional
-            || char_call.arguments.len() != 1
-            || char_call.arguments[0].is_spread()
-        {
-            return None;
-        }
-        let Expression::StaticMemberExpression(char_member) = unparenthesized(&char_call.callee)
-        else {
-            return None;
-        };
-        if char_member.optional || char_member.property.name.as_str() != "charAt" {
-            return None;
-        }
-        let input =
-            statically_resolved_identifier_symbol(&char_member.object, self.bindings.scoping)?;
-        let Expression::UpdateExpression(update) =
-            unparenthesized(char_call.arguments[0].as_expression()?)
-        else {
+        let (alphabet, char_call) =
+            unary_member_argument(expression, "indexOf", self.bindings.scoping)?;
+        let (input, cursor_update) =
+            unary_member_argument(char_call, "charAt", self.bindings.scoping)?;
+        let Expression::UpdateExpression(update) = unparenthesized(cursor_update) else {
             return None;
         };
         if update.prefix || update.operator.as_str() != "++" {
