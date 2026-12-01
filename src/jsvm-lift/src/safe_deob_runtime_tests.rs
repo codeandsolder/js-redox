@@ -899,6 +899,12 @@ fn depythonify_safe_deob_stable_primitive_capture_runtime_equivalence() -> Resul
         "function outer(){let x=-0;return [x,1/x]}outer();",
         "function outer(){var x=(events.push('init'),3);return x}outer();",
         "function outer(){var x;var x=3;return x}outer();",
+        "function outer(){let x=7;return ()=>x}outer();",
+        "function outer(){let x=7;const f=()=>x;const g=f;return g.toString()}outer();",
+        "function outer(){let x=7;function f(){return x;}events.push(f);return f()}outer();",
+        "function outer(){function f(){return x;}const x=7;return f.toString();}outer();",
+        "function outer(){let x=7;const f=()=>x;const g=f;return g();}outer();",
+        "1;for(;;){let secret=7;events.push(()=>secret);break;}events[0]();",
     ];
     script_eval_runtime_equivalence(&sources, "stable-primitive-capture")
 }

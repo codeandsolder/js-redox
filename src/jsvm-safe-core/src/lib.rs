@@ -6,6 +6,7 @@ mod bitwise_algebra;
 mod bitwise_ast;
 mod bitwise_effects;
 mod browser_legacy;
+mod callable_observation;
 mod completion;
 mod constant_environment;
 mod control_flow;
@@ -384,6 +385,7 @@ struct Collector<'s, 'c> {
     fresh_data: &'c fresh_data::FreshDataReads,
     decoders: &'c HashMap<SymbolId, Decoder>,
     constants: &'c ProvenConstantEnvironment,
+    invocation_only_scopes: &'c HashSet<ScopeId>,
     shorthand_spans: &'c HashSet<(u32, u32)>,
     proxies: &'c HashMap<SymbolId, ProxyObject>,
     pure_functions: &'c HashMap<SymbolId, PureFunction>,
@@ -1194,7 +1196,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             }
             if let Some(text) = self
                 .constants
-                .resolve_identifier(id, self.scoping)
+                .rewrite_identifier(id, self.scoping, self.invocation_only_scopes)
                 .and_then(|value| value.render_expression())
             {
                 self.push(id.span, text, "const_propagate");
@@ -1908,6 +1910,9 @@ fn transform_once(
     let scoping = semantic.scoping();
 
     let constants = ProvenConstantEnvironment::collect(&program, scoping, budget)?;
+    let invocation_only_scopes =
+        callable_observation::CallableUses::collect(&program, scoping, &constants.initialization)
+            .invocation_only_scopes(budget)?;
     let arrays = static_readonly_arrays(&program, scoping, &constants.initialization);
     let pure_functions = collect_pure_functions(&program, scoping, &constants.initialization);
     let fresh_data = fresh_data::FreshDataReads::analyze(
@@ -1965,6 +1970,7 @@ fn transform_once(
         fresh_data: &fresh_data,
         decoders: &decoders,
         constants: &constants,
+        invocation_only_scopes: &invocation_only_scopes,
         shorthand_spans: &shorthand_spans,
         proxies: &proxies,
         pure_functions: &pure_functions,
@@ -7423,6 +7429,39 @@ mod tests {
             "for(const x=7;;){sink(x);break;}",
             "const x=7,y=x+1,z=y+1;sink(z);",
             "switch(0){case 0:const x=7;sink(x);break;case 1:break;}",
+        ] {
+            let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
+            assert!(
+                result.transforms.contains_key("const_propagate"),
+                "{source} -> {}",
+                result.source
+            );
+        }
+    }
+
+    #[test]
+    fn extended_capture_rewrites_respect_callable_value_observations() {
+        for source in [
+            "function outer(){let x=7;return ()=>x}outer();",
+            "function outer(){let x=7;const f=()=>x;return f}outer();",
+            "function outer(){let x=7;function f(){return x;}sink(f);}outer();",
+            "function outer(){let x=7;const f=()=>x;const g=f;return g;}outer();",
+            "function outer(){let x=7;const f=()=>x;return f.toString();}outer();",
+            "function outer(){function f(){return x;}const x=7;return f;}outer();",
+            "1;for(;;){let secret=7;events.push(()=>secret);break;} events[0]();",
+        ] {
+            let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
+            assert!(
+                !result.transforms.contains_key("const_propagate"),
+                "{source} -> {}",
+                result.source
+            );
+        }
+        for source in [
+            "function outer(){let x=7;return (()=>x)()}outer();",
+            "function outer(){let x=7;const f=()=>x;const g=f;return g();}outer();",
+            "function outer(){function f(){return x;}let x=7;return f();}outer();",
+            "function outer(){let x=7;let f;f=function(){return x;};return f();}outer();",
         ] {
             let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
             assert!(

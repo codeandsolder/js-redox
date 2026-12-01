@@ -9,7 +9,7 @@ use oxc_ast::ast::{Expression, VariableDeclaration, VariableDeclarationKind, Var
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::Span;
-use oxc_syntax::symbol::SymbolId;
+use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
 
@@ -202,6 +202,37 @@ impl ProvenConstantEnvironment {
                 .initialized_reference(scoping, reference, id.span)?
         };
         self.bindings.get(&symbol).cloned()
+    }
+
+    /// Value proof and rewrite authority are distinct. A stable mutable
+    /// cell, or a read justified only by callable observation order, is
+    /// useful to analysis even when the callable's text is exposed.
+    /// Require invocation-only scopes for these extended captured rewrites.
+    pub(super) fn rewrite_identifier(
+        &self,
+        id: &oxc_ast::ast::IdentifierReference<'_>,
+        scoping: &Scoping,
+        invocation_only_scopes: &HashSet<ScopeId>,
+    ) -> Option<Value> {
+        let value = self.resolve_identifier(id, scoping)?;
+        let reference = id.reference_id.get()?;
+        let symbol = self.initialization.resolved_symbol(scoping, reference)?;
+        if !scoping.symbol_flags(symbol).is_const_variable()
+            || self.captured_reads.contains(&reference)
+        {
+            let owner = scoping.symbol_scope_id(symbol);
+            if scoping
+                .scope_ancestors(scoping.get_reference(reference).scope_id())
+                .take_while(|&scope| scope != owner)
+                .any(|scope| {
+                    scoping.scope_flags(scope).is_function()
+                        && !invocation_only_scopes.contains(&scope)
+                })
+            {
+                return None;
+            }
+        }
+        Some(value)
     }
 
     #[must_use = "Use the returned primitive only when its value is proven"]

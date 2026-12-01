@@ -1,42 +1,50 @@
-//! A self-installing callable has an observable write even when its returned
-//! value is pure. Eliding the call is valid only when source-local references
-//! cannot observe the identity of the installed function object.
-use super::{assignment_identifier, unparenthesized, DecoderBindingContext};
+//! Source-local callable observation and alias-use proofs.
+//! Invocation-only values cannot be exposed through an ordinary value read;
+//! the same proof supports installation elision and captured-value rewrites.
 use crate::completion::CompletionLiveness;
+use crate::{control_flow::assignment_identifier, BindingFacts};
 use oxc_ast::ast::{
-    CallExpression, Expression, ExpressionStatement, ForStatement, VariableDeclaration,
-    VariableDeclarationKind,
+    CallExpression, Expression, ExpressionStatement, ForStatement, Function, FunctionType,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
-use oxc_semantic::ReferenceId;
-use oxc_syntax::symbol::SymbolId;
+use oxc_semantic::{ReferenceId, Scoping};
+use oxc_syntax::{
+    scope::{ScopeFlags, ScopeId},
+    symbol::SymbolId,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
-use work_budget::BudgetExceeded;
+use work_budget::{BudgetExceeded, WorkBudget};
 
-pub(super) struct CallableUses<'c, 'p> {
-    context: &'c DecoderBindingContext<'p>,
+pub(super) struct CallableUses<'c> {
+    scoping: &'c Scoping,
+    facts: &'c BindingFacts,
     completion: CompletionLiveness,
     calls: HashSet<ReferenceId>,
     copies: HashMap<ReferenceId, SymbolId>,
+    candidates: HashMap<ScopeId, Vec<SymbolId>>,
 }
 
-impl<'c, 'p> CallableUses<'c, 'p> {
+impl<'c> CallableUses<'c> {
     pub(super) fn collect(
         program: &oxc_ast::ast::Program<'_>,
-        context: &'c DecoderBindingContext<'p>,
+        scoping: &'c Scoping,
+        facts: &'c BindingFacts,
     ) -> Self {
         let mut uses = Self {
-            context,
+            scoping,
+            facts,
             completion: CompletionLiveness::analyze(program),
             calls: HashSet::new(),
             copies: HashMap::new(),
+            candidates: HashMap::new(),
         };
         uses.visit_program(program);
         uses
     }
 
     fn copy(&mut self, destination: SymbolId, expression: &Expression<'_>) {
-        if let Expression::Identifier(source) = unparenthesized(expression) {
+        if let Expression::Identifier(source) = expression.without_parentheses() {
             if let Some(reference) = source.reference_id.get() {
                 self.copies.insert(reference, destination);
             }
@@ -48,17 +56,17 @@ impl<'c, 'p> CallableUses<'c, 'p> {
     /// last are discarded as well; this entry point only accepts expressions
     /// whose outer result is already discarded.
     fn discarded(&mut self, expression: &Expression<'_>) {
-        if let Expression::SequenceExpression(sequence) = unparenthesized(expression) {
+        if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
             for expression in &sequence.expressions {
                 self.discarded(expression);
             }
         } else if let Some((target, source)) = assignment_identifier(expression) {
             if let Some(symbol) = target.reference_id.get().and_then(|reference| {
-                self.context
-                    .facts
-                    .fixed_assignment_reference(self.context.scoping, reference)
+                self.facts
+                    .fixed_assignment_reference(self.scoping, reference)
             }) {
                 self.copy(symbol, source);
+                self.record_expression(source, Some(symbol));
             }
         }
     }
@@ -67,13 +75,18 @@ impl<'c, 'p> CallableUses<'c, 'p> {
         &self,
         callable: SymbolId,
         installation: ReferenceId,
+        budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
-        let DecoderBindingContext {
-            scoping,
-            facts,
-            budget,
-            ..
-        } = *self.context;
+        self.invocation_only(callable, Some(installation), budget)
+    }
+
+    fn invocation_only(
+        &self,
+        callable: SymbolId,
+        installation: Option<ReferenceId>,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        let (scoping, facts) = (self.scoping, self.facts);
         let mut pending = VecDeque::from([callable]);
         let mut seen = HashSet::new();
         while let Some(symbol) = pending.pop_front() {
@@ -81,7 +94,8 @@ impl<'c, 'p> CallableUses<'c, 'p> {
             if !seen.insert(symbol) {
                 continue;
             }
-            if facts.is_exported_binding(symbol)
+            if (installation.is_none() && !facts.is_private(scoping, symbol))
+                || facts.is_exported_binding(symbol)
                 || facts.is_eval_exposed(scoping, symbol)
                 || facts.is_mapped_arguments_exposed(scoping, symbol)
                 || !scoping.symbol_redeclarations(symbol).is_empty()
@@ -95,12 +109,12 @@ impl<'c, 'p> CallableUses<'c, 'p> {
                 if facts.resolved_symbol(scoping, reference) != Some(symbol) {
                     return Ok(false);
                 }
-                if symbol == callable && reference == installation {
+                if symbol == callable && Some(reference) == installation {
                     continue;
                 }
                 // Overwriting a local copy without reading its previous
                 // value does not observe the prior function object.
-                if symbol != callable
+                if (symbol != callable || installation.is_none())
                     && info.is_write()
                     && !info.is_read()
                     && !info.flags().is_member_write_target()
@@ -121,13 +135,73 @@ impl<'c, 'p> CallableUses<'c, 'p> {
         }
         Ok(true)
     }
+
+    /// The scope of a callable whose value is only invoked, never passed
+    /// into an unmodeled receiver, returned, stored or reflected on. Follow
+    /// local copy aliases, including assignments whose result is discarded.
+    /// This excludes implicit arguments exposure as well as ordinary reads.
+    pub(super) fn invocation_only_scopes(
+        &self,
+        budget: &WorkBudget,
+    ) -> Result<HashSet<ScopeId>, BudgetExceeded> {
+        let mut scopes = HashSet::new();
+        for (&scope, bindings) in &self.candidates {
+            budget.checkpoint()?;
+            if self.facts.implicit_arguments_exposed(scope) {
+                continue;
+            }
+            let mut closed = true;
+            for &binding in bindings {
+                if !self.invocation_only(binding, None, budget)? {
+                    closed = false;
+                    break;
+                }
+            }
+            if closed {
+                scopes.insert(scope);
+            }
+        }
+        Ok(scopes)
+    }
+
+    fn record_expression(&mut self, expression: &Expression<'_>, binding: Option<SymbolId>) {
+        let (scope, self_binding) = match expression.without_parentheses() {
+            Expression::FunctionExpression(function) => (
+                function.scope_id.get(),
+                function.id.as_ref().and_then(|id| id.symbol_id.get()),
+            ),
+            Expression::ArrowFunctionExpression(function) => (function.scope_id.get(), None),
+            _ => return,
+        };
+        if let Some(scope) = scope {
+            let bindings = self.candidates.entry(scope).or_default();
+            bindings.extend(binding);
+            bindings.extend(self_binding);
+        }
+    }
 }
 
-impl<'a> Visit<'a> for CallableUses<'_, '_> {
+impl<'a> Visit<'a> for CallableUses<'_> {
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        if function.r#type == FunctionType::FunctionDeclaration
+            && self
+                .facts
+                .inert_function_declaration(self.scoping, function)
+        {
+            if let (Some(scope), Some(symbol)) = (
+                function.scope_id.get(),
+                function.id.as_ref().and_then(|id| id.symbol_id.get()),
+            ) {
+                self.candidates.entry(scope).or_default().push(symbol);
+            }
+        }
+        walk::walk_function(self, function, flags);
+    }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::Identifier(identifier) = unparenthesized(&call.callee) {
+        if let Expression::Identifier(identifier) = call.callee.without_parentheses() {
             self.calls.extend(identifier.reference_id.get());
         }
+        self.record_expression(&call.callee, None);
         walk::walk_call_expression(self, call);
     }
 
@@ -146,7 +220,13 @@ impl<'a> Visit<'a> for CallableUses<'_, '_> {
                         .and_then(|identifier| identifier.symbol_id.get()),
                     declarator.init.as_ref(),
                 ) {
-                    self.copy(symbol, initializer);
+                    if declaration.kind != VariableDeclarationKind::Var
+                        || self.facts.var_initializer_target(self.scoping, declarator)
+                            == Some(symbol)
+                    {
+                        self.copy(symbol, initializer);
+                        self.record_expression(initializer, Some(symbol));
+                    }
                 }
             }
         }

@@ -43,6 +43,25 @@ pub fn collect_reference_spans(program: &oxc_ast::ast::Program<'_>) -> HashMap<R
     collector.spans
 }
 
+pub(super) fn assignment_identifier<'a>(
+    expression: &'a Expression<'a>,
+) -> Option<(
+    &'a oxc_ast::ast::IdentifierReference<'a>,
+    &'a Expression<'a>,
+)> {
+    let Expression::AssignmentExpression(assignment) = expression.without_parentheses() else {
+        return None;
+    };
+    if assignment.operator.as_str() != "=" {
+        return None;
+    }
+    let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left
+    else {
+        return None;
+    };
+    Some((target, &assignment.right))
+}
+
 /// Exact scalar cells and existing own array slots in one simulated activation.
 /// An opaque evaluation forgets non-state facts; it cannot write a private,
 /// nonescaping dispatcher binding except through an explicitly modeled write.
