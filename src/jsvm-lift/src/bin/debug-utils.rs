@@ -507,6 +507,24 @@ fn semantic_dictionary(batch_json: &Path, output: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn framed_layout_selection(
+    layout: Option<&Path>,
+    installer_bind_start: Option<u32>,
+    installer_publication_start: Option<u32>,
+) -> Result<jsvm_lift::framed_handlers::LayoutSelection> {
+    use jsvm_lift::framed_handlers::LayoutSelection;
+    if let Some(bind_start) = installer_bind_start {
+        Ok(LayoutSelection::SourceDerived {
+            bind_start,
+            publication_start: installer_publication_start,
+        })
+    } else {
+        Ok(LayoutSelection::Explicit(serde_json::from_slice(
+            &fs::read(layout.context("missing layout selection")?)?,
+        )?))
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -544,17 +562,11 @@ fn main() -> Result<()> {
             context_argument,
             output_dir,
         } => {
-            use jsvm_lift::framed_handlers::LayoutSelection;
-            let selection = if let Some(bind_start) = installer_bind_start {
-                LayoutSelection::SourceDerived {
-                    bind_start,
-                    publication_start: installer_publication_start,
-                }
-            } else {
-                LayoutSelection::Explicit(serde_json::from_slice(&fs::read(
-                    layout.context("missing layout selection")?,
-                )?)?)
-            };
+            let selection = framed_layout_selection(
+                layout.as_deref(),
+                installer_bind_start,
+                installer_publication_start,
+            )?;
             let budget = work_budget::WorkBudget::new(
                 "framed-handlers",
                 work_budget::BudgetLimits::wall_time(std::time::Duration::from_secs(180)),
