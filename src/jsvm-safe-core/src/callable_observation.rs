@@ -213,17 +213,20 @@ impl<'a> Visit<'a> for CallableUses<'_> {
                 | VariableDeclarationKind::Var
         ) {
             for declarator in &declaration.declarations {
-                if let (Some(symbol), Some(initializer)) = (
-                    declarator
-                        .id
-                        .get_binding_identifier()
-                        .and_then(|identifier| identifier.symbol_id.get()),
+                if let (Some(identifier), Some(initializer)) = (
+                    declarator.id.get_binding_identifier(),
                     declarator.init.as_ref(),
                 ) {
-                    if declaration.kind != VariableDeclarationKind::Var
-                        || self.facts.var_initializer_target(self.scoping, declarator)
-                            == Some(symbol)
-                    {
+                    let symbol = if declaration.kind == VariableDeclarationKind::Var {
+                        self.facts.var_initializer_binding_identity(
+                            self.scoping,
+                            declarator,
+                            identifier,
+                        )
+                    } else {
+                        identifier.symbol_id.get()
+                    };
+                    if let Some(symbol) = symbol {
                         self.copy(symbol, initializer);
                         self.record_expression(initializer, Some(symbol));
                     }

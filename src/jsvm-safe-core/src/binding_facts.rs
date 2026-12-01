@@ -327,12 +327,26 @@ impl BindingFacts {
         declarator: &VariableDeclarator<'_>,
         identifier: &oxc_ast::ast::BindingIdentifier<'_>,
     ) -> Option<SymbolId> {
+        let symbol = self.var_initializer_binding_identity(scoping, declarator, identifier)?;
+        self.has_declarative_storage(scoping, symbol)
+            .then_some(symbol)
+    }
+
+    /// Identify the declared var cell reached by the initializer lookup.
+    /// Unlike `var_initializer_target`, this does not prove declarative
+    /// storage: a script-global property may still have observable accessors.
+    /// Consumers must separately establish the storage guarantees they need.
+    pub(crate) fn var_initializer_binding_identity(
+        &self,
+        scoping: &Scoping,
+        declarator: &VariableDeclarator<'_>,
+        identifier: &oxc_ast::ast::BindingIdentifier<'_>,
+    ) -> Option<SymbolId> {
         let scope = *self.var_initializer_scopes.get(&declarator.span)?;
         let symbol = scoping
             .scope_ancestors(scope)
             .find_map(|ancestor| scoping.get_binding(ancestor, identifier.name))?;
         (identifier.symbol_id.get() == Some(symbol)
-            && self.has_declarative_storage(scoping, symbol)
             && self.proves_reference_identity(scoping, symbol, scope))
         .then_some(symbol)
     }
