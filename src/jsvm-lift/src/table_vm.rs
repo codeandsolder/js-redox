@@ -111,6 +111,8 @@ pub struct ByteTransducerCandidate {
 pub struct TableVmCandidate {
     pub dispatcher_function_id: String,
     pub handler_table: String,
+    pub handler_table_start: u32,
+    pub handler_table_end: u32,
     pub handler_count: usize,
     pub handler_index: String,
     pub dispatcher_start: u32,
@@ -1275,7 +1277,9 @@ impl<'s> Analyzer<'s> {
 
         Some(TableVmCandidate {
             dispatcher_function_id: function.id.clone(),
-            handler_table: call.table.clone(),
+            handler_table: table.binding.clone(),
+            handler_table_start: table.start,
+            handler_table_end: table.end,
             handler_count: table.function_values,
             handler_index: call.index.clone(),
             dispatcher_start: call.start,

@@ -40,6 +40,8 @@ struct HandlerSlot {
 #[derive(Debug, Deserialize)]
 struct TableVm {
     handler_table: String,
+    handler_table_start: u32,
+    handler_table_end: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,18 +91,24 @@ fn main() -> Result<()> {
     let active: std::collections::HashSet<_> = report
         .table_vms
         .iter()
-        .map(|v| v.handler_table.as_str())
+        .map(|v| {
+            (
+                v.handler_table.as_str(),
+                v.handler_table_start,
+                v.handler_table_end,
+            )
+        })
         .collect();
 
     let mut handlers = Vec::new();
     for table in report
         .handler_function_tables
         .iter()
-        .filter(|table| active.contains(table.binding.as_str()))
+        .filter(|table| active.contains(&(table.binding.as_str(), table.start, table.end)))
     {
         for slot in &table.handlers {
             let start = slot.start as usize;
-            let end = (slot.end as usize).min(source.len());
+            let end = slot.end as usize;
             let Some(raw) = source.get(start..end) else {
                 continue;
             };

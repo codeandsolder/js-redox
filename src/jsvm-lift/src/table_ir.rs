@@ -1,6 +1,6 @@
 mod handler_ast;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use handler_ast::{EvidenceContext, HandlerEvidence, HandlerIndex};
 use jsvm_safe_core::BindingFacts;
 use oxc_allocator::Allocator;
@@ -63,6 +63,8 @@ struct ByteTransducer {
 struct TableVm {
     dispatcher_function_id: String,
     handler_table: String,
+    handler_table_start: u32,
+    handler_table_end: u32,
     handler_count: usize,
     producer_method: Option<String>,
     linked_transducer_function_id: Option<String>,
@@ -113,6 +115,8 @@ struct HandlerIr {
 struct TableVmIr {
     dispatcher_function_id: String,
     handler_table: String,
+    handler_table_start: u32,
+    handler_table_end: u32,
     handler_count: usize,
     architecture: String,
     producer_method: Option<String>,
@@ -333,13 +337,12 @@ fn infer_method_bindings(
 }
 
 fn matching_table<'a>(report: &'a ScanReport, vm: &TableVm) -> Option<&'a HandlerTable> {
-    report
-        .handler_function_tables
-        .iter()
-        .filter(|table| {
-            table.binding == vm.handler_table && table.function_values == vm.handler_count
-        })
-        .min_by_key(|table| table.end.saturating_sub(table.start))
+    report.handler_function_tables.iter().find(|table| {
+        table.binding == vm.handler_table
+            && table.function_values == vm.handler_count
+            && table.start == vm.handler_table_start
+            && table.end == vm.handler_table_end
+    })
 }
 
 fn lift_handler(
@@ -389,10 +392,9 @@ fn lift_table_vm(
     vm: &TableVm,
     analysis: &AnalysisIndex<'_, '_>,
     budget: &WorkBudget,
-) -> Result<Option<TableVmIr>> {
-    let Some(table) = matching_table(report, vm) else {
-        return Ok(None);
-    };
+) -> Result<TableVmIr> {
+    let table =
+        matching_table(report, vm).context("scan report has no exact linked handler table")?;
     let linked = vm.linked_transducer_function_id.as_deref().and_then(|id| {
         report
             .byte_transducers
@@ -428,9 +430,11 @@ fn lift_table_vm(
             lift_handler(source, slot, evidence, &roles, &methods)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(TableVmIr {
+    Ok(TableVmIr {
         dispatcher_function_id: vm.dispatcher_function_id.clone(),
         handler_table: vm.handler_table.clone(),
+        handler_table_start: table.start,
+        handler_table_end: table.end,
         handler_count: vm.handler_count,
         architecture: vm.architecture.clone(),
         producer_method: vm.producer_method.clone(),
@@ -439,7 +443,7 @@ fn lift_table_vm(
         method_bindings: methods,
         property_stats,
         handlers,
-    }))
+    })
 }
 
 fn lift_table_vms(
@@ -475,15 +479,15 @@ fn lift_table_vms(
     for vm in &report.table_vms {
         budget.checkpoint()?;
         if !seen.insert((
-            vm.handler_table.clone(),
-            vm.handler_count,
-            vm.linked_transducer_function_id.clone(),
+            vm.handler_table_start,
+            vm.handler_table_end,
+            vm.dispatcher_function_id.as_str(),
+            vm.producer_method.as_deref(),
+            vm.linked_transducer_function_id.as_deref(),
         )) {
             continue;
         }
-        if let Some(lifted) = lift_table_vm(source, report, vm, &analysis, budget)? {
-            vms.push(lifted);
-        }
+        vms.push(lift_table_vm(source, report, vm, &analysis, budget)?);
     }
     Ok(vms)
 }
@@ -515,7 +519,6 @@ pub fn materialize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
 
     #[test]
     fn scanner_to_ir_preserves_exact_handler_spans_and_arrow_returns() -> Result<()> {
@@ -532,6 +535,13 @@ mod tests {
                     handlers[op](p);
                 }
             }
+            function shadow(p) {
+                const handlers = [p => p.a, p => p.b, p => p.c, p => p.d];
+                while (p.running) {
+                    const op = p.read();
+                    handlers[op](p);
+                }
+            }
         ";
         let allocator = Allocator::default();
         let parsed = parse_program(&allocator, source, SourceType::cjs());
@@ -540,8 +550,20 @@ mod tests {
         let analysis = crate::table_vm::analyze(source, &parsed.program, &budget)?;
         let report: ScanReport = serde_json::from_value(serde_json::to_value(analysis)?)?;
         let lifted = lift_table_vms(source, &report, &budget)?;
-        let vm = lifted.first().context("table VM")?;
+        assert_eq!(lifted.len(), 2);
+        let vm = lifted
+            .iter()
+            .find(|vm| vm.property_stats.contains_key("stack"))
+            .context("outer table VM")?;
+        let shadow = lifted
+            .iter()
+            .find(|vm| vm.property_stats.contains_key("a"))
+            .context("shadow table VM")?;
+        assert_ne!(vm.handler_table_start, shadow.handler_table_start);
+        assert_eq!(vm.handler_table, shadow.handler_table);
         assert_eq!(vm.handlers.len(), 4);
+        assert_eq!(shadow.handlers.len(), 4);
+        assert!(!shadow.property_stats.contains_key("stack"));
         assert_eq!(
             vm.role_bindings.get("stack").map(String::as_str),
             Some("stack")
