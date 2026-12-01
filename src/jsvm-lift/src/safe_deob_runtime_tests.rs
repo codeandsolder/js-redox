@@ -800,6 +800,49 @@ fn depythonify_safe_deob_reaching_heap_dispatch_runtime_equivalence() -> Result<
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_dynamic_dispatch_completion_runtime_equivalence() -> Result<()> {
+    let sources = [
+        // No-match and empty final arms reset the previous completion.
+        "let i=0;7;while(i<2){42;switch((events.push(i),i++)){case 0:3;continue;case 1:var y;break;}break;}",
+        "let i=0;7;while(i<2){42;switch((events.push(i),i++)){case 0:3;continue;}break;}",
+        "let i=0;7;while(i<2){42;switch((events.push(i),i++)){default:continue;}break;}",
+        "let i=0;7;while(i<2){switch((events.push(i),i++)){default:if(i===1){3;continue;}break;}break;}",
+        // Case labels must be evaluated once and in source order, even
+        // when default appears before a matching case.
+        "let i=0;while(i<2){switch((events.push('selector'),i++)){default:33;break;case (events.push('a'),0):3;continue;case (events.push('b'),1):7;break;}break;}",
+        "let i=0;while(i<2){switch((events.push('selector'),i++)){case (events.push('a'),0):3;continue;default:33;break;case (events.push('b'),2):7;break;}break;}",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;continue;case 0:9;break;case 1:-0;break;}break;}",
+        // Abrupt completion values and finally effects survive retargeting.
+        "let i=0;outer:while(i<2){switch((events.push(i),i++)){case 0:3;continue outer;case 1:try{7;break;}finally{events.push('finally');}}break;}",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:try{3;continue;}finally{events.push('finally');}break;case 1:7;break;}break;}",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;continue;case 1:try{throw 7;}finally{events.push('finally');}}break;}",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;continue;case 1:try{3;}finally{7;}break;}break;}",
+        // The enclosing loop and its update remain observable.
+        "for(let i=0;i<2;events.push('update'),i++){switch((events.push(i),i)){case 0:3;continue;case 1:7;break;}break;}",
+        "let i=0;do{switch((events.push(i),i++)){case 0:3;continue;case 1:7;break;}break;}while(i<2);",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;continue;case 1:7;var y;}break;}",
+        // Do not restructure arms with fallthrough, shared lexical
+        // declarations, or direct eval.
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;case 1:continue;}break;}",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:let y=3;continue;case 1:7;break;}break;}",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:eval('3');continue;case 1:7;break;}break;}",
+    ];
+    script_eval_runtime_equivalence_checked(
+        &sources,
+        "dynamic-dispatch-completion",
+        |index, result| {
+            assert_eq!(
+                count(&result.report, "dispatch_switch_structured") > 0,
+                index < sources.len() - 3,
+                "fixture {index}: {}",
+                result.source
+            );
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_observation_coverage_runtime_equivalence() -> Result<()> {
     let sources = [
         "function f(target){for(let i=0;i<2;){let a=i===0?[0]:target;let b=[i];i=i+(a[0]=b[0],1);}}let t=[0];f(t);t[0];",
