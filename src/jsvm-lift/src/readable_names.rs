@@ -364,6 +364,7 @@ fn property_binding_identifier<'a, 'ast>(
 #[derive(Default)]
 struct NameCandidates {
     by_symbol: BTreeMap<SymbolId, String>,
+    has_lexical_copies: bool,
 }
 
 impl<'a> Visit<'a> for NameCandidates {
@@ -385,6 +386,8 @@ impl<'a> Visit<'a> for NameCandidates {
             (&declarator.id, declarator.init.as_ref())
         {
             if let Some(symbol) = binding.symbol_id.get() {
+                self.has_lexical_copies |=
+                    matches!(initializer.without_parentheses(), Expression::Identifier(_));
                 let metadata = name_from_initializer(initializer, 4);
                 let member = minified_binding(&binding.name)
                     .then(|| name_from_member_alias(initializer))
@@ -855,6 +858,8 @@ fn candidate_names(
     options
 }
 
+mod copies;
+
 fn rename_in_program(
     source: &str,
     program: &Program<'_>,
@@ -887,11 +892,19 @@ fn rename_in_program(
     if usages.dynamic_scope {
         return None;
     }
+    let has_lexical_copies = candidates.has_lexical_copies;
     let options = candidate_names(candidates, &usages.named_roles);
+    let inherited = if has_lexical_copies {
+        copies::copy_role_candidates(program, scoping, &options, &usages.named_roles)
+    } else {
+        BTreeMap::new()
+    };
     let mut edits = Vec::<(usize, usize, String)>::new();
     let mut count = 0;
     let mut planned = BTreeMap::<String, NameReservations>::new();
-    for (symbol, names) in options {
+    // Reserve direct source evidence before inherited aliases. A copied
+    // value must never steal a more direct candidate's descriptive name.
+    for (symbol, names) in options.into_iter().chain(inherited) {
         if usages.direct_exports.contains(&symbol)
             || !scoping.symbol_redeclarations(symbol).is_empty()
             || scoping.symbol_is_mutated(symbol)
@@ -962,7 +975,7 @@ pub fn recover_readable_names_with_imports(
     source: &str,
     imports: Option<&ImportedNames>,
 ) -> Option<(String, usize)> {
-    for source_type in [SourceType::mjs(), SourceType::cjs()] {
+    for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
         let allocator = Allocator::default();
         let parsed = parse_program(&allocator, source, source_type);
         if parsed.is_clean() {
@@ -1522,6 +1535,70 @@ function second(a) { return {responseCode: (a)}; }
         let out = named(source);
         assert!(out.contains("function f(body)"), "{out}");
         assert!(out.contains("{cause:body}"), "{out}");
+    }
+
+    #[test]
+    fn propagates_unambiguous_names_through_stable_copy_cells() {
+        let out = named("const a = obj.responseCode; const b = (a); const c = b; consume(a,b,c);");
+        assert!(
+            out.contains("const responseCode = obj.responseCode"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const responseCodeAlias = (responseCode)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const responseCodeAlias2 = responseCodeAlias"),
+            "{out}"
+        );
+        let out = named("function f(a) { const b = a; return {responseCode:b}; }");
+        assert!(out.contains("function f(responseCodeAlias)"), "{out}");
+        assert!(
+            out.contains("const responseCode = responseCodeAlias"),
+            "{out}"
+        );
+        let out = named("function f(responseCode) { const a = responseCode; return a; }");
+        assert!(
+            out.contains("const responseCodeAlias = responseCode"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn copy_roles_reject_conflicting_or_unstable_sources() {
+        for source in [
+            "function f(a) { const b = a; a = 1; return {responseCode:b}; }",
+            "function f(a) { const b = a; arguments[0] = 1; return {responseCode:b}; }",
+            "const a = obj.responseCode; const b = a; consume({statusText:b});",
+            "const a = obj.responseCode; const b = a; consume({statusText:b,bodyLength:b});",
+            "const a = b; const b = obj.responseCode; consume(a,b);",
+            "function f() { for (const x of values) { var a = x; const b = a; consume({responseCode:b}); } }",
+            "function f(a) { for (const x of values) { var b = a; consume({responseCode:b}); } }",
+            "let a = obj.responseCode; const b = a; consume(b);",
+            "import {responseCode} from './m.js'; const a = responseCode; consume(a);",
+        ] {
+            let out = named(source);
+            assert!(!out.contains("responseCodeAlias"), "{source}: {out}");
+            assert!(!out.contains("statusTextAlias"), "{source}: {out}");
+        }
+    }
+
+    #[test]
+    fn copy_role_names_respect_scope_and_capture() {
+        let out = named(
+            "const a = obj.responseCode; {const b = a; consume(b);} {const c = a; consume(c);}",
+        );
+        assert_eq!(
+            out.matches("const responseCodeAlias = responseCode")
+                .count(),
+            2,
+            "{out}"
+        );
+        let source = "const a = obj.responseCode; const b = a; consume(responseCodeAlias,b);";
+        let out = named(source);
+        assert!(out.contains("const b = responseCode"), "{out}");
+        assert!(out.contains("consume(responseCodeAlias,b)"), "{out}");
     }
 
     #[test]
