@@ -148,8 +148,11 @@ pub(super) struct ReaderEvidence {
 }
 
 impl ReaderEvidence {
-    pub(super) const fn width(&self) -> usize {
-        self.width
+    pub(super) const fn reader_spec(&self) -> crate::table_ir::ReaderSpec {
+        crate::table_ir::ReaderSpec {
+            width: self.width,
+            signed: self.signed_bitwise_result,
+        }
     }
 }
 

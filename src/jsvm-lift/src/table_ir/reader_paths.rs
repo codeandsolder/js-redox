@@ -2,11 +2,13 @@
 //! Counts only direct callsites in the immediate isolated function, never
 //! inferring total instruction consumption from the unclassified calls.
 use super::{
+    counted_loops::{self, InductionProof, ReaderSpec},
     handler_ast::DirectCall,
     isolated_context::{with_isolated_context, ContextObservation, Observation},
 };
-use crate::cfg_path_cost::{normal_path_costs, PathCosts};
+use crate::cfg_path_cost::{normal_path_costs, CostRange, PathCosts};
 use anyhow::{ensure, Context, Result};
+use jsvm_safe_core::BindingFacts;
 use oxc_ast::{ast::Function, AstKind};
 use oxc_cfg::BlockNodeId;
 use oxc_semantic::Semantic;
@@ -17,9 +19,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use work_budget::WorkBudget;
 
 #[derive(Debug, Serialize)]
-struct MatchedCall {
-    span: [u32; 2],
-    property: String,
+pub(super) struct MatchedCall {
+    pub(super) span: [u32; 2],
+    pub(super) property: String,
     width: usize,
 }
 
@@ -28,7 +30,23 @@ struct ReaderPathObservation {
     matched_calls: Vec<MatchedCall>,
     unclassified_context_calls: Vec<DirectCall>,
     other_immediate_call_spans: Vec<[u32; 2]>,
+    #[serde(flatten)]
+    paths: PathSummary,
+}
+
+#[derive(Debug, Serialize)]
+struct PathSummary {
     bounds: PathCosts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structural_bounds: Option<PathCosts>,
+    counted_loops: Vec<CountedLoop>,
+}
+
+#[derive(Debug, Serialize)]
+struct CountedLoop {
+    #[serde(flatten)]
+    induction: InductionProof,
+    per_iteration: CostRange,
 }
 
 #[derive(Serialize)]
@@ -111,20 +129,20 @@ fn unsupported_event(
 
 fn partition_calls(
     calls: Vec<DirectCall>,
-    widths: &BTreeMap<String, usize>,
+    readers: &BTreeMap<String, ReaderSpec>,
 ) -> (Vec<MatchedCall>, Vec<DirectCall>) {
     let mut matched = Vec::new();
     let mut unclassified = Vec::new();
     for call in calls {
         let width = match call.path.as_slice() {
-            [property] if call.arguments.is_empty() && !call.has_spread => widths.get(property),
+            [property] if call.arguments.is_empty() && !call.has_spread => readers.get(property),
             _ => None,
         };
-        if let Some(&width) = width {
+        if let Some(reader) = width {
             matched.push(MatchedCall {
                 span: call.span,
                 property: call.path[0].clone(),
-                width,
+                width: reader.width,
             });
         } else {
             unclassified.push(call);
@@ -135,12 +153,13 @@ fn partition_calls(
 
 fn observe(
     semantic: &Semantic<'_>,
+    facts: &BindingFacts,
     function: &Function<'_>,
     context: ContextObservation,
-    widths: &BTreeMap<String, usize>,
+    readers: &BTreeMap<String, ReaderSpec>,
     budget: &WorkBudget,
 ) -> Result<ReaderPathObservation> {
-    let (matched_calls, unclassified_context_calls) = partition_calls(context.calls, widths);
+    let (matched_calls, unclassified_context_calls) = partition_calls(context.calls, readers);
     let mut pending = matched_calls
         .iter()
         .map(|call| (call.span, call.width))
@@ -154,6 +173,7 @@ fn observe(
         .map(|call| call.span)
         .collect::<HashSet<_>>();
     let mut weights = HashMap::<BlockNodeId, u64>::new();
+    let mut loops = Vec::new();
     let mut other_immediate_call_spans = Vec::new();
     let mut unsupported = if function.r#async || function.generator {
         Some("nonordinary_activation")
@@ -183,6 +203,7 @@ fn observe(
             AstKind::Class(_) => {
                 unsupported.get_or_insert("class_evaluation");
             }
+            AstKind::ForStatement(statement) => loops.push(statement),
             AstKind::CallExpression(_) => {
                 if let Some(width) = pending.remove(&span) {
                     if let Some(reason) = unsupported_event(semantic, node.id(), node.span()) {
@@ -206,36 +227,104 @@ fn observe(
         pending.is_empty(),
         "reader call missing from immediate semantic AST"
     );
-    let bounds = if let Some(reason) = unsupported {
-        PathCosts::Unavailable { reason }
+    let paths = if let Some(reason) = unsupported {
+        PathSummary {
+            bounds: PathCosts::Unavailable { reason },
+            structural_bounds: None,
+            counted_loops: Vec::new(),
+        }
     } else {
-        let cfg = semantic.cfg().context("missing isolated handler CFG")?;
-        normal_path_costs(cfg, nodes.cfg_id(root), &weights, budget)?
+        let scope = function
+            .scope_id
+            .get()
+            .context("missing isolated function scope")?;
+        let candidates = if matched_calls.is_empty() {
+            Vec::new()
+        } else {
+            counted_loops::discover(
+                semantic,
+                facts,
+                scope,
+                &mut loops,
+                &matched_calls,
+                readers,
+                budget,
+            )?
+        };
+        summarize_paths(semantic, root, &weights, candidates, budget)?
     };
     Ok(ReaderPathObservation {
         matched_calls,
         unclassified_context_calls,
         other_immediate_call_spans,
+        paths,
+    })
+}
+
+fn summarize_paths(
+    semantic: &Semantic<'_>,
+    root: NodeId,
+    weights: &HashMap<BlockNodeId, u64>,
+    candidates: Vec<counted_loops::Candidate>,
+    budget: &WorkBudget,
+) -> Result<PathSummary> {
+    let cfg = semantic.cfg().context("missing isolated handler CFG")?;
+    let regions = candidates
+        .iter()
+        .map(|candidate| candidate.region)
+        .collect::<Vec<_>>();
+    let analysis = normal_path_costs(
+        cfg,
+        semantic.nodes().cfg_id(root),
+        weights,
+        &regions,
+        budget,
+    )?;
+    let mut proofs = candidates
+        .into_iter()
+        .map(|candidate| (candidate.region.header, candidate.proof))
+        .collect::<HashMap<_, _>>();
+    let counted_loops = analysis
+        .regions
+        .into_iter()
+        .map(|region| {
+            Ok(CountedLoop {
+                induction: proofs
+                    .remove(&region.header)
+                    .context("missing contracted loop proof")?,
+                per_iteration: region.per_iteration,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (bounds, structural_bounds) = match analysis.refined {
+        Some(refined) => (refined, Some(analysis.structural)),
+        None => (analysis.structural, None),
+    };
+    Ok(PathSummary {
         bounds,
+        structural_bounds,
+        counted_loops,
     })
 }
 
 pub fn analyze_reader_paths(
     source: &str,
     argument: u32,
-    widths: &BTreeMap<String, usize>,
+    readers: &BTreeMap<String, ReaderSpec>,
     budget: &WorkBudget,
 ) -> Result<ReaderPathReport> {
     ensure!(
-        widths.values().all(|&width| width != 0),
-        "zero reader width"
+        readers.values().all(|reader| reader.range().is_some()),
+        "invalid reader result domain"
     );
     let observation = with_isolated_context(
         source,
         argument,
         budget,
         true,
-        |semantic, function, context| observe(semantic, function, context, widths, budget),
+        |semantic, facts, function, context| {
+            observe(semantic, facts, function, context, readers, budget)
+        },
     )?;
     Ok(ReaderPathReport {
         source_sha256: crate::sha256_hex(source.as_bytes()),
@@ -250,11 +339,40 @@ mod tests {
 
     fn analyze(body: &str) -> Result<Value> {
         let source = format!("function anonymous(){{const n=arguments[0];{body}}}");
-        let widths = BTreeMap::from([("r".to_owned(), 2), ("s".to_owned(), 3)]);
+        let readers = BTreeMap::from([
+            (
+                "b".to_owned(),
+                ReaderSpec {
+                    width: 1,
+                    signed: false,
+                },
+            ),
+            (
+                "v".to_owned(),
+                ReaderSpec {
+                    width: 4,
+                    signed: true,
+                },
+            ),
+            (
+                "r".to_owned(),
+                ReaderSpec {
+                    width: 2,
+                    signed: false,
+                },
+            ),
+            (
+                "s".to_owned(),
+                ReaderSpec {
+                    width: 3,
+                    signed: false,
+                },
+            ),
+        ]);
         Ok(serde_json::to_value(analyze_reader_paths(
             &source,
             0,
-            &widths,
+            &readers,
             &WorkBudget::unlimited("test"),
         )?)?)
     }
@@ -325,6 +443,188 @@ mod tests {
             report["bounds"]["status"], "no_normal_completion",
             "{report}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn counted_loops_refine_structural_cycles_without_unrolling() -> Result<()> {
+        for (body, minimum, maximum, loops) in [
+            ("for(var i=0;i<5;i++)n.r();", 10, 10, 1),
+            ("for(let i=1;i<=5;i+=2)n.r();", 6, 6, 1),
+            ("for(let i=5;i>=-1;i-=2)n.r();", 8, 8, 1),
+            ("for(let i=0;5>i;i=1+i)n.r();", 10, 10, 1),
+            ("for(let i=0;i<0;i++)n.r();", 0, 0, 1),
+            (
+                "const limit=n.r();for(let i=0;i<limit;i++)n.s();",
+                2,
+                196_607,
+                1,
+            ),
+            (
+                "for(var limit=n.s(),i=0;i<limit;i++)n.r();",
+                3,
+                33_554_433,
+                1,
+            ),
+            (
+                "const a=n.r(),limit=a;for(let i=0;i<limit;i++)n.s();",
+                2,
+                196_607,
+                1,
+            ),
+            (
+                "const limit=n.r();for(let i=0;i<limit;i++){let limit=1,i=2;n.s();}",
+                2,
+                196_607,
+                1,
+            ),
+            ("for(let i=0;i<3;i++){if(flag)n.r();else n.s();}", 6, 9, 1),
+            (
+                "for(let i=0;i<3;i++){for(let j=0;j<4;j++)n.r();n.s();}",
+                33,
+                33,
+                2,
+            ),
+            ("if(flag){for(let i=0;i<3;i++)n.r();}else n.s();", 3, 6, 1),
+            ("for(let i=0;i<3;i++){if(flag)continue;n.r();}", 0, 6, 1),
+            ("for(let i=0;i<3;i++){while(flag)unknown();n.r();}", 6, 6, 1),
+            (
+                "for(let i=0;i<2;i++)n.r();for(let j=0;j<3;j++)n.s();",
+                13,
+                13,
+                2,
+            ),
+        ] {
+            let report = analyze(body)?;
+            assert_eq!(
+                report["bounds"],
+                json!({
+                    "status":"bounded", "minimum":minimum, "maximum":maximum
+                }),
+                "{body}: {report}"
+            );
+            assert_eq!(
+                report["structural_bounds"]["status"], "unbounded_in_cfg",
+                "{body}: {report}"
+            );
+            assert_eq!(
+                report["counted_loops"]
+                    .as_array()
+                    .context("counted loops")?
+                    .len(),
+                loops,
+                "{body}: {report}"
+            );
+        }
+        for (body, minimum, maximum) in [
+            (
+                "const limit=n.v();for(let i=0;i<limit;i++)n.b();",
+                4,
+                2_147_483_651_u64,
+            ),
+            (
+                "const limit=n.v();for(let i=0;i>limit;i--)n.b();",
+                4,
+                2_147_483_652,
+            ),
+        ] {
+            let report = analyze(body)?;
+            assert_eq!(
+                report["bounds"],
+                json!({
+                    "status":"bounded", "minimum":minimum, "maximum":maximum
+                }),
+                "{body}: {report}"
+            );
+        }
+        let report = analyze("const limit=n.r();for(let i=0;i<limit;i++)n.s();")?;
+        assert_eq!(
+            report["counted_loops"][0]["limit"]["origin"]["property"],
+            "r"
+        );
+        assert_eq!(
+            report["counted_loops"][0]["iterations"],
+            json!({"minimum":0,"maximum":65535})
+        );
+        assert_eq!(
+            report["counted_loops"][0]["per_iteration"],
+            json!({"minimum":3,"maximum":3})
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Node; semantic CI invokes explicitly"]
+    fn counted_reader_loop_runtime_equivalence() -> Result<()> {
+        use std::{fs, process::Command, time::Duration};
+        use work_budget::{run_command, BudgetLimits};
+        let sources = [
+            "const len=n.b();for(let i=0;i<len;i++)n.r();",
+            "for(var len=n.b(),i=1;i<=len;i+=2)n.s();",
+            "const len=n.b();for(let i=255;i>len;i-=3)n.r();",
+            "const first=n.b(),len=first;for(let i=-1;len>i;i=1+i)n.r();",
+            "const len=n.b();for(let i=0;i<len;i++){if(flag)n.r();else n.s();}",
+            "const len=n.b();for(let i=0;i<len;i++){for(let j=0;j<3;j++)n.r();n.s();}",
+            "const len=n.b();for(let i=0;i<len;i++){if(flag)continue;n.r();}",
+            "const len=n.b();if(flag){for(let i=0;i<len;i++)n.r();}else n.s();",
+        ];
+        let cases = sources
+            .iter()
+            .map(|source| Ok(json!({"source": source, "report": analyze(source)?})))
+            .collect::<Result<Vec<_>>>()?;
+        let scratch = tempfile::TempDir::new()?;
+        let path = scratch.path().join("counted-reader-runtime.cjs");
+        fs::write(
+            &path,
+            format!(
+                "const cases = {};\n{}",
+                serde_json::to_string(&cases)?,
+                include_str!("counted_reader_runtime.cjs")
+            ),
+        )?;
+        let budget = WorkBudget::new(
+            "counted-reader-runtime",
+            BudgetLimits::wall_time(Duration::from_secs(60)),
+        );
+        let output = run_command(Command::new("node").arg(path), &budget)?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)?.trim().parse::<usize>()?,
+            sources.len() * 256 * 2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn counted_loops_require_stable_integer_recurrences_and_closed_regions() -> Result<()> {
+        for body in [
+            "for(let i=0;i<5;i++) {n.r();i=0;}",
+            "for(let i=0;i<5;i++) {n.r();if(flag)break;}",
+            "for(let i=0;i<5;i++) {n.r();if(flag)return;}",
+            "for(let i=0;i<5;i++) {n.r();if(flag)throw 0;}",
+            "for(let i=0;i<5;i--)n.r();",
+            "for(let i=0;i<5;i+=0)n.r();",
+            "for(let i=0;i<5;i+=0.1)n.r();",
+            "for(let i=9007199254740991;i<=9007199254740991;i++)n.r();",
+            "for(let i=0;i<unknown();i++)n.r();",
+            "let limit=n.r();for(let i=0;i<limit;i++){n.s();limit--;}",
+            "const limit=unknown();for(let i=0;i<limit;i++)n.r();",
+            "for(var i=0;i<5;i++){var i=0;n.r();}",
+            "for(var i=0;i<5;i++){const reset=()=>{i=0};unknown(reset);n.r();}",
+            "for(let i=0;i<3;i++){while(flag)n.r();}",
+            "for(let i=0;i<3;i++){with(other){i=0;}n.r();}",
+        ] {
+            let report = analyze(body)?;
+            assert_eq!(
+                report["bounds"]["status"], "unbounded_in_cfg",
+                "{body}: {report}"
+            );
+            assert_eq!(report["counted_loops"], json!([]), "{body}: {report}");
+        }
         Ok(())
     }
 

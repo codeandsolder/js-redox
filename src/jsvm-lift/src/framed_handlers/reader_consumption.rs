@@ -46,15 +46,15 @@ pub fn analyze_handler_reader_paths(
     );
     let linkage = analyze_generated_contexts(carrier, budget)?;
     let hypothesis = linkage.reader_hypothesis(bind_start, context_argument)?;
-    let widths = hypothesis.widths();
+    let readers = hypothesis.readers();
     let mut reports = Vec::with_capacity(handlers.len());
     for input in handlers {
         budget.checkpoint()?;
-        reports.push(analyze_file(input, context_argument, &widths, budget)?);
+        reports.push(analyze_file(input, context_argument, &readers, budget)?);
     }
     Ok(HandlerReaderPathsReport {
-        schema: "js-handler-reader-paths/v1",
-        interpretation: "conditional source-level direct-reader costs; selected bound context and certified slot values assumed at matched calls; ordinary successful call execution and no exceptional transfer; structural CFG paths may be infeasible, and unclassified, indirect and implicit effects can change runtime cursor consumption; not instruction lengths, installed-handler identity or payload linkage",
+        schema: "js-handler-reader-paths/v2",
+        interpretation: "conditional source-level direct-reader costs; selected bound context and certified slot values assumed at matched calls; ordinary successful call execution and no exceptional transfer; structural CFG paths may be infeasible; counted-loop refinements assume reader byte domains and exact initialized integer induction, and ranges may overapproximate correlations; unclassified, indirect and implicit effects can change runtime cursor consumption; not instruction lengths, installed-handler identity or payload linkage",
         hypothesis,
         handlers: reports,
     })
@@ -63,14 +63,14 @@ pub fn analyze_handler_reader_paths(
 fn analyze_file(
     input: &Path,
     context_argument: u32,
-    widths: &std::collections::BTreeMap<String, usize>,
+    readers: &std::collections::BTreeMap<String, crate::table_ir::ReaderSpec>,
     budget: &WorkBudget,
 ) -> Result<HandlerPaths> {
     let source =
         fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
     Ok(HandlerPaths {
         input: input.to_owned(),
-        report: analyze_reader_paths(&source, context_argument, widths, budget)?,
+        report: analyze_reader_paths(&source, context_argument, readers, budget)?,
     })
 }
 

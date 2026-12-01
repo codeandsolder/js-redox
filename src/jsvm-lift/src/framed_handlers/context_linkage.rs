@@ -104,10 +104,10 @@ struct ReaderSlot {
 }
 
 impl ReaderHypothesis {
-    pub(super) fn widths(&self) -> BTreeMap<String, usize> {
+    pub(super) fn readers(&self) -> BTreeMap<String, crate::table_ir::ReaderSpec> {
         self.slots
             .iter()
-            .map(|(key, slot)| (key.clone(), slot.evidence.width()))
+            .map(|(key, slot)| (key.clone(), slot.evidence.reader_spec()))
             .collect()
     }
 }

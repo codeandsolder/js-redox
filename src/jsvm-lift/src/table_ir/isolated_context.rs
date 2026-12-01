@@ -54,7 +54,7 @@ pub(super) fn with_isolated_context<T>(
     index: u32,
     budget: &WorkBudget,
     with_cfg: bool,
-    observe: impl FnOnce(&Semantic<'_>, &Function<'_>, ContextObservation) -> Result<T>,
+    observe: impl FnOnce(&Semantic<'_>, &BindingFacts, &Function<'_>, ContextObservation) -> Result<T>,
 ) -> Result<Observation<T>> {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
@@ -122,6 +122,7 @@ pub(super) fn with_isolated_context<T>(
     };
     Ok(Observation::Observed(observe(
         semantic,
+        &facts,
         function,
         observation,
     )?))
@@ -137,7 +138,7 @@ pub fn analyze_isolated_context(
         source_sha256: crate::sha256_hex(source.as_bytes()),
         argument_index: index,
         interpretation: "syntactic observations; assumes supplied argument exists; no ambient reflection or runtime caller proof",
-        outcome: with_isolated_context(source, index, budget, false, |_, _, observation| Ok(observation))?,
+        outcome: with_isolated_context(source, index, budget, false, |_, _, _, observation| Ok(observation))?,
     })
 }
 
