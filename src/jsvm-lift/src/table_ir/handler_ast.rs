@@ -146,8 +146,8 @@ pub(super) fn member_key(member: &MemberExpression<'_>) -> Option<String> {
     if member.optional() {
         return None;
     }
-    if let Some(name) = member.static_property_name().and_then(|name| name.as_str()) {
-        return Some(name.to_owned());
+    if let Some(name) = member.static_property_name() {
+        return name.as_str().map(str::to_owned);
     }
     if let MemberExpression::ComputedMemberExpression(computed) = member {
         return crate::ast_utils::numeric_u64(&computed.expression).map(|key| key.to_string());
