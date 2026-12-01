@@ -601,13 +601,13 @@ impl<'ast> Analyzer<'_, 'ast> {
                 return self.invoke_resolved_call(
                     call,
                     Some((CallTargets::Single(activation), named)),
-                    Some(Fact::Primitive(Value::Undefined)),
+                    Some(&Fact::Primitive(Value::Undefined)),
                     environment,
                 );
             }
         }
         let (callee, receiver) = self.evaluate_callee(&call.callee, environment);
-        self.invoke_captured_call(call, callee.fact.as_ref(), receiver, environment)
+        self.invoke_captured_call(call, callee.fact.as_ref(), receiver.as_ref(), environment)
     }
 
     /// Used by optional chains once a preceding member/call evaluation
@@ -616,7 +616,7 @@ impl<'ast> Analyzer<'_, 'ast> {
         &mut self,
         call: &CallExpression<'_>,
         callee: Option<&Fact>,
-        receiver: Option<Fact>,
+        receiver: Option<&Fact>,
         environment: &mut Environment,
     ) -> Evaluation {
         if !environment.reachable() {
@@ -638,7 +638,7 @@ impl<'ast> Analyzer<'_, 'ast> {
         &mut self,
         call: &CallExpression<'_>,
         resolved: Option<(CallTargets<'_>, Option<SymbolId>)>,
-        receiver: Option<Fact>,
+        receiver: Option<&Fact>,
         environment: &mut Environment,
     ) -> Evaluation {
         if !environment.reachable() {
@@ -668,7 +668,7 @@ impl<'ast> Analyzer<'_, 'ast> {
                 Some(analyzer.invoke_evaluated_call(
                     &activations,
                     named,
-                    receiver.as_ref(),
+                    receiver,
                     arguments,
                     inert,
                     environment,
