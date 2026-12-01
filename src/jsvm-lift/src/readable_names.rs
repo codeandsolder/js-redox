@@ -7,7 +7,7 @@ use jsvm_safe_core::{eval_static_primitive, statically_resolved_symbol, StaticPr
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, BindingProperty, CallExpression,
-    ExportNamedDeclaration, Expression, IdentifierReference, ImportDeclaration,
+    CatchClause, ExportNamedDeclaration, Expression, IdentifierReference, ImportDeclaration,
     ImportDeclarationSpecifier, ModuleExportName, ObjectProperty, ObjectPropertyKind, Program,
     VariableDeclarator,
 };
@@ -528,6 +528,7 @@ struct NameUsages {
 struct ScopedReferences<'s> {
     scoping: &'s Scoping,
     usages: NameUsages,
+    catch_scopes: Vec<ScopeId>,
 }
 
 impl ScopedReferences<'_> {
@@ -559,6 +560,19 @@ impl ScopedReferences<'_> {
         else {
             return;
         };
+        // An exceptional path may describe an otherwise unrelated value as
+        // diagnostic context. Only catch-local bindings acquire property roles
+        // from that handler; ordinary-path evidence remains independent.
+        if matches!(kind, RoleKind::Property)
+            && self.catch_scopes.last().is_some_and(|catch_scope| {
+                !self
+                    .scoping
+                    .scope_ancestors(self.scoping.symbol_scope_id(symbol))
+                    .any(|scope| scope == *catch_scope)
+            })
+        {
+            return;
+        }
         let roles = self.usages.named_roles.entry(symbol).or_default();
         match kind {
             RoleKind::Export => roles.exported.observe(name),
@@ -621,6 +635,16 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
             _ => {}
         }
         walk::walk_export_declaration(self, export);
+    }
+
+    fn visit_catch_clause(&mut self, clause: &CatchClause<'a>) {
+        if let Some(scope) = clause.scope_id.get() {
+            self.catch_scopes.push(scope);
+            walk::walk_catch_clause(self, clause);
+            self.catch_scopes.pop();
+        } else {
+            walk::walk_catch_clause(self, clause);
+        }
     }
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
@@ -798,6 +822,29 @@ impl NameReservations {
     }
 }
 
+fn candidate_names(
+    candidates: NameCandidates,
+    roles_by_symbol: &BTreeMap<SymbolId, NamedRoles>,
+) -> BTreeMap<SymbolId, Vec<String>> {
+    // Initializer/import evidence takes priority; use explicit outgoing
+    // roles as an additional name candidate when that evidence is absent
+    // or cannot be reserved without capturing a reference.
+    let mut options = candidates
+        .by_symbol
+        .into_iter()
+        .map(|(symbol, name)| (symbol, vec![name]))
+        .collect::<BTreeMap<_, _>>();
+    for (&symbol, roles) in roles_by_symbol {
+        if let Some(name) = roles.preferred() {
+            let names = options.entry(symbol).or_default();
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    options
+}
+
 fn rename_in_program(
     source: &str,
     program: &Program<'_>,
@@ -823,28 +870,14 @@ fn rename_in_program(
     let mut visitor = ScopedReferences {
         scoping,
         usages: NameUsages::default(),
+        catch_scopes: Vec::new(),
     };
     visitor.visit_program(program);
     let usages = visitor.usages;
     if usages.dynamic_scope {
         return None;
     }
-    // Initializer/import evidence takes priority; use explicit outgoing
-    // roles as an additional name candidate when that evidence is absent
-    // or cannot be reserved without capturing a reference.
-    let mut options = candidates
-        .by_symbol
-        .into_iter()
-        .map(|(symbol, name)| (symbol, vec![name]))
-        .collect::<BTreeMap<_, _>>();
-    for (&symbol, roles) in &usages.named_roles {
-        if let Some(name) = roles.preferred() {
-            let names = options.entry(symbol).or_default();
-            if !names.iter().any(|existing| existing == name) {
-                names.push(name.to_owned());
-            }
-        }
-    }
+    let options = candidate_names(candidates, &usages.named_roles);
     let mut edits = Vec::<(usize, usize, String)>::new();
     let mut count = 0;
     let mut planned = BTreeMap::<String, NameReservations>::new();
@@ -1453,6 +1486,19 @@ function second(a) { return {responseCode: (a)}; }
         let source = "const responseCode=1; const a=obj.responseCode; export {a as statusText};";
         let out = named(source);
         assert!(out.contains("const statusText=obj.responseCode"), "{out}");
+    }
+
+    #[test]
+    fn exceptional_roles_only_describe_catch_local_bindings() {
+        let source = "function f(e) { let a = decode(e.body); try { consume(a); } catch (b) { report({cause:a, error:b}); } return a; }";
+        let out = named(source);
+        assert!(out.contains("let a = decode(e.body)"), "{out}");
+        assert!(out.contains("catch (error)"), "{out}");
+        assert!(out.contains("{cause:a, error:error}"), "{out}");
+        let source = "function f(a) { try { consume(a); } catch (b) { report({cause:a}); } return {body:a}; }";
+        let out = named(source);
+        assert!(out.contains("function f(body)"), "{out}");
+        assert!(out.contains("{cause:body}"), "{out}");
     }
 
     #[test]
