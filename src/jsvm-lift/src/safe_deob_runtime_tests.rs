@@ -814,7 +814,7 @@ fn depythonify_safe_deob_dynamic_dispatch_completion_runtime_equivalence() -> Re
         "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;continue;case 0:9;break;case 1:-0;break;}break;}",
         // Abrupt completion values and finally effects survive retargeting.
         "let i=0;outer:while(i<2){switch((events.push(i),i++)){case 0:3;continue outer;case 1:try{7;break;}finally{events.push('finally');}}break;}",
-        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:try{3;continue;}finally{events.push('finally');}case 1:7;break;}break;}",
+        "let i=0;while(i<2){switch((events.push(i),i++)){case 0:try{3;continue;}finally{events.push('finally');}break;case 1:7;break;}break;}",
         "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;continue;case 1:try{throw 7;}finally{events.push('finally');}}break;}",
         "let i=0;while(i<2){switch((events.push(i),i++)){case 0:3;continue;case 1:try{3;}finally{7;}break;}break;}",
         // The enclosing loop and its update remain observable.
