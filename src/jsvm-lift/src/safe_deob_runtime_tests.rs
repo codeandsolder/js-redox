@@ -869,8 +869,44 @@ fn depythonify_safe_deob_reference_construction_runtime_equivalence() -> Result<
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_helper_declaration_completion_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "'use strict';7;{function helper(a){return a+1}}",
+        "function run(){function helper(a){return a+1}return 7}run();",
+        "7;{function helper(a){return a+1}};[typeof globalThis.helper,globalThis.helper(2)];",
+        "function run(){if(true){function helper(a){return a+1}}return typeof helper}run();",
+        "function f(helper){function helper(a){return a+1}return typeof arguments[0]}f(0);",
+        "function run(){function helper(a){return a+1}return eval('helper(2)')}run();",
+        // An executed rotation overrides the preceding script value with
+        // undefined, even when only Empty declarations follow.
+        "42;const table=['a','b','c'];(function(a,n){const rotate=function(k){while(--k){a.push(a.shift());}};rotate(++n);})(table,4);const decode=function(i,_unused){i=i-0;let value=table[i];return value;};const observed=decode(0);",
+    ];
+    script_eval_runtime_equivalence_checked(
+        &sources,
+        "helper-declaration-completion",
+        |index, result| {
+            if index == sources.len() - 1 {
+                assert!(
+                    count(&result.report, "remove_fixed_decoder_rotation_iife") > 0,
+                    "{}",
+                    result.source
+                );
+            } else {
+                assert_eq!(
+                    count(&result.report, "remove_unused_proven_helper") > 0,
+                    index < 2,
+                    "fixture {index}: {}",
+                    result.source
+                );
+            }
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_script_completion_runtime_equivalence() -> Result<()> {
-    script_runtime_equivalence(SCRIPT_COMPLETION_SOURCES, "script-completion", false)
+    script_eval_runtime_equivalence(SCRIPT_COMPLETION_SOURCES, "script-completion")
 }
 
 #[test]
@@ -2825,7 +2861,15 @@ fn depythonify_safe_deob_rotation_order_runtime_equivalence() -> Result<()> {
         "function p(){var t=['11','22','33'];p=function(){return t;};return p();}function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}42;(function(provider,target){var alias=d,table=provider();while(true){try{var checksum=parseInt(alias(0));if(checksum===target)break;else table.push(table.shift());}catch(err){table.push(table.shift());}}})(p,22);",
         "function p(){var t=['11','22','33'];p=function(){return t;};return p();}function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}42;!(function(provider,target){var alias=d,table=provider();while(true){try{var checksum=parseInt(alias(0));if(checksum===target)break;else table.push(table.shift());}catch(err){table.push(table.shift());}}})(p,22);",
     ];
-    script_runtime_equivalence(&sources, "rotation-order", false)
+    script_eval_runtime_equivalence_checked(&sources, "rotation-order", |index, result| {
+        if index >= sources.len() - 2 {
+            assert!(
+                count(&result.report, "remove_decoder_rotation_iife") > 0,
+                "fixture {index}: {}",
+                result.source
+            );
+        }
+    })
 }
 
 #[test]
@@ -2919,7 +2963,7 @@ fn depythonify_safe_deob_fixed_rotation_runtime_equivalence() -> Result<()> {
     .map(|(rotation, decoder)| format!("{prefix}{rotation}{decoder}"))
     .collect::<Vec<_>>();
     let refs = sources.iter().map(String::as_str).collect::<Vec<_>>();
-    script_runtime_equivalence(&refs, "fixed-rotation", false)
+    script_eval_runtime_equivalence(&refs, "fixed-rotation")
 }
 
 #[test]

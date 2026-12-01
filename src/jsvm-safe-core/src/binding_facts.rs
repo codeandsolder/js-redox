@@ -825,6 +825,27 @@ impl BindingFacts {
         let Some(scope) = function.scope_id.get() else {
             return false;
         };
+        self.inert_function_statement(scoping, symbol, scope)
+    }
+
+    /// A declaration can be removed only if its execution is inert and
+    /// the binding is uniquely instantiated, stable, and not indirectly
+    /// observable through mapped arguments or dynamic lexical access.
+    pub(crate) fn removable_function_binding(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+        self.statement_list_functions
+            .get(&symbol)
+            .is_some_and(|&scope| {
+                self.inert_function_statement(scoping, symbol, scope)
+                    && self.binding_has_stable_value(scoping, symbol)
+            })
+    }
+
+    fn inert_function_statement(
+        &self,
+        scoping: &Scoping,
+        symbol: SymbolId,
+        scope: ScopeId,
+    ) -> bool {
         let owner = scoping.symbol_scope_id(symbol);
         let flags = scoping.scope_flags(owner);
         (flags.is_function() || flags.is_strict_mode())
