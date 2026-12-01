@@ -9284,11 +9284,21 @@ sink(decode(0));
             .replace("typeof item ===", "typeof item !==")
             .replace("? function(input)", "? item : function(input)")
             .replace("}(item) : item;", "}(item);");
+        let reused_scratch = source
+            .replace("b0, b1, b2;", "b0, b1, b2, scratch;")
+            .replace(
+                "b0 = s0",
+                &format!(
+                    "scratch = s0; {} b0 = s0",
+                    "scratch = scratch | scratch; ".repeat(128)
+                ),
+            );
         for candidate in [
             raw,
             lexical_scratch,
             logical_emission,
             reversed_guard,
+            reused_scratch,
             source.to_string(),
         ] {
             let result = recover_static_decoders(&candidate, 4).unwrap_or_else(|| unreachable!());

@@ -20,58 +20,63 @@ use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ValueId(usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FixedBase64Value {
     Const(u32),
     Sextet(u8),
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
-    Shl(Box<Self>, Box<Self>),
-    Shr(Box<Self>, Box<Self>),
+    And(ValueId, ValueId),
+    Or(ValueId, ValueId),
+    Shl(ValueId, ValueId),
+    Shr(ValueId, ValueId),
 }
 
-fn fixed_base64_commutative(
-    left: FixedBase64Value,
-    right: FixedBase64Value,
-    and: bool,
-) -> FixedBase64Value {
-    let (left, right) = if left <= right {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    if and {
-        FixedBase64Value::And(Box::new(left), Box::new(right))
-    } else {
-        FixedBase64Value::Or(Box::new(left), Box::new(right))
+/// Intern the symbolic expression DAG. An assignment can reuse a previous
+/// value any number of times without duplicating its entire expression tree.
+/// Equal expression IDs are exact structural equality, not hash equality.
+#[derive(Default)]
+struct SymbolicValues {
+    ids: HashMap<FixedBase64Value, ValueId>,
+}
+
+impl SymbolicValues {
+    fn intern(&mut self, value: FixedBase64Value) -> ValueId {
+        let next = ValueId(self.ids.len());
+        *self.ids.entry(value).or_insert(next)
     }
-}
 
-fn fixed_base64_expected_bytes() -> [FixedBase64Value; 3] {
-    use FixedBase64Value::{Const, Sextet, Shl, Shr};
-    [
-        fixed_base64_commutative(
-            Shl(Box::new(Sextet(0)), Box::new(Const(2))),
-            Shr(Box::new(Sextet(1)), Box::new(Const(4))),
-            false,
-        ),
-        fixed_base64_commutative(
-            Shl(
-                Box::new(fixed_base64_commutative(Const(15), Sextet(1), true)),
-                Box::new(Const(4)),
-            ),
-            Shr(Box::new(Sextet(2)), Box::new(Const(2))),
-            false,
-        ),
-        fixed_base64_commutative(
-            Shl(
-                Box::new(fixed_base64_commutative(Const(3), Sextet(2), true)),
-                Box::new(Const(6)),
-            ),
-            Sextet(3),
-            false,
-        ),
-    ]
+    fn commutative(&mut self, left: ValueId, right: ValueId, and: bool) -> ValueId {
+        let (left, right) = if left <= right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        self.intern(if and {
+            FixedBase64Value::And(left, right)
+        } else {
+            FixedBase64Value::Or(left, right)
+        })
+    }
+
+    fn expected_bytes(&mut self) -> [ValueId; 3] {
+        use FixedBase64Value::{Const, Sextet, Shl, Shr};
+        let [a, b, c, d] = [0, 1, 2, 3].map(|index| self.intern(Sextet(index)));
+        let [two, three, four, six, fifteen] =
+            [2, 3, 4, 6, 15].map(|value| self.intern(Const(value)));
+        let high = self.intern(Shl(a, two));
+        let low = self.intern(Shr(b, four));
+        let first = self.commutative(high, low, false);
+        let masked = self.commutative(fifteen, b, true);
+        let high = self.intern(Shl(masked, four));
+        let low = self.intern(Shr(c, two));
+        let second = self.commutative(high, low, false);
+        let masked = self.commutative(three, c, true);
+        let high = self.intern(Shl(masked, six));
+        let third = self.commutative(high, d, false);
+        [first, second, third]
+    }
 }
 
 fn statically_resolved_identifier_symbol(
@@ -352,7 +357,8 @@ fn unary_member_argument<'a>(
 
 struct FixedBase64Eval<'c> {
     bindings: LocalBindings<'c>,
-    values: HashMap<SymbolId, FixedBase64Value>,
+    values: HashMap<SymbolId, ValueId>,
+    symbolic: SymbolicValues,
     written: HashSet<SymbolId>,
     alphabet: Option<SymbolId>,
     input: Option<SymbolId>,
@@ -370,7 +376,7 @@ impl FixedBase64Eval<'_> {
         }
     }
 
-    fn sextet(&mut self, expression: &Expression<'_>) -> Option<FixedBase64Value> {
+    fn sextet(&mut self, expression: &Expression<'_>) -> Option<ValueId> {
         let (alphabet, char_call) =
             unary_member_argument(expression, "indexOf", self.bindings.scoping)?;
         let (input, cursor_update) =
@@ -394,12 +400,14 @@ impl FixedBase64Eval<'_> {
         {
             return None;
         }
-        let value = FixedBase64Value::Sextet(self.next_sextet);
+        let value = self
+            .symbolic
+            .intern(FixedBase64Value::Sextet(self.next_sextet));
         self.next_sextet += 1;
         Some(value)
     }
 
-    fn value(&mut self, expression: &Expression<'_>, writes: bool) -> Option<FixedBase64Value> {
+    fn value(&mut self, expression: &Expression<'_>, writes: bool) -> Option<ValueId> {
         let expression = unparenthesized(expression);
         if writes {
             if let Some(value) = self.sextet(expression) {
@@ -407,12 +415,12 @@ impl FixedBase64Eval<'_> {
             }
         }
         match expression {
-            Expression::NumericLiteral(_) => Some(FixedBase64Value::Const(
+            Expression::NumericLiteral(_) => Some(self.symbolic.intern(FixedBase64Value::Const(
                 u32::try_from(expression_integer(expression)?).ok()?,
-            )),
+            ))),
             Expression::Identifier(_) => {
                 let symbol = self.bindings.initialized_read(expression)?;
-                self.values.get(&symbol).cloned()
+                self.values.get(&symbol).copied()
             }
             Expression::AssignmentExpression(assignment)
                 if writes && assignment.operator.as_str() == "=" =>
@@ -425,7 +433,7 @@ impl FixedBase64Eval<'_> {
                 let target = self.bindings.assignment(target)?;
                 let value = self.value(&assignment.right, writes)?;
                 self.written.insert(target);
-                self.values.insert(target, value.clone());
+                self.values.insert(target, value);
                 Some(value)
             }
             Expression::SequenceExpression(sequence) => {
@@ -439,10 +447,10 @@ impl FixedBase64Eval<'_> {
                 let left = self.value(&binary.left, writes)?;
                 let right = self.value(&binary.right, writes)?;
                 match binary.operator.as_str() {
-                    "&" => Some(fixed_base64_commutative(left, right, true)),
-                    "|" => Some(fixed_base64_commutative(left, right, false)),
-                    "<<" => Some(FixedBase64Value::Shl(Box::new(left), Box::new(right))),
-                    ">>" => Some(FixedBase64Value::Shr(Box::new(left), Box::new(right))),
+                    "&" => Some(self.symbolic.commutative(left, right, true)),
+                    "|" => Some(self.symbolic.commutative(left, right, false)),
+                    "<<" => Some(self.symbolic.intern(FixedBase64Value::Shl(left, right))),
+                    ">>" => Some(self.symbolic.intern(FixedBase64Value::Shr(left, right))),
                     _ => None,
                 }
             }
@@ -455,7 +463,7 @@ fn fixed_base64_from_char_code(
     expression: &Expression<'_>,
     evaluator: &mut FixedBase64Eval<'_>,
     writes: bool,
-) -> Option<FixedBase64Value> {
+) -> Option<ValueId> {
     let Expression::CallExpression(call) = unparenthesized(expression) else {
         return None;
     };
@@ -486,7 +494,7 @@ fn fixed_base64_append(
     expression: &Expression<'_>,
     evaluator: &mut FixedBase64Eval<'_>,
     writes: bool,
-) -> Option<(SymbolId, FixedBase64Value)> {
+) -> Option<(SymbolId, ValueId)> {
     let Expression::AssignmentExpression(assignment) = unparenthesized(expression) else {
         return None;
     };
@@ -695,7 +703,7 @@ struct FixedBase64Payload<'c> {
     evaluator: FixedBase64Eval<'c>,
     output: Option<SymbolId>,
     emitted: usize,
-    expected: [FixedBase64Value; 3],
+    expected: [ValueId; 3],
 }
 
 impl FixedBase64Payload<'_> {
@@ -734,8 +742,11 @@ impl FixedBase64Payload<'_> {
         }
         let left = self.evaluator.value(&test.left, false)?;
         let right = self.evaluator.value(&test.right, false)?;
-        let sentinel = FixedBase64Value::Const(64);
-        let symbol = FixedBase64Value::Sextet(sextet);
+        let sentinel = self.evaluator.symbolic.intern(FixedBase64Value::Const(64));
+        let symbol = self
+            .evaluator
+            .symbolic
+            .intern(FixedBase64Value::Sextet(sextet));
         if !((left == sentinel && right == symbol) || (left == symbol && right == sentinel)) {
             return None;
         }
@@ -912,10 +923,13 @@ pub(super) fn prove_fixed_base64_algorithm(
     if for_statement.update.is_some() || !statements[loop_index + 1..].iter().all(empty_statement) {
         return None;
     }
+    let mut symbolic = SymbolicValues::default();
+    let expected = symbolic.expected_bytes();
     let mut payload = FixedBase64Payload {
         evaluator: FixedBase64Eval {
             bindings,
             values: HashMap::new(),
+            symbolic,
             written: HashSet::new(),
             alphabet: None,
             input: None,
@@ -924,7 +938,7 @@ pub(super) fn prove_fixed_base64_algorithm(
         },
         output: None,
         emitted: 0,
-        expected: fixed_base64_expected_bytes(),
+        expected,
     };
     payload.statement(&for_statement.body)?;
     let evaluator = payload.evaluator;
