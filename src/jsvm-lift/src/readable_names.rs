@@ -1579,7 +1579,7 @@ function second(a) { return {responseCode: (a)}; }
             out.contains("const responseCodeAlias2 = responseCodeAlias"),
             "{out}"
         );
-        let out = named("function f(a) { const b = a; return {responseCode:b}; }");
+        let out = named("function f(a) { const b = a; return {responseCode: b}; }");
         assert!(out.contains("function f(responseCodeAlias)"), "{out}");
         assert!(
             out.contains("const responseCode = responseCodeAlias"),
@@ -1595,13 +1595,13 @@ function second(a) { return {responseCode: (a)}; }
     #[test]
     fn copy_roles_reject_conflicting_or_unstable_sources() {
         for source in [
-            "function f(a) { const b = a; a = 1; return {responseCode:b}; }",
-            "function f(a) { const b = a; arguments[0] = 1; return {responseCode:b}; }",
-            "const a = obj.responseCode; const b = a; consume({statusText:b});",
-            "const a = obj.responseCode; const b = a; consume({statusText:b,bodyLength:b});",
+            "function f(a) { const b = a; a = 1; return {responseCode: b}; }",
+            "function f(a) { const b = a; arguments[0] = 1; return {responseCode: b}; }",
+            "const a = obj.responseCode; const b = a; consume({statusText: b});",
+            "const a = obj.responseCode; const b = a; consume({statusText: b,bodyLength:b});",
             "const a = b; const b = obj.responseCode; consume(a,b);",
-            "function f() { for (const x of values) { var a = x; const b = a; consume({responseCode:b}); } }",
-            "function f(a) { for (const x of values) { var b = a; consume({responseCode:b}); } }",
+            "function f() { for (const x of values) { var a = x; const b = a; consume({responseCode: b}); } }",
+            "function f(a) { for (const x of values) { var b = a; consume({responseCode: b}); } }",
             "let a = obj.responseCode; const b = a; consume(b);",
             "import {responseCode} from './m.js'; const a = responseCode; consume(a);",
         ] {
@@ -1632,11 +1632,11 @@ function second(a) { return {responseCode: (a)}; }
     fn copy_roles_do_not_leak_exceptional_diagnostic_names() {
         let source = "function f(a) { try { consume(a); } catch (e) { const cause = a; report(cause); } return a; }";
         assert_eq!(named(source), source);
-        let out = named("function f(a) { try { consume(a); } catch (e) { const b = a; report({cause:b}); } return a; }");
+        let out = named("function f(a) { try { consume(a); } catch (e) { const b = a; report({cause: b}); } return a; }");
         assert!(out.contains("function f(a)"), "{out}");
         assert!(out.contains("const cause = a"), "{out}");
         assert!(out.contains("return a"), "{out}");
-        let out = named("function f(a) { const b = a; try { consume(b); } catch (e) { const c = b; report({cause:c}); } return b; }");
+        let out = named("function f(a) { const b = a; try { consume(b); } catch (e) { const c = b; report({cause: c}); } return b; }");
         assert!(out.contains("function f(a)"), "{out}");
         assert!(out.contains("const b = a"), "{out}");
         assert!(out.contains("const cause = b"), "{out}");
