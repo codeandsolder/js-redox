@@ -342,7 +342,7 @@ impl<'a> Visit<'a> for NameCandidates {
         if let (Some(name), Some(symbol)) = (public, specifier.local.symbol_id.get()) {
             if minified_binding(&specifier.local.name)
                 && meaningful_property_name(name)
-                && name.chars().count() > specifier.local.name.chars().count()
+                && !minified_binding(name)
             {
                 self.by_symbol.insert(symbol, name.to_owned());
             }
@@ -639,6 +639,7 @@ fn rename_in_program(
         if usages.used_names.contains(&name)
             || usages.direct_exports.contains(&symbol)
             || !scoping.symbol_redeclarations(symbol).is_empty()
+            || scoping.symbol_is_mutated(symbol)
             || scoping.symbol_name(symbol) == name
         {
             continue;
@@ -850,6 +851,27 @@ use(a,b,c,keepName);
         assert!(out.contains("{a: formatDate}"), "{out}");
         assert!(out.contains("export {formatDate as f}"), "{out}");
         assert!(out.contains("use(formatDate,b,c,keepName)"), "{out}");
+    }
+
+    #[test]
+    fn rejects_reassigned_aliases_and_ambiguous_short_import_keys() {
+        let source = r#"
+import {dt as t, pt as p, formatDate as f} from "./api.js";
+for (var a = list.length; a > 0; a--) use(a);
+let b = x.responseCode;
+b = 42;
+let c = x.responseCode;
+use(b,c,t,p,f);
+"#;
+        let out = named(source);
+        assert!(
+            out.contains("dt as t, pt as p, formatDate as formatDate"),
+            "{out}"
+        );
+        assert!(out.contains("var a = list.length; a > 0; a--"), "{out}");
+        assert!(out.contains("let b = x.responseCode;"), "{out}");
+        assert!(out.contains("let responseCode = x.responseCode;"), "{out}");
+        assert!(out.contains("use(b,responseCode,t,p,formatDate)"), "{out}");
     }
 
     #[test]
