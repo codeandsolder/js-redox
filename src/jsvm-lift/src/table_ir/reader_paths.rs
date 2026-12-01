@@ -660,6 +660,117 @@ mod tests {
     }
 
     #[test]
+    fn composed_reader_limits_prove_packed_arithmetic_and_reused_aliases() -> Result<()> {
+        for (body, minimum, maximum, reads) in [
+            (
+                "const len=n.b()<<16|n.b()<<8|n.b();for(let i=0;i<len;i++)n.b();",
+                3,
+                16_777_218_u64,
+                3,
+            ),
+            (
+                "for(var len=n.b()*256+n.b(),i=0;i<len;i++)n.r();",
+                2,
+                131_072,
+                2,
+            ),
+            (
+                "const raw=n.b(),len=(raw&15)+1;for(let i=0;i<len;i++)n.r();",
+                3,
+                33,
+                1,
+            ),
+            (
+                "const len=n.v()>>>0;for(let i=0;i<len;i++)n.b();",
+                4,
+                4_294_967_299,
+                1,
+            ),
+            (
+                "const len=(n.b()<<24)>>24;for(let i=0;i>len;i--)n.b();",
+                1,
+                129,
+                1,
+            ),
+            (
+                "const raw=n.b(),len=raw<<8|raw;for(let i=0;i<len;i++)n.b();",
+                1,
+                65_536,
+                1,
+            ),
+            (
+                "const len=n.b()*(4/2);for(let i=0;i<len;i++)n.b();",
+                1,
+                511,
+                1,
+            ),
+        ] {
+            let report = analyze(body)?;
+            assert_eq!(
+                report["bounds"],
+                json!({"status":"bounded","minimum":minimum,"maximum":maximum}),
+                "{body}: {report}"
+            );
+            let limit = &report["counted_loops"][0]["limit"];
+            assert_eq!(limit["origin"]["kind"], "expression", "{body}");
+            let nodes = limit["origin"]["proof"]["nodes"]
+                .as_array()
+                .context("proof DAG")?;
+            assert_eq!(
+                nodes
+                    .iter()
+                    .filter(|node| node["origin"]["kind"] == "reader")
+                    .count(),
+                reads,
+                "{body}"
+            );
+        }
+        let mut body = "const a0=n.b();".to_owned();
+        for index in 1..=64 {
+            use std::fmt::Write as _;
+            write!(body, "const a{index}=a{}|a{};", index - 1, index - 1)?;
+        }
+        body.push_str("for(let i=0;i<a64;i++)n.b();");
+        let report = analyze(&body)?;
+        assert_eq!(
+            report["bounds"],
+            json!({"status":"bounded","minimum":1,"maximum":256})
+        );
+        let nodes = report["counted_loops"][0]["limit"]["origin"]["proof"]["nodes"]
+            .as_array()
+            .context("proof DAG")?;
+        assert_eq!(nodes.len(), 193);
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|node| node["origin"]["kind"] == "reader")
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn composed_reader_limits_refuse_unknown_fractional_or_unsafe_domains() -> Result<()> {
+        for body in [
+            "const len=n.b()+unknown();for(let i=0;i<len;i++)n.b();",
+            "const len=n.b()/2;for(let i=0;i<len;i++)n.b();",
+            "const len=n.b()*9007199254740991;for(let i=0;i<len;i++)n.b();",
+            "let raw=n.b();raw++;const len=raw+1;for(let i=0;i<len;i++)n.b();",
+            "const len=n.b()+other.x;for(let i=0;i<len;i++)n.b();",
+            "for(let i=0;i<n.b()+1;i++)n.b();",
+        ] {
+            let report = analyze(body)?;
+            assert_eq!(
+                report["bounds"]["status"], "unbounded_in_cfg",
+                "{body}: {report}"
+            );
+            assert_eq!(report["counted_loops"], json!([]), "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn signed_reader_ranges_refine_both_loop_directions() -> Result<()> {
         for (body, minimum, maximum) in [
             (
@@ -697,6 +808,9 @@ mod tests {
             "const len=n.b();for(let i=0;i<len;i++){for(let j=0;j<3;j++)n.r();n.s();}",
             "const len=n.b();for(let i=0;i<len;i++){if(flag)continue;n.r();}",
             "const len=n.b();if(flag){for(let i=0;i<len;i++)n.r();}else n.s();",
+            "const len=(n.b()&3)<<4|n.b()&15;for(let i=0;i<len;i++)n.r();",
+            "const len=(n.b()&7)+(n.b()&7);for(let i=0;i<len;i++)n.r();",
+            "const len=(n.b()<<24)>>24;for(let i=0;i>len;i--)n.b();",
         ];
         let cases = sources
             .iter()
