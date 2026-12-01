@@ -13,7 +13,7 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::{identifier, keyword, symbol::SymbolId};
+use oxc_syntax::{identifier, keyword, scope::ScopeId, symbol::SymbolId};
 use rolldown_redox::ecmascript::parse_program;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -461,7 +461,8 @@ enum SyntaxAlias {
 
 #[derive(Default)]
 struct NameUsages {
-    used_names: BTreeSet<String>,
+    name_reference_scopes: BTreeMap<String, BTreeSet<ScopeId>>,
+    unscoped_names: BTreeSet<String>,
     references: BTreeMap<SymbolId, Vec<Span>>,
     special_references: BTreeMap<(u32, u32), SyntaxAlias>,
     special_bindings: BTreeMap<SymbolId, SyntaxAlias>,
@@ -477,6 +478,18 @@ struct ScopedReferences<'s> {
 }
 
 impl ScopedReferences<'_> {
+    fn record_reference_scope(&mut self, id: &IdentifierReference<'_>) {
+        if let Some(reference) = id.reference_id.get() {
+            self.usages
+                .name_reference_scopes
+                .entry(id.name.to_string())
+                .or_default()
+                .insert(self.scoping.get_reference(reference).scope_id());
+        } else {
+            self.usages.unscoped_names.insert(id.name.to_string());
+        }
+    }
+
     // Shorthand object properties and export specifiers both use the same
     // semantic binding and source span. Only their required syntax differs.
     fn record_special_reference(
@@ -499,7 +512,7 @@ impl ScopedReferences<'_> {
             .entry(symbol)
             .or_default()
             .push(id.span);
-        self.usages.used_names.insert(id.name.to_string());
+        self.record_reference_scope(id);
         true
     }
 }
@@ -535,7 +548,7 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
     }
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        self.usages.used_names.insert(id.name.to_string());
+        self.record_reference_scope(id);
         if let Some(symbol) = id
             .reference_id
             .get()
@@ -547,9 +560,6 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
                 .or_default()
                 .push(id.span);
         }
-    }
-    fn visit_binding_identifier(&mut self, id: &oxc_ast::ast::BindingIdentifier<'a>) {
-        self.usages.used_names.insert(id.name.to_string());
     }
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
         if property.shorthand {
@@ -599,6 +609,70 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
     }
 }
 
+/// Per-spelling overlay on the original scope graph. Original names remain
+/// occupied until edits are applied, so planning never depends on a different
+/// candidate being renamed successfully.
+#[derive(Default)]
+struct NameReservations {
+    bindings: BTreeSet<ScopeId>,
+    capture_sensitive: BTreeSet<ScopeId>,
+}
+
+impl NameReservations {
+    fn occupied(&self, scoping: &Scoping, scope: ScopeId, name: &str) -> bool {
+        self.bindings.contains(&scope) || scoping.scope_has_binding(scope, name.into())
+    }
+
+    fn from_references(scoping: &Scoping, usages: &NameUsages, name: &str) -> Self {
+        let mut reservations = Self::default();
+        for &reference_scope in usages.name_reference_scopes.get(name).into_iter().flatten() {
+            // Introducing this name anywhere before the original resolution
+            // (including an unresolved ambient reference) would capture it.
+            reservations.capture_sensitive.extend(
+                scoping
+                    .scope_ancestors(reference_scope)
+                    .take_while(|&scope| !scoping.scope_has_binding(scope, name.into())),
+            );
+        }
+        reservations
+    }
+
+    fn reserve(&mut self, scoping: &Scoping, symbol: SymbolId, name: &str) -> bool {
+        let owner = scoping.symbol_scope_id(symbol);
+        if self.occupied(scoping, owner, name)
+            || self.capture_sensitive.contains(&owner)
+            || scoping.get_binding(owner, scoping.symbol_name(symbol).into()) != Some(symbol)
+        {
+            return false;
+        }
+        // Every edited reference must reach the new declaration, not an
+        // existing (or already planned) shadowing binding. Reserve the paths
+        // only after every reference passes.
+        let mut paths = BTreeSet::new();
+        for &reference in scoping.get_resolved_reference_ids(symbol) {
+            let reference_scope = scoping.get_reference(reference).scope_id();
+            let mut ancestors = scoping.scope_ancestors(reference_scope);
+            loop {
+                let Some(scope) = ancestors.next() else {
+                    return false;
+                };
+                if scope == owner {
+                    break;
+                }
+                if self.occupied(scoping, scope, name) {
+                    return false;
+                }
+                paths.insert(scope);
+            }
+        }
+        self.bindings.insert(owner);
+        // Existing references are unchanged, so their capture-sensitive paths
+        // remain valid. Append the new ones without rescanning earlier uses.
+        self.capture_sensitive.extend(paths);
+        true
+    }
+}
+
 fn rename_in_program(
     source: &str,
     program: &Program<'_>,
@@ -629,22 +703,26 @@ fn rename_in_program(
         usages: NameUsages::default(),
     };
     visitor.visit_program(program);
-    let mut usages = visitor.usages;
+    let usages = visitor.usages;
     if usages.dynamic_scope {
         return None;
     }
     let mut edits = Vec::<(usize, usize, String)>::new();
     let mut count = 0;
+    let mut planned = BTreeMap::<String, NameReservations>::new();
     for (symbol, name) in candidates.by_symbol {
-        if usages.used_names.contains(&name)
-            || usages.direct_exports.contains(&symbol)
+        if usages.direct_exports.contains(&symbol)
             || !scoping.symbol_redeclarations(symbol).is_empty()
             || scoping.symbol_is_mutated(symbol)
             || scoping.symbol_name(symbol) == name
+            || usages.unscoped_names.contains(&name)
+            || !planned
+                .entry(name.clone())
+                .or_insert_with(|| NameReservations::from_references(scoping, &usages, &name))
+                .reserve(scoping, symbol, &name)
         {
             continue;
         }
-        usages.used_names.insert(name.clone());
         let span = scoping.symbol_span(symbol);
         let binding_text = match usages.special_bindings.get(&symbol) {
             Some(SyntaxAlias::Import(original)) => format!("{original} as {name}"),
@@ -1166,6 +1244,95 @@ console.log(Page, b, x);
         ] {
             assert_eq!(named(source), source, "{source}");
         }
+    }
+
+    #[test]
+    fn reuses_names_in_independent_lexical_scopes() {
+        let source = r"
+function first(x) { const a = x.responseCode; return {a}; }
+function second(x) { const b = x.responseCode; return b; }
+function third(responseCode) { return responseCode; }
+";
+        let out = named(source);
+        assert!(
+            out.contains("const responseCode = x.responseCode; return {a: responseCode}"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const responseCode = x.responseCode; return responseCode"),
+            "{out}"
+        );
+        assert!(
+            out.contains("function third(responseCode) { return responseCode; }"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn permits_shadowing_only_when_existing_and_renamed_references_are_preserved() {
+        let source = r"
+const responseCode = 7;
+function first(x) { const a = x.responseCode; return a; }
+function second(x) { const b = x.responseCode; return b + responseCode; }
+function third(x) { const c = x.responseCode; return function(responseCode) { return c; }; }
+function fourth(x) { const d = x.responseCode; return function(responseCode) { return responseCode; }; }
+";
+        let out = named(source);
+        assert!(
+            out.contains(
+                "function first(x) { const responseCode = x.responseCode; return responseCode; }"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("const b = x.responseCode; return b + responseCode"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const c = x.responseCode; return function(responseCode) { return c; }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("function fourth(x) { const responseCode = x.responseCode;"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn planned_names_preserve_captured_references_across_candidates() {
+        let source = r"
+const a = x.responseCode;
+function first(x) { const b = x.responseCode; return a + b; }
+function second(x) { const c = x.responseCode; return c; }
+";
+        let out = named(source);
+        assert!(
+            out.contains("const responseCode = x.responseCode;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const b = x.responseCode; return responseCode + b"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "function second(x) { const responseCode = x.responseCode; return responseCode; }"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn does_not_capture_unresolved_reference_in_nested_scope() {
+        let source = "function f(x) { const a = x.responseCode; return () => responseCode + a; }";
+        assert_eq!(named(source), source);
+        let source = "function f(x) { const a = x.responseCode; return a; } use(responseCode);";
+        let out = named(source);
+        assert!(
+            out.contains("const responseCode = x.responseCode; return responseCode;"),
+            "{out}"
+        );
+        assert!(out.ends_with("use(responseCode);"), "{out}");
     }
 
     #[test]
