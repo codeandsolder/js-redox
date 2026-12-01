@@ -966,6 +966,14 @@ fn depythonify_safe_deob_selector_projection_runtime_equivalence() -> Result<()>
         "function outer(){function f(s,x){if(s===0)return x;return 0;}return f(0,void events.push(1));}outer();",
         "function outer(a){var a=42;function f(s){if(s===a)return 1;if(s===0)return 2;return 3;}arguments[0]=0;return f(0);}outer(9);",
         "function outer(){function f(s,x){if(s===0)return x===0;return 0;}return f(0,(events.push('arg'),-0));}outer();",
+        "function outer(){function f(x,s){if(s===1)return x+1;if(s===2)return x*2;return 0;}return [f(3,1),f(3,2)];}outer();",
+        "function outer(){function f(x,s,y){if(s===1)return x+y;return 0;}return f(3,1,7);}outer();",
+        "function outer(){function f(x,s,s){if(s===1)return x+1;return 0;}return f(3,0,1);}outer();",
+        "function outer(){function f(x,s){if(s===1)return x+1;if(x===2)return 9;return 0;}return f(3,1);}outer();",
+        "function outer(){function f(x,s){if(x===2)return 9;if(s===1)return x+1;return 0;}return f(2,events.push('arg'));}outer();",
+        "function outer(){function f(x,s){if(s===1)return x+1;return 0;}return f({valueOf(){events.push('coerce');return 3}},1);}outer();",
+        "function outer(){let n=0;function f(x,s){if(++n&&s===1)return x+1;return 0;}return [f(3,1),n];}outer();",
+        "function outer(){function f(x,s){{let s=2;if(s===1)return x+1;}return 0;}return f(3,1);}outer();",
     ];
     script_runtime_equivalence(&sources, "selector-projection", false)
 }

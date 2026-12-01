@@ -13,6 +13,17 @@ use oxc_syntax::{
 };
 use std::collections::{HashMap, HashSet};
 
+fn resolved_symbol(
+    scoping: &Scoping,
+    facts: &BindingFacts,
+    expression: &Expression<'_>,
+) -> Option<SymbolId> {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
+        return None;
+    };
+    facts.resolved_symbol(scoping, identifier.reference_id.get()?)
+}
+
 struct SelectorProof<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
@@ -27,11 +38,7 @@ enum Flow<'a, 'ast> {
 
 impl SelectorProof<'_> {
     fn symbol(&self, expression: &Expression<'_>) -> Option<SymbolId> {
-        let Expression::Identifier(identifier) = expression.without_parentheses() else {
-            return None;
-        };
-        self.facts
-            .resolved_symbol(self.scoping, identifier.reference_id.get()?)
+        resolved_symbol(self.scoping, self.facts, expression)
     }
 
     fn comparison(&self, binary: &oxc_ast::ast::BinaryExpression<'_>, value: i64) -> Option<bool> {
@@ -146,9 +153,27 @@ impl SelectorProof<'_> {
     }
 }
 
+/// Collect numeric comparison domains in a single walk, indexed by formal
+/// binding identity. Parameter order and duplicate formal names are resolved
+/// later from the actual activation's last initializer for each cell.
 struct LiteralCollector<'c> {
-    proof: &'c SelectorProof<'c>,
-    values: HashSet<i64>,
+    scoping: &'c Scoping,
+    facts: &'c BindingFacts,
+    parameters: &'c HashMap<SymbolId, usize>,
+    values: HashMap<SymbolId, HashSet<i64>>,
+}
+
+impl LiteralCollector<'_> {
+    fn record_comparison(&mut self, parameter: &Expression<'_>, literal: &Expression<'_>) {
+        let Some(symbol) = resolved_symbol(self.scoping, self.facts, parameter) else {
+            return;
+        };
+        if self.parameters.contains_key(&symbol) {
+            if let Some(value) = expression_integer(literal) {
+                self.values.entry(symbol).or_default().insert(value);
+            }
+        }
+    }
 }
 
 impl<'a> Visit<'a> for LiteralCollector<'_> {
@@ -157,26 +182,23 @@ impl<'a> Visit<'a> for LiteralCollector<'_> {
 
     fn visit_binary_expression(&mut self, binary: &oxc_ast::ast::BinaryExpression<'a>) {
         if matches!(binary.operator.as_str(), "==" | "===" | "!=" | "!==") {
-            let literal = if self.proof.symbol(&binary.left) == Some(self.proof.selector) {
-                expression_integer(&binary.right)
-            } else if self.proof.symbol(&binary.right) == Some(self.proof.selector) {
-                expression_integer(&binary.left)
-            } else {
-                None
-            };
-            if let Some(literal) = literal {
-                self.values.insert(literal);
-            }
+            self.record_comparison(&binary.left, &binary.right);
+            self.record_comparison(&binary.right, &binary.left);
         }
         walk::walk_binary_expression(self, binary);
     }
 }
 
 #[derive(Debug)]
-pub struct SelectorDispatcher {
-    pub(super) selector_index: usize,
-    pub(super) scope: ScopeId,
+pub struct SelectorDomain {
+    pub(super) argument_index: usize,
     pub(super) returns: HashMap<i64, PureFunction>,
+}
+
+#[derive(Debug)]
+pub struct SelectorDispatcher {
+    pub(super) scope: ScopeId,
+    pub(super) domains: Vec<SelectorDomain>,
 }
 
 struct DispatcherCollector<'c> {
@@ -228,42 +250,52 @@ impl DispatcherCollector<'_> {
                     .then_some(symbol)
             })
             .collect::<Option<Vec<_>>>()?;
-        let selector = *params.first()?;
-        let selector_index = params.iter().rposition(|&param| param == selector)?;
         let body = function.body.as_ref()?;
-        let proof = SelectorProof {
+        // A duplicate sloppy formal is initialized by its last argument.
+        let parameters = params
+            .into_iter()
+            .enumerate()
+            .map(|(index, symbol)| (symbol, index))
+            .collect::<HashMap<_, _>>();
+        let mut literals = LiteralCollector {
             scoping: self.scoping,
             facts: self.facts,
-            stable_var_numbers: self.stable_var_numbers,
-            selector,
-        };
-        let mut literals = LiteralCollector {
-            proof: &proof,
-            values: HashSet::new(),
+            parameters: &parameters,
+            values: HashMap::new(),
         };
         for statement in &body.statements {
             literals.visit_statement(statement);
         }
-        let returns = literals
+        let mut domains = literals
             .values
             .into_iter()
-            .filter_map(|value| {
-                let Flow::Return(expression) = proof.statements(&body.statements, value)? else {
-                    return None;
+            .filter_map(|(selector, values)| {
+                let proof = SelectorProof {
+                    scoping: self.scoping,
+                    facts: self.facts,
+                    stable_var_numbers: self.stable_var_numbers,
+                    selector,
                 };
-                let projection =
-                    PureFunction::return_projection(function, expression, self.scoping)?;
-                Some((value, projection))
+                let returns = values
+                    .into_iter()
+                    .filter_map(|value| {
+                        let Flow::Return(expression) = proof.statements(&body.statements, value)?
+                        else {
+                            return None;
+                        };
+                        let projection =
+                            PureFunction::return_projection(function, expression, self.scoping)?;
+                        Some((value, projection))
+                    })
+                    .collect::<HashMap<_, _>>();
+                (!returns.is_empty()).then_some(SelectorDomain {
+                    argument_index: *parameters.get(&selector)?,
+                    returns,
+                })
             })
-            .collect::<HashMap<_, _>>();
-        (!returns.is_empty()).then_some((
-            symbol,
-            SelectorDispatcher {
-                selector_index,
-                scope,
-                returns,
-            },
-        ))
+            .collect::<Vec<_>>();
+        domains.sort_unstable_by_key(|domain| domain.argument_index);
+        (!domains.is_empty()).then_some((symbol, SelectorDispatcher { scope, domains }))
     }
 }
 

@@ -994,12 +994,14 @@ impl Collector<'_, '_> {
             &call.callee,
             dispatcher.scope,
         )?;
-        let selector = call
-            .arguments
-            .get(dispatcher.selector_index)
-            .and_then(argument_integer)?;
-        let projection = dispatcher.returns.get(&selector)?;
-        let text = scalar_call_replacement(call, projection, self.source, self.budget)?;
+        let text = dispatcher.domains.iter().find_map(|domain| {
+            let selector = call
+                .arguments
+                .get(domain.argument_index)
+                .and_then(argument_integer)?;
+            let projection = domain.returns.get(&selector)?;
+            scalar_call_replacement(call, projection, self.source, self.budget)
+        })?;
         self.push(call.span, text, "selector_dispatch_specialize");
         Some(CallRewriteTraversal::Stop)
     }
@@ -9432,6 +9434,23 @@ mod fixture_regressions {
                 expected,
                 "{source} -> {}", result.source,
             );
+        }
+    }
+
+    #[test]
+    fn selector_projection_uses_any_formal_binding() {
+        for (source, expected) in [
+            ("function outer(){function f(x,s){if(s===1)return x+1;if(s===2)return x*2;return 0;}return [f(3,1),f(3,2)];}outer();", 2),
+            ("function outer(){function f(x,s,y){if(s===1)return x+y;return 0;}return f(3,1,7);}outer();", 1),
+            ("function outer(){function f(x,s,s){if(s===1)return x+1;return 0;}return f(3,0,1);}outer();", 1),
+            ("function outer(){function f(x,s){if(s===1)return x+1;if(x===2)return 9;return 0;}return f(3,1);}outer();", 1),
+            ("function outer(){function f(x,s){if(x===2)return 9;if(s===1)return x+1;return 0;}return f(2,unknown());}outer();", 1),
+            ("function outer(){function f(x,s){if(s===1)return x+1;return 0;}return f(unknown(),1);}outer();", 0),
+            ("function outer(){let n=0;function f(x,s){if(++n&&s===1)return x+1;return 0;}return [f(3,1),n];}outer();", 0),
+            ("function outer(){function f(x,s){{let s=2;if(s===1)return x+1;}return 0;}return f(3,1);}outer();", 0),
+        ] {
+            let result = checked(source);
+            assert_eq!(result.transforms.get("selector_dispatch_specialize").copied().unwrap_or_default(), expected, "{source} -> {}", result.source);
         }
     }
 
