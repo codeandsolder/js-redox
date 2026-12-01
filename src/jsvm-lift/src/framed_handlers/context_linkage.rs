@@ -3,6 +3,7 @@
 //! Allocation sites and property assignments describe syntax and lexical value
 //! identity, not a reaching heap or an assertion that the operations execute.
 use super::{
+    callback_readers::{CallbackIndex, CallbackReaderEvidence},
     cursor_effect::{CursorEffectEvidence, StreamOrigin},
     operand_reader::{Callable, ReaderEvidence, ASSUMPTIONS},
 };
@@ -58,6 +59,7 @@ struct SlotAssignment {
     callable_span: Option<Coordinates>,
     operand_reader: Option<ReaderEvidence>,
     cursor_effect: Option<CursorEffectEvidence>,
+    callback_reader: Option<CallbackReaderEvidence>,
     enclosing_function: Option<Coordinates>,
 }
 
@@ -86,6 +88,7 @@ pub struct GeneratedContextReport {
     interpretation: &'static str,
     operand_reader_assumptions: &'static str,
     cursor_effect_assumptions: &'static str,
+    callback_reader_assumptions: &'static str,
     bind_sites: Vec<BindSite>,
     allocations: Vec<Allocation>,
 }
@@ -100,6 +103,7 @@ pub(super) struct ReaderHypothesis {
     slots: BTreeMap<String, ReaderSlot>,
     cursor_effect_origin: Option<StreamOrigin>,
     cursor_effect_slots: BTreeMap<String, CursorEffectSlot>,
+    callback_reader_slots: BTreeMap<String, CallbackReaderSlot>,
     ambiguous_slots: Vec<String>,
     unresolved_assignment_spans: Vec<Coordinates>,
 }
@@ -118,6 +122,13 @@ struct CursorEffectSlot {
     evidence: CursorEffectEvidence,
 }
 
+#[derive(Debug, Serialize)]
+struct CallbackReaderSlot {
+    assignment_span: Coordinates,
+    callable_span: Coordinates,
+    evidence: CallbackReaderEvidence,
+}
+
 impl ReaderHypothesis {
     pub(super) fn readers(&self) -> BTreeMap<String, crate::table_ir::ReaderSpec> {
         self.slots
@@ -130,6 +141,12 @@ impl ReaderHypothesis {
         self.cursor_effect_slots
             .iter()
             .map(|(key, slot)| (key.clone(), slot.evidence.width))
+            .collect()
+    }
+    pub(super) fn callback_readers(&self) -> BTreeMap<String, crate::cfg_path_cost::CostRange> {
+        self.callback_reader_slots
+            .iter()
+            .map(|(key, slot)| (key.clone(), slot.evidence.cost))
             .collect()
     }
 }
@@ -173,6 +190,7 @@ impl GeneratedContextReport {
         }
         let mut slots = BTreeMap::new();
         let mut cursor_effect_slots = BTreeMap::new();
+        let mut callback_reader_slots = BTreeMap::new();
         let mut ambiguous_slots = Vec::new();
         for (property, assignments) in assignments {
             let [assignment] = assignments.as_slice() else {
@@ -201,6 +219,17 @@ impl GeneratedContextReport {
                         evidence: evidence.clone(),
                     },
                 );
+            } else if let (Some(evidence), Some(callable_span)) =
+                (&assignment.callback_reader, assignment.callable_span)
+            {
+                callback_reader_slots.insert(
+                    property.to_owned(),
+                    CallbackReaderSlot {
+                        assignment_span: assignment.assignment_span,
+                        callable_span,
+                        evidence: evidence.clone(),
+                    },
+                );
             }
         }
         Ok(ReaderHypothesis {
@@ -211,6 +240,7 @@ impl GeneratedContextReport {
             slots,
             cursor_effect_origin: allocation.cursor_effect_origin,
             cursor_effect_slots,
+            callback_reader_slots,
             ambiguous_slots,
             unresolved_assignment_spans,
         })
@@ -223,10 +253,10 @@ enum Resolved<'a> {
     Hoisted(&'a Function<'a>),
 }
 
-struct OriginIndex<'s, 'a> {
-    semantic: &'s Semantic<'a>,
-    constants: &'s ProvenConstantEnvironment,
-    globals: &'s GlobalAliases,
+pub(super) struct OriginIndex<'s, 'a> {
+    pub(super) semantic: &'s Semantic<'a>,
+    pub(super) constants: &'s ProvenConstantEnvironment,
+    pub(super) globals: &'s GlobalAliases,
     initializers: HashMap<SymbolId, &'a Expression<'a>>,
     functions: HashMap<SymbolId, &'a Function<'a>>,
 }
@@ -379,7 +409,7 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
         })
     }
 
-    fn callable(
+    pub(super) fn callable(
         &self,
         expression: &'a Expression<'a>,
         budget: &WorkBudget,
@@ -396,7 +426,7 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
         })
     }
 
-    fn property(&self, member: &MemberExpression<'_>) -> (Option<String>, Span) {
+    pub(super) fn property(&self, member: &MemberExpression<'_>) -> (Option<String>, Span) {
         match member {
             MemberExpression::StaticMemberExpression(member) => {
                 (Some(member.property.name.to_string()), member.property.span)
@@ -577,6 +607,7 @@ fn slot_assignments<'a>(
             callable_span,
             operand_reader,
             cursor_effect: None,
+            callback_reader: None,
             enclosing_function: enclosing_function(nodes, node.id()),
         });
     }
@@ -640,6 +671,50 @@ fn collect_cursor_effects(
     Ok(())
 }
 
+fn collect_callback_readers(
+    index: &OriginIndex<'_, '_>,
+    allocations: &mut BTreeMap<Coordinates, Allocation>,
+    callables: &HashMap<Coordinates, Callable<'_>>,
+    budget: &WorkBudget,
+) -> Result<()> {
+    if !allocations.values().any(|allocation| {
+        allocation.cursor_effect_origin.is_some()
+            && allocation.direct_assignments.iter().any(|assignment| {
+                assignment.callable_span.is_some()
+                    && assignment.operand_reader.is_none()
+                    && assignment.cursor_effect.is_none()
+            })
+    }) {
+        return Ok(());
+    }
+    let analyzer = CallbackIndex::new(index, budget)?;
+    let mut cache = HashMap::<(Coordinates, StreamOrigin), Option<CallbackReaderEvidence>>::new();
+    for allocation in allocations.values_mut() {
+        let Some(origin) = allocation.cursor_effect_origin else {
+            continue;
+        };
+        for assignment in &mut allocation.direct_assignments {
+            budget.consume(1)?;
+            if assignment.operand_reader.is_some() || assignment.cursor_effect.is_some() {
+                continue;
+            }
+            let Some(span) = assignment.callable_span else {
+                continue;
+            };
+            let Some(&callable) = callables.get(&span) else {
+                continue;
+            };
+            assignment.callback_reader = match cache.entry((span, origin)) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry
+                    .insert(analyzer.analyze(callable, origin, budget)?)
+                    .clone(),
+            };
+        }
+    }
+    Ok(())
+}
+
 /// Inventory Function(body) construction, bound allocation origins and direct
 /// property assignment sites under explicitly stated intrinsic assumptions.
 ///
@@ -654,6 +729,7 @@ pub fn analyze_generated_contexts(
     ensure!(parsed.is_clean(), "invalid generated context source");
     let built = SemanticBuilder::new()
         .with_build_nodes(true)
+        .with_cfg(true)
         .with_check_syntax_error(true)
         .build(&parsed.program);
     ensure!(
@@ -669,13 +745,15 @@ pub fn analyze_generated_contexts(
     if !allocations.is_empty() {
         let callables = slot_assignments(&index, &mut allocations, budget)?;
         collect_cursor_effects(&index, &mut allocations, &callables, budget)?;
+        collect_callback_readers(&index, &mut allocations, &callables, budget)?;
     }
     Ok(GeneratedContextReport {
-        schema: "js-generated-context-linkage/v3",
+        schema: "js-generated-context-linkage/v4",
         source_sha256: sha256_hex(source.as_bytes()),
         interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
         operand_reader_assumptions: ASSUMPTIONS,
         cursor_effect_assumptions: "unique shared fixed-reader stream origin; successful ordinary synchronous straight-line activation with simple formal parameters; ordinary nonintercepted data memory; byte-valued stream cells disjoint from cursor and auxiliary writes; all symbolic auxiliary addresses must be safe-integer Numbers disjoint from the distinguished cursor; symbolic arithmetic operands and results must be safe-integer Numbers (no string/object coercion); otherwise auxiliary values are opaque; integer constants denote mathematical integers without distinguishing signed zero; contiguous recognized stream reads and equal forward cursor displacement; no installed slot or dispatch-role claim",
+        callback_reader_assumptions: super::callback_readers::ASSUMPTIONS,
         bind_sites,
         allocations: allocations.into_values().collect(),
     })

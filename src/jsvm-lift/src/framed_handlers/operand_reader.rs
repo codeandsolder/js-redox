@@ -22,7 +22,7 @@ use oxc_ast::ast::{
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
+use oxc_syntax::{node::NodeId, scope::ScopeId, symbol::SymbolId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
@@ -237,11 +237,31 @@ pub(super) enum Callable<'a> {
     Arrow(&'a ArrowFunctionExpression<'a>),
 }
 
-impl Callable<'_> {
+impl<'a> Callable<'a> {
     pub(super) const fn span(self) -> Span {
         match self {
             Self::Function(function) => function.span,
             Self::Arrow(function) => function.span,
+        }
+    }
+
+    pub(super) fn activation(self) -> Option<(NodeId, ScopeId, &'a FormalParameters<'a>)> {
+        match self {
+            Self::Function(function)
+                if !function.r#async && !function.generator && function.body.is_some() =>
+            {
+                Some((
+                    function.node_id.get(),
+                    function.scope_id.get()?,
+                    &function.params,
+                ))
+            }
+            Self::Arrow(function) if !function.r#async => Some((
+                function.node_id.get(),
+                function.scope_id.get()?,
+                &function.params,
+            )),
+            _ => None,
         }
     }
 
@@ -277,16 +297,7 @@ impl Callable<'_> {
         budget: &'s WorkBudget,
         origin: Option<StreamOrigin>,
     ) -> Result<Option<(Interpreter<'s>, Completion, usize)>, BudgetExceeded> {
-        let (scope, params) = match self {
-            Self::Function(function) if !function.r#async && !function.generator => {
-                (function.scope_id.get(), &function.params)
-            }
-            Self::Arrow(function) if !function.r#async => {
-                (function.scope_id.get(), &function.params)
-            }
-            _ => return Ok(None),
-        };
-        let Some(scope) = scope else {
+        let Some((_, scope, params)) = self.activation() else {
             return Ok(None);
         };
         if params.rest.is_some() || (origin.is_none() && !params.is_empty()) {

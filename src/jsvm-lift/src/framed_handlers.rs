@@ -4,6 +4,7 @@
 //! Only the contiguous matching prefix is traversed. No scanning for likely
 //! JavaScript substrings, resynchronization, or execution of the payload.
 mod byte_packing;
+mod callback_readers;
 mod context_linkage;
 mod cursor_effect;
 mod materialize;
