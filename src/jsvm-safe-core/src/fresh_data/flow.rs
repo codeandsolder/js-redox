@@ -92,15 +92,6 @@ impl CompletionValue {
         }
     }
 
-    pub(super) fn known_fact(&self) -> Option<&Fact> {
-        match self {
-            Self::Value(NonEmpty::Known(fact)) | Self::MaybeEmpty(NonEmpty::Known(fact)) => {
-                Some(fact)
-            }
-            _ => None,
-        }
-    }
-
     pub(super) fn into_fact(self, budget: &WorkBudget) -> Result<Option<Fact>, BudgetExceeded> {
         match self {
             Self::Value(value) => value.into_fact(budget),
@@ -125,24 +116,6 @@ pub(super) struct Path {
 impl Path {
     pub(super) fn join(&mut self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
         self.environment.join_returns(&other.environment, budget)?;
-        self.value = std::mem::replace(&mut self.value, CompletionValue::Empty)
-            .join(&other.value, budget)?;
-        Ok(())
-    }
-
-    pub(super) fn join_at_activation_exit(
-        &mut self,
-        other: &Self,
-        entry: usize,
-        budget: &WorkBudget,
-    ) -> Result<(), BudgetExceeded> {
-        self.environment.join_activation_exits(
-            &other.environment,
-            self.value.known_fact(),
-            other.value.known_fact(),
-            entry,
-            budget,
-        )?;
         self.value = std::mem::replace(&mut self.value, CompletionValue::Empty)
             .join(&other.value, budget)?;
         Ok(())

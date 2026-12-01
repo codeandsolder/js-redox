@@ -1,10 +1,11 @@
 //! Ordered statement evaluation with explicit normal and abrupt completions.
 use super::{
     flow::{CompletionValue, Flow, Transfer},
-    Analyzer, Environment, Fact, Value,
+    Analyzer, Environment,
 };
 use oxc_ast::ast::{
-    BlockStatement, Declaration, ForStatementLeft, IfStatement, Statement, SwitchStatement,
+    BlockStatement, Declaration, Expression, ForStatementLeft, IfStatement, Statement,
+    SwitchStatement,
 };
 use oxc_span::GetSpan;
 
@@ -318,6 +319,91 @@ impl Analyzer<'_, '_> {
         })
     }
 
+    /// Keep terminal expression alternatives separate until the abrupt
+    /// completion's target consumes them, including through cleanup.
+    pub(super) fn expression_transfer(
+        &mut self,
+        expression: &Expression<'_>,
+        kind: Transfer,
+        environment: &mut Environment,
+    ) -> Option<Flow> {
+        if !environment.reachable() {
+            return Some(Flow::no_paths());
+        }
+        self.heap_result(self.budget.consume(1))?;
+        match expression.without_parentheses() {
+            Expression::ConditionalExpression(branch) => {
+                let test = self.expression(&branch.test, environment);
+                if !environment.reachable() {
+                    return Some(Flow::no_paths());
+                }
+                if let Some(value) = test.fact {
+                    let selected = if value.truthy() {
+                        &branch.consequent
+                    } else {
+                        &branch.alternate
+                    };
+                    return self.expression_transfer(selected, kind, environment);
+                }
+                let mut other = environment.clone();
+                let mut flow =
+                    self.expression_transfer(&branch.consequent, kind.clone(), environment)?;
+                let alternate = self.expression_transfer(&branch.alternate, kind, &mut other)?;
+                self.heap_result(flow.merge_abrupt(alternate, self.budget))?;
+                Some(flow)
+            }
+            Expression::SequenceExpression(sequence) => {
+                let (last, prefix) = sequence.expressions.split_last()?;
+                for expression in prefix {
+                    self.expression(expression, environment);
+                    if !environment.reachable() {
+                        return Some(Flow::no_paths());
+                    }
+                }
+                self.expression_transfer(last, kind, environment)
+            }
+            Expression::LogicalExpression(logical) => {
+                let left = self.expression(&logical.left, environment);
+                if !environment.reachable() {
+                    return Some(Flow::no_paths());
+                }
+                let decision = left
+                    .fact
+                    .as_ref()
+                    .and_then(|fact| Self::logical_decision(logical.operator.as_str(), fact));
+                match decision {
+                    Some(true) => self.expression_transfer(&logical.right, kind, environment),
+                    Some(false) => Some(Flow::abrupt(
+                        kind,
+                        CompletionValue::value(left.fact),
+                        environment,
+                    )),
+                    None => {
+                        let mut flow = Flow::abrupt(
+                            kind.clone(),
+                            CompletionValue::value(left.fact),
+                            environment,
+                        );
+                        let right = self.expression_transfer(&logical.right, kind, environment)?;
+                        self.heap_result(flow.merge_abrupt(right, self.budget))?;
+                        Some(flow)
+                    }
+                }
+            }
+            _ => {
+                let value = self.expression(expression, environment).fact;
+                if !environment.reachable() {
+                    return Some(Flow::no_paths());
+                }
+                Some(Flow::abrupt(
+                    kind,
+                    CompletionValue::value(value),
+                    environment,
+                ))
+            }
+        }
+    }
+
     fn evaluate_statement(
         &mut self,
         statement: &Statement<'_>,
@@ -363,31 +449,18 @@ impl Analyzer<'_, '_> {
                 );
             }
             Statement::ReturnStatement(ret) => {
-                let value = ret
-                    .argument
-                    .as_ref()
-                    .map_or(Some(Fact::Primitive(Value::Undefined)), |argument| {
-                        self.expression(argument, environment).fact
-                    });
-                if !environment.reachable() {
-                    return Some(Flow::no_paths());
-                }
-                return Some(Flow::abrupt(
-                    Transfer::Return,
-                    CompletionValue::value(value),
-                    environment,
-                ));
+                return if let Some(argument) = &ret.argument {
+                    self.expression_transfer(argument, Transfer::Return, environment)
+                } else {
+                    Some(Flow::abrupt(
+                        Transfer::Return,
+                        CompletionValue::undefined(),
+                        environment,
+                    ))
+                };
             }
             Statement::ThrowStatement(throw) => {
-                let value = self.expression(&throw.argument, environment).fact;
-                if !environment.reachable() {
-                    return Some(Flow::no_paths());
-                }
-                return Some(Flow::abrupt(
-                    Transfer::Throw,
-                    CompletionValue::value(value),
-                    environment,
-                ));
+                return self.expression_transfer(&throw.argument, Transfer::Throw, environment)
             }
             Statement::BreakStatement(jump) => {
                 let label = jump.label.as_ref().map(|label| label.name.to_string());

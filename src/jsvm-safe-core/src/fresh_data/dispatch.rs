@@ -25,6 +25,7 @@ struct Arm {
 struct Iteration {
     arms: Vec<Arm>,
     continues: bool,
+    executes_suffix: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -37,6 +38,8 @@ struct Shape<'a, 'ast> {
     body: &'a oxc_ast::ast::BlockStatement<'ast>,
     prefix: &'a [Statement<'ast>],
     switch: &'a SwitchStatement<'ast>,
+    suffix: &'a [Statement<'ast>],
+    exits_after_suffix: bool,
 }
 
 impl<'a, 'ast> Shape<'a, 'ast> {
@@ -44,13 +47,27 @@ impl<'a, 'ast> Shape<'a, 'ast> {
         let Statement::BlockStatement(body) = &statement.body else {
             return None;
         };
-        let [prefix @ .., Statement::SwitchStatement(switch), Statement::BreakStatement(tail)] =
-            body.body.as_slice()
-        else {
+        let switch_index = body
+            .body
+            .iter()
+            .rposition(|statement| matches!(statement, Statement::SwitchStatement(_)))?;
+        let (prefix, rest) = body.body.split_at(switch_index);
+        let (Statement::SwitchStatement(switch), suffix) = rest.split_first()? else {
             return None;
         };
-        if tail.label.is_some()
-            || prefix.iter().any(statement_has_loop_control)
+        // A final unlabelled loop transfer has no expression value. Other
+        // outer-loop jumps need a residual control region, not a flat trace.
+        let (suffix, exits_after_suffix) = match suffix.split_last() {
+            Some((Statement::BreakStatement(tail), prefix)) if tail.label.is_none() => {
+                (prefix, true)
+            }
+            Some((Statement::ContinueStatement(tail), prefix)) if tail.label.is_none() => {
+                (prefix, false)
+            }
+            _ => (suffix, false),
+        };
+        if (!exits_after_suffix && statement.test.is_none())
+            || prefix.iter().chain(suffix).any(statement_has_loop_control)
             || !scoping.get_bindings(switch.scope_id.get()?).is_empty()
         {
             return None;
@@ -71,6 +88,8 @@ impl<'a, 'ast> Shape<'a, 'ast> {
             body,
             prefix,
             switch,
+            suffix,
+            exits_after_suffix,
         })
     }
 }
@@ -140,7 +159,22 @@ impl Analyzer<'_, '_> {
         let switch = self.enter_instance(shape.switch.scope_id.get(), environment);
         let iteration = self.dispatch_arms(shape, &discriminant, environment);
         let exited = self.leave_instance(switch, environment);
-        let (iteration, mut flow) = iteration.filter(|_| exited)?;
+        let (mut iteration, mut flow) = iteration.filter(|_| exited)?;
+        if !iteration.continues {
+            let suffix = self.statements(shape.suffix, environment)?;
+            if suffix.normal.is_none()
+                || suffix.unproved
+                || suffix
+                    .abrupt
+                    .keys()
+                    .any(|kind| matches!(kind, Transfer::Break(_) | Transfer::Continue(_)))
+            {
+                return None;
+            }
+            self.sequence_flow(&mut flow, suffix)?;
+            iteration.executes_suffix = true;
+            iteration.continues = !shape.exits_after_suffix;
+        }
         self.heap_result(flow.merge_abrupt(prefix, self.budget))?;
         Some((iteration, flow))
     }
@@ -154,6 +188,7 @@ impl Analyzer<'_, '_> {
         let mut iteration = Iteration {
             arms: Vec::new(),
             continues: false,
+            executes_suffix: false,
         };
         let mut flow = Flow::normal(CompletionValue::undefined());
         if let Selection::Case(start) =
@@ -410,7 +445,11 @@ impl DispatchTrace {
         for (index, iteration) in self.iterations.iter().enumerate() {
             bindings.enter(&mut text)?;
             append_update(&mut text, &mut names, statement, index != 0)?;
-            text.push_str("{\n");
+            let skipped_suffix = !iteration.executes_suffix && !shape.suffix.is_empty();
+            // The body lexical environment includes declarations in a
+            // skipped suffix. Keep them behind an unconditional break
+            // inside a one-shot region, rather than deleting TDZ bindings.
+            text.push_str(if skipped_suffix { "do {\n" } else { "{\n" });
             append_statements(&mut text, source, shape.prefix)?;
             let mut arm = String::new();
             for slice in &iteration.arms {
@@ -420,7 +459,16 @@ impl DispatchTrace {
             // Each switch has its own Completion accumulator, even when
             // the prefix already produced a nonempty Completion.
             text.push_str(&completion::seed_undefined(&arm));
-            text.push_str("\n}\n");
+            text.push('\n');
+            if skipped_suffix {
+                text.push_str("break;\n");
+            }
+            append_statements(&mut text, source, shape.suffix)?;
+            text.push_str(if skipped_suffix {
+                "} while (false);\n"
+            } else {
+                "}\n"
+            });
             bindings.leave(&mut text, &mut names, iteration.continues)?;
         }
         if self.test_exit && !self.iterations.is_empty() {

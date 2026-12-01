@@ -9597,6 +9597,27 @@ mod fixture_regressions {
     }
 
     #[test]
+    fn reaching_heap_dispatch_models_normal_and_skipped_suffixes() {
+        for source in [
+            "let a=[[],[]];for(let state=a[0];state!==a[1];){switch(state){case a[0]:state=a[1];3;break;}}",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;break;case a[1]:var x;break;}}",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;break;case a[1]:var x;break;}7;}",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;continue;case a[1]:var x;break;}7;}",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;break;case a[1]:var x;break;}var y;}",
+            "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:3;break;}7;break;}",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;break;case a[1]:var x;break;}continue;}",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;continue;case a[1]:7;break;}let t=9;}",
+            "let a=[[],[]],f=[null,null];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:f[0]=()=>t;state=a[1];continue;case a[1]:f[1]=()=>t;break;}let t=7;}[(()=>{try{return f[0]()}catch(e){return e.name}})(),f[1]()];",
+            "let a=[[],[]],f=[null,null,null];for(let state=a[0],i=0;i<2;f[i]=()=>i,i++){switch(state){case a[0]:state=a[1];3;break;case a[1]:19;break;}var x;}[f[0](),f[1]()];",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;break;case a[1]:var x;break;}try{7;}finally{9;}}",
+            "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;continue;case a[1]:var x;break;}try{7;}finally{9;}}",
+        ] {
+            let result = checked(source);
+            assert_eq!(result.transforms.get("reaching_heap_dispatch"), Some(&1), "{source} => {}", result.source);
+        }
+    }
+
+    #[test]
     fn reference_identity_fixture_retains_unproved_selection_and_comparisons() {
         let source = include_str!(
             "../../../corpus/generated/reversible-obfuscation/reference-identity-table.js"
