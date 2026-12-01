@@ -417,7 +417,7 @@ impl BindingFacts {
     }
 
     /// Discharge initialization through the creation of a closure or all
-    /// observations of a private, stable hoisted callable. A function value
+    /// observations of a private, uniquely instantiated hoisted callable. A function value
     /// cannot execute before it has been created or made available. For a
     /// captured activation, an exposure after initialization is sufficient
     /// even when the recipient invokes it through an opaque callback API.
@@ -513,9 +513,15 @@ impl BindingFacts {
                 && !scoping
                     .symbol_flags(function)
                     .contains(oxc_syntax::symbol::SymbolFlags::AsyncOrGeneratorFunction);
+            // This proves observations of the original instantiated
+            // function, not the current value of its binding. A subsequent
+            // assignment may replace it, but cannot expose it without a
+            // read. Track every read even when the binding is reassigned.
             if has_possible_annex_b_alias
                 || !self.is_private(scoping, function)
-                || !self.hoisted_callable_declaration(scoping, function, function_scope)
+                || !self.instantiated_function_declaration(scoping, function, function_scope)
+                || !scoping.symbol_redeclarations(function).is_empty()
+                || self.is_mapped_arguments_exposed(scoping, function)
                 || !scoping
                     .scope_ancestors(function_owner)
                     .any(|ancestor| ancestor == owner)
@@ -532,10 +538,13 @@ impl BindingFacts {
                 let Some(&span) = reference_spans.get(&reference) else {
                     return Ok(false);
                 };
-                if !info.is_read()
-                    || info.is_write()
-                    || self.resolved_symbol(scoping, reference) != Some(function)
-                {
+                if self.resolved_symbol(scoping, reference) != Some(function) {
+                    return Ok(false);
+                }
+                if !info.is_read() {
+                    if info.is_write() {
+                        continue;
+                    }
                     return Ok(false);
                 }
                 // Follow every read, not only direct calls. A read might

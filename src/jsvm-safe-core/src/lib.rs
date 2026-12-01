@@ -9121,6 +9121,11 @@ use();
             ("if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)} sink(g)",0),
             ("var g;function invoke(){return g()}{function g(){return d(0)}try{invoke()}catch(e){}var t=['YQ=='];sink(g)}",0),
             ("'use strict';{function g(){return d(0)}var t=['YQ=='];sink(g)}",1),
+            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",1),
+            ("if(flag){var t=['YQ=='];sink(g)}function g(){return (g=()=>d(0))()}",1),
+            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}elseSink(g)",0),
+            ("let before=g;if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",0),
+            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}eval('g()')",0),
         ];
         for (body, expected) in cases {
             let source = format!("function outer(flag){{{body};{decoder}}}outer(true);");
