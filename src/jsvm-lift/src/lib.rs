@@ -13,6 +13,7 @@ pub mod decoder;
 pub mod dispatch;
 pub mod document_entrypoints;
 pub mod embedded;
+pub mod framed_handlers;
 pub mod function_analysis;
 pub mod function_surface;
 pub mod report_file;

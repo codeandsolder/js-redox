@@ -36,6 +36,7 @@ pub use browser_legacy::{
 };
 use control_flow::collect_reference_spans;
 use decoder::{analyze_decoders, decoder_call_rewrite, static_decoder_pass, Decoder};
+pub use decoder_encoding::decode_standard_base64;
 pub use iteration_history::IterationCycle;
 use iteration_history::IterationHistory;
 pub use numeric::{exact_i64, exact_u32, exact_u64, exact_usize, js_number_equal};
