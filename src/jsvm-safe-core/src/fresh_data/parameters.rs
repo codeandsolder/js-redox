@@ -127,29 +127,36 @@ impl Analyzer<'_, '_> {
         source: Option<&Fact>,
         environment: &mut Environment,
     ) -> Option<()> {
-        let mut iterator = self.acquire_iterator(source, environment)?;
-        for element in &pattern.elements {
-            if !environment.reachable() {
-                return Some(());
-            }
-            let value = self
-                .advance_iterator(&mut iterator, element.is_some(), environment)?
-                .fact;
-            if let Some(element) = element {
-                self.iterator_prefix(&iterator, environment, |analyzer, environment| {
-                    analyzer.bind_pattern(element, value, environment)
-                })?;
-            }
-        }
-        if !environment.reachable() {
-            return Some(());
-        }
-        if let Some(rest) = &pattern.rest {
-            let value = self.iterator_rest(&mut iterator, environment);
-            self.bind_pattern(&rest.argument, value, environment)
-        } else {
-            self.close_iterator(&iterator, environment)
-        }
+        self.iterator_pattern(
+            source,
+            pattern.elements.iter(),
+            environment,
+            |analyzer, element, path| {
+                let mut next = Vec::new();
+                for (mut path, value) in analyzer.advance_pattern_path(path, element.is_some())? {
+                    if let Some(element) = element {
+                        analyzer.iterator_prefix(
+                            &path.record,
+                            &mut path.environment,
+                            |analyzer, environment| {
+                                analyzer.bind_pattern(element, value, environment)
+                            },
+                        )?;
+                    }
+                    next.push(path);
+                }
+                Some(next)
+            },
+            |analyzer, mut path| {
+                if let Some(rest) = &pattern.rest {
+                    let value = analyzer.iterator_rest(&mut path.record, &mut path.environment);
+                    analyzer.bind_pattern(&rest.argument, value, &mut path.environment)?;
+                } else {
+                    analyzer.close_iterator(&path.record, &mut path.environment)?;
+                }
+                Some(path.environment)
+            },
+        )
     }
 
     fn bind_object(
