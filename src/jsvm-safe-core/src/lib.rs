@@ -46,7 +46,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ComputedMemberExpression,
     Expression, ExpressionStatement, IfStatement, LogicalExpression, Statement,
-    StaticMemberExpression, UnaryExpression, VariableDeclarationKind, WithStatement,
+    StaticMemberExpression, UnaryExpression, WithStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
@@ -69,8 +69,7 @@ pub use string_exposure::{
 };
 use string_exposure::{static_array_lookup_text, static_readonly_arrays};
 use value_eval::{
-    eval, eval_binary_expression, eval_logical, eval_unary, eval_with_resolver, js_to_uint32,
-    known_bool, Value,
+    eval, eval_binary_expression, eval_logical, eval_unary, js_to_uint32, known_bool, Value,
 };
 pub use value_eval::{
     eval as eval_static_primitive, eval_with_resolver as eval_static_primitive_with_resolver,
@@ -2249,12 +2248,6 @@ mod tests {
         SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, SafeTransformResult,
         StaticDecoderRecoveryResult, StaticStringExposureResult,
     };
-    use oxc_allocator::Allocator;
-    use oxc_ast::ast::{CallExpression, Expression};
-    use oxc_ast_visit::{walk, Visit};
-    use oxc_semantic::{Scoping, SemanticBuilder};
-    use oxc_span::SourceType;
-    use rolldown_redox::ecmascript::parse_program;
 
     use work_budget::WorkBudget;
 

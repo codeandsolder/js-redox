@@ -15,6 +15,7 @@ use work_budget::{BudgetExceeded, WorkBudget};
 
 /// Stable primitive bindings indexed by semantic identity and proven
 /// initialization regions, shared by reconstruction and source analysis.
+///
 /// A mutable local is admitted only if its declaration is the sole writer
 /// and it cannot be reassigned through an unmodeled environment.
 #[derive(Debug)]
