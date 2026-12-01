@@ -719,7 +719,38 @@ impl BindingFacts {
                 .all(|&reference| !scoping.get_reference(reference).is_write())
     }
 
-    /// A single literal var initializer can establish a two-value
+    /// Identify a stable simple initializer's binding, not its heap contents.
+    /// Mutable bindings must be private and free of all known reassignment,
+    /// including mapped arguments and direct eval. A var initializer also
+    /// requires the actual executing assignment target to match its declaration.
+    #[must_use = "Use the initializer symbol only after proving the read is initialized"]
+    pub fn stable_initializer_symbol(
+        &self,
+        scoping: &Scoping,
+        kind: VariableDeclarationKind,
+        declarator: &VariableDeclarator<'_>,
+    ) -> Option<SymbolId> {
+        declarator.init.as_ref()?;
+        let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+            return None;
+        };
+        let symbol = id.symbol_id.get()?;
+        match kind {
+            VariableDeclarationKind::Const => Some(symbol),
+            VariableDeclarationKind::Let
+                if self.is_private(scoping, symbol)
+                    && self.binding_has_stable_value(scoping, symbol) =>
+            {
+                Some(symbol)
+            }
+            VariableDeclarationKind::Var if self.is_private(scoping, symbol) => {
+                self.stable_var_initializer(scoping, declarator)
+            }
+            _ => None,
+        }
+    }
+
+    /// A single static var initializer can establish a two-value
     /// domain (undefined before execution, the initializer afterward).
     /// Parameters, implicit arguments, dynamic targets and function
     /// redeclarations do not have that initialization semantics.
