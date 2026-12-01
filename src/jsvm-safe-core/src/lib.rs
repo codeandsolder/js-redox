@@ -8911,7 +8911,8 @@ use();
             ("function outer(){function f(){return a(16)}try{f()}catch(e){}const a=d;return f()}sink(outer());",0),
             ("function outer(){const a=d;return ()=>a(16)}sink(outer()());",1),
             ("function outer(){const a=d;function f(){return a(16)}return f}sink(outer()());",1),
-            ("function outer(){function f(){return a(16)}const a=d;return f}sink(outer()());",0),
+            ("function outer(){function f(){return a(16)}const a=d;return f}sink(outer()());",1),
+            ("function outer(){function f(){return a(16)}sink(f);const a=d;return f}sink(outer()());",0),
             ("function outer(a){for(a=d;false;){}function f(){return a(16)}return f()}sink(outer());",1),
             ("function outer(a){for(a=d;false;){}arguments[0]=()=>7;return a(16)}sink(outer(null));",0),
             ("function outer(a){for(a=d;false;){}let mutate=()=>{arguments[0]=()=>7};mutate();return a(16)}sink(outer(null));",0),
@@ -9082,7 +9083,7 @@ use();
             ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g())}f();",1),
             ("function f(){sink(g());const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g())}f();",0),
             ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return h()}function h(){return d(0)}sink(g())}f();",1),
-            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g)}f();",0),
+            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g)}f();",1),
             ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}eval('g()');sink(g())}f();",0),
             ("const t=['YQ=='];function d(i){return atob(t[i])}function f(){eval('var d=()=>7');sink(d(0))}f();",0),
             ("const t=['YQ=='];function d(i){return atob(t[i])}eval('d=()=>7');sink(d(0));",0),
@@ -9096,6 +9097,51 @@ use();
         ] {
             let recovered = recover_static_decoders(source, 4).unwrap_or_else(|| unreachable!("{source}"));
             assert_eq!(recovered.transforms.get("string_array_decode").copied().unwrap_or_default(), count, "{source}: {}",recovered.source);
+        }
+    }
+
+    #[test]
+    fn captured_table_initialization_follows_closure_creation_and_observation() {
+        let decoder = "function d(i){return atob(t[i])}";
+        let cases = [
+            ("if(flag){var t=['YQ=='];sink(make())} function make(){return function(){return d(0)}}",1),
+            ("if(flag){var t=['YQ=='];sink(make())} function make(){return ()=>d(0)}",1),
+            ("if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)}",1),
+            ("if(flag){var t=['YQ=='];sink(make)} function make(){return ()=>d(0)}",1),
+            ("if(flag){var t=['YQ=='];sink(make())} function make(){return {method(){return d(0)}}}",1),
+            ("if(flag){var t=['YQ=='];sink(make())} function make(){return class { method(){return d(0)} }}",1),
+            ("if(flag){var t=['YQ=='];sink(g)} function g(){return h()} function h(){return flag?g():d(0)}",1),
+            ("sink(make());if(flag){var t=['YQ==']} function make(){return ()=>d(0)}",0),
+            ("sink(g);if(flag){var t=['YQ==']} function g(){return d(0)}",0),
+            ("if(flag){var t=['YQ=='];sink(g)}else sink(g);function g(){return d(0)}",0),
+            ("let early=()=>d(0);const t=['YQ=='];sink(early)",0),
+            ("const t=['YQ=='];function g(){return h()}function h(){return flag?g():d(0)}",0),
+            ("const t=['YQ=='];function g(){return d(0)}g=other;sink(g)",1),
+            ("sink(g);const t=['YQ=='];function g(){return d(0)}g=other;sink(g)",0),
+            ("const t=['YQ=='];function g(){return d(0)}eval('g()');sink(g)",0),
+            ("if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)} sink(g)",0),
+            ("var g;function invoke(){return g()}{function g(){return d(0)}try{invoke()}catch(e){}var t=['YQ=='];sink(g)}",0),
+            ("'use strict';{function g(){return d(0)}var t=['YQ=='];sink(g)}",1),
+            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",1),
+            ("if(flag){var t=['YQ=='];sink(g)}function g(){return (g=()=>d(0))()}",1),
+            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}elseSink(g)",0),
+            ("let before=g;if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",0),
+            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}eval('g()')",0),
+        ];
+        for (body, expected) in cases {
+            let source = format!("function outer(flag){{{body};{decoder}}}outer(true);");
+            let recovered =
+                recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(
+                recovered
+                    .transforms
+                    .get("string_array_decode")
+                    .copied()
+                    .unwrap_or_default(),
+                expected,
+                "{source}: {}",
+                recovered.source
+            );
         }
     }
 

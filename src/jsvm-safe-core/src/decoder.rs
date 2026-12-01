@@ -2188,6 +2188,7 @@ struct DirectTableCallCollector<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
     decoders: &'c HashMap<SymbolId, DirectTableDecoder>,
+    reference_spans: &'c HashMap<ReferenceId, Span>,
     budget: &'c WorkBudget,
     failure: Option<BudgetExceeded>,
     replacements: Vec<Replacement>,
@@ -2214,8 +2215,9 @@ impl DirectTableCallCollector<'_> {
             return Ok(None);
         };
         if !decoder.table_read_initialized
-            && !self.facts.proves_initialized_through_calls(
+            && !self.facts.proves_initialized_through_observations(
                 self.scoping,
+                self.reference_spans,
                 decoder.table,
                 self.scoping.get_reference(reference).scope_id(),
                 call.span,
@@ -2674,8 +2676,9 @@ fn prove_fixed_decoder_rotation<'a>(
             return Ok(None);
         };
         let scope = scoping.get_reference(reference).scope_id();
-        if !facts.proves_execution_region_through_calls(
+        if !facts.proves_execution_region_through_observations(
             scoping,
+            reference_spans,
             execution.owner,
             execution.after,
             (scope, span),
@@ -3316,8 +3319,9 @@ fn prove_rotation_order(
                     continue;
                 }
                 let scope = scoping.get_reference(reference).scope_id();
-                if !facts.proves_execution_region_through_calls(
+                if !facts.proves_execution_region_through_observations(
                     scoping,
+                    reference_spans,
                     last.owner,
                     last.after,
                     (scope, span),
@@ -3544,6 +3548,7 @@ pub fn analyze_decoders(
         scoping,
         facts,
         decoders: &direct,
+        reference_spans,
         budget,
         failure: None,
         replacements: Vec::new(),
@@ -3676,8 +3681,9 @@ impl AliasCandidate {
             };
             if prefix.is_some_and(|prefix| prefix.contains(scoping, info.scope_id(), span))
                 || (write.is_none()
-                    && facts.proves_initialized_through_calls(
+                    && facts.proves_initialized_through_observations(
                         scoping,
+                        reference_spans,
                         symbol,
                         info.scope_id(),
                         span,
