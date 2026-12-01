@@ -386,8 +386,11 @@ impl<'a> Visit<'a> for NameCandidates {
             (&declarator.id, declarator.init.as_ref())
         {
             if let Some(symbol) = binding.symbol_id.get() {
-                self.has_lexical_copies |=
-                    matches!(initializer.without_parentheses(), Expression::Identifier(_));
+                self.has_lexical_copies |= matches!(
+                    initializer.without_parentheses(),
+                    Expression::Identifier(id)
+                        if minified_binding(&binding.name) || minified_binding(&id.name)
+                );
                 let metadata = name_from_initializer(initializer, 4);
                 let member = minified_binding(&binding.name)
                     .then(|| name_from_member_alias(initializer))
@@ -477,7 +480,7 @@ enum SyntaxAlias {
 /// A source-spelled role is useful only when all informative observations
 /// at the same evidence level agree. Do not select one arbitrarily from
 /// several public aliases or several distinct data-property roles.
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum NameAgreement {
     #[default]
     Absent,
@@ -500,12 +503,20 @@ impl NameAgreement {
             _ => None,
         }
     }
+
+    fn merge(&mut self, other: &Self) {
+        match other {
+            Self::Absent => {}
+            Self::Unique(name) => self.observe(name),
+            Self::Ambiguous => *self = Self::Ambiguous,
+        }
+    }
 }
 
 #[derive(Default)]
 struct NamedRoles {
     exported: NameAgreement,
-    property: NameAgreement,
+    property: BTreeMap<Option<ScopeId>, NameAgreement>,
 }
 
 impl NamedRoles {
@@ -513,7 +524,13 @@ impl NamedRoles {
         // A public module name is a more direct description of the binding
         // than a property into which its value is subsequently placed.
         match &self.exported {
-            NameAgreement::Absent => self.property.unique(),
+            NameAgreement::Absent => {
+                let mut properties = self.property.values().map(NameAgreement::unique);
+                let name = properties.next()??;
+                properties
+                    .all(|candidate| candidate == Some(name))
+                    .then_some(name)
+            }
             exported => exported.unique(),
         }
     }
@@ -590,7 +607,11 @@ impl ScopedReferences<'_> {
         let roles = self.usages.named_roles.entry(symbol).or_default();
         match kind {
             RoleKind::Export => roles.exported.observe(name),
-            RoleKind::Property => roles.property.observe(name),
+            RoleKind::Property => roles
+                .property
+                .entry(self.catch_scopes.last().copied())
+                .or_default()
+                .observe(name),
         }
     }
 
@@ -836,7 +857,7 @@ impl NameReservations {
 }
 
 fn candidate_names(
-    candidates: NameCandidates,
+    candidates: &NameCandidates,
     roles_by_symbol: &BTreeMap<SymbolId, NamedRoles>,
 ) -> BTreeMap<SymbolId, Vec<String>> {
     // Initializer/import evidence takes priority; use explicit outgoing
@@ -844,8 +865,8 @@ fn candidate_names(
     // or cannot be reserved without capturing a reference.
     let mut options = candidates
         .by_symbol
-        .into_iter()
-        .map(|(symbol, name)| (symbol, vec![name]))
+        .iter()
+        .map(|(&symbol, name)| (symbol, vec![name.clone()]))
         .collect::<BTreeMap<_, _>>();
     for (&symbol, roles) in roles_by_symbol {
         if let Some(name) = roles.preferred() {
@@ -893,9 +914,15 @@ fn rename_in_program(
         return None;
     }
     let has_lexical_copies = candidates.has_lexical_copies;
-    let options = candidate_names(candidates, &usages.named_roles);
+    let options = candidate_names(&candidates, &usages.named_roles);
     let inherited = if has_lexical_copies {
-        copies::copy_role_candidates(program, scoping, &options, &usages.named_roles)
+        copies::copy_role_candidates(
+            program,
+            scoping,
+            &candidates.by_symbol,
+            &options,
+            &usages.named_roles,
+        )
     } else {
         BTreeMap::new()
     };
@@ -1599,6 +1626,27 @@ function second(a) { return {responseCode: (a)}; }
         let out = named(source);
         assert!(out.contains("const b = responseCode"), "{out}");
         assert!(out.contains("consume(responseCodeAlias,b)"), "{out}");
+    }
+
+    #[test]
+    fn copy_roles_do_not_leak_exceptional_diagnostic_names() {
+        let source = "function f(a) { try { consume(a); } catch (e) { const cause = a; report(cause); } return a; }";
+        assert_eq!(named(source), source);
+        let out = named("function f(a) { try { consume(a); } catch (e) { const b = a; report({cause:b}); } return a; }");
+        assert!(out.contains("function f(a)"), "{out}");
+        assert!(out.contains("const cause = a"), "{out}");
+        assert!(out.contains("return a"), "{out}");
+        let out = named("function f(a) { const b = a; try { consume(b); } catch (e) { const c = b; report({cause:c}); } return b; }");
+        assert!(out.contains("function f(a)"), "{out}");
+        assert!(out.contains("const b = a"), "{out}");
+        assert!(out.contains("const cause = b"), "{out}");
+        let out = named(
+            "const a = obj.responseCode; try { consume(a); } catch (e) { const b = a; report(b); }",
+        );
+        assert!(
+            out.contains("const responseCodeAlias = responseCode"),
+            "{out}"
+        );
     }
 
     #[test]
