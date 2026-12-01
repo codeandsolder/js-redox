@@ -1,7 +1,7 @@
 use crate::cfg_order::prove_event_completion_before_event;
 use jsvm_safe_core::{
-    arrow_selector_structure, function_selector_structure, selector_literal_comparison,
-    BindingFacts, ReferenceIdentity, SelectorStructure,
+    arrow_selector_structure, function_selector_structure, selector_formal_bindings,
+    selector_literal_comparison, BindingFacts, ReferenceIdentity, SelectorStructure,
 };
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
@@ -13,7 +13,7 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -628,7 +628,8 @@ pub(crate) struct SelectorCandidates {
 
 struct SelectorCandidate {
     span: Span,
-    parameters: HashMap<String, HashSet<i64>>,
+    parameters: Vec<(String, Option<i64>)>,
+    qualified: bool,
 }
 
 impl SelectorCandidates {
@@ -636,27 +637,18 @@ impl SelectorCandidates {
         self.stack.push(eligible.then(|| {
             SelectorCandidate {
                 span,
-                parameters: params
-                    .items
-                    .iter()
-                    .filter_map(|parameter| {
-                        let BindingPattern::BindingIdentifier(id) = &parameter.pattern else {
-                            return None;
-                        };
-                        Some((id.name.to_string(), HashSet::new()))
-                    })
+                parameters: selector_formal_bindings(params)
+                    .into_iter()
+                    .map(|(_, id)| (id.name.to_string(), None))
                     .collect(),
+                qualified: false,
             }
         }));
     }
 
     pub(crate) fn leave(&mut self) {
         if let Some(Some(candidate)) = self.stack.pop() {
-            if candidate
-                .parameters
-                .values()
-                .any(|values| values.len() >= 2)
-            {
+            if candidate.qualified {
                 self.functions.insert(candidate.span);
             }
         }
@@ -666,19 +658,29 @@ impl SelectorCandidates {
         let Some(Some(candidate)) = self.stack.last_mut() else {
             return;
         };
-        if let Some((identifier, value)) = selector_literal_comparison(binary) {
-            if let Some(values) = candidate.parameters.get_mut(identifier.name.as_str()) {
-                // Two distinct comparisons suffice for the necessary prefilter.
-                if values.len() < 2 {
-                    values.insert(value);
-                }
+        if candidate.qualified {
+            return;
+        }
+        let Some((index, value)) = selector_literal_comparison(binary, |identifier| {
+            candidate
+                .parameters
+                .iter()
+                .position(|(name, _)| name == identifier.name.as_str())
+        }) else {
+            return;
+        };
+        if let Some((_, first)) = candidate.parameters.get_mut(index) {
+            if let Some(first) = *first {
+                candidate.qualified = first != value;
+            } else {
+                *first = Some(value);
             }
         }
     }
 }
 
 fn selector_signal(
-    structure: SelectorStructure,
+    structure: &SelectorStructure,
     span: Span,
     subject: Option<String>,
 ) -> StructuralSignal {
@@ -696,8 +698,9 @@ fn selector_signal(
         span,
         subject,
         detail: format!(
-            "formal argument {}; {} numeric comparison value(s), {} selected return expression(s); operator alternatives [{}]",
+            "formal argument {} binding {}; {} numeric comparison value(s), {} selected return expression(s); operator alternatives [{}]",
             structure.argument_index,
+            structure.formal_name,
             structure.literal_count,
             structure.selected_returns,
             structure.operator_kinds.join(", "),
@@ -1018,7 +1021,7 @@ pub(crate) fn semantic_structural_signals(
                             .into_iter()
                             .map(|structure| {
                                 selector_signal(
-                                    structure,
+                                    &structure,
                                     function.span,
                                     function_subject(function),
                                 )
@@ -1040,7 +1043,7 @@ pub(crate) fn semantic_structural_signals(
                     signals.extend(
                         arrow_selector_structure(arrow, semantic.scoping(), &facts)
                             .into_iter()
-                            .map(|structure| selector_signal(structure, arrow.span, None)),
+                            .map(|structure| selector_signal(&structure, arrow.span, None)),
                     );
                 }
             }

@@ -5,17 +5,16 @@ use crate::{
     binding_facts::BindingFacts, expression_integer, known_bool, pure_function::PureFunction,
 };
 use oxc_ast::ast::{
-    ArrowFunctionBody, BinaryExpression, BindingPattern, Expression, FormalParameters, Function,
-    FunctionType, IdentifierReference, Statement,
+    BinaryExpression, BindingPattern, Expression, FormalParameters, Function, FunctionType,
+    IdentifierReference, Statement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::Scoping;
-use oxc_span::{GetSpan, Span};
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 fn resolved_symbol(
     scoping: &Scoping,
@@ -169,17 +168,20 @@ struct LiteralCollector<'c> {
 
 /// Syntactic necessary condition for a numeric selector comparison. The
 /// caller must still resolve the identifier to the actual formal cell.
-#[must_use]
-pub fn selector_literal_comparison<'a, 'ast>(
-    binary: &'a BinaryExpression<'ast>,
-) -> Option<(&'a IdentifierReference<'ast>, i64)> {
+#[must_use = "Use the comparison only when both the formal and constant are established"]
+pub fn selector_literal_comparison<T>(
+    binary: &BinaryExpression<'_>,
+    mut formal: impl FnMut(&IdentifierReference<'_>) -> Option<T>,
+) -> Option<(T, i64)> {
     if !binary.operator.is_equality() {
         return None;
     }
     for (candidate, literal) in [(&binary.left, &binary.right), (&binary.right, &binary.left)] {
         if let Expression::Identifier(identifier) = candidate.without_parentheses() {
-            if let Some(value) = expression_integer(literal) {
-                return Some((identifier, value));
+            if let Some(cell) = formal(identifier) {
+                if let Some(value) = expression_integer(literal) {
+                    return Some((cell, value));
+                }
             }
         }
     }
@@ -192,16 +194,14 @@ impl<'a> Visit<'a> for LiteralCollector<'_> {
     fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {}
 
     fn visit_binary_expression(&mut self, binary: &BinaryExpression<'a>) {
-        if let Some((identifier, value)) = selector_literal_comparison(binary) {
-            if let Some(symbol) = identifier
+        if let Some((symbol, value)) = selector_literal_comparison(binary, |identifier| {
+            let symbol = identifier
                 .reference_id
                 .get()
-                .and_then(|reference| self.facts.resolved_symbol(self.scoping, reference))
-            {
-                if self.parameters.contains_key(&symbol) {
-                    self.values.entry(symbol).or_default().insert(value);
-                }
-            }
+                .and_then(|reference| self.facts.resolved_symbol(self.scoping, reference))?;
+            self.parameters.contains_key(&symbol).then_some(symbol)
+        }) {
+            self.values.entry(symbol).or_default().insert(value);
         }
         walk::walk_binary_expression(self, binary);
     }
@@ -238,6 +238,14 @@ impl<'a, 'ast> SelectorBody<'a, 'ast> {
     }
 }
 
+fn entry_formal(params: &FormalParameters<'_>, scoping: &Scoping, symbol: SymbolId) -> bool {
+    // A body declaration may overwrite a formal before any statement.
+    scoping
+        .symbol_redeclarations(symbol)
+        .iter()
+        .all(|decl| params.span.start <= decl.span.start && decl.span.end <= params.span.end)
+}
+
 fn formal_cells(
     params: &FormalParameters<'_>,
     scoping: &Scoping,
@@ -254,18 +262,43 @@ fn formal_cells(
             return None;
         };
         let symbol = id.symbol_id.get()?;
-        // A body declaration may overwrite a formal before any statement.
-        if !scoping
-            .symbol_redeclarations(symbol)
-            .iter()
-            .all(|decl| params.span.start <= decl.span.start && decl.span.end <= params.span.end)
-        {
+        if !entry_formal(params, scoping, symbol) {
             return None;
         }
         // Sloppy duplicate formals use the final argument initializer.
         cells.insert(symbol, index);
     }
     Some(cells)
+}
+
+/// Return lexical binding identifiers paired with their formal position.
+/// Several destructured cells may share a formal position, but not identity.
+#[must_use = "Use the identifiers as candidates for lexical formal binding analysis"]
+pub fn selector_formal_bindings<'a, 'ast>(
+    params: &'a FormalParameters<'ast>,
+) -> Vec<(usize, &'a oxc_ast::ast::BindingIdentifier<'ast>)> {
+    let mut bindings = params
+        .items
+        .iter()
+        .enumerate()
+        .flat_map(|(index, param)| {
+            param
+                .pattern
+                .get_binding_identifiers()
+                .into_iter()
+                .map(move |id| (index, id))
+        })
+        .collect::<Vec<_>>();
+    if let Some(rest) = &params.rest {
+        bindings.extend(
+            rest.rest
+                .argument
+                .get_binding_identifiers()
+                .into_iter()
+                .map(|id| (params.items.len(), id)),
+        );
+    }
+    bindings
 }
 
 fn literal_domains(
@@ -284,241 +317,8 @@ fn literal_domains(
     literals.values
 }
 
-/// Generic numeric selection is not itself evidence of operator obfuscation.
-/// Operator evidence needs different selected operations over the same
-/// formal operand set, with no external or selector-dependent operands.
-#[derive(Debug)]
-pub struct SelectorStructure {
-    pub argument_index: usize,
-    pub literal_count: usize,
-    pub selected_returns: usize,
-    pub operator_kinds: Vec<&'static str>,
-}
-
-fn scalar_binary(operator: oxc_syntax::operator::BinaryOperator) -> bool {
-    operator.is_arithmetic()
-        || operator.is_bitwise()
-        || operator.is_compare()
-        || operator.is_equality()
-}
-
-fn scalar_unary(operator: oxc_syntax::operator::UnaryOperator) -> bool {
-    matches!(operator.as_str(), "+" | "-" | "~" | "!" | "typeof")
-}
-
-fn operand_cells(
-    proof: &SelectorProof<'_>,
-    parameters: &HashMap<SymbolId, usize>,
-    expression: &Expression<'_>,
-    operands: &mut BTreeSet<usize>,
-) -> bool {
-    match expression.without_parentheses() {
-        Expression::Identifier(_) => {
-            let Some(symbol) = proof.symbol(expression) else {
-                return false;
-            };
-            let Some(index) = parameters.get(&symbol) else {
-                return false;
-            };
-            symbol != proof.selector && {
-                operands.insert(*index);
-                true
-            }
-        }
-        Expression::NumericLiteral(_)
-        | Expression::BooleanLiteral(_)
-        | Expression::StringLiteral(_)
-        | Expression::NullLiteral(_) => true,
-        Expression::UnaryExpression(unary) if scalar_unary(unary.operator) => {
-            operand_cells(proof, parameters, &unary.argument, operands)
-        }
-        Expression::BinaryExpression(binary) if scalar_binary(binary.operator) => {
-            operand_cells(proof, parameters, &binary.left, operands)
-                && operand_cells(proof, parameters, &binary.right, operands)
-        }
-        Expression::LogicalExpression(logical) => {
-            operand_cells(proof, parameters, &logical.left, operands)
-                && operand_cells(proof, parameters, &logical.right, operands)
-        }
-        _ => false,
-    }
-}
-
-fn binary_operand_signature(
-    proof: &SelectorProof<'_>,
-    parameters: &HashMap<SymbolId, usize>,
-    left: &Expression<'_>,
-    right: &Expression<'_>,
-) -> Option<BTreeSet<usize>> {
-    let mut first = BTreeSet::new();
-    let mut second = BTreeSet::new();
-    // A selector choosing constant adjustments (x+1, x-2) is not evidence
-    // of an operator proxy. Both operand positions must consume formal data.
-    if !operand_cells(proof, parameters, left, &mut first)
-        || !operand_cells(proof, parameters, right, &mut second)
-        || first.is_empty()
-        || second.is_empty()
-    {
-        return None;
-    }
-    first.extend(second);
-    Some(first)
-}
-
-fn operation_signature(
-    proof: &SelectorProof<'_>,
-    parameters: &HashMap<SymbolId, usize>,
-    expression: &Expression<'_>,
-) -> Option<(BTreeSet<usize>, &'static str)> {
-    match expression.without_parentheses() {
-        Expression::BinaryExpression(binary) if scalar_binary(binary.operator) => Some((
-            binary_operand_signature(proof, parameters, &binary.left, &binary.right)?,
-            binary.operator.as_str(),
-        )),
-        Expression::LogicalExpression(logical) => Some((
-            binary_operand_signature(proof, parameters, &logical.left, &logical.right)?,
-            logical.operator.as_str(),
-        )),
-        Expression::UnaryExpression(unary) if scalar_unary(unary.operator) => {
-            let mut cells = BTreeSet::new();
-            (operand_cells(proof, parameters, &unary.argument, &mut cells) && !cells.is_empty())
-                .then_some((cells, unary.operator.as_str()))
-        }
-        _ => None,
-    }
-}
-
-fn describe_domain(
-    proof: &SelectorProof<'_>,
-    parameters: &HashMap<SymbolId, usize>,
-    body: SelectorBody<'_, '_>,
-    values: &HashSet<i64>,
-) -> Option<SelectorStructure> {
-    if values.len() < 2 {
-        return None;
-    }
-    let mut selected = HashSet::<Span>::new();
-    let mut groups = HashMap::<BTreeSet<usize>, BTreeSet<&'static str>>::new();
-    for &value in values {
-        let Some(expression) = body.selected(proof, value) else {
-            continue;
-        };
-        if selected.insert(expression.span()) {
-            if let Some((operands, operator)) = operation_signature(proof, parameters, expression) {
-                groups.entry(operands).or_default().insert(operator);
-            }
-        }
-    }
-    // Preserve generic dispatch discovery even when the path interpreter
-    // cannot resolve surrounding code. It is not an actionable proof.
-    if selected.len() < 2 && values.len() < 4 {
-        return None;
-    }
-    let operator_kinds = groups
-        .into_values()
-        .filter(|operators| operators.len() >= 2)
-        .flatten()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    Some(SelectorStructure {
-        argument_index: *parameters.get(&proof.selector)?,
-        literal_count: values.len(),
-        selected_returns: selected.len(),
-        operator_kinds,
-    })
-}
-
-fn describe_structure(
-    params: &FormalParameters<'_>,
-    body: SelectorBody<'_, '_>,
-    scoping: &Scoping,
-    facts: &BindingFacts,
-) -> Vec<SelectorStructure> {
-    // Discovery admits default initializers on simple named parameters, but
-    // operation evidence is only evaluated for the proved formal-cell domain.
-    let strict = formal_cells(params, scoping);
-    let discovered = params
-        .items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, param)| {
-            let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-                return None;
-            };
-            Some((id.symbol_id.get()?, index))
-        })
-        .collect::<HashMap<_, _>>();
-    let stable_var_numbers = HashMap::new();
-    let mut structures = literal_domains(body, scoping, facts, &discovered)
-        .into_iter()
-        .filter_map(|(selector, values)| {
-            let proof = SelectorProof {
-                scoping,
-                facts,
-                stable_var_numbers: &stable_var_numbers,
-                selector,
-            };
-            if let Some(parameters) = &strict {
-                describe_domain(&proof, parameters, body, &values)
-            } else {
-                (values.len() >= 4).then_some(SelectorStructure {
-                    argument_index: *discovered.get(&selector)?,
-                    literal_count: values.len(),
-                    selected_returns: 0,
-                    operator_kinds: Vec::new(),
-                })
-            }
-        })
-        .collect::<Vec<_>>();
-    structures.sort_unstable_by_key(|structure| structure.argument_index);
-    structures
-}
-
-/// Describe numeric selection and stronger return-operation evidence for
-/// a function body. This describes structure, not whether a call is safe
-/// to replace or whether the source was intentionally obfuscated.
-#[must_use]
-pub fn function_selector_structure(
-    function: &Function<'_>,
-    scoping: &Scoping,
-    facts: &BindingFacts,
-) -> Vec<SelectorStructure> {
-    let Some(body) = &function.body else {
-        return Vec::new();
-    };
-    if function.r#async || function.generator {
-        return Vec::new();
-    }
-    describe_structure(
-        &function.params,
-        SelectorBody::Statements(&body.statements),
-        scoping,
-        facts,
-    )
-}
-
-/// The same analysis for block and expression-bodied arrow functions.
-#[must_use]
-pub fn arrow_selector_structure(
-    arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
-    scoping: &Scoping,
-    facts: &BindingFacts,
-) -> Vec<SelectorStructure> {
-    if arrow.r#async {
-        return Vec::new();
-    }
-    let body = match &arrow.body {
-        ArrowFunctionBody::FunctionBody(body) => SelectorBody::Statements(&body.statements),
-        expression => {
-            let Some(expression) = expression.as_expression() else {
-                return Vec::new();
-            };
-            SelectorBody::Expression(expression)
-        }
-    };
-    describe_structure(&arrow.params, body, scoping, facts)
-}
+mod structure;
+pub use structure::{arrow_selector_structure, function_selector_structure, SelectorStructure};
 
 #[derive(Debug)]
 pub struct SelectorDomain {

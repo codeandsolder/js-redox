@@ -1817,6 +1817,10 @@ mod tests {
             "function dispatch(a,s,s){if(s===1)return ~a;if(s===2)return -a;return 0}",
             "function dispatch(s,a,b){if(s===(1+1))return (a+2)*b;if(s===3)return a^b;return 0}",
             "function dispatch(s,a,b){if(s===1)return a&&b;if(s===2)return a||b;return 0}",
+            "function dispatch({s,a,b}){if(s===1)return a+b;if(s===2)return a^b;return 0}",
+            "function dispatch(s,a=3,b=7){if(s===1)return a+b;if(s===2)return a^b;return 0}",
+            "const dispatch=([s,a,b])=>s===1?a+b:s===2?a^b:0;",
+            "function dispatch(s,...[a,b]){if(s===1)return a+b;if(s===2)return a^b;return 0}",
         ] {
             let report =
                 analyze_source(source, PathBuf::from("dispatch.js").as_path(), &options())?;
@@ -1836,6 +1840,9 @@ mod tests {
             "function shadowed(s,a,b){{let s=1;if(s===1)return a+b;if(s===2)return a^b}return 0}",
             "function sameOperator(s,a,b){if(s===1)return a+b;if(s===2)return b+a;return 0}",
             "function differentInputs(s,a,b,c){if(s===1)return a+b;if(s===2)return a^c;return 0}",
+            "function differentInputs(s,{a,b,c}){if(s===1)return a+b;if(s===2)return a^c;return 0}",
+            "function redeclared(s,a,b){if(s===1)return a+b;if(s===2)return a^b;function s(){}return 0}",
+
             "function effect(s,a,b){if(effectful()&&s===1)return a+b;if(s===2)return a^b;return 0}",
             "function unreachable(s,a,b){return a+b;if(s===1)return a+b;if(s===2)return a^b}",
             "function sameReturn(s,a,b){if(s===1||s===2)return a+b;return 0}",
