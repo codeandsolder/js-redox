@@ -854,11 +854,11 @@ use(a,b,c,keepName);
 
     #[test]
     fn preserves_direct_export_names_while_renaming_nested_bindings() {
-        let source = r#"
+        let source = r"
 export const a = obj.requestId, {displayName: b} = obj;
 export function f() { const c = obj.responseCode; return c; }
 use(a,b);
-"#;
+";
         let out = named(source);
         assert!(
             out.contains("export const a = obj.requestId, {displayName: b}"),
