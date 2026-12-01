@@ -442,7 +442,7 @@ impl Analyzer<'_, '_> {
             for path in paths {
                 self.heap_result(self.budget.consume(1))?;
                 for candidate in finish(self, path)? {
-                    self.merge_collection_heap(environment, candidate)?;
+                    self.merge_reaching_heap(environment, candidate)?;
                 }
             }
             Some(())
@@ -588,7 +588,11 @@ impl Analyzer<'_, '_> {
     /// One worklist handles finite exhaustion and an opaque tail. Each
     /// prefix belongs to its reaching heap until the consumer decides
     /// how to reduce the resulting sequences.
-    fn exhaust_iterator_paths(&mut self, paths: Vec<IteratorPath>) -> Option<Vec<CollectionPath>> {
+    fn exhaust_iterator_paths(
+        &mut self,
+        paths: Vec<IteratorPath>,
+        collect: bool,
+    ) -> Option<Vec<CollectionPath>> {
         let mut pending = paths
             .into_iter()
             .map(|path| (path, Vec::<Option<Fact>>::new()))
@@ -626,7 +630,7 @@ impl Analyzer<'_, '_> {
                         })
                         .collect::<Option<Vec<_>>>()?
                 };
-                if matches!(path.record, IteratorRecord::Known(_)) {
+                if collect && matches!(path.record, IteratorRecord::Known(_)) {
                     self.heap_result(self.budget.consume(1))?;
                     values.push(value);
                 }
@@ -636,7 +640,7 @@ impl Analyzer<'_, '_> {
         Some(completed)
     }
 
-    pub(super) fn merge_collection_heap(
+    pub(super) fn merge_reaching_heap(
         &mut self,
         environment: &mut Environment,
         candidate: Environment,
@@ -654,18 +658,18 @@ impl Analyzer<'_, '_> {
     pub(super) fn collect_iterable_paths(
         &mut self,
         source: Option<&Fact>,
+        collect: bool,
         environment: &mut Environment,
     ) -> Option<Vec<CollectionPath>> {
-        environment.track_paths(self.next_identity);
         let paths = self.acquire_iterator_paths(source, environment)?;
-        self.exhaust_iterator_paths(paths)
+        self.exhaust_iterator_paths(paths, collect)
     }
 
     pub(super) fn iterator_rest(
         &mut self,
         path: IteratorPath,
     ) -> Option<Vec<(Option<Fact>, Environment)>> {
-        let completed = self.exhaust_iterator_paths(vec![path])?;
+        let completed = self.exhaust_iterator_paths(vec![path], true)?;
         completed
             .into_iter()
             .map(|mut path| {
@@ -730,44 +734,5 @@ impl Analyzer<'_, '_> {
             }
         }
         Some(())
-    }
-
-    /// Call arguments require one arity and value vector. Reduce only
-    /// here, after all finite paths have exhausted and effects are known.
-    pub(super) fn collect_iterable(
-        &mut self,
-        source: Option<&Fact>,
-        environment: &mut Environment,
-    ) -> Option<IteratorCollection> {
-        let observations = self.begin_observations(true);
-        let base = environment.clone();
-        let result = (|| {
-            let paths = self.collect_iterable_paths(source, environment)?;
-            environment.terminate();
-            let mut summary: Option<IteratorCollection> = None;
-            for path in paths {
-                self.merge_collection_heap(environment, path.environment)?;
-                if let Some(previous) = &mut summary {
-                    previous.complete &= path.collection.complete
-                        && previous.values.len() == path.collection.values.len();
-                    previous.values.truncate(path.collection.values.len());
-                    for (left, right) in previous.values.iter_mut().zip(path.collection.values) {
-                        *left = self.heap_result(left.take().join(right, self.budget))?;
-                    }
-                } else {
-                    summary = Some(path.collection);
-                }
-            }
-            Some(summary.unwrap_or(IteratorCollection {
-                values: Vec::new(),
-                complete: true,
-            }))
-        })();
-        self.finish_observations(observations, result.is_some())?;
-        if result.is_none() && self.failure.is_none() {
-            *environment = base;
-            self.invalidate(environment);
-        }
-        result
     }
 }
