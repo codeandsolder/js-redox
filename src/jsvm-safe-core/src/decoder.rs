@@ -1117,6 +1117,10 @@ impl<'a> Visit<'a> for ExactBodyReferences<'_> {
         match self.facts.resolve_reference(self.scoping, reference) {
             ReferenceIdentity::Dynamic => self.valid = false,
             ReferenceIdentity::Lexical(symbol) if self.aliases.contains_key(&symbol) => {
+                if !self.facts.source_local_data_binding(self.scoping, symbol) {
+                    self.valid = false;
+                    return;
+                }
                 if self
                     .facts
                     .initialized_reference(self.scoping, reference, identifier.span)

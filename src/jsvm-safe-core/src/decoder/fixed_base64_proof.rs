@@ -125,10 +125,9 @@ impl LocalBindings<'_> {
             VariableDeclarationKind::Var if declaration.init.is_some() => self
                 .facts
                 .var_initializer_target(self.scoping, declaration)?,
-            VariableDeclarationKind::Var => {
-                declaration.id.get_binding_identifier()?.symbol_id.get()?
-            }
-            VariableDeclarationKind::Let | VariableDeclarationKind::Const => {
+            VariableDeclarationKind::Var
+            | VariableDeclarationKind::Let
+            | VariableDeclarationKind::Const => {
                 declaration.id.get_binding_identifier()?.symbol_id.get()?
             }
             _ => return None,

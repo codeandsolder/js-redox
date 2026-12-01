@@ -9310,8 +9310,15 @@ sink(decode(0));
                 "const char = String.fromCharCode;
 })();",
             );
+        let exposed_alias = source
+            .replace("    const char = String.fromCharCode;\n", "")
+            .replace(
+                "(function () {",
+                "var char = String.fromCharCode;\n(function () {",
+            );
         for rejected in [
             early_alias,
+            exposed_alias,
             source.replace("cursor = 0,", "cursor = 1,"),
             source.replace("cursor = 0, input =", "cursor = 0, input = 'Z', input ="),
             source.replace("let output = \"\";", "const output = \"\";"),
