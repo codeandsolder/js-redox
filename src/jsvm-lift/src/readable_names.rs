@@ -262,44 +262,55 @@ const fn minified_binding(name: &str) -> bool {
     name.len() <= 3
 }
 
-/// Recover a descriptive local alias from a property chain already present in
-/// the original source, without relying on a builtin whitelist or call traces.
-fn member_path(expression: &Expression<'_>) -> Option<Vec<String>> {
-    match expression {
-        Expression::Identifier(id) => Some(vec![id.name.to_string()]),
-        Expression::ParenthesizedExpression(parenthesized) => {
-            member_path(&parenthesized.expression)
+/// Keep the contiguous, statically named suffix of a property path. A
+/// minified receiver, dynamic index or arbitrary receiver expression does
+/// not invalidate the explicit property names that follow it.
+fn append_member_path(member: &oxc_ast::ast::MemberExpression<'_>, path: &mut Vec<String>) {
+    append_expression_path(member.object(), path);
+    if let Some(property) = member.static_property_name() {
+        if let Some(name) = property
+            .as_str()
+            .filter(|name| meaningful_property_name(name))
+        {
+            path.push(name.to_owned());
+            return;
         }
-        Expression::StaticMemberExpression(member) => {
-            let mut path = member_path(&member.object)?;
-            path.push(member.property.name.to_string());
-            Some(path)
+    }
+    path.clear();
+}
+
+fn append_expression_path(expression: &Expression<'_>, path: &mut Vec<String>) {
+    let expression = expression.without_parentheses();
+    if let Some(member) = expression.as_member_expression() {
+        append_member_path(member, path);
+    } else if let Expression::ChainExpression(chain) = expression {
+        if let Some(member) = chain.expression.as_member_expression() {
+            append_member_path(member, path);
         }
-        Expression::ComputedMemberExpression(member) => {
-            let mut path = member_path(&member.object)?;
-            let Expression::StringLiteral(property) = &member.expression else {
-                return None;
-            };
-            path.push(property.value.as_str()?.to_owned());
-            Some(path)
+    } else if let Expression::Identifier(id) = expression {
+        let root = id.name.as_str();
+        if meaningful_property_name(root)
+            && (root.len() >= 4
+                || root.len() >= 2 && root.chars().all(|ch| ch.is_ascii_uppercase()))
+        {
+            path.push(root.to_owned());
         }
-        _ => None,
     }
 }
 
 fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
-    let path = member_path(expression)?;
+    let expression = expression.without_parentheses();
+    let member = if let Expression::ChainExpression(chain) = expression {
+        chain.expression.as_member_expression()?
+    } else {
+        expression.as_member_expression()?
+    };
+    let mut path = Vec::new();
+    append_member_path(member, &mut path);
     let (root, properties) = path.split_first()?;
-    if properties.is_empty()
-        || !identifier::is_identifier_name(root)
-        || !(root.len() >= 4 || root.len() >= 2 && root.chars().all(|c| c.is_ascii_uppercase()))
-        || !properties
-            .iter()
-            .all(|name| name.chars().count() >= 2 && identifier::is_identifier_name(name))
-    {
-        return None;
-    }
-    let mut name = if root.chars().all(|ch| ch.is_ascii_uppercase()) {
+    let mut name = if properties.is_empty() {
+        root.clone()
+    } else if root.chars().all(|ch| ch.is_ascii_uppercase()) {
         root.to_ascii_lowercase()
     } else {
         let mut chars = root.chars();
@@ -311,11 +322,8 @@ fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
         let first = letters.next()?;
         name.push(first.to_ascii_uppercase());
         name.extend(letters);
-        if name.len() > 80 {
-            return None;
-        }
     }
-    identifier::is_identifier_name(&name).then_some(name)
+    (name.len() <= 80 && meaningful_property_name(&name)).then_some(name)
 }
 
 #[derive(Default)]
@@ -324,6 +332,24 @@ struct NameCandidates {
 }
 
 impl<'a> Visit<'a> for NameCandidates {
+    fn visit_import_specifier(&mut self, specifier: &oxc_ast::ast::ImportSpecifier<'a>) {
+        use oxc_ast::ast::ModuleExportName;
+        let public = match &specifier.imported {
+            ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
+            ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
+            ModuleExportName::StringLiteral(id) => id.value.as_str(),
+        };
+        if let (Some(name), Some(symbol)) = (public, specifier.local.symbol_id.get()) {
+            if minified_binding(&specifier.local.name)
+                && meaningful_property_name(name)
+                && !minified_binding(name)
+            {
+                self.by_symbol.insert(symbol, name.to_owned());
+            }
+        }
+        walk::walk_import_specifier(self, specifier);
+    }
+
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(binding), Some(initializer)) =
             (&declarator.id, declarator.init.as_ref())
@@ -332,7 +358,8 @@ impl<'a> Visit<'a> for NameCandidates {
                 let metadata = name_from_initializer(initializer, 4);
                 let member = minified_binding(&binding.name)
                     .then(|| name_from_member_alias(initializer))
-                    .flatten();
+                    .flatten()
+                    .filter(|name| name.chars().count() > binding.name.chars().count());
                 if let Some(name) = metadata.or(member) {
                     self.by_symbol.insert(symbol, name);
                 }
@@ -438,6 +465,7 @@ struct NameUsages {
     references: BTreeMap<SymbolId, Vec<Span>>,
     special_references: BTreeMap<(u32, u32), SyntaxAlias>,
     special_bindings: BTreeMap<SymbolId, SyntaxAlias>,
+    direct_exports: BTreeSet<SymbolId>,
     dynamic_scope: bool,
 }
 
@@ -477,6 +505,35 @@ impl ScopedReferences<'_> {
 }
 
 impl<'a> Visit<'a> for ScopedReferences<'_> {
+    fn visit_export_declaration(&mut self, export: &oxc_ast::ast::ExportDeclaration<'a>) {
+        use oxc_ast::ast::Declaration;
+        match &export.declaration {
+            Declaration::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    self.usages.direct_exports.extend(
+                        declarator
+                            .id
+                            .get_binding_identifiers()
+                            .into_iter()
+                            .filter_map(|id| id.symbol_id.get()),
+                    );
+                }
+            }
+            Declaration::FunctionDeclaration(function) => {
+                self.usages
+                    .direct_exports
+                    .extend(function.id.as_ref().and_then(|id| id.symbol_id.get()));
+            }
+            Declaration::ClassDeclaration(class) => {
+                self.usages
+                    .direct_exports
+                    .extend(class.id.as_ref().and_then(|id| id.symbol_id.get()));
+            }
+            _ => {}
+        }
+        walk::walk_export_declaration(self, export);
+    }
+
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         self.usages.used_names.insert(id.name.to_string());
         if let Some(symbol) = id
@@ -580,7 +637,9 @@ fn rename_in_program(
     let mut count = 0;
     for (symbol, name) in candidates.by_symbol {
         if usages.used_names.contains(&name)
+            || usages.direct_exports.contains(&symbol)
             || !scoping.symbol_redeclarations(symbol).is_empty()
+            || scoping.symbol_is_mutated(symbol)
             || scoping.symbol_name(symbol) == name
         {
             continue;
@@ -741,7 +800,7 @@ console.log(a,b,c,d,e);
         assert!(out.contains("footerBg: originalDescriptiveName"), "{out}");
         assert!(out.contains("[key]: v"), "{out}");
         assert!(out.contains("a = Object[key]"), "{out}");
-        assert!(out.contains("b = obj.render"), "{out}");
+        assert!(out.contains("render = obj.render"), "{out}");
         assert!(
             out.contains(r#"serviceCreateClient = service["createClient"]"#),
             "{out}"
@@ -751,6 +810,87 @@ console.log(a,b,c,d,e);
             "{out}"
         );
         assert!(out.contains("e = Object.create"), "{out}");
+    }
+
+    #[test]
+    fn recovers_member_suffixes_across_opaque_or_minified_receivers() {
+        let source = r#"
+const a = x.user.profileName, b = get().responseCode;
+const c = x[key].requestId, d = x?.payload?.contentType;
+const e = x["displayName"], f = x[key], g = x.a, h = x.user.a;
+use(a,b,c,d,e,f,g,h);
+"#;
+        let out = named(source);
+        for expected in [
+            "userProfileName = x.user.profileName",
+            "responseCode = get().responseCode",
+            "requestId = x[key].requestId",
+            "payloadContentType = x?.payload?.contentType",
+            r#"displayName = x["displayName"]"#,
+            "f = x[key]",
+            "g = x.a",
+            "h = x.user.a",
+            "use(userProfileName,responseCode,requestId,payloadContentType,displayName,f,g,h)",
+        ] {
+            assert!(out.contains(expected), "expected {expected} in {out}");
+        }
+    }
+
+    #[test]
+    fn recovers_public_import_aliases_without_module_graph() {
+        let source = r#"
+import {formatDate as a, "request-id" as b, x as c, parseResponse as keepName} from "./api.js";
+function nested(a) { return a; }
+const obj = {a};
+export {a as f};
+use(a,b,c,keepName);
+"#;
+        let out = named(source);
+        assert!(out.contains("formatDate as formatDate"), "{out}");
+        assert!(out.contains("function nested(a) { return a; }"), "{out}");
+        assert!(out.contains("{a: formatDate}"), "{out}");
+        assert!(out.contains("export {formatDate as f}"), "{out}");
+        assert!(out.contains("use(formatDate,b,c,keepName)"), "{out}");
+    }
+
+    #[test]
+    fn rejects_reassigned_aliases_and_ambiguous_short_import_keys() {
+        let source = r#"
+import {dt as t, pt as p, formatDate as f} from "./api.js";
+for (var a = list.length; a > 0; a--) use(a);
+let b = x.responseCode;
+b = 42;
+let c = x.responseCode;
+use(b,c,t,p,f);
+"#;
+        let out = named(source);
+        assert!(
+            out.contains("dt as t, pt as p, formatDate as formatDate"),
+            "{out}"
+        );
+        assert!(out.contains("var a = list.length; a > 0; a--"), "{out}");
+        assert!(out.contains("let b = x.responseCode;"), "{out}");
+        assert!(out.contains("let responseCode = x.responseCode;"), "{out}");
+        assert!(out.contains("use(b,responseCode,t,p,formatDate)"), "{out}");
+    }
+
+    #[test]
+    fn preserves_direct_export_names_while_renaming_nested_bindings() {
+        let source = r"
+export const a = obj.requestId, {displayName: b} = obj;
+export function f() { const c = obj.responseCode; return c; }
+use(a,b);
+";
+        let out = named(source);
+        assert!(
+            out.contains("export const a = obj.requestId, {displayName: b}"),
+            "{out}"
+        );
+        assert!(
+            out.contains("const responseCode = obj.responseCode; return responseCode;"),
+            "{out}"
+        );
+        assert!(out.contains("use(a,b)"), "{out}");
     }
 
     #[test]
