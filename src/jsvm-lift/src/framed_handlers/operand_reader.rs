@@ -5,14 +5,20 @@
 //! memory, disjoint cursor and stream addresses, byte-valued input cells,
 //! and exact safe-integer address arithmetic. No source code is executed.
 use super::{
-    byte_packing::BytePacking, context_linkage::coordinates, context_linkage::Coordinates,
+    byte_packing::BytePacking,
+    context_linkage::coordinates,
+    context_linkage::Coordinates,
+    cursor_effect::{
+        AuxiliaryAddress, CursorEffectEvidence, EffectValue, IntegerExpression, MemoryEvent,
+        StreamOrigin,
+    },
 };
 use crate::numeric::{eval_js_bitwise_i64, exact_i64};
 use jsvm_safe_core::{ProvenConstantEnvironment, StaticPrimitiveValue};
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, ComputedMemberExpression, Expression, Function,
-    IdentifierReference, SimpleAssignmentTarget, Statement, VariableDeclaration,
-    VariableDeclarationKind,
+    ArrowFunctionExpression, BindingPattern, ComputedMemberExpression, Expression,
+    FormalParameters, Function, IdentifierReference, SimpleAssignmentTarget, Statement,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -34,9 +40,54 @@ enum Value {
     Cursor(i64),
     Bytes(BytePacking),
     Memory(SymbolId),
+    Undefined,
+    Argument(usize),
+    AuxiliaryRead(usize),
+    SymbolicInteger(usize),
+    PackedIndex {
+        base: i64,
+        packing: BytePacking,
+    },
 }
 
 impl Value {
+    const fn effect(self) -> Option<EffectValue> {
+        Some(match self {
+            Self::Memory(_) => return None,
+            Self::Integer(value) => EffectValue::Integer { value },
+            Self::Cursor(offset) => EffectValue::Cursor { offset },
+            Self::Bytes(packing) => EffectValue::PackedBytes { packing },
+            Self::Undefined => EffectValue::Undefined,
+            Self::Argument(index) => EffectValue::Argument { index },
+            Self::AuxiliaryRead(event) => EffectValue::AuxiliaryRead { event },
+            Self::SymbolicInteger(expression) => EffectValue::SymbolicInteger { expression },
+            Self::PackedIndex { base, packing } => EffectValue::PackedIndex { base, packing },
+        })
+    }
+
+    const fn is_opaque_integer(self) -> bool {
+        matches!(
+            self,
+            Self::Argument(_) | Self::AuxiliaryRead(_) | Self::SymbolicInteger(_)
+        )
+    }
+
+    /// The caller records safe-integer obligations for opaque values;
+    /// known primitive nonnumeric values never enter this domain.
+    const fn numeric_operand(self) -> Option<EffectValue> {
+        match self {
+            Self::Memory(_) | Self::Undefined => None,
+            _ => self.effect(),
+        }
+    }
+
+    fn packed_index(base: i64, packing: BytePacking) -> Option<Self> {
+        let (minimum, maximum) = packing.range()?;
+        safe(base.checked_add(minimum)?)?;
+        safe(base.checked_add(maximum)?)?;
+        Some(Self::PackedIndex { base, packing })
+    }
+
     fn binary(self, operator: &str, rhs: Self) -> Option<Self> {
         match (self, operator, rhs) {
             (Self::Integer(a), op, Self::Integer(b)) => {
@@ -78,6 +129,18 @@ impl Value {
             (Self::Bytes(a), "+", Self::Integer(0)) | (Self::Integer(0), "+", Self::Bytes(a)) => {
                 Some(Self::Bytes(a))
             }
+            (Self::Bytes(packing), "+", Self::Integer(base))
+            | (Self::Integer(base), "+", Self::Bytes(packing)) => Self::packed_index(base, packing),
+            (Self::Bytes(packing), "-", Self::Integer(value)) => {
+                Self::packed_index(value.checked_neg()?, packing)
+            }
+            (Self::PackedIndex { base, packing }, "+", Self::Integer(value))
+            | (Self::Integer(value), "+", Self::PackedIndex { base, packing }) => {
+                Self::packed_index(base.checked_add(value)?, packing)
+            }
+            (Self::PackedIndex { base, packing }, "-", Self::Integer(value)) => {
+                Self::packed_index(base.checked_sub(value)?, packing)
+            }
             _ => None,
         }
     }
@@ -87,6 +150,8 @@ impl Value {
 enum Address {
     Fixed(i64),
     Stream(i64),
+    Indexed { base: i64, packing: BytePacking },
+    Symbolic(EffectValue),
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +213,14 @@ pub(super) struct ReaderEvidence {
 }
 
 impl ReaderEvidence {
+    pub(super) const fn origin(&self) -> StreamOrigin {
+        StreamOrigin {
+            memory_binding_span: self.memory_binding_span,
+            cursor_address: self.cursor_address,
+            stream_base: self.stream_base,
+        }
+    }
+
     pub(super) const fn reader_spec(&self) -> crate::table_ir::ReaderSpec {
         crate::table_ir::ReaderSpec {
             width: self.width,
@@ -178,25 +251,47 @@ impl Callable<'_> {
         scoping: &Scoping,
         budget: &WorkBudget,
     ) -> Result<Option<ReaderEvidence>, BudgetExceeded> {
-        let scope = match self {
-            Self::Function(function)
-                if !function.r#async
-                    && !function.generator
-                    && (function.params.is_empty() && function.params.rest.is_none()) =>
-            {
-                function.scope_id.get()
+        Ok(self
+            .interpret(constants, scoping, budget, None)?
+            .and_then(|(state, completion, _)| state.finish(completion.returned())))
+    }
+
+    pub(super) fn analyze_effect(
+        self,
+        constants: &ProvenConstantEnvironment,
+        scoping: &Scoping,
+        origin: StreamOrigin,
+        budget: &WorkBudget,
+    ) -> Result<Option<CursorEffectEvidence>, BudgetExceeded> {
+        Ok(self
+            .interpret(constants, scoping, budget, Some(origin))?
+            .and_then(|(state, completion, parameters)| {
+                state.finish_effect(completion.returned(), parameters)
+            }))
+    }
+
+    fn interpret<'s>(
+        self,
+        constants: &'s ProvenConstantEnvironment,
+        scoping: &'s Scoping,
+        budget: &'s WorkBudget,
+        origin: Option<StreamOrigin>,
+    ) -> Result<Option<(Interpreter<'s>, Completion, usize)>, BudgetExceeded> {
+        let (scope, params) = match self {
+            Self::Function(function) if !function.r#async && !function.generator => {
+                (function.scope_id.get(), &function.params)
             }
-            Self::Arrow(function)
-                if !function.r#async
-                    && (function.params.is_empty() && function.params.rest.is_none()) =>
-            {
-                function.scope_id.get()
+            Self::Arrow(function) if !function.r#async => {
+                (function.scope_id.get(), &function.params)
             }
-            _ => None,
+            _ => return Ok(None),
         };
         let Some(scope) = scope else {
             return Ok(None);
         };
+        if params.rest.is_some() || (origin.is_none() && !params.is_empty()) {
+            return Ok(None);
+        }
         let mut state = Interpreter {
             constants,
             scoping,
@@ -207,27 +302,30 @@ impl Callable<'_> {
             cursor: None,
             reads: Vec::new(),
             writes: Vec::new(),
+            origin,
+            events: Vec::new(),
+            integer_expressions: Vec::new(),
         };
-        let value = match self {
+        let completion = state.parameters(params).and_then(|()| match self {
             Self::Function(function) => function
                 .body
                 .as_ref()
-                .and_then(|body| state.statements(&body.statements))
-                .and_then(Completion::returned),
+                .and_then(|body| state.statements(&body.statements)),
             Self::Arrow(function) => match &function.body {
-                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => state
-                    .statements(&body.statements)
-                    .and_then(Completion::returned),
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                    state.statements(&body.statements)
+                }
                 body => body
                     .as_expression()
-                    .and_then(|expression| state.eval(expression)),
+                    .and_then(|expression| state.eval(expression))
+                    .map(Completion::Return),
             },
-        };
+        });
         if let Some(error) = state.error.take() {
             return Err(error);
         }
         budget.checkpoint()?;
-        Ok(value.and_then(|value| state.finish(value)))
+        Ok(completion.map(|completion| (state, completion, params.items.len())))
     }
 }
 
@@ -238,10 +336,10 @@ enum Completion {
 }
 
 impl Completion {
-    const fn returned(self) -> Option<Value> {
+    const fn returned(self) -> Value {
         match self {
-            Self::Normal => None,
-            Self::Return(value) => Some(value),
+            Self::Normal => Value::Undefined,
+            Self::Return(value) => value,
         }
     }
 }
@@ -256,6 +354,9 @@ struct Interpreter<'s> {
     cursor: Option<Cursor>,
     reads: Vec<ByteRead>,
     writes: Vec<CursorWrite>,
+    origin: Option<StreamOrigin>,
+    events: Vec<MemoryEvent>,
+    integer_expressions: Vec<IntegerExpression>,
 }
 
 impl Interpreter<'_> {
@@ -266,6 +367,41 @@ impl Interpreter<'_> {
                 self.error = Some(error);
                 None
             }
+        }
+    }
+
+    fn parameters(&mut self, parameters: &FormalParameters<'_>) -> Option<()> {
+        for (index, parameter) in parameters.items.iter().enumerate() {
+            self.tick()?;
+            if parameter.initializer.is_some() {
+                return None;
+            }
+            let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
+                return None;
+            };
+            let symbol = identifier.symbol_id.get()?;
+            if !self.local_scope(symbol)
+                || !self.scoping.symbol_redeclarations(symbol).is_empty()
+                || self
+                    .locals
+                    .insert(
+                        symbol,
+                        Local {
+                            value: Some(Value::Argument(index)),
+                            mutable: true,
+                        },
+                    )
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn event(&mut self, event: MemoryEvent) {
+        if self.origin.is_some() {
+            self.events.push(event);
         }
     }
 
@@ -319,6 +455,33 @@ impl Interpreter<'_> {
         }
     }
 
+    fn binary(&mut self, left: Value, operator: &str, right: Value) -> Option<Value> {
+        if let Some(value) = left.binary(operator, right) {
+            return Some(value);
+        }
+        // In the auxiliary-effect mode alone, unknown numeric values
+        // can be represented as a DAG rather than losing all provenance.
+        // This is conditional on exact safe-integer Number arithmetic,
+        // not an assumption that an arbitrary JS + is numeric.
+        self.origin?;
+        if !(left.is_opaque_integer() || right.is_opaque_integer()) {
+            return None;
+        }
+        let operator = match operator {
+            "+" => "add",
+            "-" => "subtract",
+            _ => return None,
+        };
+        let expression = IntegerExpression {
+            operator,
+            left: left.numeric_operand()?,
+            right: right.numeric_operand()?,
+        };
+        let index = self.integer_expressions.len();
+        self.integer_expressions.push(expression);
+        Some(Value::SymbolicInteger(index))
+    }
+
     fn member(&mut self, member: &ComputedMemberExpression<'_>) -> Option<Target> {
         if member.optional {
             return None;
@@ -326,9 +489,18 @@ impl Interpreter<'_> {
         let Value::Memory(memory) = self.eval(&member.object)? else {
             return None;
         };
+        if self.origin.is_some_and(|origin| {
+            coordinates(self.scoping.symbol_span(memory)) != origin.memory_binding_span
+        }) {
+            return None;
+        }
         let address = match self.eval(&member.expression)? {
             Value::Integer(value) => Address::Fixed(value),
             Value::Cursor(offset) => Address::Stream(offset),
+            Value::Bytes(packing) => Address::Indexed { base: 0, packing },
+            Value::PackedIndex { base, packing } => Address::Indexed { base, packing },
+            value if value.is_opaque_integer() => Address::Symbolic(value.effect()?),
+
             _ => return None,
         };
         Some(Target::Memory(memory, address))
@@ -356,11 +528,43 @@ impl Interpreter<'_> {
         (cursor.memory == memory && cursor.address == address).then_some(cursor)
     }
 
+    fn auxiliary_address(&self, address: Address) -> Option<AuxiliaryAddress> {
+        let origin = self.origin?;
+        match address {
+            Address::Fixed(address) if address != origin.cursor_address => {
+                Some(AuxiliaryAddress::Fixed { address })
+            }
+            Address::Indexed { base, packing } => {
+                let (min, max) = packing.range()?;
+                let lower = safe(base.checked_add(min)?)?;
+                let upper = safe(base.checked_add(max)?)?;
+                // A data-dependent address must not alias the distinguished
+                // cursor. Other alias relationships remain in the trace.
+                (!(lower..=upper).contains(&origin.cursor_address))
+                    .then_some(AuxiliaryAddress::PackedIndex { base, packing })
+            }
+            // This address carries an explicit numeric/nonaliasing
+            // obligation rather than a statically established range.
+            Address::Symbolic(value) => Some(AuxiliaryAddress::SymbolicIndex { value }),
+
+            _ => None,
+        }
+    }
+
     fn read(&mut self, target: Target, span: Span) -> Option<Value> {
         match target {
             Target::Local(symbol) => self.locals.get(&symbol)?.value,
-            Target::Memory(memory, Address::Fixed(address)) => {
-                Some(Value::Cursor(self.fixed_cursor(memory, address)?.offset))
+            Target::Memory(memory, Address::Fixed(address))
+                if self
+                    .origin
+                    .is_none_or(|origin| origin.cursor_address == address) =>
+            {
+                let offset = self.fixed_cursor(memory, address)?.offset;
+                self.event(MemoryEvent::ReadCursor {
+                    span: coordinates(span),
+                    offset,
+                });
+                Some(Value::Cursor(offset))
             }
             Target::Memory(memory, Address::Stream(offset)) => {
                 if self.cursor?.memory != memory {
@@ -370,7 +574,20 @@ impl Interpreter<'_> {
                     span: coordinates(span),
                     offset,
                 });
+                self.event(MemoryEvent::ReadStream {
+                    span: coordinates(span),
+                    offset,
+                });
                 Some(Value::Bytes(BytePacking::byte(offset)))
+            }
+            Target::Memory(_, address) => {
+                let address = self.auxiliary_address(address)?;
+                let event = self.events.len();
+                self.event(MemoryEvent::ReadAuxiliary {
+                    span: coordinates(span),
+                    address,
+                });
+                Some(Value::AuxiliaryRead(event))
             }
         }
     }
@@ -384,14 +601,29 @@ impl Interpreter<'_> {
                 }
                 local.value = Some(value);
             }
-            (Target::Memory(memory, Address::Fixed(address)), Value::Cursor(offset)) => {
+            (Target::Memory(memory, Address::Fixed(address)), Value::Cursor(offset))
+                if self
+                    .origin
+                    .is_none_or(|origin| origin.cursor_address == address) =>
+            {
                 self.fixed_cursor(memory, address)?.offset = offset;
                 self.writes.push(CursorWrite {
                     span: coordinates(span),
                     offset,
                 });
+                self.event(MemoryEvent::WriteCursor {
+                    span: coordinates(span),
+                    offset,
+                });
             }
-            _ => return None,
+            (Target::Memory(_, address), value) => {
+                let address = self.auxiliary_address(address)?;
+                self.event(MemoryEvent::WriteAuxiliary {
+                    span: coordinates(span),
+                    address,
+                    value: value.effect()?,
+                });
+            }
         }
         Some(value)
     }
@@ -418,7 +650,7 @@ impl Interpreter<'_> {
             Expression::BinaryExpression(binary) => {
                 let left = self.eval(&binary.left)?;
                 let right = self.eval(&binary.right)?;
-                left.binary(binary.operator.as_str(), right)
+                self.binary(left, binary.operator.as_str(), right)
             }
             Expression::UnaryExpression(unary) => {
                 let value = self.eval(&unary.argument)?;
@@ -426,6 +658,7 @@ impl Interpreter<'_> {
                     ("+", value @ (Value::Integer(_) | Value::Cursor(_) | Value::Bytes(_))) => {
                         Some(value)
                     }
+                    ("void", _) => Some(Value::Undefined),
                     ("-", Value::Integer(value)) => {
                         Some(Value::Integer(safe(value.checked_neg()?)?))
                     }
@@ -443,7 +676,7 @@ impl Interpreter<'_> {
                 } else {
                     let old = self.read(target, assignment.left.span())?;
                     let right = self.eval(&assignment.right)?;
-                    old.binary(operator.strip_suffix('=')?, right)?
+                    self.binary(old, operator.strip_suffix('=')?, right)?
                 };
                 self.write(target, value, assignment.span)
             }
@@ -455,7 +688,7 @@ impl Interpreter<'_> {
                 } else {
                     -1
                 };
-                let value = old.binary("+", Value::Integer(delta))?;
+                let value = self.binary(old, "+", Value::Integer(delta))?;
                 self.write(target, value, update.span)?;
                 Some(if update.prefix { value } else { old })
             }
@@ -506,7 +739,11 @@ impl Interpreter<'_> {
                     self.eval(&statement.expression)?;
                 }
                 Statement::ReturnStatement(statement) => {
-                    return Some(Completion::Return(self.eval(statement.argument.as_ref()?)?));
+                    let value = match &statement.argument {
+                        Some(argument) => self.eval(argument)?,
+                        None => Value::Undefined,
+                    };
+                    return Some(Completion::Return(value));
                 }
                 Statement::BlockStatement(block) => {
                     if let completion @ Completion::Return(_) = self.statements(&block.body)? {
@@ -518,6 +755,36 @@ impl Interpreter<'_> {
             }
         }
         Some(Completion::Normal)
+    }
+
+    fn finish_effect(self, value: Value, parameters: usize) -> Option<CursorEffectEvidence> {
+        let origin = self.origin?;
+        let width = usize::try_from(self.cursor.map_or(0, |cursor| cursor.offset)).ok()?;
+        if self.reads.len() != width {
+            return None;
+        }
+        let mut observed = self
+            .reads
+            .iter()
+            .map(|read| read.offset)
+            .collect::<Vec<_>>();
+        observed.sort_unstable();
+        if !observed.iter().enumerate().all(|(index, offset)| {
+            i64::try_from(index)
+                .ok()
+                .and_then(|index| origin.stream_base.checked_add(index))
+                == Some(*offset)
+        }) {
+            return None;
+        }
+        Some(CursorEffectEvidence {
+            origin,
+            width,
+            parameters,
+            returned: value.effect()?,
+            integer_expressions: self.integer_expressions,
+            events: self.events,
+        })
     }
 
     fn finish(self, value: Value) -> Option<ReaderEvidence> {

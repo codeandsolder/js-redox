@@ -7,7 +7,7 @@ const NUMBER_BYTES: usize = 6;
 const BITWISE_BYTES: usize = 4;
 const SIGN_BYTE: usize = BITWISE_BYTES - 1;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub(super) struct BytePacking {
     fields: [Option<i64>; NUMBER_BYTES],
     signed: bool,
@@ -29,6 +29,24 @@ impl BytePacking {
     pub(super) fn dense_offsets(self) -> Option<Vec<i64>> {
         let width = self.fields.iter().rposition(Option::is_some)? + 1;
         self.fields[..width].iter().copied().collect()
+    }
+
+    /// Exact integer domain of a dense packed value. No assumptions about
+    /// correlations between repeated reads are needed for these bounds.
+    pub(super) fn range(self) -> Option<(i64, i64)> {
+        let width = self.dense_offsets()?.len();
+        let bits = 8 * width;
+        if self.signed {
+            // Signedness belongs to byte three, even when exact Number
+            // addition subsequently adds higher unsigned bytes.
+            if width < BITWISE_BYTES {
+                return None;
+            }
+            let sign = 1_i64 << (8 * BITWISE_BYTES - 1);
+            Some((-sign, (1_i64 << bits) - 1 - sign))
+        } else {
+            Some((0, (1_i64 << bits) - 1))
+        }
     }
 
     fn fits_bitwise(self) -> bool {

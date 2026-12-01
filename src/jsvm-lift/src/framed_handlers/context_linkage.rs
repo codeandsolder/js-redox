@@ -2,7 +2,10 @@
 //!
 //! Allocation sites and property assignments describe syntax and lexical value
 //! identity, not a reaching heap or an assertion that the operations execute.
-use super::operand_reader::{Callable, ReaderEvidence, ASSUMPTIONS};
+use super::{
+    cursor_effect::{CursorEffectEvidence, StreamOrigin},
+    operand_reader::{Callable, ReaderEvidence, ASSUMPTIONS},
+};
 use crate::{
     global_builtin::{collect_global_aliases, global_constructor, GlobalAliases},
     sha256_hex,
@@ -19,7 +22,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{node::NodeId, symbol::SymbolId};
 use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub(super) type Coordinates = [u32; 2];
@@ -41,6 +44,7 @@ struct Allocation {
     kind: AllocationKind,
     enclosing_function: Option<Coordinates>,
     direct_assignments: Vec<SlotAssignment>,
+    cursor_effect_origin: Option<StreamOrigin>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +57,7 @@ struct SlotAssignment {
     constant_value: Option<String>,
     callable_span: Option<Coordinates>,
     operand_reader: Option<ReaderEvidence>,
+    cursor_effect: Option<CursorEffectEvidence>,
     enclosing_function: Option<Coordinates>,
 }
 
@@ -80,6 +85,7 @@ pub struct GeneratedContextReport {
     source_sha256: String,
     interpretation: &'static str,
     operand_reader_assumptions: &'static str,
+    cursor_effect_assumptions: &'static str,
     bind_sites: Vec<BindSite>,
     allocations: Vec<Allocation>,
 }
@@ -92,6 +98,8 @@ pub(super) struct ReaderHypothesis {
     allocation_span: Coordinates,
     argument_index: u32,
     slots: BTreeMap<String, ReaderSlot>,
+    cursor_effect_origin: Option<StreamOrigin>,
+    cursor_effect_slots: BTreeMap<String, CursorEffectSlot>,
     ambiguous_slots: Vec<String>,
     unresolved_assignment_spans: Vec<Coordinates>,
 }
@@ -103,11 +111,25 @@ struct ReaderSlot {
     evidence: ReaderEvidence,
 }
 
+#[derive(Debug, Serialize)]
+struct CursorEffectSlot {
+    assignment_span: Coordinates,
+    callable_span: Coordinates,
+    evidence: CursorEffectEvidence,
+}
+
 impl ReaderHypothesis {
     pub(super) fn readers(&self) -> BTreeMap<String, crate::table_ir::ReaderSpec> {
         self.slots
             .iter()
             .map(|(key, slot)| (key.clone(), slot.evidence.reader_spec()))
+            .collect()
+    }
+
+    pub(super) fn cursor_effects(&self) -> BTreeMap<String, usize> {
+        self.cursor_effect_slots
+            .iter()
+            .map(|(key, slot)| (key.clone(), slot.evidence.width))
             .collect()
     }
 }
@@ -150,6 +172,7 @@ impl GeneratedContextReport {
             }
         }
         let mut slots = BTreeMap::new();
+        let mut cursor_effect_slots = BTreeMap::new();
         let mut ambiguous_slots = Vec::new();
         for (property, assignments) in assignments {
             let [assignment] = assignments.as_slice() else {
@@ -167,6 +190,17 @@ impl GeneratedContextReport {
                         evidence: evidence.clone(),
                     },
                 );
+            } else if let (Some(evidence), Some(callable_span)) =
+                (&assignment.cursor_effect, assignment.callable_span)
+            {
+                cursor_effect_slots.insert(
+                    property.to_owned(),
+                    CursorEffectSlot {
+                        assignment_span: assignment.assignment_span,
+                        callable_span,
+                        evidence: evidence.clone(),
+                    },
+                );
             }
         }
         Ok(ReaderHypothesis {
@@ -175,6 +209,8 @@ impl GeneratedContextReport {
             allocation_span,
             argument_index,
             slots,
+            cursor_effect_origin: allocation.cursor_effect_origin,
+            cursor_effect_slots,
             ambiguous_slots,
             unresolved_assignment_spans,
         })
@@ -455,6 +491,7 @@ fn bind_sites(
                     kind,
                     enclosing_function: enclosing_function(nodes, node_id),
                     direct_assignments: Vec::new(),
+                    cursor_effect_origin: None,
                 });
                 key
             });
@@ -479,13 +516,14 @@ fn bind_sites(
     Ok((sites, allocations))
 }
 
-fn slot_assignments(
-    index: &OriginIndex<'_, '_>,
+fn slot_assignments<'a>(
+    index: &OriginIndex<'_, 'a>,
     allocations: &mut BTreeMap<Coordinates, Allocation>,
     budget: &WorkBudget,
-) -> Result<(), BudgetExceeded> {
+) -> Result<HashMap<Coordinates, Callable<'a>>, BudgetExceeded> {
     let nodes = index.semantic.nodes();
     let mut readers = HashMap::<Coordinates, Option<ReaderEvidence>>::new();
+    let mut callables = HashMap::new();
     let mut poller = work_budget::BudgetPoller::new(budget, 256);
     for node in nodes.iter() {
         if !poller.poll(1) {
@@ -515,6 +553,7 @@ fn slot_assignments(
         let callable_span = callable.map(|function| coordinates(function.span()));
         let operand_reader = if let Some(function) = callable {
             let span = coordinates(function.span());
+            callables.insert(span, function);
             match readers.entry(span) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry
@@ -537,10 +576,68 @@ fn slot_assignments(
             },
             callable_span,
             operand_reader,
+            cursor_effect: None,
             enclosing_function: enclosing_function(nodes, node.id()),
         });
     }
-    poller.finish()
+    poller.finish()?;
+    Ok(callables)
+}
+
+/// An allocation with conflicting stream origins has no single shared
+/// cursor ABI. Do not select one based on assignment order or frequency.
+fn collect_cursor_effects(
+    index: &OriginIndex<'_, '_>,
+    allocations: &mut BTreeMap<Coordinates, Allocation>,
+    callables: &HashMap<Coordinates, Callable<'_>>,
+    budget: &WorkBudget,
+) -> Result<(), BudgetExceeded> {
+    let mut cache = HashMap::<(Coordinates, StreamOrigin), Option<CursorEffectEvidence>>::new();
+    for allocation in allocations.values_mut() {
+        let origins = allocation
+            .direct_assignments
+            .iter()
+            .filter_map(|assignment| {
+                assignment
+                    .operand_reader
+                    .as_ref()
+                    .map(ReaderEvidence::origin)
+            })
+            .collect::<BTreeSet<_>>();
+        let mut origins = origins.into_iter();
+        let Some(origin) = origins.next() else {
+            continue;
+        };
+        if origins.next().is_some() {
+            continue;
+        }
+        allocation.cursor_effect_origin = Some(origin);
+        for assignment in &mut allocation.direct_assignments {
+            budget.consume(1)?;
+            if assignment.operand_reader.is_some() {
+                continue;
+            }
+            let Some(span) = assignment.callable_span else {
+                continue;
+            };
+            let Some(&callable) = callables.get(&span) else {
+                continue;
+            };
+            assignment.cursor_effect = match cache.entry((span, origin)) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let effect = callable.analyze_effect(
+                        index.constants,
+                        index.semantic.scoping(),
+                        origin,
+                        budget,
+                    )?;
+                    entry.insert(effect).clone()
+                }
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Inventory Function(body) construction, bound allocation origins and direct
@@ -570,13 +667,15 @@ pub fn analyze_generated_contexts(
     let index = OriginIndex::new(semantic, &constants, &globals, budget)?;
     let (bind_sites, mut allocations) = bind_sites(&index, budget)?;
     if !allocations.is_empty() {
-        slot_assignments(&index, &mut allocations, budget)?;
+        let callables = slot_assignments(&index, &mut allocations, budget)?;
+        collect_cursor_effects(&index, &mut allocations, &callables, budget)?;
     }
     Ok(GeneratedContextReport {
-        schema: "js-generated-context-linkage/v2",
+        schema: "js-generated-context-linkage/v3",
         source_sha256: sha256_hex(source.as_bytes()),
         interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
         operand_reader_assumptions: ASSUMPTIONS,
+        cursor_effect_assumptions: "unique shared fixed-reader stream origin; successful ordinary synchronous straight-line activation with simple formal parameters; ordinary nonintercepted data memory; byte-valued stream cells disjoint from cursor and auxiliary writes; all symbolic auxiliary addresses must be safe-integer Numbers disjoint from the distinguished cursor; symbolic arithmetic operands and results must be safe-integer Numbers (no string/object coercion); otherwise auxiliary values are opaque; integer constants denote mathematical integers without distinguishing signed zero; contiguous recognized stream reads and equal forward cursor displacement; no installed slot or dispatch-role claim",
         bind_sites,
         allocations: allocations.into_values().collect(),
     })
@@ -730,35 +829,16 @@ mod reader_tests {
     #[test]
     #[ignore = "requires Node; semantic CI invokes explicitly"]
     fn node_confirms_operand_reader_certificates() -> Result<()> {
-        use std::{fs, process::Command, time::Duration};
-        use work_budget::{run_command, BudgetLimits};
         let cases = positive_cases()
             .into_iter()
             .map(|case| Ok(json!({"body": case.body, "evidence": reader(case.body, "")?})))
             .collect::<Result<Vec<_>>>()?;
-        let scratch = tempfile::TempDir::new()?;
-        let path = scratch.path().join("reader-runtime.cjs");
-        let script = format!(
-            "const cases = {};\n{}",
-            serde_json::to_string(&cases)?,
-            include_str!("reader_runtime.cjs")
-        );
-        fs::write(&path, script)?;
-        let budget = WorkBudget::new(
+        crate::test_support::check_node_case_count(
             "operand-reader-runtime",
-            BudgetLimits::wall_time(Duration::from_secs(60)),
-        );
-        let output = run_command(Command::new("node").arg(path), &budget)?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(output.stdout)?.trim().parse::<usize>()?,
-            cases.len() * 5 * 256
-        );
-        Ok(())
+            &cases,
+            include_str!("reader_runtime.cjs"),
+            cases.len() * 5 * 256,
+        )
     }
 
     #[test]
@@ -788,5 +868,132 @@ mod reader_tests {
             assert!(reader(body, setup)?.is_null(), "{body} / {setup}");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn effect(body: &str) -> Result<Value> {
+        let source = format!(
+            "function outer(memory, other) {{ const context=[];
+             context[0]=()=>memory[1000+memory[3]++];
+             context[1]={body};
+             return function(source) {{ return Function(source).bind(null,context); }};
+             }}"
+        );
+        let report = analyze_generated_contexts(&source, &WorkBudget::unlimited("test"))?;
+        let allocation = &report.allocations[0];
+        assert!(allocation.cursor_effect_origin.is_some(), "{body}");
+        assert!(
+            allocation.direct_assignments[0].operand_reader.is_some(),
+            "{body}"
+        );
+        let assignment = &allocation.direct_assignments[1];
+        assert!(assignment.callable_span.is_some(), "{body}");
+        Ok(serde_json::to_value(&assignment.cursor_effect)?)
+    }
+
+    const CASES: [(&str, usize, usize); 8] = [
+        ("function(){let p=memory[3],b=memory[1000+p];memory[3]=p+1;let target=memory[100+b];memory[5]=target;memory[6]=b;}", 1, 0),
+        ("function(q){memory[memory[7]++]=memory[400+q];}", 0, 1),
+        ("function(q){memory[400+q]=memory[memory[7]-1];}", 0, 1),
+        ("function(){memory[8]=memory[--memory[7]];}", 0, 0),
+        ("function(q){memory[8]=q;return q;}", 0, 1),
+        ("function(q){}", 0, 1),
+        ("function(q,r){memory[memory[7]+q-r]=memory[9];return memory[8];}", 0, 2),
+        ("()=>{const p=memory[3];memory[3]=p+2;memory[6]=memory[1000+p]*256+memory[1001+p];}", 2, 0),
+    ];
+
+    #[test]
+    fn cursor_effects_preserve_order_and_distinguish_opaque_values() -> Result<()> {
+        for (body, width, parameters) in CASES {
+            let evidence = effect(body)?;
+            assert_eq!(evidence["width"], width, "{body}: {evidence}");
+            assert_eq!(evidence["parameters"], parameters, "{body}");
+            assert_eq!(evidence["origin"]["cursor_address"], 3, "{body}");
+            assert_eq!(evidence["origin"]["stream_base"], 1000, "{body}");
+        }
+        let dispatch = effect(CASES[0].0)?;
+        let kinds = dispatch["events"]
+            .as_array()
+            .context("event array")?
+            .iter()
+            .map(|event| event["kind"].as_str().context("event kind"))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            kinds,
+            [
+                "read_cursor",
+                "read_stream",
+                "write_cursor",
+                "read_auxiliary",
+                "write_auxiliary",
+                "write_auxiliary"
+            ]
+        );
+        assert_eq!(dispatch["events"][3]["address"]["base"], 100);
+        assert_eq!(
+            dispatch["events"][4]["value"],
+            json!({"kind":"auxiliary_read","event":3})
+        );
+        assert_eq!(dispatch["returned"], json!({"kind":"undefined"}));
+        let push = effect(CASES[1].0)?;
+        assert_eq!(push["events"][0]["kind"], "read_auxiliary");
+        assert_eq!(push["events"][1]["kind"], "write_auxiliary");
+        assert_eq!(
+            push["events"][3]["address"]["value"],
+            json!({"kind":"auxiliary_read","event":0})
+        );
+        assert_eq!(
+            push["events"][3]["value"],
+            json!({"kind":"auxiliary_read","event":2})
+        );
+        assert_eq!(push["integer_expressions"][0]["operator"], "add");
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_effects_reject_unmodeled_control_and_cursor_aliases() -> Result<()> {
+        for body in [
+            "()=>{memory[3]=memory[7];}",
+            "()=>{memory[3]=0;}",
+            "()=>{memory[3]++;}",
+            "()=>{memory[3]--;}",
+            "()=>{memory[1000+memory[3]]=1;}",
+            "()=>{let b=memory[1000+memory[3]++];memory[b]=b;}",
+            "()=>{let b=memory[1000+memory[3]++];other[5]=b;}",
+            "()=>{if(flag)memory[8]=1;}",
+            "()=>{unknown();}",
+            "function(q=1){memory[8]=q;}",
+            "function(...q){memory[8]=q;}",
+            "async()=>{memory[8]=1;}",
+        ] {
+            assert!(effect(body)?.is_null(), "{body}");
+        }
+        let source = "function f(m){const c=[];c[0]=()=>m[1000+m[3]++];c[1]=()=>m[2000+m[3]++];c[2]=()=>{};return Function(body).bind(null,c);}";
+        let report = analyze_generated_contexts(source, &WorkBudget::unlimited("test"))?;
+        assert!(report.allocations[0].cursor_effect_origin.is_none());
+        assert!(report.allocations[0].direct_assignments[2]
+            .cursor_effect
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Node; semantic CI invokes explicitly"]
+    fn cursor_effect_runtime_equivalence() -> Result<()> {
+        let cases = CASES
+            .iter()
+            .map(|(body, _, _)| Ok(json!({"body":body,"effect":effect(body)?})))
+            .collect::<Result<Vec<_>>>()?;
+        crate::test_support::check_node_case_count(
+            "cursor-effect-runtime",
+            &cases,
+            include_str!("cursor_effect_runtime.cjs"),
+            CASES.len() * 3 * 256,
+        )
     }
 }
