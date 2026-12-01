@@ -112,13 +112,6 @@ fn valid_property(name: &str) -> bool {
     identifier::is_identifier_name(name)
 }
 
-fn symbol_of(scoping: &Scoping, expr: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(id) = expr else {
-        return None;
-    };
-    scoping.get_reference(id.reference_id.get()?).symbol_id()
-}
-
 /// Resolve a reference to its lexical symbol only when dynamic `with` scope
 /// cannot intercept the lookup before the symbol's declaration scope.
 #[must_use = "Use the returned symbol only when static resolution succeeds"]
@@ -9269,6 +9262,99 @@ sink(decode(0));
             assert!(rejected.is_some());
             let rejected = rejected.unwrap_or_else(|| unreachable!());
             assert_eq!(rejected.transforms.get("string_array_decode"), None);
+        }
+    }
+
+    #[test]
+    fn fixed_base64_dataflow_tracks_ordered_setup_and_emission() {
+        let source = include_str!(
+            "../../../corpus/generated/reversible-obfuscation/fixed-base64-dataflow.js"
+        );
+        let raw = source.replace(r#", input = input.replace(/[^A-Za-z0-9+\/=]/g, "")"#, "");
+        let lexical_scratch = source
+            .replace("s3, b0, b1, b2;", "s3, b1, b2;")
+            .replace("b0 = s0", "const b0 = s0");
+        let logical_emission = source.replace(
+            "if (64 !== s2) {
+                    output += String.fromCharCode(b1);
+                }",
+            "64 !== s2 && (output += String.fromCharCode(b1));",
+        );
+        let reversed_guard = source
+            .replace("typeof item ===", "typeof item !==")
+            .replace("? function(input)", "? item : function(input)")
+            .replace("}(item) : item;", "}(item);");
+        let reused_scratch = source
+            .replace("b0, b1, b2;", "b0, b1, b2, scratch;")
+            .replace(
+                "b0 = s0",
+                &format!(
+                    "scratch = s0; {} b0 = s0",
+                    "scratch = scratch | scratch; ".repeat(128)
+                ),
+            );
+        for candidate in [
+            raw,
+            lexical_scratch,
+            logical_emission,
+            reversed_guard,
+            reused_scratch,
+            source.to_string(),
+        ] {
+            let result = recover_static_decoders(&candidate, 4).unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                result.transforms.get("string_array_decode"),
+                Some(&6),
+                "{candidate}"
+            );
+            assert!(!result.source.contains("decode(0)"));
+        }
+        let early_alias = source
+            .replace(
+                "    const char = String.fromCharCode;
+",
+                "",
+            )
+            .replace(
+                "})();",
+                "const char = String.fromCharCode;
+})();",
+            );
+        let exposed_alias = source
+            .replace("    const char = String.fromCharCode;\n", "")
+            .replace(
+                "(function () {",
+                "var char = String.fromCharCode;\n(function () {",
+            );
+        for rejected in [
+            early_alias,
+            exposed_alias,
+            source.replace("cursor = 0,", "cursor = 1,"),
+            source.replace("cursor = 0, input =", "cursor = 0, input = 'Z', input ="),
+            source.replace("let output = \"\";", "const output = \"\";"),
+            source.replace("let output = \"\";", "let output = \"x\";"),
+            source.replace("s1 & 15", "s1 & 7"),
+            source.replace("64 !== s2", "64 === s2"),
+            source.replace("b0 = s0", "cursor = 0; b0 = s0"),
+            source.replace(
+                "const item = table[index];",
+                "const item = table[index], extra = sideEffect();",
+            ),
+            source.replace("function(input)", "function(input, input)"),
+            source
+                .replace("var a = ", "a = ")
+                .replace("var cursor,", "let a; var cursor,"),
+            source.replace(
+                "output += String.fromCharCode(b1);",
+                "output += String.fromCharCode(b1); sideEffect();",
+            ),
+        ] {
+            let result = recover_static_decoders(&rejected, 4).unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                result.transforms.get("string_array_decode"),
+                None,
+                "{rejected}"
+            );
         }
     }
 

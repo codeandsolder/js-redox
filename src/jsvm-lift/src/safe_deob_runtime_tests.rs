@@ -2691,6 +2691,41 @@ fn depythonify_safe_deob_direct_decoder_runtime_equivalence() -> Result<()> {
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_fixed_base64_dataflow_runtime_equivalence() -> Result<()> {
+    let source = fixture("fixed-base64-dataflow.js")?;
+    let raw = source.replace(r#", input = input.replace(/[^A-Za-z0-9+\/=]/g, "")"#, "");
+    let replaced_input = source.replace("cursor = 0, input =", "cursor = 0, input = 'Z', input =");
+    let early_alias = source
+        .replace(
+            "    const char = String.fromCharCode;
+",
+            "",
+        )
+        .replace(
+            "})();",
+            "const char = String.fromCharCode;
+})();",
+        );
+    let altered_guard = source.replace("64 !== s2", "64 === s2");
+    let changed_cursor = source.replace("b0 = s0", "cursor = input.length; b0 = s0");
+    let const_output = source.replace("let output =", "const output =");
+    script_runtime_equivalence(
+        &[
+            &source,
+            &raw,
+            &replaced_input,
+            &early_alias,
+            &altered_guard,
+            &changed_cursor,
+            &const_output,
+        ],
+        "fixed-base64-dataflow",
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_provider_runtime_equivalence() -> Result<()> {
     let sources = [
         "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i,t,v){return i=i-16,t=p(),v=t[i],v;}[d(16),d(17)];",

@@ -1,83 +1,82 @@
 use super::{
-    assignment_identifier, eval_from_char_code_concat, fixed_decoder_control_shape,
-    fixed_decoder_iife_calls_proven, fixed_decoder_iife_function,
-    fixed_decoder_iife_wrapper_proven, function_parameters_have_no_runtime_effects,
-    indexed_table_symbol, unparenthesized,
+    assignment_identifier, eval_from_char_code_concat, function_parameters_have_no_runtime_effects,
+    indexed_table_symbol, is_base64_alphabet, rotation_iife_function, unparenthesized,
 };
 use crate::{
     expression_integer, statically_resolved_symbol, statically_unresolved_global_reference,
-    value_eval::{eval, Value},
+    value_eval::{eval_with_resolver, inert_literal_value, Value},
+    BindingFacts,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, BindingPattern, Expression, ForStatement, ForStatementInit, Statement,
-};
-use oxc_ast_visit::{walk, Visit};
-use oxc_ecmascript::{
-    side_effects::{MayHaveSideEffects, MayHaveSideEffectsContext, PropertyReadSideEffects},
-    GlobalContext,
+    Argument, Expression, ForStatement, ForStatementInit, Function, IdentifierReference, Statement,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_regular_expression::{
     ast::{CharacterClassContents, CharacterClassContentsKind, Term},
     LiteralParser as RegExpLiteralParser, Options as RegExpOptions,
 };
-use oxc_semantic::{ReferenceId, Scoping};
-use oxc_span::{GetSpan, Span};
-use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
+use oxc_semantic::Scoping;
+use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ValueId(usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FixedBase64Value {
     Const(u32),
     Sextet(u8),
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
-    Shl(Box<Self>, Box<Self>),
-    Shr(Box<Self>, Box<Self>),
+    And(ValueId, ValueId),
+    Or(ValueId, ValueId),
+    Shl(ValueId, ValueId),
+    Shr(ValueId, ValueId),
 }
 
-fn fixed_base64_commutative(
-    left: FixedBase64Value,
-    right: FixedBase64Value,
-    and: bool,
-) -> FixedBase64Value {
-    let (left, right) = if left <= right {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    if and {
-        FixedBase64Value::And(Box::new(left), Box::new(right))
-    } else {
-        FixedBase64Value::Or(Box::new(left), Box::new(right))
+/// Intern the symbolic expression DAG. An assignment can reuse a previous
+/// value any number of times without duplicating its entire expression tree.
+/// Equal expression IDs are exact structural equality, not hash equality.
+#[derive(Default)]
+struct SymbolicValues {
+    ids: HashMap<FixedBase64Value, ValueId>,
+}
+
+impl SymbolicValues {
+    fn intern(&mut self, value: FixedBase64Value) -> ValueId {
+        let next = ValueId(self.ids.len());
+        *self.ids.entry(value).or_insert(next)
     }
-}
 
-fn fixed_base64_expected_bytes() -> [FixedBase64Value; 3] {
-    use FixedBase64Value::{Const, Sextet, Shl, Shr};
-    [
-        fixed_base64_commutative(
-            Shl(Box::new(Sextet(0)), Box::new(Const(2))),
-            Shr(Box::new(Sextet(1)), Box::new(Const(4))),
-            false,
-        ),
-        fixed_base64_commutative(
-            Shl(
-                Box::new(fixed_base64_commutative(Const(15), Sextet(1), true)),
-                Box::new(Const(4)),
-            ),
-            Shr(Box::new(Sextet(2)), Box::new(Const(2))),
-            false,
-        ),
-        fixed_base64_commutative(
-            Shl(
-                Box::new(fixed_base64_commutative(Const(3), Sextet(2), true)),
-                Box::new(Const(6)),
-            ),
-            Sextet(3),
-            false,
-        ),
-    ]
+    fn commutative(&mut self, left: ValueId, right: ValueId, and: bool) -> ValueId {
+        let (left, right) = if left <= right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        self.intern(if and {
+            FixedBase64Value::And(left, right)
+        } else {
+            FixedBase64Value::Or(left, right)
+        })
+    }
+
+    fn expected_bytes(&mut self) -> [ValueId; 3] {
+        use FixedBase64Value::{Const, Sextet, Shl, Shr};
+        let [a, b, c, d] = [0, 1, 2, 3].map(|index| self.intern(Sextet(index)));
+        let [two, three, four, six, fifteen] =
+            [2, 3, 4, 6, 15].map(|value| self.intern(Const(value)));
+        let high = self.intern(Shl(a, two));
+        let low = self.intern(Shr(b, four));
+        let first = self.commutative(high, low, false);
+        let masked = self.commutative(fifteen, b, true);
+        let high = self.intern(Shl(masked, four));
+        let low = self.intern(Shr(c, two));
+        let second = self.commutative(high, low, false);
+        let masked = self.commutative(three, c, true);
+        let high = self.intern(Shl(masked, six));
+        let third = self.commutative(high, d, false);
+        [first, second, third]
+    }
 }
 
 fn statically_resolved_identifier_symbol(
@@ -90,101 +89,277 @@ fn statically_resolved_identifier_symbol(
     statically_resolved_symbol(scoping, identifier.reference_id.get()?)
 }
 
-fn assignment_reference_symbol(
-    identifier: &oxc_ast::ast::IdentifierReference<'_>,
-    scoping: &Scoping,
-) -> Option<SymbolId> {
-    statically_resolved_symbol(scoping, identifier.reference_id.get()?)
+#[derive(Clone, Copy)]
+struct LocalBindings<'c> {
+    scoping: &'c Scoping,
+    facts: &'c BindingFacts,
+    scope: ScopeId,
 }
 
-fn fixed_base64_direct_source(
-    function: &oxc_ast::ast::Function<'_>,
-    scoping: &Scoping,
-) -> Option<(SymbolId, u32)> {
-    fn load_alias(
-        expression: &Expression<'_>,
-        index_symbol: SymbolId,
-        scoping: &Scoping,
-    ) -> Option<SymbolId> {
-        let Expression::UnaryExpression(unary) = unparenthesized(expression) else {
-            return None;
-        };
-        if unary.operator.as_str() != "typeof" {
-            return None;
-        }
-        let (target, value) = assignment_identifier(&unary.argument)?;
-        indexed_table_symbol(value, index_symbol, scoping)?;
-        assignment_reference_symbol(target, scoping)
+impl LocalBindings<'_> {
+    fn contains(self, symbol: SymbolId) -> bool {
+        self.scoping.symbol_flags(symbol).is_variable()
+            && !self.scoping.symbol_flags(symbol).is_function()
+            && self
+                .scoping
+                .scope_ancestors(self.scoping.symbol_scope_id(symbol))
+                .any(|scope| scope == self.scope)
     }
 
+    fn assignment(self, target: &IdentifierReference<'_>) -> Option<SymbolId> {
+        let reference = target.reference_id.get()?;
+        let symbol = self.facts.resolved_symbol(self.scoping, reference)?;
+        let flags = self.scoping.symbol_flags(symbol);
+        let scope = self.scoping.get_reference(reference).scope_id();
+        (self.contains(symbol)
+            && !flags.is_const_variable()
+            && !self.facts.is_mapped_arguments_exposed(self.scoping, symbol)
+            && !self.facts.implicit_arguments_symbol(self.scoping, symbol)
+            && self
+                .facts
+                .proves_initialized(self.scoping, symbol, scope, target.span))
+        .then_some(symbol)
+    }
+
+    fn declaration(
+        self,
+        kind: VariableDeclarationKind,
+        declaration: &VariableDeclarator<'_>,
+    ) -> Option<SymbolId> {
+        let symbol = match kind {
+            VariableDeclarationKind::Var if declaration.init.is_some() => self
+                .facts
+                .var_initializer_target(self.scoping, declaration)?,
+            VariableDeclarationKind::Var
+            | VariableDeclarationKind::Let
+            | VariableDeclarationKind::Const => {
+                declaration.id.get_binding_identifier()?.symbol_id.get()?
+            }
+            _ => return None,
+        };
+        (self.contains(symbol)
+            && !self.facts.is_mapped_arguments_exposed(self.scoping, symbol)
+            && !self.facts.implicit_arguments_symbol(self.scoping, symbol))
+        .then_some(symbol)
+    }
+
+    fn initialized_read(self, expression: &Expression<'_>) -> Option<SymbolId> {
+        let Expression::Identifier(identifier) = unparenthesized(expression) else {
+            return None;
+        };
+        let reference = identifier.reference_id.get()?;
+        let symbol = self.facts.resolved_symbol(self.scoping, reference)?;
+        (self.contains(symbol)
+            && self.facts.proves_initialized(
+                self.scoping,
+                symbol,
+                self.scoping.get_reference(reference).scope_id(),
+                identifier.span,
+            ))
+        .then_some(symbol)
+    }
+}
+
+/// Exact table selection, using binding identities rather than identifier spelling.
+fn table_load(
+    expression: &Expression<'_>,
+    index: SymbolId,
+    bindings: LocalBindings<'_>,
+) -> Option<(SymbolId, SymbolId)> {
+    let (target, value) = assignment_identifier(expression)?;
+    Some((
+        indexed_table_symbol(value, index, bindings.scoping)?,
+        bindings.assignment(target)?,
+    ))
+}
+
+fn string_guard<'a>(
+    expression: &'a Expression<'a>,
+    scoping: &Scoping,
+    aliases: &HashMap<SymbolId, u32>,
+) -> Option<(&'a Expression<'a>, bool)> {
+    let Expression::BinaryExpression(test) = unparenthesized(expression) else {
+        return None;
+    };
+    let equal = match test.operator.as_str() {
+        "==" | "===" => true,
+        "!=" | "!==" => false,
+        _ => return None,
+    };
+    for (string, other) in [(&test.left, &test.right), (&test.right, &test.left)] {
+        if eval_from_char_code_concat(string, scoping, aliases).as_deref() != Some("string") {
+            continue;
+        }
+        let Expression::UnaryExpression(unary) = unparenthesized(other) else {
+            continue;
+        };
+        if unary.operator.as_str() == "typeof" {
+            return Some((&unary.argument, equal));
+        }
+    }
+    None
+}
+
+fn unique_simple_parameters(function: &Function<'_>) -> bool {
+    if !function_parameters_have_no_runtime_effects(function)
+        || function.r#async
+        || function.generator
+    {
+        return false;
+    }
+    let mut symbols = HashSet::new();
+    function.params.items.iter().all(|parameter| {
+        parameter
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+            .is_some_and(|symbol| symbols.insert(symbol))
+    })
+}
+
+fn first_parameter(function: &Function<'_>) -> Option<SymbolId> {
+    function
+        .params
+        .items
+        .first()?
+        .pattern
+        .get_binding_identifier()?
+        .symbol_id
+        .get()
+}
+
+struct FixedBase64DecodeTarget<'a> {
+    function: &'a Function<'a>,
+    source: SymbolId,
+    table: SymbolId,
+    setup_start: usize,
+}
+
+fn direct_target<'a>(
+    function: &'a Function<'a>,
+    bindings: LocalBindings<'_>,
+    aliases: &HashMap<SymbolId, u32>,
+) -> Option<FixedBase64DecodeTarget<'a>> {
     let body = function.body.as_ref()?;
-    let [Statement::IfStatement(guard), Statement::ForStatement(_), Statement::ReturnStatement(_)] =
-        body.statements.as_slice()
-    else {
+    let Statement::IfStatement(guard) = body.statements.first()? else {
         return None;
     };
     if guard.alternate.is_some() {
         return None;
     }
-    let Statement::ReturnStatement(early_return) = &guard.consequent else {
+    let Statement::ReturnStatement(ret) = &guard.consequent else {
         return None;
     };
-    let returned = statically_resolved_identifier_symbol(early_return.argument.as_ref()?, scoping)?;
-    let first_param = function.params.items.first()?;
-    let BindingPattern::BindingIdentifier(first_param) = &first_param.pattern else {
-        return None;
-    };
-    let index_symbol = first_param.symbol_id.get()?;
-    let Expression::BinaryExpression(test) = unparenthesized(&guard.test) else {
-        return None;
-    };
-    if !matches!(test.operator.as_str(), "!=" | "!==") {
+    let (operand, equal) = string_guard(&guard.test, bindings.scoping, aliases)?;
+    if equal {
         return None;
     }
-
-    let string_side = |expression: &Expression<'_>| matches!(eval(expression), Some(Value::String(value)) if value == "string");
-    let alias = if string_side(&test.left) {
-        load_alias(&test.right, index_symbol, scoping)?
-    } else if string_side(&test.right) {
-        load_alias(&test.left, index_symbol, scoping)?
-    } else {
+    let (table, source) = table_load(operand, first_parameter(function)?, bindings)?;
+    if bindings.initialized_read(ret.argument.as_ref()?) != Some(source) {
         return None;
-    };
-    (alias == returned).then_some((alias, guard.span.end))
+    }
+    Some(FixedBase64DecodeTarget {
+        function,
+        source,
+        table,
+        setup_start: 1,
+    })
 }
 
-fn fixed_base64_loop_expressions<'a>(
-    statement: &'a Statement<'a>,
-) -> Option<Vec<&'a Expression<'a>>> {
-    fn push<'a>(expression: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
-        if let Expression::SequenceExpression(sequence) = unparenthesized(expression) {
-            for expression in &sequence.expressions {
-                push(expression, out);
+fn iife_target<'a>(
+    function: &'a Function<'a>,
+    bindings: LocalBindings<'_>,
+    aliases: &HashMap<SymbolId, u32>,
+) -> Option<FixedBase64DecodeTarget<'a>> {
+    let body = function.body.as_ref()?;
+    let (last, prefix) = body.statements.split_last()?;
+    let Statement::ReturnStatement(ret) = last else {
+        return None;
+    };
+    let Expression::ConditionalExpression(conditional) = unparenthesized(ret.argument.as_ref()?)
+    else {
+        return None;
+    };
+    let (operand, equal) = string_guard(&conditional.test, bindings.scoping, aliases)?;
+    let (decode, pass) = if equal {
+        (&conditional.consequent, &conditional.alternate)
+    } else {
+        (&conditional.alternate, &conditional.consequent)
+    };
+    let index = first_parameter(function)?;
+    let (table, alias) = match prefix {
+        [] => table_load(operand, index, bindings)?,
+        [Statement::VariableDeclaration(declaration)] => {
+            let [declarator] = declaration.declarations.as_slice() else {
+                return None;
+            };
+            let alias = bindings.declaration(declaration.kind, declarator)?;
+            if bindings.initialized_read(operand) != Some(alias) {
+                return None;
             }
-        } else {
-            out.push(expression);
-        }
-    }
-
-    let mut out = Vec::new();
-    match statement {
-        Statement::ExpressionStatement(statement) => push(&statement.expression, &mut out),
-        Statement::BlockStatement(block) => {
-            for statement in &block.body {
-                let Statement::ExpressionStatement(statement) = statement else {
-                    return None;
-                };
-                push(&statement.expression, &mut out);
-            }
+            (
+                indexed_table_symbol(declarator.init.as_ref()?, index, bindings.scoping)?,
+                alias,
+            )
         }
         _ => return None,
+    };
+    if statically_resolved_identifier_symbol(pass, bindings.scoping) != Some(alias) {
+        return None;
     }
-    Some(out)
+    let Expression::CallExpression(call) = unparenthesized(decode) else {
+        return None;
+    };
+    if call.optional
+        || call.arguments.len() != 1
+        || call.arguments[0]
+            .as_expression()
+            .and_then(|arg| statically_resolved_identifier_symbol(arg, bindings.scoping))
+            != Some(alias)
+    {
+        return None;
+    }
+    let nested = rotation_iife_function(&call.callee)?;
+    if !unique_simple_parameters(nested) {
+        return None;
+    }
+    Some(FixedBase64DecodeTarget {
+        function: nested,
+        source: first_parameter(nested)?,
+        table,
+        setup_start: 0,
+    })
+}
+
+/// A plain one-argument method invocation on an exact lexical receiver.
+fn unary_member_argument<'a>(
+    expression: &'a Expression<'a>,
+    property: &str,
+    scoping: &Scoping,
+) -> Option<(SymbolId, &'a Expression<'a>)> {
+    let Expression::CallExpression(call) = unparenthesized(expression) else {
+        return None;
+    };
+    let [argument] = call.arguments.as_slice() else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) else {
+        return None;
+    };
+    if call.optional || member.optional || member.property.name.as_str() != property {
+        return None;
+    }
+    Some((
+        statically_resolved_identifier_symbol(&member.object, scoping)?,
+        argument.as_expression()?,
+    ))
 }
 
 struct FixedBase64Eval<'c> {
-    scoping: &'c Scoping,
-    values: HashMap<SymbolId, FixedBase64Value>,
+    bindings: LocalBindings<'c>,
+    values: HashMap<SymbolId, ValueId>,
+    symbolic: SymbolicValues,
+    written: HashSet<SymbolId>,
     alphabet: Option<SymbolId>,
     input: Option<SymbolId>,
     cursor: Option<SymbolId>,
@@ -201,45 +376,12 @@ impl FixedBase64Eval<'_> {
         }
     }
 
-    fn sextet(&mut self, expression: &Expression<'_>) -> Option<FixedBase64Value> {
-        let Expression::CallExpression(index_call) = unparenthesized(expression) else {
-            return None;
-        };
-        if index_call.optional
-            || index_call.arguments.len() != 1
-            || index_call.arguments[0].is_spread()
-        {
-            return None;
-        }
-        let Expression::StaticMemberExpression(index_member) = unparenthesized(&index_call.callee)
-        else {
-            return None;
-        };
-        if index_member.optional || index_member.property.name.as_str() != "indexOf" {
-            return None;
-        }
-        let alphabet = statically_resolved_identifier_symbol(&index_member.object, self.scoping)?;
-        let char_call = index_call.arguments[0].as_expression()?;
-        let Expression::CallExpression(char_call) = unparenthesized(char_call) else {
-            return None;
-        };
-        if char_call.optional
-            || char_call.arguments.len() != 1
-            || char_call.arguments[0].is_spread()
-        {
-            return None;
-        }
-        let Expression::StaticMemberExpression(char_member) = unparenthesized(&char_call.callee)
-        else {
-            return None;
-        };
-        if char_member.optional || char_member.property.name.as_str() != "charAt" {
-            return None;
-        }
-        let input = statically_resolved_identifier_symbol(&char_member.object, self.scoping)?;
-        let Expression::UpdateExpression(update) =
-            unparenthesized(char_call.arguments[0].as_expression()?)
-        else {
+    fn sextet(&mut self, expression: &Expression<'_>) -> Option<ValueId> {
+        let (alphabet, char_call) =
+            unary_member_argument(expression, "indexOf", self.bindings.scoping)?;
+        let (input, cursor_update) =
+            unary_member_argument(char_call, "charAt", self.bindings.scoping)?;
+        let Expression::UpdateExpression(update) = unparenthesized(cursor_update) else {
             return None;
         };
         if update.prefix || update.operator.as_str() != "++" {
@@ -250,7 +392,7 @@ impl FixedBase64Eval<'_> {
         else {
             return None;
         };
-        let cursor = assignment_reference_symbol(cursor, self.scoping)?;
+        let cursor = self.bindings.assignment(cursor)?;
         if !Self::consistent(&mut self.alphabet, alphabet)
             || !Self::consistent(&mut self.input, input)
             || !Self::consistent(&mut self.cursor, cursor)
@@ -258,43 +400,57 @@ impl FixedBase64Eval<'_> {
         {
             return None;
         }
-        let value = FixedBase64Value::Sextet(self.next_sextet);
+        let value = self
+            .symbolic
+            .intern(FixedBase64Value::Sextet(self.next_sextet));
         self.next_sextet += 1;
         Some(value)
     }
 
-    fn value(&mut self, expression: &Expression<'_>) -> Option<FixedBase64Value> {
+    fn value(&mut self, expression: &Expression<'_>, writes: bool) -> Option<ValueId> {
         let expression = unparenthesized(expression);
-        if let Some(value) = self.sextet(expression) {
-            return Some(value);
+        if writes {
+            if let Some(value) = self.sextet(expression) {
+                return Some(value);
+            }
         }
         match expression {
-            Expression::NumericLiteral(_) => Some(FixedBase64Value::Const(
+            Expression::NumericLiteral(_) => Some(self.symbolic.intern(FixedBase64Value::Const(
                 u32::try_from(expression_integer(expression)?).ok()?,
-            )),
+            ))),
             Expression::Identifier(_) => {
-                let symbol = statically_resolved_identifier_symbol(expression, self.scoping)?;
-                self.values.get(&symbol).cloned()
+                let symbol = self.bindings.initialized_read(expression)?;
+                self.values.get(&symbol).copied()
             }
-            Expression::AssignmentExpression(assignment) if assignment.operator.as_str() == "=" => {
+            Expression::AssignmentExpression(assignment)
+                if writes && assignment.operator.as_str() == "=" =>
+            {
                 let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(target) =
                     &assignment.left
                 else {
                     return None;
                 };
-                let target = assignment_reference_symbol(target, self.scoping)?;
-                let value = self.value(&assignment.right)?;
-                self.values.insert(target, value.clone());
+                let target = self.bindings.assignment(target)?;
+                let value = self.value(&assignment.right, writes)?;
+                self.written.insert(target);
+                self.values.insert(target, value);
                 Some(value)
             }
+            Expression::SequenceExpression(sequence) => {
+                let (last, prefix) = sequence.expressions.split_last()?;
+                for expression in prefix {
+                    self.value(expression, writes)?;
+                }
+                self.value(last, writes)
+            }
             Expression::BinaryExpression(binary) => {
-                let left = self.value(&binary.left)?;
-                let right = self.value(&binary.right)?;
+                let left = self.value(&binary.left, writes)?;
+                let right = self.value(&binary.right, writes)?;
                 match binary.operator.as_str() {
-                    "&" => Some(fixed_base64_commutative(left, right, true)),
-                    "|" => Some(fixed_base64_commutative(left, right, false)),
-                    "<<" => Some(FixedBase64Value::Shl(Box::new(left), Box::new(right))),
-                    ">>" => Some(FixedBase64Value::Shr(Box::new(left), Box::new(right))),
+                    "&" => Some(self.symbolic.commutative(left, right, true)),
+                    "|" => Some(self.symbolic.commutative(left, right, false)),
+                    "<<" => Some(self.symbolic.intern(FixedBase64Value::Shl(left, right))),
+                    ">>" => Some(self.symbolic.intern(FixedBase64Value::Shr(left, right))),
                     _ => None,
                 }
             }
@@ -306,7 +462,8 @@ impl FixedBase64Eval<'_> {
 fn fixed_base64_from_char_code(
     expression: &Expression<'_>,
     evaluator: &mut FixedBase64Eval<'_>,
-) -> Option<FixedBase64Value> {
+    writes: bool,
+) -> Option<ValueId> {
     let Expression::CallExpression(call) = unparenthesized(expression) else {
         return None;
     };
@@ -323,17 +480,21 @@ fn fixed_base64_from_char_code(
         return None;
     };
     if string.name.as_str() != "String"
-        || !statically_unresolved_global_reference(evaluator.scoping, string.reference_id.get()?)
+        || !statically_unresolved_global_reference(
+            evaluator.bindings.scoping,
+            string.reference_id.get()?,
+        )
     {
         return None;
     }
-    evaluator.value(call.arguments[0].as_expression()?)
+    evaluator.value(call.arguments[0].as_expression()?, writes)
 }
 
 fn fixed_base64_append(
     expression: &Expression<'_>,
     evaluator: &mut FixedBase64Eval<'_>,
-) -> Option<(SymbolId, FixedBase64Value)> {
+    writes: bool,
+) -> Option<(SymbolId, ValueId)> {
     let Expression::AssignmentExpression(assignment) = unparenthesized(expression) else {
         return None;
     };
@@ -344,49 +505,9 @@ fn fixed_base64_append(
     else {
         return None;
     };
-    let target = assignment_reference_symbol(target, evaluator.scoping)?;
-    let value = fixed_base64_from_char_code(&assignment.right, evaluator)?;
+    let target = evaluator.bindings.assignment(target)?;
+    let value = fixed_base64_from_char_code(&assignment.right, evaluator, writes)?;
     Some((target, value))
-}
-
-fn fixed_base64_sentinel_append(
-    expression: &Expression<'_>,
-    evaluator: &mut FixedBase64Eval<'_>,
-    sextet: u8,
-) -> Option<(SymbolId, FixedBase64Value)> {
-    let Expression::LogicalExpression(logical) = unparenthesized(expression) else {
-        return None;
-    };
-    if logical.operator.as_str() != "&&" {
-        return None;
-    }
-    let Expression::BinaryExpression(test) = unparenthesized(&logical.left) else {
-        return None;
-    };
-    if !matches!(test.operator.as_str(), "!=" | "!==") {
-        return None;
-    }
-    let is_64 = |expression: &Expression<'_>| matches!(unparenthesized(expression), Expression::NumericLiteral(value) if crate::numeric::js_number_equal(value.value, 64.0));
-    let sextet_matches = |expression: &Expression<'_>| {
-        let symbol = statically_resolved_identifier_symbol(expression, evaluator.scoping)?;
-        (evaluator.values.get(&symbol) == Some(&FixedBase64Value::Sextet(sextet))).then_some(())
-    };
-    if !((is_64(&test.left) && sextet_matches(&test.right).is_some())
-        || (is_64(&test.right) && sextet_matches(&test.left).is_some()))
-    {
-        return None;
-    }
-    fixed_base64_append(&logical.right, evaluator)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FixedBase64Init {
-    Zero,
-    Empty,
-    Alphabet,
-    Source,
-    SanitizedSource,
-    Other,
 }
 
 fn is_fixed_base64_filter(filter: &oxc_ast::ast::RegExpLiteral<'_>) -> bool {
@@ -436,403 +557,298 @@ fn is_fixed_base64_filter(filter: &oxc_ast::ast::RegExpLiteral<'_>) -> bool {
     included == expected
 }
 
-fn fixed_base64_sanitized_source(
-    expression: &Expression<'_>,
-    input: SymbolId,
-    source: SymbolId,
-    output: SymbolId,
-    scoping: &Scoping,
-) -> bool {
-    let expression = unparenthesized(expression);
-    if let Expression::AssignmentExpression(assignment) = expression {
-        if assignment.operator.as_str() != "=" {
-            return false;
-        }
-        let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left
-        else {
-            return false;
-        };
-        if assignment_reference_symbol(target, scoping) != Some(input) {
-            return false;
-        }
-        return fixed_base64_sanitized_source(&assignment.right, input, source, output, scoping);
-    }
-    let Expression::CallExpression(call) = expression else {
-        return false;
-    };
-    if call.optional || call.arguments.len() != 2 || call.arguments.iter().any(Argument::is_spread)
-    {
-        return false;
-    }
-    let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) else {
-        return false;
-    };
-    if member.optional || member.property.name.as_str() != "replace" {
-        return false;
-    }
-    let source_ok =
-        if statically_resolved_identifier_symbol(&member.object, scoping) == Some(source) {
-            true
-        } else if let Some((target, value)) = assignment_identifier(&member.object) {
-            assignment_reference_symbol(target, scoping) == Some(input)
-                && statically_resolved_identifier_symbol(value, scoping) == Some(source)
-        } else {
-            false
-        };
-    if !source_ok {
-        return false;
-    }
-    let Some(Expression::RegExpLiteral(filter)) =
-        call.arguments[0].as_expression().map(unparenthesized)
-    else {
-        return false;
-    };
-    if !is_fixed_base64_filter(filter) {
-        return false;
-    }
-    let Some(replacement) = call.arguments[1].as_expression() else {
-        return false;
-    };
-    if matches!(eval(replacement), Some(Value::String(value)) if value.is_empty()) {
-        return true;
-    }
-    let Some((target, value)) = assignment_identifier(replacement) else {
-        return false;
-    };
-    assignment_reference_symbol(target, scoping) == Some(output)
-        && matches!(eval(value), Some(Value::String(value)) if value.is_empty())
+#[derive(Clone)]
+enum SetupValue {
+    Known(Value),
+    Source,
+    Sanitized,
+    Unknown,
 }
 
-struct FixedBase64EffectContext<'c> {
-    scoping: &'c Scoping,
-}
-
-impl<'a> GlobalContext<'a> for FixedBase64EffectContext<'_> {
-    fn is_global_reference(&self, reference: &oxc_ast::ast::IdentifierReference<'a>) -> bool {
-        reference.reference_id.get().is_none_or(|reference_id| {
-            self.scoping
-                .get_reference(reference_id)
-                .symbol_id()
-                .is_none()
-        })
-    }
-}
-
-impl MayHaveSideEffectsContext<'_> for FixedBase64EffectContext<'_> {
-    fn annotations(&self) -> bool {
-        false
-    }
-
-    fn manual_pure_functions(&self, _callee: &Expression<'_>) -> bool {
-        false
-    }
-
-    fn property_read_side_effects(&self) -> PropertyReadSideEffects {
-        PropertyReadSideEffects::All
-    }
-
-    fn unknown_global_side_effects(&self) -> bool {
-        true
-    }
-}
-
-struct FixedBase64SetupProof<'c> {
-    function_span: Span,
-    alphabet: SymbolId,
-    input: SymbolId,
-    cursor: SymbolId,
-    output: SymbolId,
-    source: SymbolId,
-    expected_alphabet: &'c str,
-    scoping: &'c Scoping,
+/// Execute the straight-line setup in evaluation order. The source is the
+/// exact string selected by the wrapper, not whichever value its cell
+/// happens to contain when a later replace call executes.
+struct SetupState<'c> {
+    bindings: LocalBindings<'c>,
     aliases: &'c HashMap<SymbolId, u32>,
+    values: HashMap<SymbolId, SetupValue>,
 }
 
-impl FixedBase64SetupProof<'_> {
-    fn init_kind(&self, target: SymbolId, expression: &Expression<'_>) -> FixedBase64Init {
-        if target == self.cursor
-            && matches!(unparenthesized(expression), Expression::NumericLiteral(value) if value.value == 0.0)
-        {
-            FixedBase64Init::Zero
-        } else if target == self.output
-            && matches!(eval(expression), Some(Value::String(value)) if value.is_empty())
-        {
-            FixedBase64Init::Empty
-        } else if target == self.alphabet {
-            let mut used = HashSet::new();
-            if eval_from_char_code_concat(expression, self.scoping, self.aliases, &mut used)
-                .as_deref()
-                == Some(self.expected_alphabet)
-            {
-                FixedBase64Init::Alphabet
-            } else {
-                FixedBase64Init::Other
-            }
-        } else if target == self.input
-            && fixed_base64_sanitized_source(
-                expression,
-                self.input,
-                self.source,
-                self.output,
-                self.scoping,
-            )
-        {
-            FixedBase64Init::SanitizedSource
-        } else if target == self.input
-            && statically_resolved_identifier_symbol(expression, self.scoping) == Some(self.source)
-        {
-            FixedBase64Init::Source
-        } else {
-            FixedBase64Init::Other
-        }
-    }
-
-    fn expression_proven(&self, expression: &Expression<'_>) -> bool {
-        let effects = FixedBase64EffectContext {
-            scoping: self.scoping,
-        };
+impl SetupState<'_> {
+    fn value(&mut self, expression: &Expression<'_>) -> Option<SetupValue> {
         let expression = unparenthesized(expression);
-        if let Expression::SequenceExpression(sequence) = expression {
-            return sequence
-                .expressions
-                .iter()
-                .all(|expression| self.expression_proven(expression));
-        }
-        if let Expression::AssignmentExpression(assignment) = expression {
-            if assignment.operator.as_str() == "=" {
-                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(target) =
-                    &assignment.left
-                {
-                    if let Some(target) = assignment_reference_symbol(target, self.scoping) {
-                        let declaration = self.scoping.symbol_span(target);
-                        if self.function_span.start > declaration.start
-                            || declaration.end > self.function_span.end
-                        {
-                            return false;
-                        }
-                        return self.init_kind(target, &assignment.right) != FixedBase64Init::Other
-                            || !assignment.right.may_have_side_effects(&effects);
+        match expression {
+            Expression::Identifier(_) => {
+                let symbol = self.bindings.initialized_read(expression)?;
+                return Some(
+                    self.values
+                        .get(&symbol)
+                        .cloned()
+                        .unwrap_or(SetupValue::Unknown),
+                );
+            }
+            Expression::AssignmentExpression(_) => {
+                let (target, rhs) = assignment_identifier(expression)?;
+                let symbol = self.bindings.assignment(target)?;
+                let value = self.value(rhs)?;
+                self.values.insert(symbol, value.clone());
+                return Some(value);
+            }
+            Expression::SequenceExpression(sequence) => {
+                let mut value = SetupValue::Known(Value::Undefined);
+                for expression in &sequence.expressions {
+                    value = self.value(expression)?;
+                }
+                return Some(value);
+            }
+            Expression::CallExpression(call) => {
+                if let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) {
+                    if !call.optional
+                        && !member.optional
+                        && member.property.name.as_str() == "replace"
+                    {
+                        return self.sanitize(call, &member.object);
                     }
                 }
             }
+            _ => {}
         }
-        !expression.may_have_side_effects(&effects)
-    }
-
-    fn declaration_proven(&self, declaration: &oxc_ast::ast::VariableDeclaration<'_>) -> bool {
-        let effects = FixedBase64EffectContext {
-            scoping: self.scoping,
-        };
-        declaration.declarations.iter().all(|declarator| {
-            if declarator.id.may_have_side_effects(&effects) {
-                return false;
+        if let Some(value) = eval_with_resolver(expression, &|read| {
+            let symbol = self.bindings.initialized_read(read)?;
+            match self.values.get(&symbol)? {
+                SetupValue::Known(value) => Some(value.clone()),
+                _ => None,
             }
-            let Some(initializer) = declarator.init.as_ref() else {
-                return true;
-            };
-            let BindingPattern::BindingIdentifier(target) = &declarator.id else {
-                return !initializer.may_have_side_effects(&effects);
-            };
-            let Some(target) = target.symbol_id.get() else {
-                return false;
-            };
-            self.init_kind(target, initializer) != FixedBase64Init::Other
-                || !initializer.may_have_side_effects(&effects)
-        })
+        }) {
+            return Some(SetupValue::Known(value));
+        }
+        if let Some(value) =
+            eval_from_char_code_concat(expression, self.bindings.scoping, self.aliases)
+        {
+            return Some(SetupValue::Known(Value::String(value)));
+        }
+        inert_literal_value(expression).then_some(SetupValue::Unknown)
     }
 
-    fn setup_statement_proven(&self, statement: &Statement<'_>) -> bool {
+    fn sanitize(
+        &mut self,
+        call: &oxc_ast::ast::CallExpression<'_>,
+        receiver: &Expression<'_>,
+    ) -> Option<SetupValue> {
+        if call.arguments.len() != 2 || call.arguments.iter().any(Argument::is_spread) {
+            return None;
+        }
+        if !matches!(
+            self.value(receiver)?,
+            SetupValue::Source | SetupValue::Sanitized
+        ) {
+            return None;
+        }
+        let Expression::RegExpLiteral(filter) = unparenthesized(call.arguments[0].as_expression()?)
+        else {
+            return None;
+        };
+        if !is_fixed_base64_filter(filter)
+            || !matches!(self.value(call.arguments[1].as_expression()?)?, SetupValue::Known(Value::String(value)) if value.is_empty())
+        {
+            return None;
+        }
+        Some(SetupValue::Sanitized)
+    }
+
+    fn declaration(&mut self, declaration: &VariableDeclaration<'_>) -> Option<()> {
+        for declarator in &declaration.declarations {
+            let symbol = self.bindings.declaration(declaration.kind, declarator)?;
+            let value = if let Some(initializer) = &declarator.init {
+                self.value(initializer)?
+            } else if declaration.kind == VariableDeclarationKind::Var {
+                continue;
+            } else {
+                SetupValue::Known(Value::Undefined)
+            };
+            self.values.insert(symbol, value);
+        }
+        Some(())
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>) -> Option<()> {
         match statement {
-            Statement::VariableDeclaration(declaration) => self.declaration_proven(declaration),
+            Statement::VariableDeclaration(declaration) => self.declaration(declaration),
             Statement::ExpressionStatement(statement) => {
-                self.expression_proven(&statement.expression)
+                self.value(&statement.expression).map(|_| ())
             }
             Statement::BlockStatement(block) => {
-                block.body.iter().all(|statement| match statement {
-                    Statement::ExpressionStatement(statement) => {
-                        self.expression_proven(&statement.expression)
-                    }
-                    _ => false,
-                })
+                for statement in &block.body {
+                    self.statement(statement)?;
+                }
+                Some(())
             }
-            _ => false,
+            Statement::EmptyStatement(_) => Some(()),
+            _ => None,
         }
     }
 
-    fn loop_initializer_proven(&self, statement: &ForStatement<'_>) -> bool {
-        let Some(initializer) = statement.init.as_ref() else {
-            return true;
-        };
-        match initializer {
-            ForStatementInit::VariableDeclaration(declaration) => {
-                self.declaration_proven(declaration)
+    fn loop_initializer(&mut self, statement: &ForStatement<'_>) -> Option<()> {
+        match &statement.init {
+            Some(ForStatementInit::VariableDeclaration(declaration)) => {
+                self.declaration(declaration)
             }
-            _ => self.expression_proven(initializer.to_expression()),
+            Some(initializer) => self.value(initializer.to_expression()).map(|_| ()),
+            None => Some(()),
         }
     }
+}
 
-    fn surrounding_statements_proven(
-        &self,
-        body: &oxc_ast::ast::FunctionBody<'_>,
-        direct_guard: bool,
-    ) -> bool {
-        let effects = FixedBase64EffectContext {
-            scoping: self.scoping,
-        };
-        let mut seen_loop = false;
-        for (index, statement) in body.statements[..body.statements.len() - 1]
-            .iter()
-            .enumerate()
+struct FixedBase64Payload<'c> {
+    evaluator: FixedBase64Eval<'c>,
+    output: Option<SymbolId>,
+    emitted: usize,
+    expected: [ValueId; 3],
+}
+
+impl FixedBase64Payload<'_> {
+    fn append(&mut self, expression: &Expression<'_>, writes: bool) -> Option<()> {
+        let (output, value) = fixed_base64_append(expression, &mut self.evaluator, writes)?;
+        if self.expected.get(self.emitted) != Some(&value)
+            || !FixedBase64Eval::consistent(&mut self.output, output)
         {
-            match statement {
-                Statement::ForStatement(_) => {
-                    if seen_loop {
-                        return false;
-                    }
-                    seen_loop = true;
+            return None;
+        }
+        self.emitted += 1;
+        Some(())
+    }
+
+    fn guarded_append(
+        &mut self,
+        test: &Expression<'_>,
+        append: &Expression<'_>,
+        non_padding: bool,
+    ) -> Option<()> {
+        let sextet = match self.emitted {
+            1 => 2,
+            2 => 3,
+            _ => return None,
+        };
+        let Expression::BinaryExpression(test) = unparenthesized(test) else {
+            return None;
+        };
+        let operator_ok = if non_padding {
+            matches!(test.operator.as_str(), "!=" | "!==")
+        } else {
+            matches!(test.operator.as_str(), "==" | "===")
+        };
+        if !operator_ok {
+            return None;
+        }
+        let left = self.evaluator.value(&test.left, false)?;
+        let right = self.evaluator.value(&test.right, false)?;
+        let sentinel = self.evaluator.symbolic.intern(FixedBase64Value::Const(64));
+        let symbol = self
+            .evaluator
+            .symbolic
+            .intern(FixedBase64Value::Sextet(sextet));
+        if !((left == sentinel && right == symbol) || (left == symbol && right == sentinel)) {
+            return None;
+        }
+        // Conditional computations cannot change the unconditional scratch
+        // state or consume any further sextets.
+        self.append(append, false)
+    }
+
+    fn expression(&mut self, expression: &Expression<'_>) -> Option<()> {
+        match unparenthesized(expression) {
+            Expression::SequenceExpression(sequence) => {
+                for expression in &sequence.expressions {
+                    self.expression(expression)?;
                 }
-                Statement::IfStatement(_) if direct_guard && index == 0 && !seen_loop => {}
-                _ if !seen_loop => {
-                    if !self.setup_statement_proven(statement) {
-                        return false;
-                    }
+                Some(())
+            }
+            Expression::LogicalExpression(logical) => {
+                let non_padding = match logical.operator.as_str() {
+                    "&&" => true,
+                    "||" => false,
+                    _ => return None,
+                };
+                self.guarded_append(&logical.left, &logical.right, non_padding)
+            }
+            Expression::AssignmentExpression(assignment)
+                if assignment.operator.as_str() == "+=" =>
+            {
+                (self.emitted == 0).then_some(())?;
+                self.append(expression, true)
+            }
+            _ => self.evaluator.value(expression, true).map(|_| ()),
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>) -> Option<()> {
+        match statement {
+            Statement::BlockStatement(block) => {
+                for statement in &block.body {
+                    self.statement(statement)?;
                 }
-                _ => {
-                    if statement.may_have_side_effects(&effects) {
-                        return false;
-                    }
+                Some(())
+            }
+            Statement::ExpressionStatement(statement) => self.expression(&statement.expression),
+            Statement::IfStatement(statement) => {
+                if statement.alternate.as_ref().is_none_or(empty_statement) {
+                    self.guarded_append(
+                        &statement.test,
+                        single_expression(&statement.consequent)?,
+                        true,
+                    )
+                } else if empty_statement(&statement.consequent) {
+                    self.guarded_append(
+                        &statement.test,
+                        single_expression(statement.alternate.as_ref()?)?,
+                        false,
+                    )
+                } else {
+                    None
                 }
             }
+            Statement::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    let symbol = self
+                        .evaluator
+                        .bindings
+                        .declaration(declaration.kind, declarator)?;
+                    if let Some(initializer) = &declarator.init {
+                        let value = self.evaluator.value(initializer, true)?;
+                        self.evaluator.values.insert(symbol, value);
+                        self.evaluator.written.insert(symbol);
+                    } else if declaration.kind != VariableDeclarationKind::Var {
+                        self.evaluator.values.remove(&symbol);
+                        self.evaluator.written.insert(symbol);
+                    }
+                }
+                Some(())
+            }
+            Statement::EmptyStatement(_) => Some(()),
+            _ => None,
         }
-        seen_loop
     }
 }
 
-fn fixed_base64_setup_proven(
-    body: &oxc_ast::ast::FunctionBody<'_>,
-    loop_body_start: u32,
-    setup: &FixedBase64SetupProof<'_>,
-) -> bool {
-    struct Probe<'c> {
-        limit: u32,
-        setup: &'c FixedBase64SetupProof<'c>,
-        latest: HashMap<SymbolId, (u32, FixedBase64Init)>,
+fn empty_statement(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::EmptyStatement(_) => true,
+        Statement::BlockStatement(block) => block.body.iter().all(empty_statement),
+        _ => false,
     }
-    impl Probe<'_> {
-        fn record(&mut self, target: SymbolId, expression: &Expression<'_>, end: u32) {
-            if end > self.limit
-                || !matches!(target, t if t == self.setup.alphabet || t == self.setup.input || t == self.setup.cursor || t == self.setup.output)
-            {
-                return;
-            }
-            let kind = self.setup.init_kind(target, expression);
-            let entry = self.latest.entry(target).or_insert((0, kind));
-            if end >= entry.0 {
-                *entry = (end, kind);
-            }
-        }
-    }
-    impl<'a> Visit<'a> for Probe<'_> {
-        fn visit_variable_declarator(&mut self, declarator: &oxc_ast::ast::VariableDeclarator<'a>) {
-            if let (BindingPattern::BindingIdentifier(target), Some(initializer)) =
-                (&declarator.id, &declarator.init)
-            {
-                if let Some(symbol) = target.symbol_id.get() {
-                    self.record(symbol, initializer, declarator.span.end);
-                }
-            }
-            walk::walk_variable_declarator(self, declarator);
-        }
-
-        fn visit_assignment_expression(
-            &mut self,
-            assignment: &oxc_ast::ast::AssignmentExpression<'a>,
-        ) {
-            if assignment.operator.as_str() == "=" {
-                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(target) =
-                    &assignment.left
-                {
-                    if let Some(symbol) = assignment_reference_symbol(target, self.setup.scoping) {
-                        self.record(symbol, &assignment.right, assignment.span.end);
-                    }
-                }
-            }
-            walk::walk_assignment_expression(self, assignment);
-        }
-
-        fn visit_function(&mut self, _function: &oxc_ast::ast::Function<'a>, _flags: ScopeFlags) {}
-
-        fn visit_arrow_function_expression(
-            &mut self,
-            _function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-        ) {
-            // Deferred arrow bodies are not part of the executed setup path.
-        }
-
-        fn visit_logical_expression(&mut self, logical: &oxc_ast::ast::LogicalExpression<'a>) {
-            // Only the left operand is unconditionally evaluated. The right
-            // may be short-circuited, so writes there cannot prove setup state.
-            self.visit_expression(&logical.left);
-        }
-
-        fn visit_conditional_expression(
-            &mut self,
-            conditional: &oxc_ast::ast::ConditionalExpression<'a>,
-        ) {
-            // The test always executes, but neither branch is unconditional.
-            self.visit_expression(&conditional.test);
-        }
-
-        fn visit_chain_expression(&mut self, _chain: &oxc_ast::ast::ChainExpression<'a>) {
-            // Optional chains can skip member/call subexpressions. None of
-            // their descendant writes can establish unconditional setup state.
-        }
-    }
-
-    let mut probe = Probe {
-        limit: loop_body_start,
-        setup,
-        latest: HashMap::new(),
-    };
-    for statement in &body.statements {
-        probe.visit_statement(statement);
-    }
-    let input_ready = match probe.latest.get(&setup.input).map(|(_, kind)| *kind) {
-        Some(FixedBase64Init::Source | FixedBase64Init::SanitizedSource) => true,
-        Some(_) => false,
-        None => setup.input == setup.source,
-    };
-    input_ready
-        && probe.latest.get(&setup.cursor).map(|(_, kind)| *kind) == Some(FixedBase64Init::Zero)
-        && probe.latest.get(&setup.output).map(|(_, kind)| *kind) == Some(FixedBase64Init::Empty)
-        && probe.latest.get(&setup.alphabet).map(|(_, kind)| *kind)
-            == Some(FixedBase64Init::Alphabet)
 }
 
-/// Prove all four sextet reads and three exact output bytes before
-/// accepting a fixed Base64 decoder, preserving ordered evaluator state.
-fn fixed_base64_prove_payload(
-    expressions: &[&Expression<'_>],
-    evaluator: &mut FixedBase64Eval<'_>,
-) -> Option<SymbolId> {
-    let [compute0, compute1, compute2, append0, append1, append2] = expressions else {
-        return None;
-    };
-    if evaluator.value(compute0).is_none()
-        || evaluator.value(compute1).is_none()
-        || evaluator.value(compute2).is_none()
-        || evaluator.next_sextet != 4
-    {
-        return None;
+fn single_expression<'a>(statement: &'a Statement<'a>) -> Option<&'a Expression<'a>> {
+    match statement {
+        Statement::ExpressionStatement(statement) => Some(&statement.expression),
+        Statement::BlockStatement(block) => {
+            let [statement] = block.body.as_slice() else {
+                return None;
+            };
+            single_expression(statement)
+        }
+        _ => None,
     }
-    let expected = fixed_base64_expected_bytes();
-    let (output, first) = fixed_base64_append(append0, evaluator)?;
-    let (second_output, second) = fixed_base64_sentinel_append(append1, evaluator, 2)?;
-    let (third_output, third) = fixed_base64_sentinel_append(append2, evaluator, 3)?;
-    if output != second_output || output != third_output || [first, second, third] != expected {
-        return None;
-    }
-    Some(output)
 }
 
 /// Only a pure length comparison against the proven input and cursor
@@ -866,159 +882,109 @@ fn fixed_base64_loop_guard(
     loop_test
 }
 
-/// The direct decoder and nested-IIFE variant have different guard
-/// and binding lifetime proofs; normalize only after both prove valid.
-struct FixedBase64DecodeTarget<'a> {
-    function: &'a oxc_ast::ast::Function<'a>,
-    body: &'a oxc_ast::ast::FunctionBody<'a>,
-    source: SymbolId,
-    iife: bool,
+pub(super) struct FixedBase64Proof {
+    pub(super) table: SymbolId,
+    pub(super) alphabet: String,
+    pub(super) sanitized: bool,
 }
 
-fn fixed_base64_decode_target<'a>(
-    function: &'a oxc_ast::ast::Function<'a>,
+pub(super) fn prove_fixed_base64_algorithm(
+    function: &Function<'_>,
     scoping: &Scoping,
+    facts: &BindingFacts,
     aliases: &HashMap<SymbolId, u32>,
-    reference_spans: &HashMap<ReferenceId, Span>,
-) -> Option<FixedBase64DecodeTarget<'a>> {
-    if function.r#async
-        || function.generator
-        || !function_parameters_have_no_runtime_effects(function)
+) -> Option<FixedBase64Proof> {
+    if !unique_simple_parameters(function) {
+        return None;
+    }
+    let bindings = LocalBindings {
+        scoping,
+        facts,
+        scope: function.scope_id.get()?,
+    };
+    let target = direct_target(function, bindings, aliases)
+        .or_else(|| iife_target(function, bindings, aliases))?;
+    let bindings = LocalBindings {
+        scope: target.function.scope_id.get()?,
+        ..bindings
+    };
+    let body = target.function.body.as_ref()?;
+    let (last, statements) = body.statements.split_last()?;
+    let Statement::ReturnStatement(ret) = last else {
+        return None;
+    };
+    let statements = statements.get(target.setup_start..)?;
+    let loop_index = statements
+        .iter()
+        .position(|statement| matches!(statement, Statement::ForStatement(_)))?;
+    let Statement::ForStatement(for_statement) = &statements[loop_index] else {
+        return None;
+    };
+    if for_statement.update.is_some() || !statements[loop_index + 1..].iter().all(empty_statement) {
+        return None;
+    }
+    let mut symbolic = SymbolicValues::default();
+    let expected = symbolic.expected_bytes();
+    let mut payload = FixedBase64Payload {
+        evaluator: FixedBase64Eval {
+            bindings,
+            values: HashMap::new(),
+            symbolic,
+            written: HashSet::new(),
+            alphabet: None,
+            input: None,
+            cursor: None,
+            next_sextet: 0,
+        },
+        output: None,
+        emitted: 0,
+        expected,
+    };
+    payload.statement(&for_statement.body)?;
+    let evaluator = payload.evaluator;
+    let (alphabet, input, cursor, output) = (
+        evaluator.alphabet?,
+        evaluator.input?,
+        evaluator.cursor?,
+        payload.output?,
+    );
+    let roles = HashSet::from([alphabet, input, cursor, output]);
+    if payload.emitted != 3
+        || evaluator.next_sextet != 4
+        || roles.len() != 4
+        || !roles.is_disjoint(&evaluator.written)
+        || !roles.iter().all(|&symbol| bindings.contains(symbol))
+        || bindings.initialized_read(ret.argument.as_ref()?) != Some(output)
+        || !fixed_base64_loop_guard(for_statement.test.as_ref()?, input, cursor, scoping)
     {
         return None;
     }
-    let outer_body = function.body.as_ref()?;
-    let iife = fixed_decoder_iife_wrapper_proven(function, scoping, aliases);
-    let (decode_function, decode_body, source, direct_guard_end) = if iife {
-        let nested = fixed_decoder_iife_function(outer_body)?;
-        if nested.r#async
-            || nested.generator
-            || !function_parameters_have_no_runtime_effects(nested)
-        {
-            return None;
-        }
-        let body = nested.body.as_ref()?;
-        let Some(BindingPattern::BindingIdentifier(source)) = nested
-            .params
-            .items
-            .first()
-            .map(|parameter| &parameter.pattern)
-        else {
-            return None;
-        };
-        let source = source.symbol_id.get()?;
-        (nested, body, source, None)
-    } else {
-        if !fixed_decoder_control_shape(outer_body) {
-            return None;
-        }
-        let (source, guard_end) = fixed_base64_direct_source(function, scoping)?;
-        (function, outer_body, source, Some(guard_end))
-    };
-
-    if let Some(guard_end) = direct_guard_end {
-        for reference_id in scoping.get_resolved_reference_ids(source) {
-            let span = reference_spans.get(reference_id)?;
-            if guard_end <= span.start
-                && span.end <= decode_body.span.end
-                && scoping.get_reference(*reference_id).is_write()
-            {
-                return None;
-            }
-        }
-    }
-
-    Some(FixedBase64DecodeTarget {
-        function: decode_function,
-        body: decode_body,
-        source,
-        iife,
-    })
-}
-
-pub(super) fn fixed_base64_algorithm_proven(
-    function: &oxc_ast::ast::Function<'_>,
-    scoping: &Scoping,
-    aliases: &HashMap<SymbolId, u32>,
-    reference_spans: &HashMap<ReferenceId, Span>,
-    alphabet: &str,
-) -> bool {
-    let Some(FixedBase64DecodeTarget {
-        function: decode_function,
-        body: decode_body,
-        source,
-        iife,
-    }) = fixed_base64_decode_target(function, scoping, aliases, reference_spans)
-    else {
-        return false;
-    };
-
-    let loops = decode_body
-        .statements
-        .iter()
-        .filter_map(|statement| match statement {
-            Statement::ForStatement(statement) => Some(statement.as_ref()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let [for_statement] = loops.as_slice() else {
-        return false;
-    };
-    if for_statement.update.is_some() {
-        return false;
-    }
-    let Some(expressions) = fixed_base64_loop_expressions(&for_statement.body) else {
-        return false;
-    };
-    let mut evaluator = FixedBase64Eval {
-        scoping,
-        values: HashMap::new(),
-        alphabet: None,
-        input: None,
-        cursor: None,
-        next_sextet: 0,
-    };
-    let Some(output) = fixed_base64_prove_payload(&expressions, &mut evaluator) else {
-        return false;
-    };
-    let (Some(alphabet_symbol), Some(input), Some(cursor)) =
-        (evaluator.alphabet, evaluator.input, evaluator.cursor)
-    else {
-        return false;
-    };
-    let setup = FixedBase64SetupProof {
-        function_span: decode_function.span,
-        alphabet: alphabet_symbol,
-        input,
-        cursor,
-        output,
-        source,
-        expected_alphabet: alphabet,
-        scoping,
+    let mut setup = SetupState {
+        bindings,
         aliases,
+        values: HashMap::from([(target.source, SetupValue::Source)]),
     };
-    if !setup.loop_initializer_proven(for_statement)
-        || !setup.surrounding_statements_proven(decode_body, !iife)
+    for statement in &statements[..loop_index] {
+        setup.statement(statement)?;
+    }
+    setup.loop_initializer(for_statement)?;
+    let sanitized = match setup.values.get(&input)? {
+        SetupValue::Source => false,
+        SetupValue::Sanitized => true,
+        _ => return None,
+    };
+    let SetupValue::Known(Value::String(alphabet)) = setup.values.remove(&alphabet)? else {
+        return None;
+    };
+    if !is_base64_alphabet(&alphabet)
+        || !matches!(setup.values.get(&cursor), Some(SetupValue::Known(Value::Number(value))) if crate::numeric::js_number_equal(*value, 0.0))
+        || !matches!(setup.values.get(&output), Some(SetupValue::Known(Value::String(value))) if value.is_empty())
     {
-        return false;
+        return None;
     }
-    let Some(test) = for_statement.test.as_ref() else {
-        return false;
-    };
-    if !fixed_base64_loop_guard(test, input, cursor, scoping) {
-        return false;
-    }
-    let Some(Statement::ReturnStatement(return_statement)) = decode_body.statements.last() else {
-        return false;
-    };
-    if return_statement
-        .argument
-        .as_ref()
-        .and_then(|expression| statically_resolved_identifier_symbol(expression, scoping))
-        != Some(output)
-    {
-        return false;
-    }
-    fixed_base64_setup_proven(decode_body, for_statement.body.span().start, &setup)
-        && (!iife || fixed_decoder_iife_calls_proven(decode_function, scoping, aliases))
+    Some(FixedBase64Proof {
+        table: target.table,
+        alphabet,
+        sanitized,
+    })
 }
