@@ -1,11 +1,16 @@
-use anyhow::Result;
+mod handler_ast;
+
+use anyhow::{ensure, Result};
+use handler_ast::{EvidenceContext, HandlerEvidence, HandlerIndex};
+use jsvm_safe_core::BindingFacts;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{BindingPattern, Expression, Statement};
-use oxc_span::{GetSpan, SourceType};
+use oxc_ast::ast::{Expression, Statement};
+use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_span::{SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     path::Path,
 };
 
@@ -42,6 +47,8 @@ struct HandlerSlot {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ByteTransducer {
     function_id: String,
+    start: u32,
+    end: u32,
     binding: Option<String>,
     transition_table: String,
     state_source: String,
@@ -74,7 +81,7 @@ struct PropertyStats {
     direct_calls: usize,
     direct_arg_counts: BTreeMap<usize, usize>,
     indexed: usize,
-    length_reads: usize,
+    length_accesses: usize,
     length_writes: usize,
     push_calls: usize,
     slice_calls: usize,
@@ -116,244 +123,29 @@ struct TableVmIr {
     handlers: Vec<HandlerIr>,
 }
 
-const fn is_ident_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
-}
-
-fn replace_ident(text: &str, old: &str, new: &str) -> String {
-    if old.is_empty() {
-        return text.to_string();
-    }
-    let bytes = text.as_bytes();
-    let needle = old.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    let mut i = 0usize;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && (i + needle.len() == bytes.len() || !is_ident_char(bytes[i + needle.len()]))
-        {
-            out.push_str(&text[cursor..i]);
-            out.push_str(new);
-            i += needle.len();
-            cursor = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-fn compact(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-fn first_param(raw: &str) -> Option<String> {
-    let wrapped = format!("({raw})");
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, &wrapped, SourceType::cjs());
-    if !parsed.is_clean() || parsed.program.body.len() != 1 {
-        return None;
-    }
-    let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
-        return None;
-    };
-    let mut expr = &es.expression;
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    let params = match expr {
-        Expression::FunctionExpression(fun) => &fun.params,
-        Expression::ArrowFunctionExpression(fun) => &fun.params,
-        _ => return None,
-    };
-    let first = params.items.first()?;
-    match &first.pattern {
-        BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
-        _ => None,
-    }
-}
-
-fn body_statements(raw: &str) -> Vec<String> {
-    let wrapped = format!("({raw})");
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, &wrapped, SourceType::cjs());
-    if !parsed.is_clean() || parsed.program.body.len() != 1 {
-        return vec![raw.to_string()];
-    }
-    let Statement::ExpressionStatement(es) = &parsed.program.body[0] else {
-        return vec![raw.to_string()];
-    };
-    let mut expr = &es.expression;
-    while let Expression::ParenthesizedExpression(p) = expr {
-        expr = &p.expression;
-    }
-    let statements = match expr {
-        Expression::FunctionExpression(fun) => fun.body.as_ref().map(|b| b.statements.as_slice()),
-        Expression::ArrowFunctionExpression(fun) => match &fun.body {
-            oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => Some(body.statements.as_slice()),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(statements) = statements else {
-        return vec![raw.to_string()];
-    };
-    statements
-        .iter()
-        .filter_map(|stmt| {
-            wrapped
-                .get(stmt.span().start as usize..stmt.span().end as usize)
-                .map(str::to_string)
-        })
-        .collect()
-}
-
-fn property_occurrences(raw: &str, param: &str) -> BTreeSet<String> {
-    let text = compact(raw);
-    let prefix = format!("{param}.");
-    let bytes = text.as_bytes();
-    let mut out = BTreeSet::new();
-    let mut from = 0usize;
-    while let Some(rel) = text[from..].find(&prefix) {
-        let start = from + rel + prefix.len();
-        let mut end = start;
-        while end < bytes.len() && is_ident_char(bytes[end]) {
-            end += 1;
-        }
-        if end > start {
-            out.insert(text[start..end].to_string());
-        }
-        from = end.max(start + 1);
-    }
-    out
-}
-
-fn count_occurrences(text: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    text.match_indices(needle).count()
-}
-
-fn call_arg_count(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.get(open) != Some(&b'(') {
-        return None;
-    }
-    let mut depth = 0i32;
-    let mut commas = 0usize;
-    let mut any = false;
-    let mut quote = None::<u8>;
-    let mut escape = false;
-    for &b in &bytes[open + 1..] {
-        if let Some(q) = quote {
-            any = true;
-            if escape {
-                escape = false;
-            } else if b == b'\x5c' {
-                escape = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'\x27' | b'\x22' | b'\x60' => {
-                quote = Some(b);
-                any = true;
-            }
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                any = true;
-            }
-            b')' if depth == 0 => return Some(if any { commas + 1 } else { 0 }),
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                any = true;
-            }
-            b',' if depth == 0 => {
-                commas += 1;
-                any = true;
-            }
-            b if !b.is_ascii_whitespace() => any = true,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn collect_property_stats(
-    raws: &[(String, String)],
-    byte_stream: Option<&str>,
-) -> BTreeMap<String, PropertyStats> {
-    let mut out: BTreeMap<String, PropertyStats> = BTreeMap::new();
-    for (raw, param) in raws {
-        let text = compact(raw);
-        for prop in property_occurrences(raw, param) {
-            let stats = out.entry(prop.clone()).or_default();
-            let base = format!("{param}.{prop}");
-            stats.appearances += count_occurrences(&text, &base);
-            let direct_prefix = format!("{base}(");
-            let mut direct_from = 0usize;
-            while let Some(rel) = text[direct_from..].find(&direct_prefix) {
-                let open = direct_from + rel + base.len();
-                stats.direct_calls += 1;
-                if let Some(argc) = call_arg_count(&text, open) {
-                    *stats.direct_arg_counts.entry(argc).or_default() += 1;
-                }
-                direct_from = open + 1;
-            }
-            stats.indexed += count_occurrences(&text, &format!("{base}["));
-            stats.length_reads += count_occurrences(&text, &format!("{base}.length"));
-            for op in ["=", "+=", "-=", "*=", "/=", "++", "--"] {
-                stats.mutations += count_occurrences(&text, &format!("{base}{op}"));
-            }
-            for op in ["=", "+=", "-=", "++", "--"] {
-                stats.length_writes += count_occurrences(&text, &format!("{base}.length{op}"));
-            }
-            stats.push_calls += count_occurrences(&text, &format!("{base}.push("));
-            stats.slice_calls += count_occurrences(&text, &format!("{base}.slice("));
-            stats.object_writes += count_occurrences(&text, &format!("{base}={{"));
-            if let Some(bs) = byte_stream {
-                stats.bytecode_indices += count_occurrences(&text, &format!("{bs}[{base}"));
-            }
-
-            let method_prefix = format!("{base}.");
-            let bytes = text.as_bytes();
-            let mut from = 0usize;
-            while let Some(rel) = text[from..].find(&method_prefix) {
-                let start = from + rel + method_prefix.len();
-                let mut end = start;
-                while end < bytes.len() && is_ident_char(bytes[end]) {
-                    end += 1;
-                }
-                if end > start && bytes.get(end) == Some(&b'(') {
-                    let method = text[start..end].to_string();
-                    if !matches!(method.as_str(), "push" | "slice") {
-                        let entry = stats.methods.entry(method).or_default();
-                        entry.calls += 1;
-                        if let Some(argc) = call_arg_count(&text, end) {
-                            *entry.arg_counts.entry(argc).or_default() += 1;
-                        }
-                    }
-                }
-                from = end.max(start + 1);
-            }
-        }
-    }
-    out
-}
-
 fn this_property(raw: &str) -> Option<String> {
-    let tail = raw.trim().strip_prefix("this.")?;
-    let end = tail
-        .bytes()
-        .position(|b| !is_ident_char(b))
-        .unwrap_or(tail.len());
-    (end > 0).then(|| tail[..end].to_string())
+    let source = format!("({raw})");
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, &source, SourceType::cjs());
+    if !parsed.is_clean() {
+        return None;
+    }
+    let [Statement::ExpressionStatement(statement)] = parsed.program.body.as_slice() else {
+        return None;
+    };
+    let expression = statement.expression.without_parentheses();
+    let member = if let Expression::UpdateExpression(update) = expression {
+        update.argument.as_member_expression()?
+    } else {
+        expression.as_member_expression()?
+    };
+    if !matches!(
+        member.object().without_parentheses(),
+        Expression::ThisExpression(_)
+    ) {
+        return None;
+    }
+    handler_ast::member_key(member)
 }
 
 fn state_property(transducer: Option<&ByteTransducer>) -> Option<String> {
@@ -410,11 +202,11 @@ fn infer_roles(
     }
 
     if let Some(stack) = best_property(stats, &used, |s| {
-        if s.length_reads + s.length_writes < 4 && s.push_calls < 4 {
+        if s.length_accesses + s.length_writes < 4 && s.push_calls < 4 {
             return 0;
         }
         s.indexed * 5
-            + s.length_reads * 4
+            + s.length_accesses * 4
             + s.length_writes * 8
             + s.push_calls * 6
             + s.slice_calls * 4
@@ -457,11 +249,11 @@ fn infer_roles(
             .values()
             .map(|m| m.arg_counts.get(&1).copied().unwrap_or(0))
             .sum();
-        let helper_stack = zero_arg > 0 && one_arg > 0 && s.length_reads > 0 && s.indexed > 0;
+        let helper_stack = zero_arg > 0 && one_arg > 0 && s.length_accesses > 0 && s.indexed > 0;
         if s.push_calls == 0 && !helper_stack {
             0
         } else {
-            s.push_calls * 15 + s.length_reads * 5 + s.indexed * 2 + zero_arg * 4 + one_arg * 4
+            s.push_calls * 15 + s.length_accesses * 5 + s.indexed * 2 + zero_arg * 4 + one_arg * 4
         }
     }) {
         roles.insert("control_stack".into(), control_stack);
@@ -540,47 +332,6 @@ fn infer_method_bindings(
     out
 }
 
-fn normalize_statement(
-    source: &str,
-    param: Option<&str>,
-    roles: &BTreeMap<String, String>,
-    methods: &BTreeMap<String, String>,
-    byte_stream: Option<&str>,
-) -> String {
-    let mut out = source.to_string();
-    let Some(param) = param else {
-        if let Some(bs) = byte_stream {
-            out = replace_ident(&out, bs, "bytecode");
-        }
-        return out;
-    };
-
-    if let Some(registers) = roles.get("registers") {
-        for (from, to) in methods {
-            if let Some(method) = from.strip_prefix("registers.") {
-                out = out.replace(&format!("{param}.{registers}.{method}"), to);
-            }
-        }
-    }
-
-    for (from, role) in methods {
-        if let Some(method) = from.strip_prefix("ctx.") {
-            out = out.replace(&format!("{param}.{method}"), role);
-        }
-    }
-
-    let mut role_pairs: Vec<_> = roles.iter().collect();
-    role_pairs.sort_by_key(|(role, _)| std::cmp::Reverse(role.len()));
-    for (role, original) in role_pairs {
-        out = out.replace(&format!("{param}.{original}"), role);
-    }
-
-    if let Some(bs) = byte_stream {
-        out = replace_ident(&out, bs, "bytecode");
-    }
-    replace_ident(&out, param, "ctx")
-}
-
 fn matching_table<'a>(report: &'a ScanReport, vm: &TableVm) -> Option<&'a HandlerTable> {
     report
         .handler_function_tables
@@ -591,76 +342,76 @@ fn matching_table<'a>(report: &'a ScanReport, vm: &TableVm) -> Option<&'a Handle
         .min_by_key(|table| table.end.saturating_sub(table.start))
 }
 
-fn lift_handlers(
+fn lift_handler(
     source: &str,
-    table: &HandlerTable,
+    slot: &HandlerSlot,
+    evidence: &HandlerEvidence,
     roles: &BTreeMap<String, String>,
     methods: &BTreeMap<String, String>,
-    byte_stream: Option<&str>,
-) -> Vec<HandlerIr> {
-    table
-        .handlers
-        .iter()
-        .filter_map(|slot| {
-            let start = slot.start as usize;
-            let end = (slot.end as usize).min(source.len());
-            let raw = source.get(start..end)?;
-            let parameter = first_param(raw);
-            let mut signature = Vec::new();
-            let statements = body_statements(raw)
-                .into_iter()
-                .map(|statement| {
-                    let normalized = normalize_statement(
-                        &statement,
-                        parameter.as_deref(),
-                        roles,
-                        methods,
-                        byte_stream,
-                    );
-                    let ir = classify_effect(&normalized);
-                    signature.push(format!("{}:{}", ir.kind, ir.shape_hash));
-                    HandlerStatementIr {
-                        source: statement,
-                        normalized,
-                        ir,
-                    }
-                })
-                .collect::<Vec<_>>();
-            Some(HandlerIr {
-                key: slot.key.clone(),
-                start: slot.start,
-                end: slot.end,
-                parameter,
-                semantic_hash: format!("{:016x}", crate::fnv1a64(signature.join("|").as_bytes())),
-                op_kinds: statements
-                    .iter()
-                    .map(|statement| statement.ir.kind.clone())
-                    .collect(),
-                statements,
-            })
+) -> Result<HandlerIr> {
+    let mut signature = Vec::new();
+    let statements = evidence
+        .statements(source, roles, methods)?
+        .into_iter()
+        .map(|(source, normalized)| {
+            let ir = classify_effect(&normalized);
+            signature.push(format!("{}:{}", ir.kind, ir.shape_hash));
+            HandlerStatementIr {
+                source,
+                normalized,
+                ir,
+            }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    Ok(HandlerIr {
+        key: slot.key.clone(),
+        start: slot.start,
+        end: slot.end,
+        parameter: evidence.parameter.clone(),
+        semantic_hash: format!("{:016x}", crate::fnv1a64(signature.join("|").as_bytes())),
+        op_kinds: statements
+            .iter()
+            .map(|statement| statement.ir.kind.clone())
+            .collect(),
+        statements,
+    })
 }
 
-fn lift_table_vm(source: &str, report: &ScanReport, vm: &TableVm) -> Option<TableVmIr> {
-    let table = matching_table(report, vm)?;
+struct AnalysisIndex<'s, 'a> {
+    index: HandlerIndex<'a>,
+    scoping: &'s Scoping,
+    facts: &'s BindingFacts,
+}
+
+fn lift_table_vm(
+    source: &str,
+    report: &ScanReport,
+    vm: &TableVm,
+    analysis: &AnalysisIndex<'_, '_>,
+    budget: &WorkBudget,
+) -> Result<Option<TableVmIr>> {
+    let Some(table) = matching_table(report, vm) else {
+        return Ok(None);
+    };
     let linked = vm.linked_transducer_function_id.as_deref().and_then(|id| {
         report
             .byte_transducers
             .iter()
             .find(|transducer| transducer.function_id == id)
     });
-    let byte_stream = linked.map(|transducer| transducer.byte_stream.as_str());
-
-    let raw_for_stats = table
+    let context = EvidenceContext::new(
+        &analysis.index,
+        analysis.scoping,
+        analysis.facts,
+        linked,
+        budget,
+    )?;
+    let mut property_stats = BTreeMap::new();
+    let evidence = table
         .handlers
         .iter()
-        .filter_map(|slot| {
-            let raw = source.get(slot.start as usize..(slot.end as usize).min(source.len()))?;
-            first_param(raw).map(|parameter| (raw.to_string(), parameter))
-        })
-        .collect::<Vec<_>>();
-    let property_stats = collect_property_stats(&raw_for_stats, byte_stream);
+        .map(|slot| context.analyze(Span::new(slot.start, slot.end), &mut property_stats, budget))
+        .collect::<Result<Vec<_>>>()?;
     let roles = infer_roles(&property_stats, linked);
     let methods = infer_method_bindings(
         &property_stats,
@@ -668,9 +419,16 @@ fn lift_table_vm(source: &str, report: &ScanReport, vm: &TableVm) -> Option<Tabl
         vm.producer_method.as_deref(),
         linked.is_some(),
     );
-    let handlers = lift_handlers(source, table, &roles, &methods, byte_stream);
-
-    Some(TableVmIr {
+    let handlers = table
+        .handlers
+        .iter()
+        .zip(&evidence)
+        .map(|(slot, evidence)| {
+            budget.checkpoint()?;
+            lift_handler(source, slot, evidence, &roles, &methods)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(TableVmIr {
         dispatcher_function_id: vm.dispatcher_function_id.clone(),
         handler_table: vm.handler_table.clone(),
         handler_count: vm.handler_count,
@@ -681,7 +439,7 @@ fn lift_table_vm(source: &str, report: &ScanReport, vm: &TableVm) -> Option<Tabl
         method_bindings: methods,
         property_stats,
         handlers,
-    })
+    }))
 }
 
 fn lift_table_vms(
@@ -690,6 +448,28 @@ fn lift_table_vms(
     budget: &WorkBudget,
 ) -> Result<Vec<TableVmIr>> {
     budget.checkpoint()?;
+    if report.table_vms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::unambiguous());
+    ensure!(parsed.is_clean(), "table IR requires a clean source AST");
+    let built = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    ensure!(
+        built.diagnostics.is_empty(),
+        "table IR requires clean lexical resolution"
+    );
+    budget.checkpoint()?;
+    let scoping = built.semantic.scoping();
+    let facts = BindingFacts::analyze(&parsed.program, scoping);
+    let analysis = AnalysisIndex {
+        index: HandlerIndex::new(&built.semantic, budget)?,
+        scoping,
+        facts: &facts,
+    };
     let mut seen = HashSet::new();
     let mut vms = Vec::new();
     for vm in &report.table_vms {
@@ -701,7 +481,7 @@ fn lift_table_vms(
         )) {
             continue;
         }
-        if let Some(lifted) = lift_table_vm(source, report, vm) {
+        if let Some(lifted) = lift_table_vm(source, report, vm, &analysis, budget)? {
             vms.push(lifted);
         }
     }
@@ -727,7 +507,65 @@ pub fn materialize(
         output_path,
         project,
         budget,
-        "jsvm-table-ir/v0",
+        "jsvm-table-ir/v1",
         lift_table_vms,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn scanner_to_ir_preserves_exact_handler_spans_and_arrow_returns() -> Result<()> {
+        let source = r"
+            const handlers = [
+                p => p.read(),
+                function(p) { p.stack.push(1); p.stack.length++; },
+                p => { const q = p; q.stack.push(2); },
+                function(p) { p.stack[0] = 4; p.stack.length--; }
+            ];
+            function dispatch(p) {
+                while (p.running) {
+                    const op = p.read();
+                    handlers[op](p);
+                }
+            }
+        ";
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        assert!(parsed.is_clean());
+        let budget = WorkBudget::unlimited("test");
+        let analysis = crate::table_vm::analyze(source, &parsed.program, &budget)?;
+        let report: ScanReport = serde_json::from_value(serde_json::to_value(analysis)?)?;
+        let lifted = lift_table_vms(source, &report, &budget)?;
+        let vm = lifted.first().context("table VM")?;
+        assert_eq!(vm.handlers.len(), 4);
+        assert_eq!(
+            vm.role_bindings.get("stack").map(String::as_str),
+            Some("stack")
+        );
+        assert_eq!(vm.property_stats["stack"].push_calls, 2);
+        let arrow = vm.handlers.first().context("arrow handler")?;
+        assert_eq!(arrow.op_kinds, ["return"]);
+        assert_eq!(arrow.statements[0].source, "p.read()");
+        assert_eq!(arrow.statements[0].normalized, "return read_byte();");
+        Ok(())
+    }
+
+    #[test]
+    fn linked_this_property_must_be_an_exact_member_or_update() {
+        for (source, expected) in [
+            ("this.ip", Some("ip")),
+            ("++this['ip']", Some("ip")),
+            ("this[4]++", Some("4")),
+            ("this.ip + 1", None),
+            ("this.ip.deep", None),
+            ("this?.ip", None),
+            ("this[dynamic]", None),
+        ] {
+            assert_eq!(this_property(source).as_deref(), expected, "{source}");
+        }
+    }
 }

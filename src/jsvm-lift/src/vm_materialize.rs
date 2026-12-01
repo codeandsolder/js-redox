@@ -11,7 +11,7 @@ use std::{
 use work_budget::WorkBudget;
 
 const SWITCH_IR_SCHEMA: &str = "jsvm-switch-ir/v0";
-const TABLE_IR_SCHEMA: &str = "jsvm-table-ir/v0";
+const TABLE_IR_SCHEMA: &str = "jsvm-table-ir/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterializeSummary {

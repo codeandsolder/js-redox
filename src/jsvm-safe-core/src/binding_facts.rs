@@ -307,7 +307,10 @@ impl BindingFacts {
     /// a var initializer resolves its assignment target in the executing
     /// lexical environment. In particular with and simple catch parameters
     /// can affect that lookup. Establish the target before evaluating the RHS.
-    pub(crate) fn var_initializer_target(
+    /// Resolve the actual binding written by a simple var initializer,
+    /// including the special shadowing behavior of catch environments.
+    #[must_use = "Use the resolved target rather than assuming declaration identity"]
+    pub fn var_initializer_target(
         &self,
         scoping: &Scoping,
         declarator: &VariableDeclarator<'_>,
