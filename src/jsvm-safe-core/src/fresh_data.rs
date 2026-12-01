@@ -2068,6 +2068,29 @@ mod tests {
     }
 
     #[test]
+    fn disjunctive_collections_preserve_finite_array_shapes() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a[0];}", &[("a[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let a=[...o,7];return a[1];}", &[("a[1]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[,...o,7];return a[1];}", &[("a[1]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,...o,7];return a[0];}", &[("a[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let [...tail]=o;return tail[0];}", &[("tail[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let a=[null],i=0;[...a[i++]]=o;return a[0][0];}", &[("a[0][0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let [...{0:x}]=o,r=[x];return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a.length;}", &[]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a[1];}", &[]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:8}}}}};let a=[...o];return a.length;}", &[("a.length","1")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:8}}}}};let a=[...o];return a[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=x=>[x],r=g(...o);return r[0];}", &[("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=x=>[x],r=g(...o);return r[0];}", &[]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){r[0]=1;return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){r[0]=2;return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[0];let a=[...o,r[0]+6];return a[0];}", &[("a[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7];try{let a=[...o];r[0]=a[0];}catch{}return r[0];}", &[("a[0]","7"), ("r[0]","7")]),
+            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){if(this.i++===0)return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7};return {__proto__:null,done:true}}}}};let a=[...o,7];return a[0];}", &[("a[0]","7")]),
+            ("function f(unknown){let a=[7,...unknown,9];return a[0];}", &[("a[0]","7")]),
+        ])
+    }
+
+    #[test]
     fn disjunctive_for_of_preserves_per_record_loop_completions() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[7];for(let x of o)r[0]=x;return r[0];}", &[("r[0]","7")]),
