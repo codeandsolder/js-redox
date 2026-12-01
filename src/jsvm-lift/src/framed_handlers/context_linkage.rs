@@ -2,6 +2,7 @@
 //!
 //! Allocation sites and property assignments describe syntax and lexical value
 //! identity, not a reaching heap or an assertion that the operations execute.
+use super::operand_reader::{Callable, ReaderEvidence, ASSUMPTIONS};
 use crate::{
     global_builtin::{collect_global_aliases, global_constructor, GlobalAliases},
     sha256_hex,
@@ -21,9 +22,9 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
 
-type Coordinates = [u32; 2];
+pub(super) type Coordinates = [u32; 2];
 
-const fn coordinates(span: Span) -> Coordinates {
+pub(super) const fn coordinates(span: Span) -> Coordinates {
     [span.start, span.end]
 }
 
@@ -51,6 +52,7 @@ struct SlotAssignment {
     operator: String,
     constant_value: Option<String>,
     callable_span: Option<Coordinates>,
+    operand_reader: Option<ReaderEvidence>,
     enclosing_function: Option<Coordinates>,
 }
 
@@ -77,6 +79,7 @@ pub struct GeneratedContextReport {
     schema: &'static str,
     source_sha256: String,
     interpretation: &'static str,
+    operand_reader_assumptions: &'static str,
     bind_sites: Vec<BindSite>,
     allocations: Vec<Allocation>,
 }
@@ -247,14 +250,14 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
         &self,
         expression: &'a Expression<'a>,
         budget: &WorkBudget,
-    ) -> Result<Option<Coordinates>, BudgetExceeded> {
+    ) -> Result<Option<Callable<'a>>, BudgetExceeded> {
         Ok(match self.resolve(expression, budget)? {
-            Some(Resolved::Hoisted(function)) => Some(coordinates(function.span)),
+            Some(Resolved::Hoisted(function)) => Some(Callable::Function(function)),
             Some(Resolved::Expression(Expression::FunctionExpression(function))) => {
-                Some(coordinates(function.span))
+                Some(Callable::Function(function))
             }
             Some(Resolved::Expression(Expression::ArrowFunctionExpression(function))) => {
-                Some(coordinates(function.span))
+                Some(Callable::Arrow(function))
             }
             _ => None,
         })
@@ -385,6 +388,7 @@ fn slot_assignments(
     budget: &WorkBudget,
 ) -> Result<(), BudgetExceeded> {
     let nodes = index.semantic.nodes();
+    let mut readers = HashMap::<Coordinates, Option<ReaderEvidence>>::new();
     let mut poller = work_budget::BudgetPoller::new(budget, 256);
     for node in nodes.iter() {
         if !poller.poll(1) {
@@ -406,8 +410,20 @@ fn slot_assignments(
         // Only a simple assignment's RHS describes the value supplied to
         // the property write. Compound assignments must remain distinct.
         let simple = assignment.operator.as_str() == "=";
-        let callable_span = if simple {
+        let callable = if simple {
             index.callable(&assignment.right, budget)?
+        } else {
+            None
+        };
+        let callable_span = callable.map(|function| coordinates(function.span()));
+        let operand_reader = if let Some(function) = callable {
+            let span = coordinates(function.span());
+            match readers.entry(span) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry
+                    .insert(function.analyze(index.constants, index.semantic.scoping(), budget)?)
+                    .clone(),
+            }
         } else {
             None
         };
@@ -423,6 +439,7 @@ fn slot_assignments(
                 None
             },
             callable_span,
+            operand_reader,
             enclosing_function: enclosing_function(nodes, node.id()),
         });
     }
@@ -459,9 +476,10 @@ pub fn analyze_generated_contexts(
         slot_assignments(&index, &mut allocations, budget)?;
     }
     Ok(GeneratedContextReport {
-        schema: "js-generated-context-linkage/v1",
+        schema: "js-generated-context-linkage/v2",
         source_sha256: sha256_hex(source.as_bytes()),
         interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
+        operand_reader_assumptions: ASSUMPTIONS,
         bind_sites,
         allocations: allocations.into_values().collect(),
     })
@@ -538,6 +556,85 @@ mod tests {
             slots[2].enclosing_function,
             report.allocations[0].enclosing_function
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn reader(body: &str, setup: &str) -> Result<Value> {
+        let source = format!(
+            "function outer(memory, other) {{ var cell=3, base=100; {setup}
+             const context=[]; context[0]={body};
+             return function(source) {{ return Function(source).bind(null,context); }};
+             }}"
+        );
+        let report = analyze_generated_contexts(&source, &WorkBudget::unlimited("test"))?;
+        assert_eq!(report.allocations.len(), 1, "{source}");
+        let assignment = &report.allocations[0].direct_assignments[0];
+        assert!(assignment.callable_span.is_some(), "{source}");
+        Ok(serde_json::to_value(&assignment.operand_reader)?)
+    }
+
+    #[test]
+    fn recognizes_byte_permutations_and_cursor_effects() -> Result<()> {
+        let cases = [
+            ("()=>memory[base+memory[cell]++]", 1, "single", vec![0], false, 1, 100),
+            ("function(){let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<8|b;}", 2, "big", vec![1,0], false, 1, 100),
+            ("()=>{const m=memory;let p=m[cell];let a=m[base+p],b=m[base+p+1];m[cell]+=2;return a+(b<<8);}", 2, "little", vec![0,1], false, 1, 100),
+            ("()=>{let a=memory[base+memory[cell]++], b=memory[base+memory[cell]++], c=memory[base+memory[cell]++];return (b<<16)|(a<<8)|c;}", 3, "permuted", vec![2,0,1], false, 3, 100),
+            ("()=>{let p=memory[cell];memory[cell]=p+4;return memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3];}", 4, "big", vec![3,2,1,0], true, 1, 100),
+            ("()=>{let p=memory[cell];memory[cell]=p+4;return (memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3])>>>0;}", 4, "big", vec![3,2,1,0], false, 1, 100),
+            ("()=>{let p=memory[cell];memory[cell]=p+5;return memory[base+p]*4294967296+memory[base+p+1]*16777216+memory[base+p+2]*65536+memory[base+p+3]*256+memory[base+p+4];}", 5, "big", vec![4,3,2,1,0], false, 1, 100),
+            ("()=>{let p=memory[cell];memory[cell]=p+6;return memory[base+p]*1099511627776+memory[base+p+1]*4294967296+memory[base+p+2]*16777216+memory[base+p+3]*65536+memory[base+p+4]*256+memory[base+p+5];}", 6, "big", vec![5,4,3,2,1,0], false, 1, 100),
+            ("()=>memory[base+ ++memory[cell]]&255", 1, "single", vec![0], false, 1, 101),
+            ("()=>{let p=memory[cell],v;{let cell=9;v=memory[base+p];}return memory[3]=p+1,v;}", 1, "single", vec![0], false, 1, 100),
+            ("()=>{let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<40^b;}", 2, "big", vec![1,0], false, 1, 100),
+        ];
+        for (body, width, endian, order, signed, writes, base) in cases {
+            let evidence = reader(body, "")?;
+            assert_eq!(evidence["width"], json!(width), "{body}: {evidence}");
+            assert_eq!(evidence["endian"], endian, "{body}");
+            assert_eq!(evidence["order_low_to_high"], json!(order), "{body}");
+            assert_eq!(evidence["signed_bitwise_result"], signed, "{body}");
+            assert_eq!(evidence["cursor_writes"], writes, "{body}");
+            assert_eq!(evidence["stream_base"], base, "{body}");
+            assert_eq!(evidence["cursor_address"], 3, "{body}");
+            assert_eq!(evidence["receiver"], "memory", "{body}");
+            assert_eq!(evidence["writes"][writes - 1]["offset"], width, "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_certify_partial_or_effectful_readers() -> Result<()> {
+        let cases = [
+            ("()=>memory[base+memory[cell]]", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p];}", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<8|memory[base+p];}", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<8|memory[base+p+2];}", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]+memory[base+p+1];}", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<24|memory[base+p+1];}", ""),
+            ("()=>memory[base+memory[cell]++]&127", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+1;return other[base+p];}", ""),
+            ("()=>{let p=memory[cell];memory[cell+1]=p+1;return memory[base+p];}", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+1;memory[20]=p;return memory[base+p];}", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+1;sideEffect();return memory[base+p];}", ""),
+            ("()=>{let p=memory[cell];if(test)memory[cell]=p+1;return memory[base+p];}", ""),
+            ("(n)=>memory[base+memory[cell]++]", ""),
+            ("(...n)=>memory[base+memory[cell]++]", ""),
+            ("async()=>memory[base+memory[cell]++]", ""),
+            ("()=>{const p=memory[cell];p++;memory[cell]=p;return memory[base+p];}", ""),
+            ("()=>{let p=memory[cell];memory[cell]=p+1;return memory[base+p];var memory;}", ""),
+            ("()=>memory[base+memory[cell]++]", "memory=other;"),
+            ("()=>memory[base+memory[cell]++]", "arguments[0]=other;"),
+        ];
+        for (body, setup) in cases {
+            assert!(reader(body, setup)?.is_null(), "{body} / {setup}");
+        }
         Ok(())
     }
 }

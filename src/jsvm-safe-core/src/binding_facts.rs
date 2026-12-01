@@ -596,7 +596,8 @@ impl BindingFacts {
     /// without an ordinary reference? A classic script's global environment
     /// and directly exported module allocations are not private. A potential
     /// direct eval can access only bindings visible at its lexical call site.
-    pub(crate) fn is_private(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+    #[must_use = "Use private binding evidence only for the analyzed semantic snapshot"]
+    pub fn is_private(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
         if (self.ambient_root && scoping.symbol_scope_id(symbol) == scoping.root_scope_id())
             || self.is_exported_binding(symbol)
         {
