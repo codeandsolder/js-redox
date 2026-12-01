@@ -748,11 +748,11 @@ pub fn analyze_generated_contexts(
         collect_callback_readers(&index, &mut allocations, &callables, budget)?;
     }
     Ok(GeneratedContextReport {
-        schema: "js-generated-context-linkage/v4",
+        schema: "js-generated-context-linkage/v5",
         source_sha256: sha256_hex(source.as_bytes()),
         interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
         operand_reader_assumptions: ASSUMPTIONS,
-        cursor_effect_assumptions: "unique shared fixed-reader stream origin; successful ordinary synchronous straight-line activation with simple formal parameters; ordinary nonintercepted data memory; byte-valued stream cells disjoint from cursor and auxiliary writes; all symbolic auxiliary addresses must be safe-integer Numbers disjoint from the distinguished cursor; symbolic arithmetic operands and results must be safe-integer Numbers (no string/object coercion); otherwise auxiliary values are opaque; integer constants denote mathematical integers without distinguishing signed zero; contiguous recognized stream reads and equal forward cursor displacement; no installed slot or dispatch-role claim",
+        cursor_effect_assumptions: "unique shared fixed-reader stream origin; successful ordinary synchronous straight-line activation with simple formal parameters; ordinary nonintercepted data memory; byte-valued stream cells disjoint from cursor and auxiliary writes; all symbolic auxiliary addresses must be safe-integer Numbers disjoint from the distinguished cursor; symbolic arithmetic operands and results must be safe-integer Numbers (no string/object coercion); otherwise auxiliary values are opaque; property receivers reached through opaque reads or arguments must be ordinary objects distinct from the distinguished memory, with nonintercepted data properties and side-effect-free primitive property keys; property writes must not change the distinguished memory or invoke implicit user code; integer constants denote mathematical integers without distinguishing signed zero; contiguous recognized stream reads and equal forward cursor displacement; no installed slot or dispatch-role claim",
         callback_reader_assumptions: super::callback_readers::ASSUMPTIONS,
         bind_sites,
         allocations: allocations.into_values().collect(),
@@ -974,7 +974,7 @@ mod effect_tests {
         Ok(serde_json::to_value(&assignment.cursor_effect)?)
     }
 
-    const CASES: [(&str, usize, usize); 8] = [
+    const CASES: [(&str, usize, usize); 16] = [
         ("function(){let p=memory[3],b=memory[1000+p];memory[3]=p+1;let target=memory[100+b];memory[5]=target;memory[6]=b;}", 1, 0),
         ("function(q){memory[memory[7]++]=memory[400+q];}", 0, 1),
         ("function(q){memory[400+q]=memory[memory[7]-1];}", 0, 1),
@@ -983,6 +983,14 @@ mod effect_tests {
         ("function(q){}", 0, 1),
         ("function(q,r){memory[memory[7]+q-r]=memory[9];return memory[8];}", 0, 2),
         ("()=>{const p=memory[3];memory[3]=p+2;memory[6]=memory[1000+p]*256+memory[1001+p];}", 2, 0),
+        ("function(){let k=memory[--memory[7]],o=memory[memory[7]-1];memory[memory[7]-1]=o[k];}", 0, 0),
+        ("function(){let k=memory[--memory[7]];memory[--memory[7]][k]=memory[memory[7]-1];}", 0, 0),
+        ("function(){let o=memory[10];o.field+=memory[13];return o.field;}", 0, 0),
+        (r#"function(){return memory[10].child["a\u0062"];}"#, 0, 0),
+        ("function(){return memory[10][memory[11]]++;}", 0, 0),
+        ("function(q){memory[10][q]=memory[9];}", 0, 1),
+        ("function(){memory[10].field=(memory[10]=memory[9],memory[13]);return memory[12].field;}", 0, 0),
+        ("function(){memory[10][memory[11]]=(memory[11]=memory[13],memory[13]);return memory[12].field;}", 0, 0),
     ];
 
     #[test]
@@ -1030,6 +1038,34 @@ mod effect_tests {
             json!({"kind":"auxiliary_read","event":2})
         );
         assert_eq!(push["integer_expressions"][0]["operator"], "add");
+        let get = effect(CASES[8].0)?;
+        assert_eq!(get["events"][6]["kind"], "read_property");
+        assert_eq!(
+            get["events"][6]["receiver"],
+            json!({"kind":"auxiliary_read","event":4})
+        );
+        assert_eq!(
+            get["events"][6]["key"],
+            json!({"kind":"computed","value":{"kind":"auxiliary_read","event":2}})
+        );
+        assert_eq!(
+            get["events"][7]["value"],
+            json!({"kind":"property_read","event":6})
+        );
+        let set = effect(CASES[9].0)?;
+        assert_eq!(set["events"][8]["kind"], "write_property");
+        assert_eq!(
+            set["events"][8]["receiver"],
+            json!({"kind":"auxiliary_read","event":5})
+        );
+        assert_eq!(
+            set["events"][8]["key"],
+            json!({"kind":"computed","value":{"kind":"auxiliary_read","event":2}})
+        );
+        assert_eq!(
+            set["events"][8]["value"],
+            json!({"kind":"auxiliary_read","event":7})
+        );
         Ok(())
     }
 
@@ -1045,6 +1081,12 @@ mod effect_tests {
             "()=>{let b=memory[1000+memory[3]++];other[5]=b;}",
             "()=>{if(flag)memory[8]=1;}",
             "()=>{unknown();}",
+            "()=>memory[10]?.x",
+            "()=>other.x",
+            "()=>memory.x",
+            "()=>memory[1000+memory[3]++].x",
+            "()=>memory[10][other]",
+            "()=>{memory[10].x=other;}",
             "function(q=1){memory[8]=q;}",
             "function(...q){memory[8]=q;}",
             "async()=>{memory[8]=1;}",

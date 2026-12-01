@@ -28,8 +28,19 @@ pub(super) enum EffectValue {
     PackedBytes { packing: BytePacking },
     PackedIndex { base: i64, packing: BytePacking },
     AuxiliaryRead { event: usize },
+    PropertyRead { event: usize },
     Argument { index: usize },
     SymbolicInteger { expression: usize },
+}
+
+/// A named key is already converted to its exact ECMAScript property name.
+/// A computed key retains the evaluated primitive value, including symbols
+/// and strings; conversion must not execute user code.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum PropertyKey {
+    Named { name: String },
+    Computed { value: EffectValue },
 }
 
 /// A DAG node describing exact numeric address arithmetic. Its operands
@@ -65,6 +76,17 @@ pub(super) enum MemoryEvent {
     WriteAuxiliary {
         span: Coordinates,
         address: AuxiliaryAddress,
+        value: EffectValue,
+    },
+    ReadProperty {
+        span: Coordinates,
+        receiver: EffectValue,
+        key: PropertyKey,
+    },
+    WriteProperty {
+        span: Coordinates,
+        receiver: EffectValue,
+        key: PropertyKey,
         value: EffectValue,
     },
 }
