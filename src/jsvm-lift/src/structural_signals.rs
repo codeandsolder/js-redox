@@ -1,5 +1,8 @@
-use crate::{cfg_order::prove_event_completion_before_event, numeric::exact_i64};
-use jsvm_safe_core::{BindingFacts, ReferenceIdentity};
+use crate::cfg_order::prove_event_completion_before_event;
+use jsvm_safe_core::{
+    arrow_selector_structure, function_selector_structure, selector_literal_comparison,
+    BindingFacts, ReferenceIdentity, SelectorStructure,
+};
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
     Expression, FormalParameters, Function, FunctionBody, ObjectExpression, ObjectPropertyKind,
@@ -10,7 +13,7 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -41,7 +44,7 @@ const CALL_DETECTORS: &[CallDetector] = &[
 
 const OBJECT_DETECTORS: &[ObjectDetector] = &[detect_operator_proxy_table];
 
-const FUNCTION_DETECTORS: &[FunctionDetector] = &[detect_mba_helper, detect_selector_dispatcher];
+const FUNCTION_DETECTORS: &[FunctionDetector] = &[detect_mba_helper];
 
 pub fn call_signals(call: &CallExpression<'_>) -> Vec<StructuralSignal> {
     CALL_DETECTORS
@@ -617,6 +620,91 @@ impl DecoderCandidates {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SelectorCandidates {
+    stack: Vec<Option<SelectorCandidate>>,
+    functions: HashSet<Span>,
+}
+
+struct SelectorCandidate {
+    span: Span,
+    parameters: HashMap<String, HashSet<i64>>,
+}
+
+impl SelectorCandidates {
+    pub(crate) fn enter(&mut self, params: &FormalParameters<'_>, span: Span, eligible: bool) {
+        self.stack.push(eligible.then(|| {
+            SelectorCandidate {
+                span,
+                parameters: params
+                    .items
+                    .iter()
+                    .filter_map(|parameter| {
+                        let BindingPattern::BindingIdentifier(id) = &parameter.pattern else {
+                            return None;
+                        };
+                        Some((id.name.to_string(), HashSet::new()))
+                    })
+                    .collect(),
+            }
+        }));
+    }
+
+    pub(crate) fn leave(&mut self) {
+        if let Some(Some(candidate)) = self.stack.pop() {
+            if candidate
+                .parameters
+                .values()
+                .any(|values| values.len() >= 2)
+            {
+                self.functions.insert(candidate.span);
+            }
+        }
+    }
+
+    pub(crate) fn comparison(&mut self, binary: &oxc_ast::ast::BinaryExpression<'_>) {
+        let Some(Some(candidate)) = self.stack.last_mut() else {
+            return;
+        };
+        if let Some((identifier, value)) = selector_literal_comparison(binary) {
+            if let Some(values) = candidate.parameters.get_mut(identifier.name.as_str()) {
+                // Two distinct comparisons suffice for the necessary prefilter.
+                if values.len() < 2 {
+                    values.insert(value);
+                }
+            }
+        }
+    }
+}
+
+fn selector_signal(
+    structure: SelectorStructure,
+    span: Span,
+    subject: Option<String>,
+) -> StructuralSignal {
+    let (kind, weight) = if structure.operator_kinds.is_empty() {
+        ("numeric_selector_dispatch", 2)
+    } else {
+        (
+            "selector_dispatcher",
+            8 + capped_u32(structure.operator_kinds.len(), 8),
+        )
+    };
+    StructuralSignal {
+        kind,
+        weight,
+        span,
+        subject,
+        detail: format!(
+            "formal argument {}; {} numeric comparison value(s), {} selected return expression(s); operator alternatives [{}]",
+            structure.argument_index,
+            structure.literal_count,
+            structure.selected_returns,
+            structure.operator_kinds.join(", "),
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LookupTable {
     Lexical(SymbolId),
@@ -890,17 +978,18 @@ fn detect_direct_table_decoder<'a>(
     })
 }
 
-/// Resolve decoder candidates against one shared semantic snapshot.
-pub(crate) fn direct_table_decoder_signals(
+/// Resolve structural candidates against one shared semantic snapshot.
+pub(crate) fn semantic_structural_signals(
     program: &Program<'_>,
-    candidates: &DecoderCandidates,
+    decoders: &DecoderCandidates,
+    selectors: &SelectorCandidates,
 ) -> Vec<StructuralSignal> {
-    if candidates.functions.is_empty() {
+    if decoders.functions.is_empty() && selectors.functions.is_empty() {
         return Vec::new();
     }
     let built = SemanticBuilder::new()
         .with_build_nodes(true)
-        .with_cfg(candidates.needs_cfg)
+        .with_cfg(decoders.needs_cfg)
         .with_check_syntax_error(true)
         .build(program);
     if !built.diagnostics.is_empty() {
@@ -908,34 +997,57 @@ pub(crate) fn direct_table_decoder_signals(
     }
     let semantic = &built.semantic;
     let facts = BindingFacts::analyze(program, semantic.scoping());
-    semantic
-        .nodes()
-        .iter()
-        .filter_map(|node| match node.kind() {
-            AstKind::Function(function) if candidates.functions.contains(&function.span) => {
-                let body = function.body.as_ref()?;
-                detect_direct_table_decoder(
-                    semantic,
-                    &facts,
-                    &function.params,
-                    |probe| probe.visit_function_body(body),
-                    function.span,
-                )
+    let mut signals = Vec::new();
+    for node in semantic.nodes().iter() {
+        match node.kind() {
+            AstKind::Function(function) => {
+                if decoders.functions.contains(&function.span) {
+                    if let Some(body) = &function.body {
+                        signals.extend(detect_direct_table_decoder(
+                            semantic,
+                            &facts,
+                            &function.params,
+                            |probe| probe.visit_function_body(body),
+                            function.span,
+                        ));
+                    }
+                }
+                if selectors.functions.contains(&function.span) {
+                    signals.extend(
+                        function_selector_structure(function, semantic.scoping(), &facts)
+                            .into_iter()
+                            .map(|structure| {
+                                selector_signal(
+                                    structure,
+                                    function.span,
+                                    function_subject(function),
+                                )
+                            }),
+                    );
+                }
             }
-            AstKind::ArrowFunctionExpression(arrow)
-                if candidates.functions.contains(&arrow.span) =>
-            {
-                detect_direct_table_decoder(
-                    semantic,
-                    &facts,
-                    &arrow.params,
-                    |probe| probe.visit_arrow_function_body(&arrow.body),
-                    arrow.span,
-                )
+            AstKind::ArrowFunctionExpression(arrow) => {
+                if decoders.functions.contains(&arrow.span) {
+                    signals.extend(detect_direct_table_decoder(
+                        semantic,
+                        &facts,
+                        &arrow.params,
+                        |probe| probe.visit_arrow_function_body(&arrow.body),
+                        arrow.span,
+                    ));
+                }
+                if selectors.functions.contains(&arrow.span) {
+                    signals.extend(
+                        arrow_selector_structure(arrow, semantic.scoping(), &facts)
+                            .into_iter()
+                            .map(|structure| selector_signal(structure, arrow.span, None)),
+                    );
+                }
             }
-            _ => None,
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    signals
 }
 
 #[derive(Default)]
@@ -1014,84 +1126,6 @@ fn detect_mba_helper(function: &Function<'_>) -> Option<StructuralSignal> {
         detail: format!(
             "tiny pure numeric helper with {} operation(s), {} bitwise",
             stats.operations, stats.bitwise
-        ),
-    })
-}
-
-fn integer_literal(expression: &Expression<'_>) -> Option<i64> {
-    match expression {
-        Expression::NumericLiteral(number) => exact_i64(number.value),
-        Expression::UnaryExpression(unary) if unary.operator.as_str() == "+" => {
-            integer_literal(&unary.argument)
-        }
-        Expression::UnaryExpression(unary) if unary.operator.as_str() == "-" => {
-            match &unary.argument {
-                Expression::NumericLiteral(number) => exact_i64(-number.value),
-                _ => integer_literal(&unary.argument)?.checked_neg(),
-            }
-        }
-        _ => None,
-    }
-}
-
-struct SelectorDispatcherProbe<'s> {
-    selector: &'s str,
-    literals: HashSet<i64>,
-    returns: usize,
-}
-
-impl<'a> Visit<'a> for SelectorDispatcherProbe<'_> {
-    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {
-        // Do not let nested callbacks make an outer function look like a dispatcher.
-    }
-
-    fn visit_binary_expression(&mut self, it: &oxc_ast::ast::BinaryExpression<'a>) {
-        if matches!(it.operator.as_str(), "==" | "===" | "!=" | "!==") {
-            let literal = if direct_identifier(&it.left) == Some(self.selector) {
-                integer_literal(&it.right)
-            } else if direct_identifier(&it.right) == Some(self.selector) {
-                integer_literal(&it.left)
-            } else {
-                None
-            };
-            if let Some(literal) = literal {
-                self.literals.insert(literal);
-            }
-        }
-        walk::walk_binary_expression(self, it);
-    }
-
-    fn visit_return_statement(&mut self, it: &oxc_ast::ast::ReturnStatement<'a>) {
-        self.returns += 1;
-        walk::walk_return_statement(self, it);
-    }
-}
-
-fn detect_selector_dispatcher(function: &Function<'_>) -> Option<StructuralSignal> {
-    let params = simple_function_params(function)?;
-    let selector = params.first()?;
-    let body = function.body.as_ref()?;
-    if function.span.size() > 8192 {
-        return None;
-    }
-    let mut probe = SelectorDispatcherProbe {
-        selector,
-        literals: HashSet::new(),
-        returns: 0,
-    };
-    probe.visit_function_body(body);
-    if probe.literals.len() < 4 || probe.returns < 8 || probe.returns < probe.literals.len() {
-        return None;
-    }
-    Some(StructuralSignal {
-        kind: "selector_dispatcher",
-        weight: 8 + capped_u32(probe.literals.len(), 8),
-        span: function.span,
-        subject: function_subject(function),
-        detail: format!(
-            "{} numeric selector value(s), {} return path(s) through parameter {selector}",
-            probe.literals.len(),
-            probe.returns
         ),
     })
 }
