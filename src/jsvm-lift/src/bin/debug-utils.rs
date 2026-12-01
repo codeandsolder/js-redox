@@ -50,6 +50,19 @@ enum Command {
         #[arg(long = "all")]
         include_all: bool,
     },
+    /// Extract a contiguous sequence of framed generated-function bodies.
+    ExtractFramedHandlers {
+        input: PathBuf,
+        /// Byte offset of the exact Base64 string literal; omit for raw bytes.
+        #[arg(long)]
+        literal_start: Option<u32>,
+        /// JSON description of header fields and body encoding.
+        #[arg(long)]
+        layout: PathBuf,
+        /// Fresh directory for raw bytes, isolated wrappers and proof reports.
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
     /// Extract normalized linked bytecode streams from a JavaScript source.
     ExtractLinkedStreams {
         file: PathBuf,
@@ -491,6 +504,25 @@ fn main() -> Result<()> {
             builder_start,
             include_all,
         ),
+        Command::ExtractFramedHandlers {
+            input,
+            literal_start,
+            layout,
+            output_dir,
+        } => {
+            let layout = serde_json::from_slice(&fs::read(&layout)?)?;
+            let budget = work_budget::WorkBudget::new(
+                "framed-handlers",
+                work_budget::BudgetLimits::wall_time(std::time::Duration::from_secs(180)),
+            );
+            jsvm_lift::framed_handlers::materialize_handler_prefix(
+                &input,
+                literal_start,
+                layout,
+                &output_dir,
+                &budget,
+            )
+        }
         Command::ExtractLinkedStreams {
             file,
             scanner,

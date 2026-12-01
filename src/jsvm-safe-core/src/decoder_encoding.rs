@@ -31,7 +31,9 @@ fn lower_engine() -> Option<&'static GeneralPurpose> {
     LOWER_ENGINE.as_ref()
 }
 
-pub fn decode_standard_base64_latin1(input: &str) -> Option<String> {
+/// Decode browser-style forgiving Base64 into its exact byte sequence.
+#[must_use = "Only a successful decode establishes exact bytes"]
+pub fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
     // Match browser/atob-style ASCII whitespace handling before delegating the
     // actual alphabet and bit decoding.  Keep the pre-validation explicit so
     // internal/overlong padding remains rejected exactly as before.
@@ -55,8 +57,16 @@ pub fn decode_standard_base64_latin1(input: &str) -> Option<String> {
         return None;
     }
 
-    let bytes = STANDARD_ENGINE.decode(compact).ok()?;
-    Some(bytes.into_iter().map(char::from).collect())
+    STANDARD_ENGINE.decode(compact).ok()
+}
+
+pub fn decode_standard_base64_latin1(input: &str) -> Option<String> {
+    Some(
+        decode_standard_base64(input)?
+            .into_iter()
+            .map(char::from)
+            .collect(),
+    )
 }
 
 pub fn decode_lower_alphabet_base64_uri(input: &str) -> Option<String> {

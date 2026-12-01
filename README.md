@@ -375,6 +375,33 @@ After a JSON scan:
 
 The bytecode dumper preserves unresolved constant-decoder calls symbolically rather than inventing values.
 
+### Extract explicitly framed generated-function bodies
+
+Some interpreters store JavaScript handler bodies inside a binary stream instead of ordinary source-level function tables. After identifying the install-record layout from the interpreter, use:
+
+~~~sh
+debug-utils extract-framed-handlers input.js --literal-start 1234 --layout layout.json --output-dir recovered-handlers
+~~~
+
+Omit `--literal-start` for raw binary input; otherwise the offset is the exact byte start (opening quote) of a JavaScript string literal, decoded with browser-style forgiving Base64. For example, a hypothetical format with a one-byte install opcode, one-byte key and two-byte little-endian body length uses:
+
+~~~json
+{
+  "start": 0,
+  "header_bytes": 4,
+  "opcode": {"offset": 0, "width": 1, "order": "big"},
+  "install_opcode": 7,
+  "key": {"offset": 1, "width": 1, "order": "big"},
+  "length": {"offset": 2, "width": 2, "order": "little"},
+  "encoding": "utf8"
+}
+~~~
+
+Integer fields may occupy one to eight nonoverlapping header bytes with independent byte order. The length counts body bytes, and `encoding` selects `latin1` or `utf8`. The reader follows only consecutive matching records starting at the specified offset. It stops at another opcode, end of payload, truncation, or the record limit; it does not guess instruction lengths or search for a new synchronization point. The output directory must be new.
+
+The `js-framed-handlers/v1` manifest binds the carrier SHA-256, literal span (if applicable), decoded payload hash, explicit layout, stop reason, and every record's exact byte range and body hash. Identical bodies are stored once under `bodies/<sha256>/`, while repeated keys and occurrences remain distinct. Raw bytes are authoritative; malformed bodies remain raw. Valid zero-parameter function bodies receive isolated wrappers, hash-bound safe deobfuscation reports and separate readable views. These are analyst artifacts: neither the supplied layout nor an isolated wrapper proof establishes VM execution, installed-handler identity, or a runnable replacement for the original interpreter.
+
+
 ## Ground-truth families
 
 Current families include:

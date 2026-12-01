@@ -3,10 +3,6 @@ use crate::{
     global_builtin::{collect_global_aliases, global_constructor, namespace_member_name},
     sha256_hex,
 };
-use base64::{
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
-    Engine as _,
-};
 use jsvm_safe_core::{exact_usize as exact_static_usize, statically_resolved_symbol};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -675,17 +671,11 @@ impl<'a> Visit<'a> for SinkCollector<'_, '_, '_, '_> {
 }
 
 fn decode_atob(text: &str) -> Option<Vec<u8>> {
-    let compact = text
-        .bytes()
-        .filter(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
-        .collect::<Vec<_>>();
-    if compact.len() > MAX_STATIC_BUFFER_BYTES.saturating_mul(4) / 3 + 4 {
+    if text.len() > MAX_STATIC_BUFFER_BYTES.saturating_mul(4) / 3 + 4 {
         return None;
     }
-    STANDARD
-        .decode(&compact)
-        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
-        .ok()
+    let bytes = jsvm_safe_core::decode_standard_base64(text)?;
+    (bytes.len() <= MAX_STATIC_BUFFER_BYTES).then_some(bytes)
 }
 
 fn validated_wasm_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
