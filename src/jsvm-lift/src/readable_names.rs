@@ -327,6 +327,30 @@ fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
     (name.len() <= 80 && meaningful_property_name(&name)).then_some(name)
 }
 
+fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
+    match name {
+        ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
+        ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
+        ModuleExportName::StringLiteral(id) => id.value.as_str(),
+    }
+}
+
+fn property_binding_identifier<'a, 'ast>(
+    property: &'a BindingProperty<'ast>,
+) -> Option<&'a oxc_ast::ast::BindingIdentifier<'ast>> {
+    match &property.value {
+        BindingPattern::BindingIdentifier(id) => Some(id),
+        BindingPattern::AssignmentPattern(default) => {
+            if let BindingPattern::BindingIdentifier(id) = &default.left {
+                Some(id)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct NameCandidates {
     by_symbol: BTreeMap<SymbolId, String>,
@@ -334,12 +358,7 @@ struct NameCandidates {
 
 impl<'a> Visit<'a> for NameCandidates {
     fn visit_import_specifier(&mut self, specifier: &oxc_ast::ast::ImportSpecifier<'a>) {
-        use oxc_ast::ast::ModuleExportName;
-        let public = match &specifier.imported {
-            ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
-            ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
-            ModuleExportName::StringLiteral(id) => id.value.as_str(),
-        };
+        let public = module_export_name(&specifier.imported);
         if let (Some(name), Some(symbol)) = (public, specifier.local.symbol_id.get()) {
             if minified_binding(&specifier.local.name)
                 && meaningful_property_name(name)
@@ -375,18 +394,7 @@ impl<'a> Visit<'a> for NameCandidates {
                 jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
             {
                 if meaningful_property_name(&name) {
-                    let binding = match &property.value {
-                        BindingPattern::BindingIdentifier(id) => Some(id.as_ref()),
-                        BindingPattern::AssignmentPattern(default) => {
-                            if let BindingPattern::BindingIdentifier(id) = &default.left {
-                                Some(id.as_ref())
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(binding) = binding {
+                    if let Some(binding) = property_binding_identifier(property) {
                         if minified_binding(&binding.name)
                             && name.chars().count() > binding.name.chars().count()
                         {
@@ -422,15 +430,8 @@ impl<'a> Visit<'a> for ImportedNameCandidates<'_> {
         for specifier in import.specifiers.iter().flatten() {
             match specifier {
                 ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
-                    let exported = match &specifier.imported {
-                        oxc_ast::ast::ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                        oxc_ast::ast::ModuleExportName::StringLiteral(id) => {
-                            let Some(value) = id.value.as_str() else {
-                                continue;
-                            };
-                            value
-                        }
-                        oxc_ast::ast::ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                    let Some(exported) = module_export_name(&specifier.imported) else {
+                        continue;
                     };
                     if let (Some(name), Some(symbol)) =
                         (exports.get(exported), specifier.local.symbol_id.get())
@@ -637,6 +638,19 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
         walk::walk_export_declaration(self, export);
     }
 
+    fn visit_binding_property(&mut self, property: &BindingProperty<'a>) {
+        if property.shorthand {
+            if let Some(binding) = property_binding_identifier(property) {
+                if let Some(symbol) = binding.symbol_id.get() {
+                    self.usages
+                        .special_bindings
+                        .insert(symbol, SyntaxAlias::Object(binding.name.to_string()));
+                }
+            }
+        }
+        walk::walk_binding_property(self, property);
+    }
+
     fn visit_catch_clause(&mut self, clause: &CatchClause<'a>) {
         if let Some(scope) = clause.scope_id.get() {
             self.catch_scopes.push(scope);
@@ -713,12 +727,7 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
             let ModuleExportName::IdentifierReference(id) = &specifier.local else {
                 continue;
             };
-            let name = match &specifier.exported {
-                ModuleExportName::IdentifierName(name) => Some(name.name.as_str()),
-                ModuleExportName::IdentifierReference(name) => Some(name.name.as_str()),
-                ModuleExportName::StringLiteral(name) => name.value.as_str(),
-            };
-            if let Some(name) = name {
+            if let Some(name) = module_export_name(&specifier.exported) {
                 self.record_named_role(id, name, RoleKind::Export);
             }
         }
@@ -901,6 +910,7 @@ fn rename_in_program(
         let span = scoping.symbol_span(symbol);
         let binding_text = match usages.special_bindings.get(&symbol) {
             Some(SyntaxAlias::Import(original)) => format!("{original} as {name}"),
+            Some(SyntaxAlias::Object(key)) => format!("{key}: {name}"),
             _ => name.clone(),
         };
         edits.push((span.start as usize, span.end as usize, binding_text));
@@ -1486,6 +1496,18 @@ function second(a) { return {responseCode: (a)}; }
         let source = "const responseCode=1; const a=obj.responseCode; export {a as statusText};";
         let out = named(source);
         assert!(out.contains("const statusText=obj.responseCode"), "{out}");
+    }
+
+    #[test]
+    fn outgoing_roles_preserve_shorthand_destructuring_keys() {
+        let source = "const {a,b=7} = input; function f({c}) { return {statusText:c}; } export {a as responseCode, b as bodyLength};";
+        let out = named(source);
+        assert!(
+            out.contains("const {a: responseCode,b: bodyLength=7} = input"),
+            "{out}"
+        );
+        assert!(out.contains("function f({c: statusText})"), "{out}");
+        assert!(out.contains("return {statusText:statusText}"), "{out}");
     }
 
     #[test]
