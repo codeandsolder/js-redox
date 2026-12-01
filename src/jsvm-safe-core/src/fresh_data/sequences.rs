@@ -206,7 +206,7 @@ impl Analyzer<'_, '_> {
 
     /// The common prefix executes in place, with no path transaction or
     /// heap copy for ordinary argument lists and array literals.
-    fn sequence_expression<'a, 'ast>(
+    fn sequence_expression<'a, 'ast: 'a>(
         &mut self,
         mut items: impl Iterator<Item = Option<SequenceItem<'a, 'ast>>>,
         collect: bool,
@@ -251,7 +251,7 @@ impl Analyzer<'_, '_> {
         }
     }
 
-    fn sequence_spread_paths<'a, 'ast>(
+    fn sequence_spread_paths<'a, 'ast: 'a>(
         &mut self,
         builder: SequenceBuilder,
         suffix: impl Iterator<Item = Option<SequenceItem<'a, 'ast>>>,
