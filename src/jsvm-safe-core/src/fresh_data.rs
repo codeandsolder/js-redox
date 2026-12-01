@@ -2015,6 +2015,40 @@ mod tests {
     }
 
     #[test]
+    fn protocol_returns_preserve_caller_heap_correlations() -> Result<(), BudgetExceeded> {
+        let cases = [
+            ("function f(flag){let r=[0];let o={__proto__:null,[Symbol.iterator](){if(flag){r[0]=1;return {__proto__:null,next(){return {__proto__:null,done:false,value:6};}};}r[0]=2;return {__proto__:null,next(){return {__proto__:null,done:false,value:5};}};}};for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
+            ("function f(flag){let r=[0];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(flag){r[0]=1;return {__proto__:null,done:false,value:6};}r[0]=2;return {__proto__:null,done:false,value:5};}};}};for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
+            ("function f(flag){let r=[0];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag){r[0]=1;return ()=>({__proto__:null,done:false,value:6});}r[0]=2;return ()=>({__proto__:null,done:false,value:5});}};}};for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
+            ("function f(flag){let r=[0];let o={__proto__:null,get [Symbol.iterator](){if(flag){r[0]=1;return ()=>({__proto__:null,next(){return {__proto__:null,done:false,value:6};}});}r[0]=2;return ()=>({__proto__:null,next(){return {__proto__:null,done:false,value:5};}});}};for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
+            ("function f(flag){let r=[0];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,get done(){if(flag){r[0]=7;return true}r[0]=2;return false},get value(){return r[0]===2?7:9}};}};}};let [x=r[0]]=o;let a=[x];return a[0]}", "a[0]", Some("7")),
+            ("function f(flag){let r=[0];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(this.i++)return {__proto__:null,done:true,value:0};return {__proto__:null,done:false,get value(){if(flag){r[0]=1;return 6;}r[0]=2;return 5;}};},i:0};}};let g=(x,y)=>[x+y],a=g(...o,r[0]);return a[0]}", "a[0]", Some("7")),
+            ("function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){if(flag){r[0]=7;return 0;}r[0]=9;return {__proto__:null,next(){return {__proto__:null,done:true,value:0};}};}};try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
+            ("function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(flag){r[0]=7;return 0;}r[0]=9;return {__proto__:null,done:true,value:0};}};}};try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
+            ("function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag){r[0]=7;return 0;}r[0]=9;return ()=>({__proto__:null,done:true,value:0});}};}};try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
+            ("function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},return(){if(flag){r[0]=7;return 0;}r[0]=9;return {};}};}};try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
+            ("function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},get return(){if(flag){r[0]=7;return 0;}r[0]=9;return ()=>({});}};}};try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
+            ("function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},return(){if(flag){r[0]=7;return 0}r[0]=7;throw 9}};}};try{for(let x of o){throw 3}}catch(e){let a=[r[0],e];return a[0]}}", "a[0]", Some("7")),
+            ("function f(flag){let r=[0];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(flag){r[0]=1;return {__proto__:null,done:false,value:6};}r[0]=2;return {__proto__:null,done:false,value:6};}};}};for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", None),
+        ];
+        let mut mismatches = Vec::new();
+        for (source, key, expected) in cases {
+            let actual = reads(source)?;
+            let found = actual
+                .iter()
+                .find(|(text, _)| text == key)
+                .map(|(_, value)| value.as_str());
+            if found != expected {
+                mismatches.push(format!(
+                    "{source}\n  {key}: {found:?}, expected {expected:?}; all reads: {actual:?}"
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    }
+
+    #[test]
     fn disjunctive_call_arguments_preserve_actual_invocation_paths() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7)=>[x],r=g(...o);return r[0];}", &[("r[0]","7")]),
