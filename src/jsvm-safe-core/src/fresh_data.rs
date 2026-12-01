@@ -11,7 +11,7 @@ use crate::value_eval::{
     eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter, Value,
 };
 use oxc_ast::ast::{
-    Argument, BindingPattern, Expression, ForStatement, IdentifierReference, MemberExpression,
+    BindingPattern, Expression, ForStatement, IdentifierReference, MemberExpression,
     ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
     VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
@@ -28,7 +28,6 @@ use work_budget::{BudgetExceeded, WorkBudget};
 
 mod activation;
 mod arguments;
-mod arrays;
 mod cells;
 mod chains;
 mod copy_properties;
@@ -43,6 +42,7 @@ mod origins;
 mod parameters;
 mod patterns;
 mod scope_instances;
+mod sequences;
 mod statements;
 use cells::CellId;
 use heap::{
@@ -119,11 +119,6 @@ impl Reference {
             }
         }
     }
-}
-
-struct EvaluatedArguments {
-    values: Option<Vec<Option<Fact>>>,
-    inert: bool,
 }
 
 #[derive(Default)]
@@ -1583,51 +1578,6 @@ impl Analyzer<'_, '_> {
             .flatten()
         });
         self.allocate(environment, OwnData::callable(origin), true)
-    }
-
-    /// Evaluate argument expressions and spread exhaustion exactly once
-    /// in source order. A lost arity proof does not skip later effects.
-    fn evaluate_arguments(
-        &mut self,
-        arguments: &[Argument<'_>],
-        collect: bool,
-        environment: &mut Environment,
-    ) -> Option<EvaluatedArguments> {
-        let mut values = collect.then(|| Vec::with_capacity(arguments.len()));
-        let mut inert = true;
-        for argument in arguments {
-            if !environment.reachable() {
-                break;
-            }
-            if let Argument::SpreadElement(spread) = argument {
-                let source = self.expression(&spread.argument, environment);
-                let collection = self.collect_iterable(source.fact.as_ref(), environment)?;
-                if collection.complete {
-                    if let Some(values) = &mut values {
-                        values.extend(collection.values);
-                    }
-                } else {
-                    values = None;
-                }
-                inert = false;
-            } else {
-                let result = self.expression(argument.as_expression()?, environment);
-                inert &= result.inert;
-                if let Some(values) = &mut values {
-                    values.push(result.fact);
-                }
-            }
-        }
-        Some(EvaluatedArguments { values, inert })
-    }
-
-    fn arguments(&mut self, arguments: &[Argument<'_>], environment: &mut Environment) {
-        if self
-            .evaluate_arguments(arguments, false, environment)
-            .is_none()
-        {
-            self.invalidate(environment);
-        }
     }
 
     fn declaration_symbol(
