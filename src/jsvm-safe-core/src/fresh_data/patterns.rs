@@ -274,7 +274,7 @@ impl Analyzer<'_, '_> {
         }
         let destination = destination?;
         let mut next = Vec::new();
-        for (mut path, value) in self.advance_pattern_path(path, true)? {
+        for (mut path, value) in self.advance_iterator_path(path, true)? {
             self.iterator_prefix(
                 &path.record,
                 &mut path.environment,
@@ -308,7 +308,7 @@ impl Analyzer<'_, '_> {
                 } else {
                     Some(
                         analyzer
-                            .advance_pattern_path(path, false)?
+                            .advance_iterator_path(path, false)?
                             .into_iter()
                             .map(|(path, _)| path)
                             .collect(),
@@ -322,19 +322,24 @@ impl Analyzer<'_, '_> {
                         &rest.target,
                         &mut path.environment,
                     );
-                    if path.environment.reachable() {
-                        let destination = destination?;
-                        let value = analyzer.iterator_rest(&mut path.record, &mut path.environment);
+                    if !path.environment.reachable() {
+                        return Some(Vec::new());
+                    }
+                    let destination = destination?;
+                    let mut completed = Vec::new();
+                    for (value, mut environment) in analyzer.iterator_rest(path)? {
                         analyzer.write_destination(
                             &destination,
                             value.as_ref(),
-                            &mut path.environment,
+                            &mut environment,
                         )?;
+                        completed.push(environment);
                     }
+                    Some(completed)
                 } else {
                     analyzer.close_iterator(&path.record, &mut path.environment)?;
+                    Some(vec![path.environment])
                 }
-                Some(path.environment)
             },
         )
     }

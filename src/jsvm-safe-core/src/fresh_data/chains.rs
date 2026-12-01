@@ -170,7 +170,8 @@ impl Analyzer<'_, '_> {
             self.unobserved(call.span);
             return Some(ChainState::ShortCircuited { inert: value.inert });
         }
-        let result = self.invoke_captured_call(call, value.fact.as_ref(), receiver, environment);
+        let result =
+            self.invoke_captured_call(call, value.fact.as_ref(), receiver.as_ref(), environment);
         Some(ChainState::ordinary(result))
     }
 }

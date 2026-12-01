@@ -601,13 +601,13 @@ impl<'ast> Analyzer<'_, 'ast> {
                 return self.invoke_resolved_call(
                     call,
                     Some((CallTargets::Single(activation), named)),
-                    Some(Fact::Primitive(Value::Undefined)),
+                    Some(&Fact::Primitive(Value::Undefined)),
                     environment,
                 );
             }
         }
         let (callee, receiver) = self.evaluate_callee(&call.callee, environment);
-        self.invoke_captured_call(call, callee.fact.as_ref(), receiver, environment)
+        self.invoke_captured_call(call, callee.fact.as_ref(), receiver.as_ref(), environment)
     }
 
     /// Used by optional chains once a preceding member/call evaluation
@@ -616,7 +616,7 @@ impl<'ast> Analyzer<'_, 'ast> {
         &mut self,
         call: &CallExpression<'_>,
         callee: Option<&Fact>,
-        receiver: Option<Fact>,
+        receiver: Option<&Fact>,
         environment: &mut Environment,
     ) -> Evaluation {
         if !environment.reachable() {
@@ -638,7 +638,7 @@ impl<'ast> Analyzer<'_, 'ast> {
         &mut self,
         call: &CallExpression<'_>,
         resolved: Option<(CallTargets<'_>, Option<SymbolId>)>,
-        receiver: Option<Fact>,
+        receiver: Option<&Fact>,
         environment: &mut Environment,
     ) -> Evaluation {
         if !environment.reachable() {
@@ -655,19 +655,37 @@ impl<'ast> Analyzer<'_, 'ast> {
             return self.barrier(environment);
         }
 
-        // Resolve the callee first, then evaluate each argument exactly once.
-        // The scalar fast path and full heap path use these same values.
-        let evaluated = self.evaluate_arguments(&call.arguments, true, environment);
-        if !environment.reachable() {
-            return Evaluation::default();
-        }
-        let Some(super::EvaluatedArguments {
-            values: Some(arguments),
-            inert,
-        }) = evaluated
-        else {
-            return self.barrier(environment);
-        };
+        // Consume each finite argument sequence before joining its heap.
+        // The callee and receiver were captured before argument evaluation.
+        self.argument_sequence(
+            &call.arguments,
+            true,
+            environment,
+            |analyzer, builder, environment| {
+                let Some((arguments, inert)) = builder.into_arguments() else {
+                    return Some(analyzer.barrier(environment));
+                };
+                Some(analyzer.invoke_evaluated_call(
+                    &activations,
+                    named,
+                    receiver,
+                    arguments,
+                    inert,
+                    environment,
+                ))
+            },
+        )
+    }
+
+    fn invoke_evaluated_call(
+        &mut self,
+        activations: &CallTargets<'_>,
+        named: Option<SymbolId>,
+        receiver: Option<&Fact>,
+        arguments: Vec<Option<Fact>>,
+        inert: bool,
+        environment: &mut Environment,
+    ) -> Evaluation {
         if let Some(symbol) = named {
             if let Some(function) = self.pure_functions.get(&symbol) {
                 let values = arguments.iter().map(|fact| match fact {
@@ -687,10 +705,15 @@ impl<'ast> Analyzer<'_, 'ast> {
         }
         let fact = match activations {
             CallTargets::Single(activation) => {
-                self.run_activation(&activation, arguments, receiver, environment)
+                let receiver =
+                    self.heap_result(receiver.map(|fact| fact.copy(self.budget)).transpose());
+                let Some(receiver) = receiver else {
+                    return self.barrier(environment);
+                };
+                self.run_activation(activation, arguments, receiver, environment)
             }
             CallTargets::Alternatives(activations) => {
-                self.run_alternatives(activations, &arguments, receiver.as_ref(), environment)
+                self.run_alternatives(activations, &arguments, receiver, environment)
             }
         };
         Evaluation { fact, inert: false }
@@ -729,7 +752,7 @@ impl<'ast> Analyzer<'_, 'ast> {
                 self.run_activation(&activation, arguments, Some(receiver), environment)
             }
             CallTargets::Alternatives(activations) => {
-                self.run_alternatives(activations, &arguments, Some(&receiver), environment)
+                self.run_alternatives(&activations, &arguments, Some(&receiver), environment)
             }
         };
         Some(result)
@@ -740,7 +763,7 @@ impl<'ast> Analyzer<'_, 'ast> {
     /// in another; pre-fork identities must agree across every outcome.
     fn run_alternatives<D: ReturnDomain>(
         &mut self,
-        activations: Vec<Activation<'_>>,
+        activations: &[Activation<'_>],
         arguments: &[Option<Fact>],
         receiver: Option<&Fact>,
         environment: &mut Environment,
@@ -764,7 +787,7 @@ impl<'ast> Analyzer<'_, 'ast> {
             }
             let mut alternative = base.clone();
             let next = self.run_activation(
-                &activation,
+                activation,
                 arguments.to_vec(),
                 receiver.cloned(),
                 &mut alternative,

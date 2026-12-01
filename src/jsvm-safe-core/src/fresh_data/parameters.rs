@@ -133,7 +133,7 @@ impl Analyzer<'_, '_> {
             environment,
             |analyzer, element, path| {
                 let mut next = Vec::new();
-                for (mut path, value) in analyzer.advance_pattern_path(path, element.is_some())? {
+                for (mut path, value) in analyzer.advance_iterator_path(path, element.is_some())? {
                     if let Some(element) = element {
                         analyzer.iterator_prefix(
                             &path.record,
@@ -149,12 +149,16 @@ impl Analyzer<'_, '_> {
             },
             |analyzer, mut path| {
                 if let Some(rest) = &pattern.rest {
-                    let value = analyzer.iterator_rest(&mut path.record, &mut path.environment);
-                    analyzer.bind_pattern(&rest.argument, value, &mut path.environment)?;
+                    let mut completed = Vec::new();
+                    for (value, mut environment) in analyzer.iterator_rest(path)? {
+                        analyzer.bind_pattern(&rest.argument, value, &mut environment)?;
+                        completed.push(environment);
+                    }
+                    Some(completed)
                 } else {
                     analyzer.close_iterator(&path.record, &mut path.environment)?;
+                    Some(vec![path.environment])
                 }
-                Some(path.environment)
             },
         )
     }
