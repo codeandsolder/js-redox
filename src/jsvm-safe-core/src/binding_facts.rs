@@ -1221,6 +1221,77 @@ mod tests {
     use oxc_span::SourceType;
 
     #[test]
+    fn stable_cell_proof_excludes_reinitializable_and_live_bindings() {
+        for (source, mode, expected) in [
+            ("const x=1; consume(x);", SourceType::cjs(), true),
+            ("let x=1; consume(x);", SourceType::cjs(), false),
+            ("let x=1; consume(x);", SourceType::mjs(), true),
+            ("function f(x){ consume(x); }", SourceType::cjs(), true),
+            (
+                "function f(x){ arguments[0]=1; consume(x); }",
+                SourceType::cjs(),
+                false,
+            ),
+            (
+                "function f(x){ arguments[0]=1; consume(x); }",
+                SourceType::mjs(),
+                true,
+            ),
+            (
+                "function f(){ let x=1; consume(x); }",
+                SourceType::cjs(),
+                true,
+            ),
+            (
+                "function f(){ let x=1; x=2; consume(x); }",
+                SourceType::cjs(),
+                false,
+            ),
+            (
+                "function f(){ for (const x of values) consume(x); }",
+                SourceType::cjs(),
+                true,
+            ),
+            (
+                "function f(){ for (const y of values) { var x=y; consume(x); } }",
+                SourceType::cjs(),
+                false,
+            ),
+            (
+                "import {value as x} from './m.js'; consume(x);",
+                SourceType::mjs(),
+                false,
+            ),
+            ("export let x=1; consume(x);", SourceType::mjs(), false),
+            ("export const x=1; consume(x);", SourceType::mjs(), true),
+            (
+                "function f(){ let x=1; eval('x=2'); consume(x); }",
+                SourceType::cjs(),
+                false,
+            ),
+        ] {
+            let allocator = Allocator::default();
+            let program = crate::parse_as(&allocator, source, mode)
+                .unwrap_or_else(|| unreachable!("{source}"));
+            let semantic = SemanticBuilder::new()
+                .with_check_syntax_error(true)
+                .build(&program);
+            assert!(semantic.diagnostics.is_empty(), "{source}");
+            let scoping = semantic.semantic.scoping();
+            let facts = BindingFacts::analyze(&program, scoping);
+            let symbol = scoping
+                .symbol_ids()
+                .find(|&symbol| scoping.symbol_name(symbol) == "x")
+                .unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(
+                facts.binding_has_stable_cell_value(scoping, symbol),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn identity_distinguishes_intercepted_global_and_lexical_references() {
         use oxc_ast::ast::IdentifierReference;
         use ReferenceIdentity::{Dynamic, Global, Lexical};
