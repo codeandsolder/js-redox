@@ -55,6 +55,60 @@ fn immediately_in(semantic: &Semantic<'_>, node: NodeId, root: NodeId) -> bool {
         == Some(root)
 }
 
+/// Oxc's CFG omits conditional evaluation of destructuring defaults,
+/// places for-in/of assignment targets before the loop, and models switch
+/// fallthrough through case tests. Those approximations cannot bound an
+/// event in the affected expression, even on non-exceptional paths.
+/// Keep costs elsewhere in such constructs available.
+fn unsupported_event(
+    semantic: &Semantic<'_>,
+    node: NodeId,
+    span: oxc_span::Span,
+) -> Option<&'static str> {
+    semantic
+        .nodes()
+        .ancestors_enumerated(node)
+        .find_map(|(_, ancestor)| match ancestor.kind() {
+            AstKind::SwitchCase(case)
+                if case
+                    .test
+                    .as_ref()
+                    .is_some_and(|test| test.span().contains_inclusive(span)) =>
+            {
+                Some("switch_case_test")
+            }
+            AstKind::ForInStatement(statement)
+                if statement.left.span().contains_inclusive(span) =>
+            {
+                Some("iteration_assignment_target")
+            }
+            AstKind::ForOfStatement(statement)
+                if statement.left.span().contains_inclusive(span) =>
+            {
+                Some("iteration_assignment_target")
+            }
+            AstKind::AssignmentPattern(pattern)
+                if pattern.right.span().contains_inclusive(span) =>
+            {
+                Some("destructuring_default")
+            }
+            AstKind::AssignmentTargetWithDefault(pattern)
+                if pattern.init.span().contains_inclusive(span) =>
+            {
+                Some("destructuring_default")
+            }
+            AstKind::AssignmentTargetPropertyIdentifier(property)
+                if property
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| init.span().contains_inclusive(span)) =>
+            {
+                Some("destructuring_default")
+            }
+            _ => None,
+        })
+}
+
 fn partition_calls(
     calls: Vec<DirectCall>,
     widths: &BTreeMap<String, usize>,
@@ -131,6 +185,9 @@ fn observe(
             }
             AstKind::CallExpression(_) => {
                 if let Some(width) = pending.remove(&span) {
+                    if let Some(reason) = unsupported_event(semantic, node.id(), node.span()) {
+                        unsupported.get_or_insert(reason);
+                    }
                     let cost = weights.entry(nodes.cfg_id(node.id())).or_default();
                     *cost = cost
                         .checked_add(u64::try_from(width)?)
@@ -224,6 +281,13 @@ mod tests {
             ("const f=()=>n.r();f();n.s();", 3, 3),
             ("n.r(n.s());", 3, 3),
             ("unknown(n.r(),n.s());", 5, 5),
+            ("let [a=other()]=values;n.r();", 2, 2),
+            ("for (values[other()] of others) {}n.r();", 2, 2),
+            (
+                "switch(flag){case other():n.r();break;default:n.s();}",
+                2,
+                3,
+            ),
         ];
         for (body, minimum, maximum) in cases {
             let report = analyze(body)?;
@@ -270,6 +334,21 @@ mod tests {
             ("n?.r();", "optional_chain"),
             ("try{n.r();}finally{n.s();}", "exception_completion"),
             ("class C {static x=n.r();}", "class_evaluation"),
+            (
+                "switch(flag){case n.r():break;default:}",
+                "switch_case_test",
+            ),
+            ("let [a=n.r()]=values;", "destructuring_default"),
+            ("let a;[a=n.r()]=values;", "destructuring_default"),
+            ("let a;({a=n.r()}=values);", "destructuring_default"),
+            (
+                "for (values[n.r()] of others) {}",
+                "iteration_assignment_target",
+            ),
+            (
+                "for (values[n.r()] in others) {}",
+                "iteration_assignment_target",
+            ),
         ] {
             let report = analyze(body)?;
             assert_eq!(
