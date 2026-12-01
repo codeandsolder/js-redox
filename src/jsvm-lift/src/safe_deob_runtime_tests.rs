@@ -1280,6 +1280,25 @@ fn depythonify_safe_deob_terminal_expression_paths_runtime_equivalence() -> Resu
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_disjunctive_for_of_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[7];for(let x of o)r[0]=x;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:7}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:8}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}};let r=[7];try{for(let x of o)throw 1;}catch{}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[7];try{for(let x of o)r[0]=x;}catch{}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:7}},return(){r[0]=9;return {}}}}};let r=[7];outer:for(let x of o){r[0]=x;continue outer;}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true,get value(){r[0]=9;throw 1}}:{__proto__:null,done:false,value:7}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:{__proto__:null,x:7}}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:{__proto__:null,x:7}}}}}};let r=[0];for(let {x} of o)r[0]=x;return r[0];}[f(true),f(false)];",
+        "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:this.i+6}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i+5}}}}};let g=()=>7;for(let x of o)g=()=>x;let r=[g()];return r[0];}[f(true),f(false)];",
+        "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return unknown()}}:{__proto__:null,next(){return {__proto__:null,done:true}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}[f(true,()=>({done:false,value:8})),f(false,()=>({done:false,value:8}))];",
+    ];
+    script_eval_runtime_equivalence_checked(&sources, "disjunctive-for-of", |_, _| {})
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_disjunctive_array_patterns_runtime_equivalence() -> Result<()> {
     let sources = [
         "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7}}}}};let [x=7]=o,r=[x];return r[0];}[f(true),f(false)];",
