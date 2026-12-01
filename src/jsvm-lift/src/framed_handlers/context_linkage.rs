@@ -579,22 +579,43 @@ mod reader_tests {
         Ok(serde_json::to_value(&assignment.operand_reader)?)
     }
 
+    struct ReaderCase {
+        body: &'static str,
+        endian: &'static str,
+        order: &'static [usize],
+        signed: bool,
+        writes: usize,
+        base: i64,
+    }
+
+    fn positive_cases() -> Vec<ReaderCase> {
+        vec![
+            ReaderCase {body: "()=>memory[base+memory[cell]++]", endian: "single", order: &[0], signed: false, writes: 1, base: 100},
+            ReaderCase {body: "function(){let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<8|b;}", endian: "big", order: &[1,0], signed: false, writes: 1, base: 100},
+            ReaderCase {body: "()=>{const m=memory;let p=m[cell];let a=m[base+p],b=m[base+p+1];m[cell]+=2;return a+(b<<8);}", endian: "little", order: &[0,1], signed: false, writes: 1, base: 100},
+            ReaderCase {body: "()=>{let a=memory[base+memory[cell]++], b=memory[base+memory[cell]++], c=memory[base+memory[cell]++];return (b<<16)|(a<<8)|c;}", endian: "permuted", order: &[2,0,1], signed: false, writes: 3, base: 100},
+            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+4;return memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3];}", endian: "big", order: &[3,2,1,0], signed: true, writes: 1, base: 100},
+            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+4;return (memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3])>>>0;}", endian: "big", order: &[3,2,1,0], signed: false, writes: 1, base: 100},
+            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+5;return memory[base+p]*4294967296+memory[base+p+1]*16777216+memory[base+p+2]*65536+memory[base+p+3]*256+memory[base+p+4];}", endian: "big", order: &[4,3,2,1,0], signed: false, writes: 1, base: 100},
+            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+6;return memory[base+p]*1099511627776+memory[base+p+1]*4294967296+memory[base+p+2]*16777216+memory[base+p+3]*65536+memory[base+p+4]*256+memory[base+p+5];}", endian: "big", order: &[5,4,3,2,1,0], signed: false, writes: 1, base: 100},
+            ReaderCase {body: "()=>memory[base+ ++memory[cell]]&255", endian: "single", order: &[0], signed: false, writes: 1, base: 101},
+            ReaderCase {body: "()=>{let p=memory[cell],v;{let cell=9;v=memory[base+p];}return memory[3]=p+1,v;}", endian: "single", order: &[0], signed: false, writes: 1, base: 100},
+            ReaderCase {body: "()=>{let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<40^b;}", endian: "big", order: &[1,0], signed: false, writes: 1, base: 100},
+        ]
+    }
+
     #[test]
     fn recognizes_byte_permutations_and_cursor_effects() -> Result<()> {
-        let cases = [
-            ("()=>memory[base+memory[cell]++]", 1, "single", vec![0], false, 1, 100),
-            ("function(){let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<8|b;}", 2, "big", vec![1,0], false, 1, 100),
-            ("()=>{const m=memory;let p=m[cell];let a=m[base+p],b=m[base+p+1];m[cell]+=2;return a+(b<<8);}", 2, "little", vec![0,1], false, 1, 100),
-            ("()=>{let a=memory[base+memory[cell]++], b=memory[base+memory[cell]++], c=memory[base+memory[cell]++];return (b<<16)|(a<<8)|c;}", 3, "permuted", vec![2,0,1], false, 3, 100),
-            ("()=>{let p=memory[cell];memory[cell]=p+4;return memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3];}", 4, "big", vec![3,2,1,0], true, 1, 100),
-            ("()=>{let p=memory[cell];memory[cell]=p+4;return (memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3])>>>0;}", 4, "big", vec![3,2,1,0], false, 1, 100),
-            ("()=>{let p=memory[cell];memory[cell]=p+5;return memory[base+p]*4294967296+memory[base+p+1]*16777216+memory[base+p+2]*65536+memory[base+p+3]*256+memory[base+p+4];}", 5, "big", vec![4,3,2,1,0], false, 1, 100),
-            ("()=>{let p=memory[cell];memory[cell]=p+6;return memory[base+p]*1099511627776+memory[base+p+1]*4294967296+memory[base+p+2]*16777216+memory[base+p+3]*65536+memory[base+p+4]*256+memory[base+p+5];}", 6, "big", vec![5,4,3,2,1,0], false, 1, 100),
-            ("()=>memory[base+ ++memory[cell]]&255", 1, "single", vec![0], false, 1, 101),
-            ("()=>{let p=memory[cell],v;{let cell=9;v=memory[base+p];}return memory[3]=p+1,v;}", 1, "single", vec![0], false, 1, 100),
-            ("()=>{let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<40^b;}", 2, "big", vec![1,0], false, 1, 100),
-        ];
-        for (body, width, endian, order, signed, writes, base) in cases {
+        for ReaderCase {
+            body,
+            endian,
+            order,
+            signed,
+            writes,
+            base,
+        } in positive_cases()
+        {
+            let width = order.len();
             let evidence = reader(body, "")?;
             assert_eq!(evidence["width"], json!(width), "{body}: {evidence}");
             assert_eq!(evidence["endian"], endian, "{body}");
@@ -606,6 +627,40 @@ mod reader_tests {
             assert_eq!(evidence["receiver"], "memory", "{body}");
             assert_eq!(evidence["writes"][writes - 1]["offset"], width, "{body}");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Node; semantic CI invokes explicitly"]
+    fn node_confirms_operand_reader_certificates() -> Result<()> {
+        use std::{fs, process::Command, time::Duration};
+        use work_budget::{run_command, BudgetLimits};
+        let cases = positive_cases()
+            .into_iter()
+            .map(|case| Ok(json!({"body": case.body, "evidence": reader(case.body, "")?})))
+            .collect::<Result<Vec<_>>>()?;
+        let scratch = tempfile::TempDir::new()?;
+        let path = scratch.path().join("reader-runtime.cjs");
+        let script = format!(
+            "const cases = {};\n{}",
+            serde_json::to_string(&cases)?,
+            include_str!("reader_runtime.cjs")
+        );
+        fs::write(&path, script)?;
+        let budget = WorkBudget::new(
+            "operand-reader-runtime",
+            BudgetLimits::wall_time(Duration::from_secs(60)),
+        );
+        let output = run_command(Command::new("node").arg(path), &budget)?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)?.trim().parse::<usize>()?,
+            cases.len() * 5 * 256
+        );
         Ok(())
     }
 
