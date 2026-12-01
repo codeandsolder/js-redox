@@ -530,6 +530,93 @@ pub(crate) fn decode_primitive(call: &CallExpression<'_>) -> bool {
     )
 }
 
+/// A cheap syntactic upper bound on the semantic detector's input domain.
+fn decoder_index<'a>(
+    params: &'a FormalParameters<'a>,
+    span: Span,
+) -> Option<&'a oxc_ast::ast::BindingIdentifier<'a>> {
+    if params.items.is_empty()
+        || params.items.len() > 2
+        || params.rest.is_some()
+        || span.size() > 4096
+    {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(index) = &params.items.first()?.pattern else {
+        return None;
+    };
+    Some(index)
+}
+
+#[derive(Debug)]
+struct DecoderCandidate {
+    span: Span,
+    index_name: String,
+    lookup: bool,
+    decode: bool,
+    assignment: bool,
+}
+
+/// Collect necessary syntactic conditions during the scanner's existing AST walk.
+/// Names here are only a rejection filter; the semantic pass still proves identity.
+#[derive(Default)]
+pub(crate) struct DecoderCandidates {
+    stack: Vec<Option<DecoderCandidate>>,
+    functions: HashSet<Span>,
+    needs_cfg: bool,
+}
+
+impl DecoderCandidates {
+    pub(crate) fn enter(&mut self, params: &FormalParameters<'_>, span: Span, eligible: bool) {
+        let candidate = eligible
+            .then(|| decoder_index(params, span))
+            .flatten()
+            .map(|index| DecoderCandidate {
+                span,
+                index_name: index.name.to_string(),
+                lookup: false,
+                decode: false,
+                assignment: false,
+            });
+        self.stack.push(candidate);
+    }
+
+    pub(crate) fn leave(&mut self) {
+        if let Some(Some(candidate)) = self.stack.pop() {
+            if candidate.lookup && candidate.decode {
+                self.functions.insert(candidate.span);
+                self.needs_cfg |= candidate.assignment;
+            }
+        }
+    }
+
+    pub(crate) fn record_lookup(&mut self, member: &oxc_ast::ast::ComputedMemberExpression<'_>) {
+        if let (Expression::Identifier(index), Expression::Identifier(_)) =
+            (&member.expression, &member.object)
+        {
+            // Alias definitions need not lie inside the decode argument itself.
+            // Include nested lexical regions as an overapproximation.
+            for candidate in self.stack.iter_mut().flatten() {
+                candidate.lookup |= candidate.index_name == index.name.as_str();
+            }
+        }
+    }
+
+    pub(crate) fn record_call(&mut self, call: &CallExpression<'_>) {
+        if let Some(Some(candidate)) = self.stack.last_mut() {
+            candidate.decode |= decode_primitive(call);
+        }
+    }
+
+    pub(crate) fn record_assignment(&mut self, assignment: &AssignmentExpression<'_>) {
+        if assignment.operator.as_str() == "=" {
+            for candidate in self.stack.iter_mut().flatten() {
+                candidate.assignment = true;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LookupTable {
     Lexical(SymbolId),
@@ -770,16 +857,7 @@ fn detect_direct_table_decoder<'a>(
     visit_body: impl FnOnce(&mut DirectTableDecoderProbe<'_, 'a>),
     span: Span,
 ) -> Option<StructuralSignal> {
-    if params.items.is_empty()
-        || params.items.len() > 2
-        || params.rest.is_some()
-        || span.size() > 4096
-    {
-        return None;
-    }
-    let BindingPattern::BindingIdentifier(index) = &params.items.first()?.pattern else {
-        return None;
-    };
+    let index = decoder_index(params, span)?;
     let context = DecoderContext {
         semantic,
         facts,
@@ -813,10 +891,16 @@ fn detect_direct_table_decoder<'a>(
 }
 
 /// Resolve decoder candidates against one shared semantic snapshot.
-pub(crate) fn direct_table_decoder_signals(program: &Program<'_>) -> Vec<StructuralSignal> {
+pub(crate) fn direct_table_decoder_signals(
+    program: &Program<'_>,
+    candidates: &DecoderCandidates,
+) -> Vec<StructuralSignal> {
+    if candidates.functions.is_empty() {
+        return Vec::new();
+    }
     let built = SemanticBuilder::new()
         .with_build_nodes(true)
-        .with_cfg(true)
+        .with_cfg(candidates.needs_cfg)
         .with_check_syntax_error(true)
         .build(program);
     if !built.diagnostics.is_empty() {
@@ -828,7 +912,7 @@ pub(crate) fn direct_table_decoder_signals(program: &Program<'_>) -> Vec<Structu
         .nodes()
         .iter()
         .filter_map(|node| match node.kind() {
-            AstKind::Function(function) if !function.generator && !function.r#async => {
+            AstKind::Function(function) if candidates.functions.contains(&function.span) => {
                 let body = function.body.as_ref()?;
                 detect_direct_table_decoder(
                     semantic,
@@ -838,7 +922,9 @@ pub(crate) fn direct_table_decoder_signals(program: &Program<'_>) -> Vec<Structu
                     function.span,
                 )
             }
-            AstKind::ArrowFunctionExpression(arrow) if !arrow.r#async => {
+            AstKind::ArrowFunctionExpression(arrow)
+                if candidates.functions.contains(&arrow.span) =>
+            {
                 detect_direct_table_decoder(
                     semantic,
                     &facts,

@@ -11,8 +11,9 @@ use jsvm_safe_core::{
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpression, ArrayExpressionElement, BinaryExpression, CallExpression,
-    ComputedMemberExpression, Expression, Function, NewExpression, ObjectExpression,
+    Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionExpression,
+    AssignmentExpression, BinaryExpression, CallExpression, ComputedMemberExpression, Expression,
+    Function, NewExpression, ObjectExpression,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -178,7 +179,7 @@ fn capped_u32(value: usize, cap: u32) -> u32 {
 struct Collector<'s> {
     source: &'s str,
     blob_min_len: usize,
-    has_decoder_primitive: bool,
+    decoder_candidates: structures::DecoderCandidates,
     signals: Vec<RawSignal>,
 }
 
@@ -728,7 +729,22 @@ impl Collector<'_> {
 impl<'a> Visit<'a> for Collector<'_> {
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         self.record_structural_function(it);
+        self.decoder_candidates
+            .enter(&it.params, it.span, !it.generator && !it.r#async);
         walk::walk_function(self, it, flags);
+        self.decoder_candidates.leave();
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.decoder_candidates
+            .enter(&it.params, it.span, !it.r#async);
+        walk::walk_arrow_function_expression(self, it);
+        self.decoder_candidates.leave();
+    }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        self.decoder_candidates.record_assignment(it);
+        walk::walk_assignment_expression(self, it);
     }
 
     fn visit_expression(&mut self, it: &Expression<'a>) {
@@ -775,12 +791,13 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        self.decoder_candidates.record_lookup(it);
         self.record_computed_lookup(it);
         walk::walk_computed_member_expression(self, it);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        self.has_decoder_primitive |= structures::decode_primitive(it);
+        self.decoder_candidates.record_call(it);
         self.record_call(it);
         walk::walk_call_expression(self, it);
     }
@@ -1347,26 +1364,21 @@ fn analyze_program(
     let mut collector = Collector {
         source,
         blob_min_len: options.blob_min_len,
-        has_decoder_primitive: false,
+        decoder_candidates: structures::DecoderCandidates::default(),
         signals: Vec::new(),
     };
     if !fatal_error {
         collector.visit_program(program);
-        if collector.has_decoder_primitive
-            && collector
-                .signals
-                .iter()
-                .any(|signal| signal.kind == "indexed_lookup")
+        for signal in
+            structures::direct_table_decoder_signals(program, &collector.decoder_candidates)
         {
-            for signal in structures::direct_table_decoder_signals(program) {
-                collector.push(
-                    signal.kind,
-                    signal.weight,
-                    signal.span,
-                    signal.subject,
-                    signal.detail,
-                );
-            }
+            collector.push(
+                signal.kind,
+                signal.weight,
+                signal.span,
+                signal.subject,
+                signal.detail,
+            );
         }
     }
     if !opaque_parse_spans.is_empty() {
