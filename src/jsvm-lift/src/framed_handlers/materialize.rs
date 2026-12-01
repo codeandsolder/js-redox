@@ -1,6 +1,6 @@
 use super::{decode_literal_at, extract_handler_prefix, HandlerLayout, HandlerPrefix};
 use crate::{
-    js_format::format_readable_source,
+    js_format::{format_readable_source, PresentationMetrics},
     report_file::{write_bytes, write_new_json, write_text},
     safe_deob::{deobfuscate_source, SourceMode},
     sha256_hex,
@@ -17,6 +17,7 @@ use work_budget::{BudgetLimits, WorkBudget};
 
 #[derive(Debug, Serialize)]
 struct Carrier {
+    input: PathBuf,
     sha256: String,
     literal_span: Option<[u32; 2]>,
 }
@@ -25,7 +26,8 @@ struct Carrier {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Recovery {
     InvalidBody,
-    Refused {
+    Unavailable {
+        failure_kind: &'static str,
         reason: String,
         wrapper: PathBuf,
     },
@@ -35,6 +37,8 @@ enum Recovery {
         proof: PathBuf,
         analysis_complete: bool,
         readable: Option<PathBuf>,
+        readable_sha256: Option<String>,
+        presentation: Option<PresentationMetrics>,
         readable_error: Option<String>,
     },
 }
@@ -83,7 +87,20 @@ fn recover_body(
         Ok(outcome) => outcome,
         Err(error) => {
             budget.checkpoint()?;
-            return Ok(Recovery::Refused {
+            let failure_kind = if work_budget::find_budget_exceeded(error.as_ref()).is_some() {
+                "budget_exhausted"
+            } else if jsvm_safe_core::safe_source_rejection(
+                wrapper,
+                SourceMode::CommonJs.safe_mode(),
+            )
+            .is_some()
+            {
+                "source_rejected"
+            } else {
+                "analysis_failed"
+            };
+            return Ok(Recovery::Unavailable {
+                failure_kind,
                 reason: error.to_string(),
                 wrapper: wrapper_path,
             });
@@ -95,23 +112,31 @@ fn recover_body(
         "handler-presentation",
         BudgetLimits::wall_time(Duration::from_secs(10)),
     );
-    let (readable, readable_error) = match format_readable_source(&outcome.source, &child) {
-        Ok(view) => {
-            let path = relative.join("readable.js");
-            write_text(&directory.join(&path), &view.source)?;
-            (Some(path), None)
-        }
-        Err(error) => {
-            budget.checkpoint()?;
-            (None, Some(error.to_string()))
-        }
-    };
+    let (readable, readable_sha256, presentation, readable_error) =
+        match format_readable_source(&outcome.source, &child) {
+            Ok(view) => {
+                let path = relative.join("readable.js");
+                write_text(&directory.join(&path), &view.source)?;
+                (
+                    Some(path),
+                    Some(sha256_hex(view.source.as_bytes())),
+                    Some(view.presentation),
+                    None,
+                )
+            }
+            Err(error) => {
+                budget.checkpoint()?;
+                (None, None, None, Some(error.to_string()))
+            }
+        };
     Ok(Recovery::Recovered {
         wrapper: wrapper_path,
         safe: safe_path,
         proof: proof_path,
         analysis_complete: outcome.report.analysis_complete,
         readable,
+        readable_sha256,
+        presentation,
         readable_error,
     })
 }
@@ -177,6 +202,7 @@ pub fn materialize_handler_prefix(
             schema: "js-framed-handlers/v1",
             interpretation: "explicit_layout_only; no VM execution or installed-handler proof",
             carrier: Carrier {
+                input: input.to_owned(),
                 sha256,
                 literal_span,
             },
@@ -246,6 +272,15 @@ mod tests {
         let safe = fs::read(output.join(valid["recovery"]["safe"].as_str().context("safe path")?))?;
         assert_eq!(proof["input_sha256"], sha256_hex(&wrapper));
         assert_eq!(proof["output_sha256"], sha256_hex(&safe));
+        let readable = fs::read(
+            output.join(
+                valid["recovery"]["readable"]
+                    .as_str()
+                    .context("readable path")?,
+            ),
+        )?;
+        assert_eq!(valid["recovery"]["readable_sha256"], sha256_hex(&readable));
+
         assert_eq!(
             manifest["bodies"][sha256_hex(b"}")]["recovery"]["status"],
             "invalid_body"

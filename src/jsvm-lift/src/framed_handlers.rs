@@ -36,10 +36,10 @@ pub struct IntegerField {
 
 impl IntegerField {
     fn end(self) -> Option<usize> {
-        (1..=8)
-            .contains(&self.width)
-            .then(|| self.offset.checked_add(self.width))
-            .flatten()
+        if !(1..=8).contains(&self.width) {
+            return None;
+        }
+        self.offset.checked_add(self.width)
     }
 
     fn read(self, header: &[u8]) -> Option<u64> {
