@@ -8,6 +8,7 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Generic numeric selection is not itself evidence of operator obfuscation.
+///
 /// Operator evidence needs different selected operations over the same
 /// formal operand set, with no external or selector-dependent operands.
 #[derive(Debug)]
@@ -199,7 +200,9 @@ fn describe_structure(
 }
 
 /// Describe numeric selection and stronger return-operation evidence for
-/// a function body. This describes structure, not whether a call is safe
+/// a function body.
+///
+/// This describes structure, not whether a call is safe
 /// to replace or whether the source was intentionally obfuscated.
 #[must_use = "Use the returned structures only as source-level selection evidence"]
 pub fn function_selector_structure(
