@@ -829,35 +829,16 @@ mod reader_tests {
     #[test]
     #[ignore = "requires Node; semantic CI invokes explicitly"]
     fn node_confirms_operand_reader_certificates() -> Result<()> {
-        use std::{fs, process::Command, time::Duration};
-        use work_budget::{run_command, BudgetLimits};
         let cases = positive_cases()
             .into_iter()
             .map(|case| Ok(json!({"body": case.body, "evidence": reader(case.body, "")?})))
             .collect::<Result<Vec<_>>>()?;
-        let scratch = tempfile::TempDir::new()?;
-        let path = scratch.path().join("reader-runtime.cjs");
-        let script = format!(
-            "const cases = {};\n{}",
-            serde_json::to_string(&cases)?,
-            include_str!("reader_runtime.cjs")
-        );
-        fs::write(&path, script)?;
-        let budget = WorkBudget::new(
+        crate::test_support::check_node_case_count(
             "operand-reader-runtime",
-            BudgetLimits::wall_time(Duration::from_secs(60)),
-        );
-        let output = run_command(Command::new("node").arg(path), &budget)?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(output.stdout)?.trim().parse::<usize>()?,
-            cases.len() * 5 * 256
-        );
-        Ok(())
+            &cases,
+            include_str!("reader_runtime.cjs"),
+            cases.len() * 5 * 256,
+        )
     }
 
     #[test]
@@ -1004,36 +985,15 @@ mod effect_tests {
     #[test]
     #[ignore = "requires Node; semantic CI invokes explicitly"]
     fn cursor_effect_runtime_equivalence() -> Result<()> {
-        use std::{fs, process::Command, time::Duration};
-        use work_budget::{run_command, BudgetLimits};
         let cases = CASES
             .iter()
             .map(|(body, _, _)| Ok(json!({"body":body,"effect":effect(body)?})))
             .collect::<Result<Vec<_>>>()?;
-        let scratch = tempfile::TempDir::new()?;
-        let path = scratch.path().join("cursor-effect-runtime.cjs");
-        fs::write(
-            &path,
-            format!(
-                "const cases = {};\n{}",
-                serde_json::to_string(&cases)?,
-                include_str!("cursor_effect_runtime.cjs")
-            ),
-        )?;
-        let budget = WorkBudget::new(
+        crate::test_support::check_node_case_count(
             "cursor-effect-runtime",
-            BudgetLimits::wall_time(Duration::from_secs(60)),
-        );
-        let output = run_command(Command::new("node").arg(path), &budget)?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(output.stdout)?.trim().parse::<usize>()?,
-            CASES.len() * 3 * 256
-        );
-        Ok(())
+            &cases,
+            include_str!("cursor_effect_runtime.cjs"),
+            CASES.len() * 3 * 256,
+        )
     }
 }

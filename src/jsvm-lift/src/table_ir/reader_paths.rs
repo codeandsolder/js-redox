@@ -184,34 +184,38 @@ fn add_weight(
     Ok(())
 }
 
-fn observe(
-    semantic: &Semantic<'_>,
-    facts: &BindingFacts,
+struct CallInventory<'a> {
+    weights: HashMap<BlockNodeId, u64>,
+    effect_weights: HashMap<BlockNodeId, u64>,
+    loops: Vec<&'a oxc_ast::ast::ForStatement<'a>>,
+    other_immediate_call_spans: Vec<[u32; 2]>,
+    unsupported: Option<&'static str>,
+    unsupported_effect: Option<&'static str>,
+}
+
+fn collect_call_inventory<'a>(
+    semantic: &Semantic<'a>,
     function: &Function<'_>,
-    context: ContextObservation,
-    readers: &BTreeMap<String, ReaderSpec>,
-    effects: &BTreeMap<String, usize>,
+    partition: &CallPartition,
     budget: &WorkBudget,
-) -> Result<ReaderPathObservation> {
-    let CallPartition {
-        readers: matched_calls,
-        effects: cursor_effect_calls,
-        unclassified: unclassified_context_calls,
-    } = partition_calls(context.calls, readers, effects);
-    let mut pending = matched_calls
+) -> Result<CallInventory<'a>> {
+    let mut pending = partition
+        .readers
         .iter()
         .map(|call| (call.span, (call.width, true)))
         .chain(
-            cursor_effect_calls
+            partition
+                .effects
                 .iter()
                 .map(|call| (call.span, (call.width, false))),
         )
         .collect::<HashMap<_, _>>();
     ensure!(
-        pending.len() == matched_calls.len() + cursor_effect_calls.len(),
+        pending.len() == partition.readers.len() + partition.effects.len(),
         "duplicate reader call coordinates"
     );
-    let context_spans = unclassified_context_calls
+    let context_spans = partition
+        .unclassified
         .iter()
         .map(|call| call.span)
         .collect::<HashSet<_>>();
@@ -282,6 +286,40 @@ fn observe(
         pending.is_empty(),
         "reader call missing from immediate semantic AST"
     );
+    Ok(CallInventory {
+        weights,
+        effect_weights,
+        loops,
+        other_immediate_call_spans,
+        unsupported,
+        unsupported_effect,
+    })
+}
+
+fn observe(
+    semantic: &Semantic<'_>,
+    facts: &BindingFacts,
+    function: &Function<'_>,
+    context: ContextObservation,
+    readers: &BTreeMap<String, ReaderSpec>,
+    effects: &BTreeMap<String, usize>,
+    budget: &WorkBudget,
+) -> Result<ReaderPathObservation> {
+    let partition = partition_calls(context.calls, readers, effects);
+    let CallInventory {
+        weights,
+        mut effect_weights,
+        mut loops,
+        other_immediate_call_spans,
+        unsupported,
+        unsupported_effect,
+    } = collect_call_inventory(semantic, function, &partition, budget)?;
+    let CallPartition {
+        readers: matched_calls,
+        effects: cursor_effect_calls,
+        unclassified: unclassified_context_calls,
+    } = partition;
+    let root = function.node_id.get();
     let candidates = if unsupported.is_none()
         && (!matched_calls.is_empty() || !cursor_effect_calls.is_empty())
     {
@@ -650,8 +688,6 @@ mod tests {
     #[test]
     #[ignore = "requires Node; semantic CI invokes explicitly"]
     fn counted_reader_loop_runtime_equivalence() -> Result<()> {
-        use std::{fs, process::Command, time::Duration};
-        use work_budget::{run_command, BudgetLimits};
         let sources = [
             "const len=n.b();for(let i=0;i<len;i++)n.r();",
             "for(var len=n.b(),i=1;i<=len;i+=2)n.s();",
@@ -666,31 +702,12 @@ mod tests {
             .iter()
             .map(|source| Ok(json!({"source": source, "report": analyze(source)?})))
             .collect::<Result<Vec<_>>>()?;
-        let scratch = tempfile::TempDir::new()?;
-        let path = scratch.path().join("counted-reader-runtime.cjs");
-        fs::write(
-            &path,
-            format!(
-                "const cases = {};\n{}",
-                serde_json::to_string(&cases)?,
-                include_str!("counted_reader_runtime.cjs")
-            ),
-        )?;
-        let budget = WorkBudget::new(
+        crate::test_support::check_node_case_count(
             "counted-reader-runtime",
-            BudgetLimits::wall_time(Duration::from_secs(60)),
-        );
-        let output = run_command(Command::new("node").arg(path), &budget)?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(output.stdout)?.trim().parse::<usize>()?,
-            sources.len() * 256 * 2
-        );
-        Ok(())
+            &cases,
+            include_str!("counted_reader_runtime.cjs"),
+            sources.len() * 256 * 2,
+        )
     }
 
     #[test]

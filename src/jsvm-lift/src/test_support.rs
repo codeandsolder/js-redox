@@ -97,3 +97,34 @@ pub fn workspace_root() -> Result<PathBuf, TestFailure> {
         .map(std::path::Path::to_path_buf)
         .test_value("js-redox workspace containing generated fixtures")
 }
+
+/// Run a synthetic Node differential fixture with serialized test inputs.
+/// Every fixture prints the number of successful comparisons; the common
+/// runner checks both exit status and the independently expected count.
+pub fn check_node_case_count(
+    name: &'static str,
+    cases: &[serde_json::Value],
+    script: &str,
+    expected: usize,
+) -> anyhow::Result<()> {
+    use std::{fs, process::Command, time::Duration};
+    use work_budget::{run_command, BudgetLimits, WorkBudget};
+    let scratch = tempfile::TempDir::new()?;
+    let path = scratch.path().join("cases.cjs");
+    fs::write(
+        &path,
+        format!("const cases = {};\n{script}", serde_json::to_string(cases)?),
+    )?;
+    let budget = WorkBudget::new(name, BudgetLimits::wall_time(Duration::from_secs(60)));
+    let output = run_command(Command::new("node").arg(path), &budget)?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim().parse::<usize>()?,
+        expected
+    );
+    Ok(())
+}
