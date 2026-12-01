@@ -57,8 +57,18 @@ enum Command {
         #[arg(long)]
         literal_start: Option<u32>,
         /// JSON description of header fields and body encoding.
-        #[arg(long)]
-        layout: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "installer_bind_start",
+            conflicts_with = "installer_bind_start"
+        )]
+        layout: Option<PathBuf>,
+        /// Exact bind-site byte offset of a source-derived installer candidate.
+        #[arg(long, requires = "literal_start")]
+        installer_bind_start: Option<u32>,
+        /// Disambiguate multiple installer publication sites if needed.
+        #[arg(long, requires = "installer_bind_start")]
+        installer_publication_start: Option<u32>,
         /// Explicit supplied argument index for lexical context observations.
         #[arg(long)]
         context_argument: Option<u32>,
@@ -529,10 +539,22 @@ fn main() -> Result<()> {
             input,
             literal_start,
             layout,
+            installer_bind_start,
+            installer_publication_start,
             context_argument,
             output_dir,
         } => {
-            let layout = serde_json::from_slice(&fs::read(&layout)?)?;
+            use jsvm_lift::framed_handlers::LayoutSelection;
+            let selection = if let Some(bind_start) = installer_bind_start {
+                LayoutSelection::SourceDerived {
+                    bind_start,
+                    publication_start: installer_publication_start,
+                }
+            } else {
+                LayoutSelection::Explicit(serde_json::from_slice(&fs::read(
+                    layout.context("missing layout selection")?,
+                )?)?)
+            };
             let budget = work_budget::WorkBudget::new(
                 "framed-handlers",
                 work_budget::BudgetLimits::wall_time(std::time::Duration::from_secs(180)),
@@ -540,7 +562,7 @@ fn main() -> Result<()> {
             jsvm_lift::framed_handlers::materialize_handler_prefix(
                 &input,
                 literal_start,
-                layout,
+                selection,
                 context_argument,
                 &output_dir,
                 &budget,

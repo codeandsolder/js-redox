@@ -1,4 +1,7 @@
-use super::{decode_literal_at, extract_handler_prefix, HandlerLayout, HandlerPrefix};
+use super::{
+    analyze_generated_contexts, decode_literal_at, extract_handler_prefix, installer,
+    HandlerLayout, HandlerPrefix,
+};
 use crate::{
     js_format::{format_readable_source, PresentationMetrics},
     report_file::{write_bytes, write_new_json, write_text},
@@ -51,6 +54,27 @@ struct BodyArtifacts {
     recovery: Recovery,
 }
 
+/// Explicit analyst layout or a source-site framing certificate selected
+/// from the same immutable input snapshot as the decoded literal.
+#[derive(Clone, Copy, Debug)]
+pub enum LayoutSelection {
+    Explicit(HandlerLayout),
+    SourceDerived {
+        bind_start: u32,
+        publication_start: Option<u32>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LayoutProvenance {
+    Explicit,
+    SourceDerived {
+        assumptions: &'static str,
+        evidence: Box<installer::InstallerEvidence>,
+    },
+}
+
 #[derive(Debug, Serialize)]
 struct Manifest {
     schema: &'static str,
@@ -58,6 +82,7 @@ struct Manifest {
     carrier: Carrier,
     payload: &'static str,
     context_argument: Option<u32>,
+    layout_provenance: LayoutProvenance,
     prefix: HandlerPrefix,
     bodies: BTreeMap<String, BodyArtifacts>,
 }
@@ -178,7 +203,7 @@ fn recover_body(
 pub fn materialize_handler_prefix(
     input: &Path,
     literal_start: Option<u32>,
-    layout: HandlerLayout,
+    selection: LayoutSelection,
     context_argument: Option<u32>,
     directory: &Path,
     budget: &WorkBudget,
@@ -186,6 +211,29 @@ pub fn materialize_handler_prefix(
     budget.checkpoint()?;
     let input_bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let sha256 = sha256_hex(&input_bytes);
+    let (layout, layout_provenance) = match selection {
+        LayoutSelection::Explicit(layout) => (layout, LayoutProvenance::Explicit),
+        LayoutSelection::SourceDerived {
+            bind_start,
+            publication_start,
+        } => {
+            anyhow::ensure!(
+                literal_start.is_some(),
+                "source-derived framing requires a carrier literal offset"
+            );
+            let source =
+                std::str::from_utf8(&input_bytes).context("JavaScript carrier must be UTF-8")?;
+            let evidence = analyze_generated_contexts(source, budget)?
+                .into_installer(bind_start, publication_start)?;
+            (
+                evidence.layout,
+                LayoutProvenance::SourceDerived {
+                    assumptions: installer::ASSUMPTIONS,
+                    evidence: Box::new(evidence),
+                },
+            )
+        }
+    };
     let (literal_span, payload) = if let Some(start) = literal_start {
         let source =
             std::str::from_utf8(&input_bytes).context("JavaScript carrier must be UTF-8")?;
@@ -231,8 +279,8 @@ pub fn materialize_handler_prefix(
     write_new_json(
         &directory.join("manifest.json"),
         &Manifest {
-            schema: "js-framed-handlers/v2",
-            interpretation: "explicit_layout_only; no VM execution or installed-handler proof",
+            schema: "js-framed-handlers/v3",
+            interpretation: "conditional framing only; no VM execution, delivered-payload or installed-handler proof",
             carrier: Carrier {
                 input: input.to_owned(),
                 sha256,
@@ -240,6 +288,7 @@ pub fn materialize_handler_prefix(
             },
             payload: "payload.bin",
             context_argument,
+            layout_provenance,
             prefix,
             bodies,
         },
@@ -251,6 +300,61 @@ mod tests {
     use super::*;
     use crate::framed_handlers::{BodyEncoding, ByteOrder, IntegerField};
     use serde_json::Value;
+
+    #[test]
+    fn materializes_source_selected_layout_and_embeds_its_provenance() -> Result<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let scratch = tempfile::tempdir()?;
+        let source_path = scratch.path().join("carrier.js");
+        let body = b"return 1;";
+        let mut bytes = vec![7, 17, 0, u8::try_from(body.len())?];
+        bytes.extend(body);
+        bytes.push(17);
+        let fixture = include_str!("installer/fixture.js");
+        let literal = format!("\nconst payload = \"{}\";\n", STANDARD.encode(&bytes));
+        let source = format!("{fixture}{literal}");
+        fs::write(&source_path, &source)?;
+        let literal_start =
+            u32::try_from(fixture.len() + literal.find('"').context("literal start")?)?;
+        let bind_start = u32::try_from(source.find("generated.bind").context("bind start")?)?;
+        let selection = LayoutSelection::SourceDerived {
+            bind_start,
+            publication_start: None,
+        };
+        let budget = WorkBudget::unlimited("test");
+        let output = scratch.path().join("materialized");
+        materialize_handler_prefix(
+            &source_path,
+            Some(literal_start),
+            selection,
+            Some(0),
+            &output,
+            &budget,
+        )?;
+        let manifest: Value = serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
+        assert_eq!(manifest["carrier"]["sha256"], sha256_hex(source.as_bytes()));
+        assert_eq!(manifest["prefix"]["payload_sha256"], sha256_hex(&bytes));
+        assert_eq!(manifest["layout_provenance"]["kind"], "source_derived");
+        assert_eq!(
+            manifest["layout_provenance"]["evidence"]["layout"],
+            manifest["prefix"]["layout"]
+        );
+        assert_eq!(
+            manifest["prefix"]["records"][0]["body_sha256"],
+            sha256_hex(body)
+        );
+        assert_eq!(manifest["prefix"]["stop_offset"], bytes.len() - 1);
+        assert!(materialize_handler_prefix(
+            &source_path,
+            None,
+            selection,
+            Some(0),
+            &scratch.path().join("missing-literal"),
+            &budget
+        )
+        .is_err());
+        Ok(())
+    }
 
     #[test]
     fn materializes_one_body_per_digest_and_preserves_every_record() -> Result<()> {
@@ -279,7 +383,14 @@ mod tests {
             encoding: BodyEncoding::Latin1,
         };
         let budget = WorkBudget::unlimited("test");
-        materialize_handler_prefix(&source, None, layout, Some(0), &output, &budget)?;
+        materialize_handler_prefix(
+            &source,
+            None,
+            LayoutSelection::Explicit(layout),
+            Some(0),
+            &output,
+            &budget,
+        )?;
         let manifest: Value = serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
         assert_eq!(
             manifest["prefix"]["records"]
@@ -330,9 +441,15 @@ mod tests {
             manifest["bodies"][sha256_hex(b"}")]["recovery"]["status"],
             "invalid_body"
         );
-        assert!(
-            materialize_handler_prefix(&source, None, layout, Some(0), &output, &budget).is_err()
-        );
+        assert!(materialize_handler_prefix(
+            &source,
+            None,
+            LayoutSelection::Explicit(layout),
+            Some(0),
+            &output,
+            &budget
+        )
+        .is_err());
         Ok(())
     }
 }

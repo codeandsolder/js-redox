@@ -34,18 +34,18 @@ pub(super) const fn coordinates(span: Span) -> Coordinates {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum AllocationKind {
+pub(super) enum AllocationKind {
     ArrayLiteral,
     ObjectLiteral,
 }
 
 #[derive(Debug, Serialize)]
-struct Allocation {
+pub(super) struct Allocation {
     span: Coordinates,
     kind: AllocationKind,
     enclosing_function: Option<Coordinates>,
     direct_assignments: Vec<SlotAssignment>,
-    cursor_effect_origin: Option<StreamOrigin>,
+    pub(super) cursor_effect_origin: Option<StreamOrigin>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,21 +64,21 @@ struct SlotAssignment {
 }
 
 #[derive(Debug, Serialize)]
-struct BoundArgument {
+pub(super) struct BoundArgument {
     index: usize,
     span: Coordinates,
-    allocation_span: Option<Coordinates>,
+    pub(super) allocation_span: Option<Coordinates>,
 }
 
 #[derive(Debug, Serialize)]
-struct BindSite {
-    creation_span: Coordinates,
-    body_argument_span: Coordinates,
-    bind_span: Coordinates,
-    installer_span: Option<Coordinates>,
-    assignment_span: Option<Coordinates>,
+pub(super) struct BindSite {
+    pub(super) creation_span: Coordinates,
+    pub(super) body_argument_span: Coordinates,
+    pub(super) bind_span: Coordinates,
+    pub(super) installer_span: Option<Coordinates>,
+    pub(super) assignment_span: Option<Coordinates>,
     assignment_target_span: Option<Coordinates>,
-    arguments: Vec<BoundArgument>,
+    pub(super) arguments: Vec<BoundArgument>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +89,8 @@ pub struct GeneratedContextReport {
     operand_reader_assumptions: &'static str,
     cursor_effect_assumptions: &'static str,
     callback_reader_assumptions: &'static str,
+    installer_assumptions: &'static str,
+    framed_installers: Vec<super::installer::InstallerEvidence>,
     bind_sites: Vec<BindSite>,
     allocations: Vec<Allocation>,
 }
@@ -152,6 +154,25 @@ impl ReaderHypothesis {
 }
 
 impl GeneratedContextReport {
+    pub(super) fn into_installer(
+        self,
+        bind_start: u32,
+        publication_start: Option<u32>,
+    ) -> Result<super::installer::InstallerEvidence> {
+        let mut candidates = self.framed_installers.into_iter().filter(|candidate| {
+            candidate.bind_span[0] == bind_start
+                && publication_start.is_none_or(|start| candidate.publication_span[0] == start)
+        });
+        let evidence = candidates
+            .next()
+            .context("no proven framing candidate for selected installer")?;
+        ensure!(
+            candidates.next().is_none(),
+            "ambiguous framing candidate; select publication start"
+        );
+        Ok(evidence)
+    }
+
     pub(super) fn reader_hypothesis(
         &self,
         bind_start: u32,
@@ -389,7 +410,7 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
         )
     }
 
-    fn allocation(
+    pub(super) fn allocation(
         &self,
         expression: &'a Expression<'a>,
         budget: &WorkBudget,
@@ -747,13 +768,16 @@ pub fn analyze_generated_contexts(
         collect_cursor_effects(&index, &mut allocations, &callables, budget)?;
         collect_callback_readers(&index, &mut allocations, &callables, budget)?;
     }
+    let framed_installers = super::installer::discover(&index, &bind_sites, &allocations, budget)?;
     Ok(GeneratedContextReport {
-        schema: "js-generated-context-linkage/v5",
+        schema: "js-generated-context-linkage/v6",
         source_sha256: sha256_hex(source.as_bytes()),
         interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
         operand_reader_assumptions: ASSUMPTIONS,
         cursor_effect_assumptions: "unique shared fixed-reader stream origin; successful ordinary synchronous straight-line activation with simple formal parameters; ordinary nonintercepted data memory; byte-valued stream cells disjoint from cursor and auxiliary writes; all symbolic auxiliary addresses must be safe-integer Numbers disjoint from the distinguished cursor; symbolic arithmetic operands and results must be safe-integer Numbers (no string/object coercion); otherwise auxiliary values are opaque; property receivers reached through opaque reads or arguments must be ordinary objects distinct from the distinguished memory, with nonintercepted data properties and side-effect-free primitive property keys; property writes must not change the distinguished memory or invoke implicit user code; integer constants denote mathematical integers without distinguishing signed zero; contiguous recognized stream reads and equal forward cursor displacement; no installed slot or dispatch-role claim",
         callback_reader_assumptions: super::callback_readers::ASSUMPTIONS,
+        installer_assumptions: super::installer::ASSUMPTIONS,
+        framed_installers,
         bind_sites,
         allocations: allocations.into_values().collect(),
     })

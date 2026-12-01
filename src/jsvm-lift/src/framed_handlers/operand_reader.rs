@@ -12,12 +12,13 @@ use super::{
         AuxiliaryAddress, CursorEffectEvidence, EffectValue, IntegerExpression, MemoryEvent,
         PropertyKey, StreamOrigin,
     },
+    straight_line::{self, Domain},
 };
 use crate::numeric::{eval_js_bitwise_i64, exact_i64};
 use jsvm_safe_core::{ProvenConstantEnvironment, StaticPrimitiveValue};
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, ComputedMemberExpression, Expression,
-    FormalParameters, Function, IdentifierReference, SimpleAssignmentTarget, Statement,
+    FormalParameters, Function, IdentifierReference, SimpleAssignmentTarget,
     StaticMemberExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_semantic::Scoping;
@@ -237,6 +238,22 @@ impl ReaderEvidence {
         }
     }
 
+    pub(super) const fn unsigned_field(&self, offset: usize) -> Option<super::IntegerField> {
+        if self.signed_bitwise_result {
+            return None;
+        }
+        let order = match self.endian {
+            ByteOrder::Single | ByteOrder::Big => super::ByteOrder::Big,
+            ByteOrder::Little => super::ByteOrder::Little,
+            ByteOrder::Permuted => return None,
+        };
+        Some(super::IntegerField {
+            offset,
+            width: self.width,
+            order,
+        })
+    }
+
     pub(super) const fn reader_spec(&self) -> crate::table_ir::ReaderSpec {
         crate::table_ir::ReaderSpec {
             width: self.width,
@@ -289,7 +306,7 @@ impl<'a> Callable<'a> {
     ) -> Result<Option<ReaderEvidence>, BudgetExceeded> {
         Ok(self
             .interpret(constants, scoping, budget, None)?
-            .and_then(|(state, completion, _)| state.finish(completion.returned())))
+            .and_then(|(state, completion, _)| state.finish(completion)))
     }
 
     pub(super) fn analyze_effect(
@@ -302,7 +319,7 @@ impl<'a> Callable<'a> {
         Ok(self
             .interpret(constants, scoping, budget, Some(origin))?
             .and_then(|(state, completion, parameters)| {
-                state.finish_effect(completion.returned(), parameters)
+                state.finish_effect(completion, parameters)
             }))
     }
 
@@ -312,7 +329,7 @@ impl<'a> Callable<'a> {
         scoping: &'s Scoping,
         budget: &'s WorkBudget,
         origin: Option<StreamOrigin>,
-    ) -> Result<Option<(Interpreter<'s>, Completion, usize)>, BudgetExceeded> {
+    ) -> Result<Option<(Interpreter<'s>, Value, usize)>, BudgetExceeded> {
         let Some((_, scope, params)) = self.activation() else {
             return Ok(None);
         };
@@ -333,41 +350,14 @@ impl<'a> Callable<'a> {
             events: Vec::new(),
             integer_expressions: Vec::new(),
         };
-        let completion = state.parameters(params).and_then(|()| match self {
-            Self::Function(function) => function
-                .body
-                .as_ref()
-                .and_then(|body| state.statements(&body.statements)),
-            Self::Arrow(function) => match &function.body {
-                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
-                    state.statements(&body.statements)
-                }
-                body => body
-                    .as_expression()
-                    .and_then(|expression| state.eval(expression))
-                    .map(Completion::Return),
-            },
-        });
+        let completion = state
+            .parameters(params)
+            .and_then(|()| straight_line::run(self, &mut state));
         if let Some(error) = state.error.take() {
             return Err(error);
         }
         budget.checkpoint()?;
         Ok(completion.map(|completion| (state, completion, params.items.len())))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Completion {
-    Normal,
-    Return(Value),
-}
-
-impl Completion {
-    const fn returned(self) -> Value {
-        match self {
-            Self::Normal => Value::Undefined,
-            Self::Return(value) => value,
-        }
     }
 }
 
@@ -820,33 +810,6 @@ impl Interpreter<'_> {
         Some(())
     }
 
-    fn statements(&mut self, statements: &[Statement<'_>]) -> Option<Completion> {
-        for statement in statements {
-            self.tick()?;
-            match statement {
-                Statement::VariableDeclaration(declaration) => self.declaration(declaration)?,
-                Statement::ExpressionStatement(statement) => {
-                    self.eval(&statement.expression)?;
-                }
-                Statement::ReturnStatement(statement) => {
-                    let value = match &statement.argument {
-                        Some(argument) => self.eval(argument)?,
-                        None => Value::Undefined,
-                    };
-                    return Some(Completion::Return(value));
-                }
-                Statement::BlockStatement(block) => {
-                    if let completion @ Completion::Return(_) = self.statements(&block.body)? {
-                        return Some(completion);
-                    }
-                }
-                Statement::EmptyStatement(_) => {}
-                _ => return None,
-            }
-        }
-        Some(Completion::Normal)
-    }
-
     fn finish_effect(self, value: Value, parameters: usize) -> Option<CursorEffectEvidence> {
         let origin = self.origin?;
         let width = usize::try_from(self.cursor.map_or(0, |cursor| cursor.offset)).ok()?;
@@ -935,5 +898,25 @@ impl Interpreter<'_> {
             reads: self.reads,
             writes: self.writes,
         })
+    }
+}
+
+impl<'a> Domain<'a> for Interpreter<'_> {
+    type Value = Value;
+
+    fn charge(&mut self) -> Option<()> {
+        self.tick()
+    }
+
+    fn expression(&mut self, expression: &'a Expression<'a>) -> Option<Value> {
+        self.eval(expression)
+    }
+
+    fn declare(&mut self, declaration: &'a VariableDeclaration<'a>) -> Option<()> {
+        self.declaration(declaration)
+    }
+
+    fn undefined() -> Value {
+        Value::Undefined
     }
 }
