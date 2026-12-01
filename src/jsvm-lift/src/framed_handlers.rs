@@ -4,13 +4,16 @@
 //! Only the contiguous matching prefix is traversed. No scanning for likely
 //! JavaScript substrings, resynchronization, or execution of the payload.
 mod byte_packing;
+mod callback_readers;
 mod context_linkage;
 mod cursor_effect;
+mod installer;
 mod materialize;
 mod operand_reader;
 mod reader_consumption;
+mod straight_line;
 pub use context_linkage::{analyze_generated_contexts, GeneratedContextReport};
-pub use materialize::materialize_handler_prefix;
+pub use materialize::{materialize_handler_prefix, LayoutSelection};
 pub use reader_consumption::{analyze_handler_reader_paths, HandlerReaderPathsReport};
 
 use anyhow::{anyhow, ensure, Context, Result};

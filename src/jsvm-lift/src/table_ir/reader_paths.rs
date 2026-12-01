@@ -19,16 +19,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use work_budget::WorkBudget;
 
 #[derive(Debug, Serialize)]
-pub(super) struct MatchedCall {
-    pub(super) span: [u32; 2],
-    pub(super) property: String,
-    width: usize,
+pub struct MatchedCall {
+    pub(crate) span: [u32; 2],
+    pub(crate) property: String,
+    pub(crate) width: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct RangedCall {
+    span: [u32; 2],
+    property: String,
+    cost: CostRange,
 }
 
 #[derive(Debug, Serialize)]
 struct ReaderPathObservation {
     matched_calls: Vec<MatchedCall>,
     cursor_effect_calls: Vec<MatchedCall>,
+    callback_reader_calls: Vec<RangedCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     certified_forward_paths: Option<PathSummary>,
     unclassified_context_calls: Vec<DirectCall>,
@@ -37,15 +45,15 @@ struct ReaderPathObservation {
     paths: PathSummary,
 }
 
-#[derive(Debug, Serialize)]
-struct PathSummary {
-    bounds: PathCosts,
+#[derive(Clone, Debug, Serialize)]
+pub struct PathSummary {
+    pub(crate) bounds: PathCosts,
     #[serde(skip_serializing_if = "Option::is_none")]
     structural_bounds: Option<PathCosts>,
     counted_loops: Vec<CountedLoop>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct CountedLoop {
     #[serde(flatten)]
     induction: InductionProof,
@@ -59,7 +67,7 @@ pub struct ReaderPathReport {
     observation: Observation<ReaderPathObservation>,
 }
 
-fn immediately_in(semantic: &Semantic<'_>, node: NodeId, root: NodeId) -> bool {
+pub fn immediate_owner(semantic: &Semantic<'_>, node: NodeId) -> Option<NodeId> {
     semantic
         .nodes()
         .ancestors_enumerated(node)
@@ -73,7 +81,10 @@ fn immediately_in(semantic: &Semantic<'_>, node: NodeId, root: NodeId) -> bool {
             )
             .then_some(id)
         })
-        == Some(root)
+}
+
+fn immediately_in(semantic: &Semantic<'_>, node: NodeId, root: NodeId) -> bool {
+    immediate_owner(semantic, node) == Some(root)
 }
 
 /// Oxc's CFG omits conditional evaluation of destructuring defaults,
@@ -81,7 +92,7 @@ fn immediately_in(semantic: &Semantic<'_>, node: NodeId, root: NodeId) -> bool {
 /// fallthrough through case tests. Those approximations cannot bound an
 /// event in the affected expression, even on non-exceptional paths.
 /// Keep costs elsewhere in such constructs available.
-fn unsupported_event(
+pub fn unsupported_event(
     semantic: &Semantic<'_>,
     node: NodeId,
     span: oxc_span::Span,
@@ -130,26 +141,35 @@ fn unsupported_event(
         })
 }
 
+#[derive(Default)]
+pub struct ReaderDomains {
+    pub(crate) readers: BTreeMap<String, ReaderSpec>,
+    pub(crate) effects: BTreeMap<String, usize>,
+    pub(crate) callbacks: BTreeMap<String, CostRange>,
+}
+
 struct CallPartition {
     readers: Vec<MatchedCall>,
     effects: Vec<MatchedCall>,
+    callbacks: Vec<RangedCall>,
     unclassified: Vec<DirectCall>,
 }
 
-fn partition_calls(
-    calls: Vec<DirectCall>,
-    readers: &BTreeMap<String, ReaderSpec>,
-    effects: &BTreeMap<String, usize>,
-) -> CallPartition {
+fn partition_calls(calls: Vec<DirectCall>, domains: &ReaderDomains) -> CallPartition {
     let mut result = CallPartition {
         readers: Vec::new(),
         effects: Vec::new(),
+        callbacks: Vec::new(),
         unclassified: Vec::new(),
     };
     for call in calls {
         if let [property] = call.path.as_slice() {
             if !call.has_spread {
-                if let Some(reader) = readers.get(property).filter(|_| call.arguments.is_empty()) {
+                if let Some(reader) = domains
+                    .readers
+                    .get(property)
+                    .filter(|_| call.arguments.is_empty())
+                {
                     result.readers.push(MatchedCall {
                         span: call.span,
                         property: property.clone(),
@@ -157,11 +177,19 @@ fn partition_calls(
                     });
                     continue;
                 }
-                if let Some(&width) = effects.get(property) {
+                if let Some(&width) = domains.effects.get(property) {
                     result.effects.push(MatchedCall {
                         span: call.span,
                         property: property.clone(),
                         width,
+                    });
+                    continue;
+                }
+                if let Some(&cost) = domains.callbacks.get(property) {
+                    result.callbacks.push(RangedCall {
+                        span: call.span,
+                        property: property.clone(),
+                        cost,
                     });
                     continue;
                 }
@@ -172,21 +200,21 @@ fn partition_calls(
     result
 }
 
-fn add_weight(
-    weights: &mut HashMap<BlockNodeId, u64>,
+pub fn add_weight(
+    weights: &mut HashMap<BlockNodeId, CostRange>,
     block: BlockNodeId,
-    width: usize,
+    width: CostRange,
 ) -> Result<()> {
     let cost = weights.entry(block).or_default();
     *cost = cost
-        .checked_add(u64::try_from(width)?)
+        .checked_add(width)
         .context("reader call weight overflow")?;
     Ok(())
 }
 
 struct CallInventory<'a> {
-    weights: HashMap<BlockNodeId, u64>,
-    effect_weights: HashMap<BlockNodeId, u64>,
+    weights: HashMap<BlockNodeId, CostRange>,
+    effect_weights: HashMap<BlockNodeId, CostRange>,
     loops: Vec<&'a oxc_ast::ast::ForStatement<'a>>,
     other_immediate_call_spans: Vec<[u32; 2]>,
     unsupported: Option<&'static str>,
@@ -199,28 +227,33 @@ fn collect_call_inventory<'a>(
     partition: &CallPartition,
     budget: &WorkBudget,
 ) -> Result<CallInventory<'a>> {
-    let mut pending = partition
-        .readers
-        .iter()
-        .map(|call| (call.span, (call.width, true)))
-        .chain(
-            partition
-                .effects
-                .iter()
-                .map(|call| (call.span, (call.width, false))),
-        )
-        .collect::<HashMap<_, _>>();
-    ensure!(
-        pending.len() == partition.readers.len() + partition.effects.len(),
-        "duplicate reader call coordinates"
-    );
+    let mut pending = HashMap::new();
+    for (calls, reader) in [(&partition.readers, true), (&partition.effects, false)] {
+        for call in calls {
+            ensure!(
+                pending
+                    .insert(
+                        call.span,
+                        (CostRange::fixed(u64::try_from(call.width)?), reader)
+                    )
+                    .is_none(),
+                "duplicate reader call coordinates"
+            );
+        }
+    }
+    for call in &partition.callbacks {
+        ensure!(
+            pending.insert(call.span, (call.cost, false)).is_none(),
+            "duplicate callback call coordinates"
+        );
+    }
     let context_spans = partition
         .unclassified
         .iter()
         .map(|call| call.span)
         .collect::<HashSet<_>>();
-    let mut weights = HashMap::<BlockNodeId, u64>::new();
-    let mut effect_weights = HashMap::<BlockNodeId, u64>::new();
+    let mut weights = HashMap::<BlockNodeId, CostRange>::new();
+    let mut effect_weights = HashMap::<BlockNodeId, CostRange>::new();
     let mut unsupported_effect = None;
     let mut loops = Vec::new();
     let mut other_immediate_call_spans = Vec::new();
@@ -301,11 +334,10 @@ fn observe(
     facts: &BindingFacts,
     function: &Function<'_>,
     context: ContextObservation,
-    readers: &BTreeMap<String, ReaderSpec>,
-    effects: &BTreeMap<String, usize>,
+    domains: &ReaderDomains,
     budget: &WorkBudget,
 ) -> Result<ReaderPathObservation> {
-    let partition = partition_calls(context.calls, readers, effects);
+    let partition = partition_calls(context.calls, domains);
     let CallInventory {
         weights,
         mut effect_weights,
@@ -317,11 +349,14 @@ fn observe(
     let CallPartition {
         readers: matched_calls,
         effects: cursor_effect_calls,
+        callbacks: callback_reader_calls,
         unclassified: unclassified_context_calls,
     } = partition;
     let root = function.node_id.get();
     let candidates = if unsupported.is_none()
-        && (!matched_calls.is_empty() || !cursor_effect_calls.is_empty())
+        && (!matched_calls.is_empty()
+            || !cursor_effect_calls.is_empty()
+            || !callback_reader_calls.is_empty())
     {
         let scope = function
             .scope_id
@@ -333,34 +368,33 @@ fn observe(
             scope,
             &mut loops,
             &matched_calls,
-            readers,
+            &domains.readers,
             budget,
         )?
     } else {
         Vec::new()
     };
     let paths = summarize_if_supported(semantic, root, &weights, &candidates, unsupported, budget)?;
-    let certified_forward_paths = if cursor_effect_calls.is_empty() {
-        None
-    } else {
-        for (block, width) in weights {
-            let cost = effect_weights.entry(block).or_default();
-            *cost = cost
-                .checked_add(width)
-                .context("combined forward cost overflow")?;
-        }
-        Some(summarize_if_supported(
-            semantic,
-            root,
-            &effect_weights,
-            &candidates,
-            unsupported.or(unsupported_effect),
-            budget,
-        )?)
-    };
+    let certified_forward_paths =
+        if cursor_effect_calls.is_empty() && callback_reader_calls.is_empty() {
+            None
+        } else {
+            for (block, width) in weights {
+                add_weight(&mut effect_weights, block, width)?;
+            }
+            Some(summarize_if_supported(
+                semantic,
+                root,
+                &effect_weights,
+                &candidates,
+                unsupported.or(unsupported_effect),
+                budget,
+            )?)
+        };
     Ok(ReaderPathObservation {
         matched_calls,
         cursor_effect_calls,
+        callback_reader_calls,
         certified_forward_paths,
         unclassified_context_calls,
         other_immediate_call_spans,
@@ -371,7 +405,7 @@ fn observe(
 fn summarize_if_supported(
     semantic: &Semantic<'_>,
     root: NodeId,
-    weights: &HashMap<BlockNodeId, u64>,
+    weights: &HashMap<BlockNodeId, CostRange>,
     candidates: &[counted_loops::Candidate],
     unsupported: Option<&'static str>,
     budget: &WorkBudget,
@@ -386,10 +420,10 @@ fn summarize_if_supported(
     summarize_paths(semantic, root, weights, candidates, budget)
 }
 
-fn summarize_paths(
+pub fn summarize_paths(
     semantic: &Semantic<'_>,
     root: NodeId,
-    weights: &HashMap<BlockNodeId, u64>,
+    weights: &HashMap<BlockNodeId, CostRange>,
     candidates: &[counted_loops::Candidate],
     budget: &WorkBudget,
 ) -> Result<PathSummary> {
@@ -435,12 +469,14 @@ fn summarize_paths(
 pub fn analyze_reader_paths(
     source: &str,
     argument: u32,
-    readers: &BTreeMap<String, ReaderSpec>,
-    effects: &BTreeMap<String, usize>,
+    domains: &ReaderDomains,
     budget: &WorkBudget,
 ) -> Result<ReaderPathReport> {
     ensure!(
-        readers.values().all(|reader| reader.range().is_some()),
+        domains
+            .readers
+            .values()
+            .all(|reader| reader.range().is_some()),
         "invalid reader result domain"
     );
     let observation = with_isolated_context(
@@ -449,7 +485,7 @@ pub fn analyze_reader_paths(
         budget,
         true,
         |semantic, facts, function, context| {
-            observe(semantic, facts, function, context, readers, effects, budget)
+            observe(semantic, facts, function, context, domains, budget)
         },
     )?;
     Ok(ReaderPathReport {
@@ -498,8 +534,10 @@ mod tests {
         Ok(serde_json::to_value(analyze_reader_paths(
             &source,
             0,
-            &readers,
-            &BTreeMap::new(),
+            &ReaderDomains {
+                readers,
+                ..ReaderDomains::default()
+            },
             &WorkBudget::unlimited("test"),
         )?)?)
     }

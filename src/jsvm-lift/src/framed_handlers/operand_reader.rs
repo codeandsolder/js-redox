@@ -10,19 +10,20 @@ use super::{
     context_linkage::Coordinates,
     cursor_effect::{
         AuxiliaryAddress, CursorEffectEvidence, EffectValue, IntegerExpression, MemoryEvent,
-        StreamOrigin,
+        PropertyKey, StreamOrigin,
     },
+    straight_line::{self, Domain},
 };
 use crate::numeric::{eval_js_bitwise_i64, exact_i64};
 use jsvm_safe_core::{ProvenConstantEnvironment, StaticPrimitiveValue};
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, ComputedMemberExpression, Expression,
-    FormalParameters, Function, IdentifierReference, SimpleAssignmentTarget, Statement,
-    VariableDeclaration, VariableDeclarationKind,
+    FormalParameters, Function, IdentifierReference, SimpleAssignmentTarget,
+    StaticMemberExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
+use oxc_syntax::{node::NodeId, scope::ScopeId, symbol::SymbolId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
@@ -43,6 +44,7 @@ enum Value {
     Undefined,
     Argument(usize),
     AuxiliaryRead(usize),
+    PropertyRead(usize),
     SymbolicInteger(usize),
     PackedIndex {
         base: i64,
@@ -60,6 +62,7 @@ impl Value {
             Self::Undefined => EffectValue::Undefined,
             Self::Argument(index) => EffectValue::Argument { index },
             Self::AuxiliaryRead(event) => EffectValue::AuxiliaryRead { event },
+            Self::PropertyRead(event) => EffectValue::PropertyRead { event },
             Self::SymbolicInteger(expression) => EffectValue::SymbolicInteger { expression },
             Self::PackedIndex { base, packing } => EffectValue::PackedIndex { base, packing },
         })
@@ -68,7 +71,17 @@ impl Value {
     const fn is_opaque_integer(self) -> bool {
         matches!(
             self,
-            Self::Argument(_) | Self::AuxiliaryRead(_) | Self::SymbolicInteger(_)
+            Self::Argument(_)
+                | Self::AuxiliaryRead(_)
+                | Self::PropertyRead(_)
+                | Self::SymbolicInteger(_)
+        )
+    }
+
+    const fn can_be_object(self) -> bool {
+        matches!(
+            self,
+            Self::Argument(_) | Self::AuxiliaryRead(_) | Self::PropertyRead(_)
         )
     }
 
@@ -154,10 +167,14 @@ enum Address {
     Symbolic(EffectValue),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Target {
     Local(SymbolId),
     Memory(SymbolId, Address),
+    Property {
+        receiver: EffectValue,
+        key: PropertyKey,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +238,22 @@ impl ReaderEvidence {
         }
     }
 
+    pub(super) const fn unsigned_field(&self, offset: usize) -> Option<super::IntegerField> {
+        if self.signed_bitwise_result {
+            return None;
+        }
+        let order = match self.endian {
+            ByteOrder::Single | ByteOrder::Big => super::ByteOrder::Big,
+            ByteOrder::Little => super::ByteOrder::Little,
+            ByteOrder::Permuted => return None,
+        };
+        Some(super::IntegerField {
+            offset,
+            width: self.width,
+            order,
+        })
+    }
+
     pub(super) const fn reader_spec(&self) -> crate::table_ir::ReaderSpec {
         crate::table_ir::ReaderSpec {
             width: self.width,
@@ -237,11 +270,31 @@ pub(super) enum Callable<'a> {
     Arrow(&'a ArrowFunctionExpression<'a>),
 }
 
-impl Callable<'_> {
+impl<'a> Callable<'a> {
     pub(super) const fn span(self) -> Span {
         match self {
             Self::Function(function) => function.span,
             Self::Arrow(function) => function.span,
+        }
+    }
+
+    pub(super) fn activation(self) -> Option<(NodeId, ScopeId, &'a FormalParameters<'a>)> {
+        match self {
+            Self::Function(function)
+                if !function.r#async && !function.generator && function.body.is_some() =>
+            {
+                Some((
+                    function.node_id.get(),
+                    function.scope_id.get()?,
+                    &function.params,
+                ))
+            }
+            Self::Arrow(function) if !function.r#async => Some((
+                function.node_id.get(),
+                function.scope_id.get()?,
+                &function.params,
+            )),
+            _ => None,
         }
     }
 
@@ -253,7 +306,7 @@ impl Callable<'_> {
     ) -> Result<Option<ReaderEvidence>, BudgetExceeded> {
         Ok(self
             .interpret(constants, scoping, budget, None)?
-            .and_then(|(state, completion, _)| state.finish(completion.returned())))
+            .and_then(|(state, completion, _)| state.finish(completion)))
     }
 
     pub(super) fn analyze_effect(
@@ -266,7 +319,7 @@ impl Callable<'_> {
         Ok(self
             .interpret(constants, scoping, budget, Some(origin))?
             .and_then(|(state, completion, parameters)| {
-                state.finish_effect(completion.returned(), parameters)
+                state.finish_effect(completion, parameters)
             }))
     }
 
@@ -276,17 +329,8 @@ impl Callable<'_> {
         scoping: &'s Scoping,
         budget: &'s WorkBudget,
         origin: Option<StreamOrigin>,
-    ) -> Result<Option<(Interpreter<'s>, Completion, usize)>, BudgetExceeded> {
-        let (scope, params) = match self {
-            Self::Function(function) if !function.r#async && !function.generator => {
-                (function.scope_id.get(), &function.params)
-            }
-            Self::Arrow(function) if !function.r#async => {
-                (function.scope_id.get(), &function.params)
-            }
-            _ => return Ok(None),
-        };
-        let Some(scope) = scope else {
+    ) -> Result<Option<(Interpreter<'s>, Value, usize)>, BudgetExceeded> {
+        let Some((_, scope, params)) = self.activation() else {
             return Ok(None);
         };
         if params.rest.is_some() || (origin.is_none() && !params.is_empty()) {
@@ -306,41 +350,14 @@ impl Callable<'_> {
             events: Vec::new(),
             integer_expressions: Vec::new(),
         };
-        let completion = state.parameters(params).and_then(|()| match self {
-            Self::Function(function) => function
-                .body
-                .as_ref()
-                .and_then(|body| state.statements(&body.statements)),
-            Self::Arrow(function) => match &function.body {
-                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
-                    state.statements(&body.statements)
-                }
-                body => body
-                    .as_expression()
-                    .and_then(|expression| state.eval(expression))
-                    .map(Completion::Return),
-            },
-        });
+        let completion = state
+            .parameters(params)
+            .and_then(|()| straight_line::run(self, &mut state));
         if let Some(error) = state.error.take() {
             return Err(error);
         }
         budget.checkpoint()?;
         Ok(completion.map(|completion| (state, completion, params.items.len())))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Completion {
-    Normal,
-    Return(Value),
-}
-
-impl Completion {
-    const fn returned(self) -> Value {
-        match self {
-            Self::Normal => Value::Undefined,
-            Self::Return(value) => value,
-        }
     }
 }
 
@@ -486,8 +503,14 @@ impl Interpreter<'_> {
         if member.optional {
             return None;
         }
-        let Value::Memory(memory) = self.eval(&member.object)? else {
-            return None;
+        let receiver = self.eval(&member.object)?;
+        let Value::Memory(memory) = receiver else {
+            self.origin?;
+            if !receiver.can_be_object() {
+                return None;
+            }
+            let key = self.property_key(&member.expression)?;
+            return self.property_target(receiver, key);
         };
         if self.origin.is_some_and(|origin| {
             coordinates(self.scoping.symbol_span(memory)) != origin.memory_binding_span
@@ -506,6 +529,41 @@ impl Interpreter<'_> {
         Some(Target::Memory(memory, address))
     }
 
+    fn property_key(&mut self, expression: &Expression<'_>) -> Option<PropertyKey> {
+        if let Some(name) = jsvm_safe_core::exact_computed_property_key(expression, |expr| {
+            self.constants.exact_primitive(expr, self.scoping)
+        }) {
+            return Some(PropertyKey::Named { name });
+        }
+        Some(PropertyKey::Computed {
+            value: self.eval(expression)?.effect()?,
+        })
+    }
+
+    fn property_target(&self, receiver: Value, key: PropertyKey) -> Option<Target> {
+        self.origin?;
+        if !receiver.can_be_object() {
+            return None;
+        }
+        Some(Target::Property {
+            receiver: receiver.effect()?,
+            key,
+        })
+    }
+
+    fn static_member(&mut self, member: &StaticMemberExpression<'_>) -> Option<Target> {
+        if member.optional {
+            return None;
+        }
+        let receiver = self.eval(&member.object)?;
+        self.property_target(
+            receiver,
+            PropertyKey::Named {
+                name: member.property.name.to_string(),
+            },
+        )
+    }
+
     fn target(&mut self, target: &SimpleAssignmentTarget<'_>) -> Option<Target> {
         match target {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) => {
@@ -515,6 +573,7 @@ impl Interpreter<'_> {
                     .then_some(Target::Local(symbol))
             }
             SimpleAssignmentTarget::ComputedMemberExpression(member) => self.member(member),
+            SimpleAssignmentTarget::StaticMemberExpression(member) => self.static_member(member),
             _ => None,
         }
     }
@@ -589,6 +648,15 @@ impl Interpreter<'_> {
                 });
                 Some(Value::AuxiliaryRead(event))
             }
+            Target::Property { receiver, key } => {
+                let event = self.events.len();
+                self.event(MemoryEvent::ReadProperty {
+                    span: coordinates(span),
+                    receiver,
+                    key,
+                });
+                Some(Value::PropertyRead(event))
+            }
         }
     }
 
@@ -624,6 +692,14 @@ impl Interpreter<'_> {
                     value: value.effect()?,
                 });
             }
+            (Target::Property { receiver, key }, value) => {
+                self.event(MemoryEvent::WriteProperty {
+                    span: coordinates(span),
+                    receiver,
+                    key,
+                    value: value.effect()?,
+                });
+            }
         }
         Some(value)
     }
@@ -638,6 +714,10 @@ impl Interpreter<'_> {
             Expression::Identifier(identifier) => self.identifier(expression, identifier),
             Expression::ComputedMemberExpression(member) => {
                 let target = self.member(member)?;
+                self.read(target, member.span)
+            }
+            Expression::StaticMemberExpression(member) => {
+                let target = self.static_member(member)?;
                 self.read(target, member.span)
             }
             Expression::SequenceExpression(sequence) => {
@@ -674,7 +754,7 @@ impl Interpreter<'_> {
                 let value = if operator == "=" {
                     self.eval(&assignment.right)?
                 } else {
-                    let old = self.read(target, assignment.left.span())?;
+                    let old = self.read(target.clone(), assignment.left.span())?;
                     let right = self.eval(&assignment.right)?;
                     self.binary(old, operator.strip_suffix('=')?, right)?
                 };
@@ -682,7 +762,7 @@ impl Interpreter<'_> {
             }
             Expression::UpdateExpression(update) => {
                 let target = self.target(&update.argument)?;
-                let old = self.read(target, update.argument.span())?;
+                let old = self.read(target.clone(), update.argument.span())?;
                 let delta = if update.operator.as_str() == "++" {
                     1
                 } else {
@@ -728,33 +808,6 @@ impl Interpreter<'_> {
             self.locals.insert(symbol, Local { value, mutable });
         }
         Some(())
-    }
-
-    fn statements(&mut self, statements: &[Statement<'_>]) -> Option<Completion> {
-        for statement in statements {
-            self.tick()?;
-            match statement {
-                Statement::VariableDeclaration(declaration) => self.declaration(declaration)?,
-                Statement::ExpressionStatement(statement) => {
-                    self.eval(&statement.expression)?;
-                }
-                Statement::ReturnStatement(statement) => {
-                    let value = match &statement.argument {
-                        Some(argument) => self.eval(argument)?,
-                        None => Value::Undefined,
-                    };
-                    return Some(Completion::Return(value));
-                }
-                Statement::BlockStatement(block) => {
-                    if let completion @ Completion::Return(_) = self.statements(&block.body)? {
-                        return Some(completion);
-                    }
-                }
-                Statement::EmptyStatement(_) => {}
-                _ => return None,
-            }
-        }
-        Some(Completion::Normal)
     }
 
     fn finish_effect(self, value: Value, parameters: usize) -> Option<CursorEffectEvidence> {
@@ -845,5 +898,25 @@ impl Interpreter<'_> {
             reads: self.reads,
             writes: self.writes,
         })
+    }
+}
+
+impl<'a> Domain<'a> for Interpreter<'_> {
+    type Value = Value;
+
+    fn charge(&mut self) -> Option<()> {
+        self.tick()
+    }
+
+    fn expression(&mut self, expression: &'a Expression<'a>) -> Option<Value> {
+        self.eval(expression)
+    }
+
+    fn declare(&mut self, declaration: &'a VariableDeclaration<'a>) -> Option<()> {
+        self.declaration(declaration)
+    }
+
+    fn undefined() -> Value {
+        Value::Undefined
     }
 }

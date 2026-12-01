@@ -17,7 +17,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use work_budget::WorkBudget;
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PathCosts {
     Bounded { minimum: u64, maximum: u64 },
@@ -35,14 +35,21 @@ pub struct CostRange {
 }
 
 impl CostRange {
-    const fn fixed(value: u64) -> Self {
+    pub(crate) const fn fixed(value: u64) -> Self {
         Self {
             minimum: value,
             maximum: value,
         }
     }
 
-    fn multiply(self, count: Self) -> Option<Self> {
+    pub(crate) fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            minimum: self.minimum.checked_add(other.minimum)?,
+            maximum: self.maximum.checked_add(other.maximum)?,
+        })
+    }
+
+    pub(crate) fn multiply(self, count: Self) -> Option<Self> {
         Some(Self {
             minimum: self.minimum.checked_mul(count.minimum)?,
             maximum: self.maximum.checked_mul(count.maximum)?,
@@ -95,13 +102,11 @@ fn normal_return(cfg: &ControlFlowGraph, block: BlockNodeId) -> bool {
 fn normal_graph(
     cfg: &ControlFlowGraph,
     entry: BlockNodeId,
-    weights: &HashMap<BlockNodeId, u64>,
+    weights: &HashMap<BlockNodeId, CostRange>,
     budget: &WorkBudget,
 ) -> Result<NormalGraph> {
     let mut graph = CostGraph::new();
-    let start = graph.add_node(CostRange::fixed(
-        weights.get(&entry).copied().unwrap_or_default(),
-    ));
+    let start = graph.add_node(weights.get(&entry).copied().unwrap_or_default());
     let end = graph.add_node(CostRange::default());
     let mut blocks = HashMap::from([(entry, start)]);
     let mut pending = VecDeque::from([entry]);
@@ -124,9 +129,7 @@ fn normal_graph(
             let target = edge.target();
             let to = *blocks.entry(target).or_insert_with(|| {
                 pending.push_back(target);
-                graph.add_node(CostRange::fixed(
-                    weights.get(&target).copied().unwrap_or_default(),
-                ))
+                graph.add_node(weights.get(&target).copied().unwrap_or_default())
             });
             graph.add_edge(from, to, ());
         }
@@ -435,7 +438,7 @@ impl NormalGraph {
 pub fn normal_path_costs(
     cfg: &ControlFlowGraph,
     entry: BlockNodeId,
-    weights: &HashMap<BlockNodeId, u64>,
+    weights: &HashMap<BlockNodeId, CostRange>,
     candidates: &[CountedRegion],
     budget: &WorkBudget,
 ) -> Result<PathAnalysis> {

@@ -176,7 +176,7 @@ pub(super) struct InductionProof {
     iterations: CostRange,
 }
 
-pub(super) struct Candidate {
+pub struct Candidate {
     pub(super) region: CountedRegion,
     pub(super) proof: InductionProof,
 }
@@ -541,7 +541,7 @@ impl<'a> ProofContext<'_, 'a> {
     }
 }
 
-pub(super) fn discover<'a>(
+pub fn discover<'a>(
     semantic: &Semantic<'a>,
     facts: &BindingFacts,
     scope: ScopeId,
