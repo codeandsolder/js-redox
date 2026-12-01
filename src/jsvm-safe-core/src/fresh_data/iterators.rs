@@ -26,6 +26,23 @@ struct ProtocolMethod {
     candidates: MethodCandidates,
 }
 
+#[derive(Clone, Copy)]
+enum ProtocolCall {
+    RequiredObject,
+    OptionalObject,
+    OptionalValue,
+}
+
+impl ProtocolCall {
+    const fn requires_method(self) -> bool {
+        matches!(self, Self::RequiredObject)
+    }
+
+    const fn requires_object(self) -> bool {
+        !matches!(self, Self::OptionalValue)
+    }
+}
+
 pub(super) enum IteratorRecord {
     Done,
     Opaque,
@@ -162,28 +179,37 @@ impl Analyzer<'_, '_> {
         Some(paths)
     }
 
-    /// Check the object requirement on the actual exit, before any
-    /// successful return is combined with an invalid primitive return.
-    fn object_method_paths(
+    /// Check callability and the result requirement on actual exits.
+    /// Missing return is a no-op, unlike missing iterator/next.
+    fn protocol_call_paths(
         &mut self,
         method: &ProtocolMethod,
+        requirement: ProtocolCall,
         environment: Environment,
     ) -> Option<Vec<ReturnSummary<Option<Fact>>>> {
         let methods = &method.candidates;
-        if methods.invalid || methods.missing {
+        if methods.invalid || (requirement.requires_method() && methods.missing) {
             self.intrinsic_throw_path(&environment)?;
         }
         let mut paths = Vec::new();
+        if methods.missing && !requirement.requires_method() {
+            paths.push(ReturnSummary {
+                value: None,
+                environment: environment.clone(),
+                opaque: false,
+            });
+        }
         if let Some(callee) = &methods.callable {
             for path in self.invoke_local_method_paths::<Option<Fact>>(
                 callee,
                 &method.receiver,
                 environment,
             )? {
-                if !matches!(path.value, Some(Fact::Objects(_))) {
+                if requirement.requires_object() && !matches!(path.value, Some(Fact::Objects(_))) {
                     self.intrinsic_throw_path(&path.environment)?;
                 }
-                if !matches!(path.value, Some(Fact::Primitive(_))) {
+                if !requirement.requires_object() || !matches!(path.value, Some(Fact::Primitive(_)))
+                {
                     paths.push(path);
                 }
             }
@@ -212,34 +238,20 @@ impl Analyzer<'_, '_> {
     ) -> Option<()> {
         let receiver = &iterator.next.receiver;
         let methods = self.protocol_method_paths(receiver, Some("return"), environment.clone())?;
+        let requirement = if require_object {
+            ProtocolCall::OptionalObject
+        } else {
+            ProtocolCall::OptionalValue
+        };
         let mut joined = environment.clone();
         joined.terminate();
         for path in methods {
-            let Some(method) = path.value else {
-                self.merge_reaching_heap(&mut joined, path.environment)?;
-                continue;
-            };
-            // Missing return skips the call; noncallable return always
-            // throws. A pending throw suppresses only the object check.
-            if method.candidates.missing {
-                self.merge_reaching_heap(&mut joined, path.environment.clone())?;
-            }
-            if method.candidates.invalid {
-                self.intrinsic_throw_path(&path.environment)?;
-            }
-            if let Some(callee) = &method.candidates.callable {
-                for returned in self.invoke_local_method_paths::<Option<Fact>>(
-                    callee,
-                    receiver,
-                    path.environment,
-                )? {
-                    if require_object && !matches!(returned.value, Some(Fact::Objects(_))) {
-                        self.intrinsic_throw_path(&returned.environment)?;
-                    }
-                    if !require_object || !matches!(returned.value, Some(Fact::Primitive(_))) {
-                        self.merge_reaching_heap(&mut joined, returned.environment)?;
-                    }
+            if let Some(method) = path.value {
+                for returned in self.protocol_call_paths(&method, requirement, path.environment)? {
+                    self.merge_reaching_heap(&mut joined, returned.environment)?;
                 }
+            } else {
+                self.merge_reaching_heap(&mut joined, path.environment)?;
             }
         }
         *environment = joined;
@@ -377,7 +389,11 @@ impl Analyzer<'_, '_> {
                     paths.extend(self.opaque_iterator_path(lookup.environment));
                     continue;
                 };
-                for returned in self.object_method_paths(&method, lookup.environment)? {
+                for returned in self.protocol_call_paths(
+                    &method,
+                    ProtocolCall::RequiredObject,
+                    lookup.environment,
+                )? {
                     let Some(receiver) = returned.value else {
                         paths.extend(self.opaque_iterator_path(returned.environment));
                         continue;
@@ -492,7 +508,9 @@ impl Analyzer<'_, '_> {
         };
         if self.charge_protocol_step(&mut iterator).is_some() {
             let mut paths = Vec::new();
-            for returned in self.object_method_paths(&iterator.next, environment)? {
+            for returned in
+                self.protocol_call_paths(&iterator.next, ProtocolCall::RequiredObject, environment)?
+            {
                 if let Some(result) = returned.value {
                     paths.extend(self.result_iterator_paths(
                         &result,
