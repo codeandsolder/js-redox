@@ -66,7 +66,7 @@ pub(super) fn dispatch_fetch(proof: &CursorEffectEvidence) -> Option<(i64, Integ
                 destinations.push(*address);
                 match value {
                     EffectValue::AuxiliaryRead { event: read } if read == event && !copied => {
-                        copied = true
+                        copied = true;
                     }
                     EffectValue::PackedBytes { packing }
                         if !packing.signed()
