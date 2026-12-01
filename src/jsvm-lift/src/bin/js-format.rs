@@ -2,9 +2,8 @@ use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
 use jsvm_lift::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
-    js_format::format_source,
-    readable_aliases::inline_readable_intrinsic_aliases,
-    readable_names::recover_readable_names,
+    js_format::{format_readable_source, format_source, PresentationMetrics, ReadableSource},
+    sha256_hex,
 };
 use std::{fs, path::PathBuf};
 
@@ -17,6 +16,9 @@ struct Args {
     /// analyst-only view (not the semantics-preserving deobfuscated source).
     #[arg(long)]
     semantic_names: bool,
+    /// Write hash-bound counts of the retained presentation transformations.
+    #[arg(long)]
+    report: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -25,19 +27,26 @@ fn main() -> Result<()> {
         .with_context(|| format!("reading {}", args.input.display()))?;
     let budgets = AnalysisBudgets::standard("js-format");
     let budget = budgets.operation(AnalysisOperation::Format, args.input.display().to_string());
-    let enriched = args
-        .semantic_names
-        .then(|| recover_readable_names(&source))
-        .flatten();
-    let named = enriched
-        .as_ref()
-        .map_or(source.as_str(), |(text, _)| text.as_str());
-    let inlined = args
-        .semantic_names
-        .then(|| inline_readable_intrinsic_aliases(named))
-        .flatten();
-    let presented = inlined.as_ref().map_or(named, |(text, _)| text.as_str());
-    let output = format_source(presented, &budget)?;
-    jsvm_lift::report_file::write_text(&args.output, &output)?;
+    let result = if args.semantic_names {
+        format_readable_source(&source, &budget)?
+    } else {
+        ReadableSource {
+            source: format_source(&source, &budget)?,
+            presentation: PresentationMetrics::default(),
+        }
+    };
+    jsvm_lift::report_file::write_text(&args.output, &result.source)?;
+    if let Some(path) = args.report {
+        jsvm_lift::report_file::write_json(
+            &path,
+            &serde_json::json!({
+                "schema": "js-readable-format/v1",
+                "input_sha256": sha256_hex(source.as_bytes()),
+                "output_sha256": sha256_hex(result.source.as_bytes()),
+                "semantic_names_enabled": args.semantic_names,
+                "presentation": result.presentation,
+            }),
+        )?;
+    }
     Ok(())
 }

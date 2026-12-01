@@ -1,7 +1,7 @@
 use crate::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     js_format::format_source,
-    safe_deob::{deobfuscate_source, SourceMode},
+    safe_deob::{deobfuscate_source, SourceMode, SourceStructureComparison},
     scan_report::{scan_source, EmbeddedScanReport, ScanReport},
     sha256_hex,
 };
@@ -167,6 +167,7 @@ pub struct CorpusEvalRow {
     pub deob_transforms: Option<BTreeMap<String, usize>>,
     pub arithmetic_state_proofs: Option<Value>,
     pub scanner: Option<ScannerMetrics>,
+    pub structure: Option<SourceStructureComparison>,
     pub status: String,
 }
 
@@ -565,6 +566,7 @@ impl SampleEvaluation<'_> {
                 deob_transforms: None,
                 arithmetic_state_proofs: None,
                 scanner: None,
+                structure: None,
                 status: "reference-hash-ok".to_owned(),
             });
         }
@@ -641,6 +643,7 @@ impl SampleEvaluation<'_> {
                 deob.report.arithmetic_state_proofs,
             )?),
             scanner: Some(metrics),
+            structure: deob.report.structure,
             status: "ok".to_owned(),
         })
     }

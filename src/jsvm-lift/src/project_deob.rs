@@ -4,10 +4,8 @@ use crate::{
     },
     analysis_budget::{recoverable_unit_error, AnalysisBudgets, AnalysisOperation},
     content_dedup::{default_jobs, link_or_copy},
-    js_format::format_source,
+    js_format::{format_readable_source, format_source, PresentationMetrics, ReadableSource},
     project_import_names::propagate_imported_names,
-    readable_aliases::inline_readable_intrinsic_aliases,
-    readable_names::recover_readable_names,
     report_file::write_json,
     safe_deob::{deobfuscate_source, SafeDeobReport, SourceMode},
     sha256_hex,
@@ -83,6 +81,7 @@ struct DeobResult {
 struct ReadableResult {
     path: PathBuf,
     formatted: bool,
+    presentation: PresentationMetrics,
     error: Option<String>,
 }
 
@@ -251,24 +250,24 @@ fn format_output(
     let budget = AnalysisOperation::Format.under(parent_budget, output_path.display().to_string());
     // Analyst-only semantic naming: keep the exact, proof-checked source in
     // `src/_deobfuscated/` and enrich only the navigable presentation copy.
-    let renamed = recover_readable_names(&exact);
-    let named = renamed
-        .as_ref()
-        .map_or(exact.as_str(), |(source, _)| source.as_str());
-    let inlined = inline_readable_intrinsic_aliases(named);
-    let presented = inlined
-        .as_ref()
-        .map_or(named, |(source, _)| source.as_str());
-    let formatted_result = format_source(presented, &budget).or_else(|_| {
-        // An analyst-only naming pass must never cost the project its normal
-        // readable formatter output if one unusual source resists renaming.
-        format_source(&exact, &budget)
+    let formatted_result = format_readable_source(&exact, &budget).or_else(|_| {
+        // Failed enrichment does not cost the ordinary formatted view; report
+        // zero retained presentation transformations for this fallback.
+        format_source(&exact, &budget).map(|source| ReadableSource {
+            source,
+            presentation: PresentationMetrics::default(),
+        })
     });
-    let (source, formatted, error) = match formatted_result {
-        Ok(source) => (source, true, None),
+    let (source, formatted, presentation, error) = match formatted_result {
+        Ok(result) => (result.source, true, result.presentation, None),
         Err(error) => {
             let error = recoverable_unit_error(error)?;
-            (exact, false, Some(error.to_string()))
+            (
+                exact,
+                false,
+                PresentationMetrics::default(),
+                Some(error.to_string()),
+            )
         }
     };
     let cache = work.join("readable").join(mode.as_str()).join(output_sha);
@@ -279,6 +278,7 @@ fn format_output(
     Ok(ReadableResult {
         path,
         formatted,
+        presentation,
         error,
     })
 }
@@ -616,6 +616,10 @@ fn publish_success(
             "readable_formatted".into(),
             Value::Bool(views.formatted.formatted),
         ),
+        (
+            "initial_readable_presentation".into(),
+            serde_json::to_value(views.formatted.presentation)?,
+        ),
     ]));
     if let Some(error) = &views.formatted.error {
         row_object.insert("readable_format_error".into(), Value::String(error.clone()));
@@ -858,6 +862,7 @@ export {v as t, r as decode, c as panel};
             .context("missing analyst output")?;
         let proof = fs::read_to_string(project.join(proof_path))?;
         let readable = fs::read_to_string(project.join(readable_path))?;
+        assert_eq!(row["initial_readable_presentation"]["renamed_bindings"], 3);
         assert!(proof.contains("var v"), "{proof}");
         assert!(!proof.contains("var Footer"), "{proof}");
         assert!(proof.contains("var r"), "{proof}");
