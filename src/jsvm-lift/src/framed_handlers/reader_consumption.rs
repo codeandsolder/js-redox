@@ -1,6 +1,6 @@
 //! Batch fixed-reader path inventory from one selected lexical bind origin.
 use super::{analyze_generated_contexts, context_linkage::ReaderHypothesis};
-use crate::table_ir::analyze_reader_paths;
+use crate::table_ir::{analyze_reader_paths, reader_paths::ReaderDomains};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::{
@@ -46,22 +46,19 @@ pub fn analyze_handler_reader_paths(
     );
     let linkage = analyze_generated_contexts(carrier, budget)?;
     let hypothesis = linkage.reader_hypothesis(bind_start, context_argument)?;
-    let readers = hypothesis.readers();
-    let effects = hypothesis.cursor_effects();
+    let domains = ReaderDomains {
+        readers: hypothesis.readers(),
+        effects: hypothesis.cursor_effects(),
+        callbacks: hypothesis.callback_readers(),
+    };
     let mut reports = Vec::with_capacity(handlers.len());
     for input in handlers {
         budget.checkpoint()?;
-        reports.push(analyze_file(
-            input,
-            context_argument,
-            &readers,
-            &effects,
-            budget,
-        )?);
+        reports.push(analyze_file(input, context_argument, &domains, budget)?);
     }
     Ok(HandlerReaderPathsReport {
-        schema: "js-handler-reader-paths/v3",
-        interpretation: "conditional source-level direct-reader costs; selected bound context and certified slot values assumed at matched calls; ordinary successful call execution and no exceptional transfer; structural CFG paths may be infeasible; counted-loop refinements assume reader byte domains and exact initialized integer induction, and ranges may overapproximate correlations; unclassified, indirect and implicit effects can change runtime cursor consumption; certified_forward_paths counts both operand readers and other certified forward displacements, not net cursor movement; not instruction lengths, installed-handler identity or payload linkage",
+        schema: "js-handler-reader-paths/v4",
+        interpretation: "conditional source-level direct-reader costs; selected bound context and certified slot values assumed at matched calls; ordinary successful call execution and no exceptional transfer; structural CFG paths may be infeasible; counted-loop refinements assume reader byte domains and exact initialized integer induction, and ranges may overapproximate correlations; unclassified, indirect and implicit effects can change runtime cursor consumption; certified_forward_paths counts fixed operand readers, other certified forward effects, and interprocedural callback-reader displacement ranges, not net cursor movement; not instruction lengths, installed-handler identity or payload linkage",
         hypothesis,
         handlers: reports,
     })
@@ -70,15 +67,14 @@ pub fn analyze_handler_reader_paths(
 fn analyze_file(
     input: &Path,
     context_argument: u32,
-    readers: &std::collections::BTreeMap<String, crate::table_ir::ReaderSpec>,
-    effects: &std::collections::BTreeMap<String, usize>,
+    domains: &ReaderDomains,
     budget: &WorkBudget,
 ) -> Result<HandlerPaths> {
     let source =
         fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
     Ok(HandlerPaths {
         input: input.to_owned(),
-        report: analyze_reader_paths(&source, context_argument, readers, effects, budget)?,
+        report: analyze_reader_paths(&source, context_argument, domains, budget)?,
     })
 }
 

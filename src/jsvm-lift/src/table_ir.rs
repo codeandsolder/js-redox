@@ -1,10 +1,10 @@
 mod argument_origin;
-mod counted_loops;
+pub(crate) mod counted_loops;
 mod handler_ast;
 mod integer_domain;
 mod isolated_context;
 mod reader_limit;
-mod reader_paths;
+pub(crate) mod reader_paths;
 pub(crate) use counted_loops::ReaderSpec;
 pub(crate) use isolated_context::analyze_isolated_context;
 pub(crate) use reader_paths::{analyze_reader_paths, ReaderPathReport};
