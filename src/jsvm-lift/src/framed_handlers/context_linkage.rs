@@ -10,20 +10,21 @@ use super::{
 use crate::{
     global_builtin::{collect_global_aliases, global_constructor, GlobalAliases},
     sha256_hex,
+    stable_origins::{ResolvedOrigin as Resolved, StableOrigins},
 };
 use anyhow::{ensure, Context, Result};
 use jsvm_safe_core::{exact_computed_property_key, ProvenConstantEnvironment};
 use oxc_allocator::Allocator;
 use oxc_ast::{
-    ast::{Argument, Expression, Function, MemberExpression},
+    ast::{Argument, Expression, MemberExpression},
     AstKind,
 };
 use oxc_semantic::{AstNodes, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::{node::NodeId, symbol::SymbolId};
+use oxc_syntax::node::NodeId;
 use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub(super) type Coordinates = [u32; 2];
@@ -269,17 +270,11 @@ impl GeneratedContextReport {
 }
 
 #[derive(Clone, Copy)]
-enum Resolved<'a> {
-    Expression(&'a Expression<'a>),
-    Hoisted(&'a Function<'a>),
-}
-
 pub(super) struct OriginIndex<'s, 'a> {
     pub(super) semantic: &'s Semantic<'a>,
     pub(super) constants: &'s ProvenConstantEnvironment,
     pub(super) globals: &'s GlobalAliases,
-    initializers: HashMap<SymbolId, &'a Expression<'a>>,
-    functions: HashMap<SymbolId, &'a Function<'a>>,
+    origins: StableOrigins<'s, 'a>,
 }
 
 impl<'s, 'a> OriginIndex<'s, 'a> {
@@ -289,93 +284,27 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
         globals: &'s GlobalAliases,
         budget: &WorkBudget,
     ) -> Result<Self, BudgetExceeded> {
-        let mut initializers = HashMap::new();
-        let mut functions = HashMap::new();
-        let facts = constants.binding_facts();
-        let scoping = semantic.scoping();
-        let mut poller = work_budget::BudgetPoller::new(budget, 256);
-        for node in semantic.nodes().iter() {
-            if !poller.poll(1) {
-                break;
-            }
-            match node.kind() {
-                AstKind::VariableDeclaration(declaration) => {
-                    for declarator in &declaration.declarations {
-                        if let (Some(symbol), Some(initializer)) = (
-                            facts.stable_initializer_symbol(scoping, declaration.kind, declarator),
-                            &declarator.init,
-                        ) {
-                            initializers.insert(symbol, initializer);
-                        }
-                    }
-                }
-                AstKind::Function(function) if function.is_declaration() => {
-                    if let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                        functions.insert(symbol, function);
-                    }
-                }
-                _ => {}
-            }
-        }
-        poller.finish()?;
         Ok(Self {
             semantic,
             constants,
             globals,
-            initializers,
-            functions,
+            origins: StableOrigins::new(semantic, constants.binding_facts(), budget)?,
         })
     }
 
-    /// Follow stable simple bindings across lexical scopes. Every alias
-    /// edge requires initialization at that exact occurrence; names and
-    /// textual declaration order alone cannot establish an origin.
     fn resolve(
         &self,
-        mut expression: &'a Expression<'a>,
+        expression: &'a Expression<'a>,
         budget: &WorkBudget,
     ) -> Result<Option<Resolved<'a>>, BudgetExceeded> {
-        let scoping = self.semantic.scoping();
-        let facts = self.constants.binding_facts();
-        let mut seen = HashSet::new();
-        loop {
-            budget.checkpoint()?;
-            expression = expression.without_parentheses();
-            let Expression::Identifier(identifier) = expression else {
-                return Ok(Some(Resolved::Expression(expression)));
-            };
-            let Some(reference) = identifier.reference_id.get() else {
-                return Ok(None);
-            };
-            let Some(symbol) = facts.resolved_symbol(scoping, reference) else {
-                return Ok(facts
-                    .proves_global_reference(scoping, reference)
-                    .then_some(Resolved::Expression(expression)));
-            };
-            if !seen.insert(symbol) {
-                return Ok(None);
-            }
-            if let Some(function) = self.functions.get(&symbol) {
-                let Some(scope) = function.scope_id.get() else {
-                    return Ok(None);
-                };
-                return Ok(
-                    (facts.hoisted_callable_at(scoping, expression, scope) == Some(symbol))
-                        .then_some(Resolved::Hoisted(function)),
-                );
-            }
-            let Some(initializer) = self.initializers.get(&symbol) else {
-                return Ok(None);
-            };
-            if self
-                .constants
-                .initialized_binding_read(expression, scoping, budget)?
-                != Some(symbol)
-            {
-                return Ok(None);
-            }
-            expression = initializer;
-        }
+        self.origins
+            .resolve(expression, budget, |expression, symbol| {
+                Ok(self.constants.initialized_binding_read(
+                    expression,
+                    self.semantic.scoping(),
+                    budget,
+                )? == Some(symbol))
+            })
     }
 
     fn generated(

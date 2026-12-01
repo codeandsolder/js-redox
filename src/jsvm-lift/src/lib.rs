@@ -21,6 +21,7 @@ mod report_markdown;
 pub mod scan_report;
 pub mod scanner;
 pub mod source_text;
+mod stable_origins;
 pub mod state_flatten;
 pub mod static_calls;
 pub mod static_execution_witness;
