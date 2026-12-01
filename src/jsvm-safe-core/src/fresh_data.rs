@@ -11,10 +11,9 @@ use crate::value_eval::{
     eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter, Value,
 };
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BindingPattern, Expression, ForStatement,
-    IdentifierReference, MemberExpression, ObjectMethodKind, ObjectPropertyKind, Program,
-    SimpleAssignmentTarget, Statement, VariableDeclaration, VariableDeclarationKind,
-    VariableDeclarator,
+    Argument, BindingPattern, Expression, ForStatement, IdentifierReference, MemberExpression,
+    ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::Scoping;
@@ -29,6 +28,7 @@ use work_budget::{BudgetExceeded, WorkBudget};
 
 mod activation;
 mod arguments;
+mod arrays;
 mod cells;
 mod chains;
 mod copy_properties;
@@ -1314,70 +1314,6 @@ impl Analyzer<'_, '_> {
             fact,
             inert: test.inert && left.inert && right.inert,
         }
-    }
-
-    fn array_expression(
-        &mut self,
-        array: &oxc_ast::ast::ArrayExpression<'_>,
-        environment: &mut Environment,
-    ) -> Evaluation {
-        let mut data = OwnData::new(AllocationKind::Array);
-        let mut inert = true;
-        let mut next_index = Some(0_u32);
-        for element in &array.elements {
-            if !environment.reachable() {
-                return Evaluation::default();
-            }
-            if let ArrayExpressionElement::SpreadElement(spread) = element {
-                let source = self.expression(&spread.argument, environment);
-                let Some(collection) = self.collect_iterable(source.fact.as_ref(), environment)
-                else {
-                    return self.barrier(environment);
-                };
-                if !environment.reachable() {
-                    return Evaluation::default();
-                }
-                if let Some(mut index) = next_index {
-                    for value in collection.values {
-                        let Some(next) = index.checked_add(1) else {
-                            return self.intrinsic_failure(environment);
-                        };
-                        data.define_data(index.to_string(), value);
-                        index = next;
-                    }
-                    if collection.complete {
-                        next_index = Some(index);
-                    } else {
-                        data.unknown_array_tail(index);
-                        next_index = None;
-                    }
-                }
-                inert = false;
-                continue;
-            }
-            let value = if matches!(element, ArrayExpressionElement::Elision(_)) {
-                None
-            } else {
-                let Some(expression) = element.as_expression() else {
-                    return self.barrier(environment);
-                };
-                let result = self.expression(expression, environment);
-                inert &= result.inert;
-                Some(result.fact)
-            };
-            if let Some(index) = next_index {
-                if let Some(value) = value {
-                    data.define_data(index.to_string(), value);
-                }
-                let Some(next) = index.checked_add(1) else {
-                    return self.intrinsic_failure(environment);
-                };
-                next_index = Some(next);
-            }
-        }
-        let length = next_index.map(|length| Fact::Primitive(Value::Number(f64::from(length))));
-        data.define_data("length".into(), length);
-        self.allocate(environment, data, inert)
     }
 
     fn object_expression(

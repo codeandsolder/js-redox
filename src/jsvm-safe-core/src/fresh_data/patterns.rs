@@ -322,19 +322,24 @@ impl Analyzer<'_, '_> {
                         &rest.target,
                         &mut path.environment,
                     );
-                    if path.environment.reachable() {
-                        let destination = destination?;
-                        let value = analyzer.iterator_rest(&mut path.record, &mut path.environment);
+                    if !path.environment.reachable() {
+                        return Some(Vec::new());
+                    }
+                    let destination = destination?;
+                    let mut completed = Vec::new();
+                    for (value, mut environment) in analyzer.iterator_rest(path)? {
                         analyzer.write_destination(
                             &destination,
                             value.as_ref(),
-                            &mut path.environment,
+                            &mut environment,
                         )?;
+                        completed.push(environment);
                     }
+                    Some(completed)
                 } else {
                     analyzer.close_iterator(&path.record, &mut path.environment)?;
+                    Some(vec![path.environment])
                 }
-                Some(path.environment)
             },
         )
     }
