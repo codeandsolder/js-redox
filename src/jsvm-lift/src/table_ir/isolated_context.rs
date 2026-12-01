@@ -112,7 +112,7 @@ fn analyze(source: &str, index: u32, budget: &WorkBudget) -> Result<Outcome> {
     })
 }
 
-pub(crate) fn analyze_isolated_context(
+pub fn analyze_isolated_context(
     source: &str,
     index: u32,
     budget: &WorkBudget,
@@ -170,6 +170,11 @@ mod tests {
             "delete arguments[0]; arguments[0].x()",
             "const a = arguments; a[0] = other; arguments[0].x()",
             "arguments[0](); arguments[0].x()",
+            "(arguments[0])?.(); arguments[0].x()",
+            "[arguments[0]] = others; arguments[0].x()",
+            "for (arguments[0] of others) {} arguments[0].x()",
+            "sink(...arguments); arguments[0].x()",
+            "arguments[Symbol.iterator]; arguments[0].x()",
             "arguments[0]`tag`; arguments[0].x()",
             "const f = () => arguments[0] = other; arguments[0].x()",
             "eval('arguments[0]=other'); arguments[0].x()",
@@ -189,7 +194,7 @@ mod tests {
 
     #[test]
     fn accepts_explicit_other_index_and_parenthesized_receiver() -> Result<()> {
-        let source = "function anonymous(){const n=(arguments)['2']; n['x'](); arguments[0].other(); (arguments[2]).x++;}";
+        let source = "function anonymous(){const n=(arguments)['2']; n['x'](); arguments[0].other(); (arguments[2]).x++; sink(arguments['length']); { const arguments = other; arguments[2].fake(); }}";
         let result = serde_json::to_value(analyze_isolated_context(
             source,
             2,

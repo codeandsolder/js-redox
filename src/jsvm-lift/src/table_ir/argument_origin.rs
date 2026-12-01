@@ -45,6 +45,24 @@ fn exposes_receiver(kind: AstKind<'_>, span: Span) -> bool {
     }
 }
 
+// The specified argument is assumed present, hence preceding indices
+// are own data too. Only those indices and the own length are admitted.
+fn computed_key(
+    member: &oxc_ast::ast::ComputedMemberExpression<'_>,
+    index: u32,
+) -> Option<Option<u64>> {
+    if let Some(key) = crate::ast_utils::numeric_u64(&member.expression) {
+        return (key <= u64::from(index)).then_some(Some(key));
+    }
+    let name = member.static_property_name()?;
+    let text = name.as_str()?;
+    if text == "length" {
+        return Some(None);
+    }
+    let key = text.parse::<u64>().ok()?;
+    (key <= u64::from(index) && key.to_string() == text).then_some(Some(key))
+}
+
 /// Audit all references, including nested arrows which capture the outer
 /// arguments object. A local shadow is not that object. Unknown or mutable
 /// arguments-object access disables this origin for the entire handler.
@@ -95,25 +113,10 @@ pub(super) fn analyze(
             AstKind::ComputedMemberExpression(member)
                 if member.object.span() == receiver_span && !member.optional =>
             {
-                let key = crate::ast_utils::numeric_u64(&member.expression);
-                let name = member.static_property_name();
-                let name = match name {
-                    Some(name) => name.as_str(),
-                    None => None,
+                let Some(key) = computed_key(member, index) else {
+                    return Ok(ArgumentOrigin::Unavailable("unknown_argument_property"));
                 };
-                if name == Some("length") {
-                    None
-                } else {
-                    let key = key.or_else(|| {
-                        let text = name?;
-                        let key = text.parse::<u64>().ok()?;
-                        (key.to_string() == text).then_some(key)
-                    });
-                    match key {
-                        Some(key) if key <= u64::from(index) => Some(key),
-                        _ => return Ok(ArgumentOrigin::Unavailable("unknown_argument_property")),
-                    }
-                }
+                key
             }
             AstKind::StaticMemberExpression(member)
                 if member.object.span() == receiver_span
