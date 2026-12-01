@@ -69,7 +69,7 @@ struct ContextOrigins<'s, 'a> {
     budget: &'s WorkBudget,
 }
 
-impl<'s, 'a> ContextOrigins<'s, 'a> {
+impl<'a> ContextOrigins<'_, 'a> {
     fn path(
         &self,
         mut expression: &'a Expression<'a>,
@@ -150,7 +150,7 @@ fn callable_span(origin: &ResolvedOrigin<'_>) -> Option<Span> {
         ResolvedOrigin::Expression(Expression::ArrowFunctionExpression(function)) => {
             Some(function.span)
         }
-        _ => None,
+        ResolvedOrigin::Expression(_) => None,
     }
 }
 

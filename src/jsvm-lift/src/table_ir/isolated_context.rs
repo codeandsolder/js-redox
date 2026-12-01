@@ -307,10 +307,7 @@ mod tests {
             calls[2]["source"]["function_span"],
             bodies[0]["function_span"]
         );
-        assert!(result["calls"]
-            .as_array()
-            .context("immediate direct calls")?
-            .is_empty());
+        assert_eq!(result["calls"], serde_json::json!([]));
         Ok(())
     }
 
