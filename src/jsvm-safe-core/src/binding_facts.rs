@@ -503,10 +503,21 @@ impl BindingFacts {
             let Some(&function) = self.hoisted_function_bindings.get(&function_scope) else {
                 return Ok(false);
             };
-            if !self.is_private(scoping, function)
+            let function_owner = scoping.symbol_scope_id(function);
+            let owner_flags = scoping.scope_flags(function_owner);
+            // Sloppy block declarations can also install an Annex B var
+            // binding. Its observations need not resolve to this lexical
+            // symbol, so the lexical reference graph is not closed.
+            let has_possible_annex_b_alias = !owner_flags.is_var()
+                && !owner_flags.is_strict_mode()
+                && !scoping
+                    .symbol_flags(function)
+                    .contains(oxc_syntax::symbol::SymbolFlags::AsyncOrGeneratorFunction);
+            if has_possible_annex_b_alias
+                || !self.is_private(scoping, function)
                 || !self.hoisted_callable_declaration(scoping, function, function_scope)
                 || !scoping
-                    .scope_ancestors(scoping.symbol_scope_id(function))
+                    .scope_ancestors(function_owner)
                     .any(|ancestor| ancestor == owner)
             {
                 return Ok(false);

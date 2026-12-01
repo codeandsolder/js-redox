@@ -2671,6 +2671,8 @@ fn depythonify_safe_deob_direct_decoder_runtime_equivalence() -> Result<()> {
         "function f(flag){if(flag){var t=['YQ=='];return make()}function d(i){return atob(t[i])}function make(){return function(x=d(0)){return x}}}[f(false),f(true)()];",
         "function f(flag){if(flag){var t=['YQ=='];return make()}function d(i){return atob(t[i])}function make(){return {get value(){return d(0)}}}}[f(false),f(true).value];",
         "function f(flag){let out=[];for(let i=0;i<2;i++){if(flag){let t=['YQ=='];function d(j){return atob(t[j])}function g(){return ()=>d(0)}out.push(g())}}return out}f(true).map(g=>g());",
+        "function f(){var g;function invoke(){return g()}function d(i){return atob(t[i])}{function g(){return d(0)}try{events.push(invoke())}catch(e){events.push(e.name)}var t=['YQ=='];return g()}}f();",
+        "function f(){'use strict';function d(i){return atob(t[i])}{function g(){return d(0)}var t=['YQ=='];return g()}}f();",
 
         "const t=['YQ=='];function d(i){return atob(t[i])}function f(){eval('var d=()=>7');return d(0)}f();",
         "const t=['YQ=='];function d(i){return atob(t[i])}eval('d=()=>7');d(0);",

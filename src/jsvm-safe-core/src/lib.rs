@@ -9119,6 +9119,8 @@ use();
             ("const t=['YQ=='];function g(){return d(0)}g=other;sink(g)",0),
             ("const t=['YQ=='];function g(){return d(0)}eval('g()');sink(g)",0),
             ("if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)} sink(g)",0),
+            ("var g;function invoke(){return g()}{function g(){return d(0)}try{invoke()}catch(e){}var t=['YQ=='];sink(g)}",0),
+            ("'use strict';{function g(){return d(0)}var t=['YQ=='];sink(g)}",1),
         ];
         for (body, expected) in cases {
             let source = format!("function outer(flag){{{body};{decoder}}}outer(true);");
