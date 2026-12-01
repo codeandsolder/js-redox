@@ -4,7 +4,7 @@ use jsvm_safe_core::BindingFacts;
 use oxc_ast::ast::{Program, VariableDeclaration};
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::Scoping;
-use oxc_syntax::symbol::SymbolId;
+use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Copy-initializers carry descriptive roles between stable lexical cells.
@@ -54,9 +54,61 @@ impl<'a> Visit<'a> for CopyRoles<'_> {
     }
 }
 
+/// Keep handler-local naming evidence from escaping through copy components.
+#[derive(Default)]
+struct ComponentEvidence {
+    global: NameAgreement,
+    scoped: BTreeMap<ScopeId, NameAgreement>,
+}
+
+impl ComponentEvidence {
+    fn at(&mut self, context: Option<ScopeId>) -> &mut NameAgreement {
+        match context {
+            Some(scope) => self.scoped.entry(scope).or_default(),
+            None => &mut self.global,
+        }
+    }
+
+    fn observe_symbol(
+        &mut self,
+        scoping: &Scoping,
+        symbol: SymbolId,
+        source_name: Option<&str>,
+        roles: Option<&NamedRoles>,
+    ) {
+        let context = scoping
+            .scope_ancestors(scoping.symbol_scope_id(symbol))
+            .find(|&scope| scoping.scope_flags(scope).is_catch_clause());
+        let original = scoping.symbol_name(symbol);
+        if !minified_binding(original) && meaningful_property_name(original) {
+            self.at(context).observe(original);
+        }
+        if let Some(name) = source_name {
+            self.at(context).observe(name);
+        }
+        if let Some(role) = roles {
+            self.global.merge(&role.exported);
+            for (&context, property) in &role.property {
+                self.at(context).merge(property);
+            }
+        }
+    }
+
+    fn for_symbol(&self, scoping: &Scoping, symbol: SymbolId) -> NameAgreement {
+        let mut agreement = self.global.clone();
+        for ancestor in scoping.scope_ancestors(scoping.symbol_scope_id(symbol)) {
+            if let Some(role) = self.scoped.get(&ancestor) {
+                agreement.merge(role);
+            }
+        }
+        agreement
+    }
+}
+
 pub(super) fn copy_role_candidates(
     program: &Program<'_>,
     scoping: &Scoping,
+    source_names: &BTreeMap<SymbolId, String>,
     direct: &BTreeMap<SymbolId, Vec<String>>,
     roles: &BTreeMap<SymbolId, NamedRoles>,
 ) -> BTreeMap<SymbolId, Vec<String>> {
@@ -75,21 +127,14 @@ pub(super) fn copy_role_candidates(
         }
         let mut members = vec![root];
         let mut pending = vec![root];
-        let mut agreement = NameAgreement::default();
+        let mut evidence = ComponentEvidence::default();
         while let Some(symbol) = pending.pop() {
-            let original = scoping.symbol_name(symbol);
-            if !minified_binding(original) && meaningful_property_name(original) {
-                agreement.observe(original);
-            }
-            for name in direct.get(&symbol).into_iter().flatten() {
-                agreement.observe(name);
-            }
-            if roles.get(&symbol).is_some_and(|role| {
-                matches!(role.exported, NameAgreement::Ambiguous)
-                    || matches!(role.property, NameAgreement::Ambiguous)
-            }) {
-                agreement = NameAgreement::Ambiguous;
-            }
+            evidence.observe_symbol(
+                scoping,
+                symbol,
+                source_names.get(&symbol).map(String::as_str),
+                roles.get(&symbol),
+            );
             for &neighbor in copies.adjacent.get(&symbol).into_iter().flatten() {
                 if visited.insert(neighbor) {
                     members.push(neighbor);
@@ -97,23 +142,25 @@ pub(super) fn copy_role_candidates(
                 }
             }
         }
-        let Some(name) = agreement.unique() else {
-            continue;
-        };
-        if name.len() > 80 {
-            continue;
-        }
-        let alias = format!("{name}Alias");
         members.sort_unstable();
-        let mut ordinal = 0;
+        let mut ordinals = BTreeMap::<String, usize>::new();
         for symbol in members {
             if minified_binding(scoping.symbol_name(symbol)) && !direct.contains_key(&symbol) {
-                ordinal += 1;
+                let agreement = evidence.for_symbol(scoping, symbol);
+                let Some(name) = agreement.unique() else {
+                    continue;
+                };
+                if name.len() > 80 {
+                    continue;
+                }
+                let alias = format!("{name}Alias");
+                let ordinal = ordinals.entry(name.to_owned()).or_default();
+                *ordinal += 1;
                 let mut names = vec![name.to_owned()];
                 if alias.len() <= 80 {
                     names.push(alias.clone());
                 }
-                if ordinal > 1 {
+                if *ordinal > 1 {
                     let numbered = format!("{alias}{ordinal}");
                     if numbered.len() <= 80 {
                         names.push(numbered);
