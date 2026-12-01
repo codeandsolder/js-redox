@@ -38,7 +38,7 @@ struct Evaluator<'s, 'a> {
     trace: Evaluation,
 }
 
-impl<'s, 'a> Evaluator<'s, 'a> {
+impl<'a> Evaluator<'_, 'a> {
     fn checked<T>(&mut self, result: Result<T, BudgetExceeded>) -> Option<T> {
         match result {
             Ok(value) => Some(value),
@@ -344,9 +344,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     }
 
     fn activate(&mut self, callable: Callable<'a>, arguments: &[Value]) -> Option<Value> {
-        let (root, _, parameters) = callable.activation()?;
         // Bound native recursion just as the general fresh-data activation interpreter does.
         const MAX_ACTIVATION_DEPTH: usize = 32;
+        let (root, _, parameters) = callable.activation()?;
         if parameters.rest.is_some()
             || self.frames.len() >= MAX_ACTIVATION_DEPTH
             || parameters.items.len() != arguments.len()

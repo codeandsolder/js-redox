@@ -210,8 +210,8 @@ fn framing(trace: &Evaluation, origin: StreamOrigin) -> Option<Framing> {
     })
 }
 
-pub(super) fn discover<'a>(
-    index: &OriginIndex<'_, 'a>,
+pub(super) fn discover(
+    index: &OriginIndex<'_, '_>,
     bind_sites: &[BindSite],
     allocations: &BTreeMap<Coordinates, Allocation>,
     budget: &WorkBudget,
