@@ -1,5 +1,5 @@
 use crate::decoder_encoding::{
-    decode_fixed_base64_latin1, decode_lower_alphabet_base64_rc4, decode_lower_alphabet_base64_uri,
+    decode_fixed_base64_utf16, decode_lower_alphabet_base64_rc4, decode_lower_alphabet_base64_uri,
     decode_standard_base64_latin1,
 };
 mod callable_observation;
@@ -16,9 +16,9 @@ use crate::value_eval::{
 use crate::{
     argument_integer, array_element, expression_integer, fragment, statically_resolved_symbol,
     statically_unresolved_global_reference, string_literal_value, symbol_has_only_read_references,
-    symbol_of, template_element_value,
+    template_element_value,
 };
-use fixed_base64_proof::fixed_base64_algorithm_proven;
+use fixed_base64_proof::prove_fixed_base64_algorithm;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Expression, Statement, VariableDeclarationKind,
 };
@@ -143,179 +143,6 @@ fn partial_decoder_arrays(
         .candidates
         .retain(|candidate| symbol_has_only_read_references(scoping, candidate.symbol));
     collector.candidates
-}
-
-fn fixed_decoder_loop_shape(statement: &Statement<'_>) -> bool {
-    let Statement::ForStatement(statement) = statement else {
-        return false;
-    };
-    match &statement.body {
-        Statement::ExpressionStatement(_) => true,
-        // The generic sequence splitter may already have turned the decoder's
-        // six comma-separated loop operations into six expression statements.
-        Statement::BlockStatement(block) => {
-            block.body.len() == 6
-                && block
-                    .body
-                    .iter()
-                    .all(|statement| matches!(statement, Statement::ExpressionStatement(_)))
-        }
-        _ => false,
-    }
-}
-
-fn fixed_decoder_control_shape(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
-    if body.statements.len() != 3 {
-        return false;
-    }
-    let first = matches!(
-        &body.statements[0],
-        Statement::IfStatement(statement)
-            if statement.alternate.is_none()
-                && matches!(&statement.consequent, Statement::ReturnStatement(_))
-    );
-    let second = fixed_decoder_loop_shape(&body.statements[1]);
-    let third = matches!(&body.statements[2], Statement::ReturnStatement(_));
-    first && second && third
-}
-
-fn fixed_decoder_iife_body_shape(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
-    if !(3..=6).contains(&body.statements.len())
-        || !matches!(body.statements.last(), Some(Statement::ReturnStatement(_)))
-    {
-        return false;
-    }
-
-    let mut loops = 0usize;
-    for statement in &body.statements[..body.statements.len() - 1] {
-        match statement {
-            Statement::VariableDeclaration(_) | Statement::ExpressionStatement(_) => {}
-            Statement::BlockStatement(block)
-                if block
-                    .body
-                    .iter()
-                    .all(|statement| matches!(statement, Statement::ExpressionStatement(_))) => {}
-            Statement::ForStatement(_) if fixed_decoder_loop_shape(statement) => loops += 1,
-            _ => return false,
-        }
-    }
-    loops == 1
-}
-
-struct FixedDecoderCallProbe<'c> {
-    scoping: &'c Scoping,
-    aliases: &'c HashMap<SymbolId, u32>,
-    function_span: Span,
-    valid: bool,
-}
-
-impl<'a> Visit<'a> for FixedDecoderCallProbe<'_> {
-    fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
-        if !self.valid {
-            return;
-        }
-        let Some(reference_id) = identifier.reference_id.get() else {
-            self.valid = false;
-            return;
-        };
-        let reference = self.scoping.get_reference(reference_id);
-        match reference.symbol_id() {
-            Some(symbol) => {
-                let declaration = self.scoping.symbol_span(symbol);
-                let local = self.function_span.start <= declaration.start
-                    && declaration.end <= self.function_span.end;
-                if !local && !self.aliases.contains_key(&symbol) {
-                    self.valid = false;
-                }
-            }
-            None if identifier.name.as_str() == "String" => {}
-            None => self.valid = false,
-        }
-    }
-
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !self.valid || call.optional || call.arguments.iter().any(Argument::is_spread) {
-            self.valid = false;
-            return;
-        }
-        let allowed = match &call.callee {
-            Expression::Identifier(identifier) => identifier
-                .reference_id
-                .get()
-                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .is_some_and(|symbol| self.aliases.contains_key(&symbol)),
-            Expression::StaticMemberExpression(member) if !member.optional => {
-                let property = member.property.name.as_str();
-                if matches!(property, "replace" | "indexOf" | "charAt") {
-                    true
-                } else {
-                    property == "fromCharCode"
-                        && matches!(&member.object, Expression::Identifier(object)
-                        if object.name.as_str() == "String"
-                            && symbol_of(self.scoping, &member.object).is_none())
-                }
-            }
-            _ => false,
-        };
-        if !allowed {
-            self.valid = false;
-            return;
-        }
-        walk::walk_call_expression(self, call);
-    }
-
-    fn visit_function(&mut self, _function: &oxc_ast::ast::Function<'a>, _flags: ScopeFlags) {
-        self.valid = false;
-    }
-}
-
-fn fixed_decoder_iife_calls_proven(
-    function: &oxc_ast::ast::Function<'_>,
-    scoping: &Scoping,
-    aliases: &HashMap<SymbolId, u32>,
-) -> bool {
-    let Some(body) = function.body.as_ref() else {
-        return false;
-    };
-    let mut probe = FixedDecoderCallProbe {
-        scoping,
-        aliases,
-        function_span: function.span,
-        valid: true,
-    };
-    for statement in &body.statements {
-        probe.visit_statement(statement);
-        if !probe.valid {
-            return false;
-        }
-    }
-    true
-}
-
-fn fixed_decoder_iife_function<'a>(
-    body: &'a oxc_ast::ast::FunctionBody<'a>,
-) -> Option<&'a oxc_ast::ast::Function<'a>> {
-    if !(1..=2).contains(&body.statements.len()) {
-        return None;
-    }
-    let Statement::ReturnStatement(statement) = body.statements.last()? else {
-        return None;
-    };
-    let Expression::ConditionalExpression(conditional) = statement.argument.as_ref()? else {
-        return None;
-    };
-    let Expression::CallExpression(call) = &conditional.consequent else {
-        return None;
-    };
-    if call.optional || call.arguments.len() != 1 || call.arguments[0].is_spread() {
-        return None;
-    }
-    let function = rotation_iife_function(&call.callee)?;
-    function
-        .body
-        .as_ref()
-        .is_some_and(|body| fixed_decoder_iife_body_shape(body))
-        .then_some(function)
 }
 
 #[derive(Debug, Clone)]
@@ -1063,7 +890,6 @@ fn eval_from_char_code_concat(
     expression: &Expression<'_>,
     scoping: &Scoping,
     aliases: &HashMap<SymbolId, u32>,
-    used_aliases: &mut HashSet<SymbolId>,
 ) -> Option<String> {
     match expression {
         Expression::StringLiteral(literal) => string_literal_value(literal),
@@ -1071,11 +897,11 @@ fn eval_from_char_code_concat(
             template.quasis.first().and_then(template_element_value)
         }
         Expression::ParenthesizedExpression(parenthesized) => {
-            eval_from_char_code_concat(&parenthesized.expression, scoping, aliases, used_aliases)
+            eval_from_char_code_concat(&parenthesized.expression, scoping, aliases)
         }
         Expression::BinaryExpression(binary) if binary.operator.as_str() == "+" => {
-            let left = eval_from_char_code_concat(&binary.left, scoping, aliases, used_aliases)?;
-            let right = eval_from_char_code_concat(&binary.right, scoping, aliases, used_aliases)?;
+            let left = eval_from_char_code_concat(&binary.left, scoping, aliases)?;
+            let right = eval_from_char_code_concat(&binary.right, scoping, aliases)?;
             Some(format!("{left}{right}"))
         }
         Expression::CallExpression(call) if !call.optional && !call.arguments.is_empty() => {
@@ -1095,99 +921,10 @@ fn eval_from_char_code_concat(
                 })
                 .collect::<Option<Vec<_>>>()?;
             let value = String::from_utf16(&units).ok()?;
-            used_aliases.insert(symbol);
             Some(value)
         }
         _ => None,
     }
-}
-
-struct FixedAlphabetProbe<'c> {
-    scoping: &'c Scoping,
-    aliases: &'c HashMap<SymbolId, u32>,
-    candidates: Vec<(String, HashSet<SymbolId>)>,
-}
-
-impl FixedAlphabetProbe<'_> {
-    fn consider(&mut self, expression: &Expression<'_>) {
-        let mut used_aliases = HashSet::new();
-        let Some(value) =
-            eval_from_char_code_concat(expression, self.scoping, self.aliases, &mut used_aliases)
-        else {
-            return;
-        };
-        if is_base64_alphabet(&value) {
-            self.candidates.push((value, used_aliases));
-        }
-    }
-}
-
-impl<'a> Visit<'a> for FixedAlphabetProbe<'_> {
-    fn visit_function(&mut self, _function: &oxc_ast::ast::Function<'a>, _flags: ScopeFlags) {}
-
-    fn visit_arrow_function_expression(
-        &mut self,
-        _function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
-        // Alphabets assigned inside deferred nested functions do not
-        // exist at the point the decoder body executes.
-    }
-
-    fn visit_variable_declarator(&mut self, declarator: &oxc_ast::ast::VariableDeclarator<'a>) {
-        if let Some(initializer) = &declarator.init {
-            self.consider(initializer);
-        }
-        walk::walk_variable_declarator(self, declarator);
-    }
-
-    fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        self.consider(&assignment.right);
-        walk::walk_assignment_expression(self, assignment);
-    }
-}
-
-fn fixed_alphabet_for_function(
-    function: &oxc_ast::ast::Function<'_>,
-    symbol: SymbolId,
-    scoping: &Scoping,
-    aliases: &HashMap<SymbolId, u32>,
-    reference_spans: &HashMap<ReferenceId, Span>,
-) -> Option<String> {
-    let body = function.body.as_ref()?;
-    let alphabet_body = fixed_decoder_iife_function(body)
-        .and_then(|nested| nested.body.as_ref())
-        .unwrap_or(body);
-    let mut probe = FixedAlphabetProbe {
-        scoping,
-        aliases,
-        candidates: Vec::new(),
-    };
-    for statement in &alphabet_body.statements {
-        probe.visit_statement(statement);
-    }
-    probe.candidates.sort_by(|left, right| left.0.cmp(&right.0));
-    probe.candidates.dedup_by(|left, right| left.0 == right.0);
-    let [(alphabet, used_aliases)] = probe.candidates.as_slice() else {
-        return None;
-    };
-    if used_aliases.is_empty() {
-        return Some(alphabet.clone());
-    }
-    let initialized_after = used_aliases
-        .iter()
-        .filter_map(|alias| aliases.get(alias))
-        .copied()
-        .max()?;
-    let all_uses_after_initialization =
-        scoping
-            .get_resolved_reference_ids(symbol)
-            .iter()
-            .all(|reference_id| {
-                reference_spans
-                    .get(reference_id)
-                    .is_some_and(|span| span.start >= initialized_after)
-            });
-    all_uses_after_initialization.then(|| alphabet.clone())
 }
 
 fn unparenthesized<'a>(mut expression: &'a Expression<'a>) -> &'a Expression<'a> {
@@ -1209,179 +946,6 @@ fn formal_parameters_have_no_runtime_effects(params: &oxc_ast::ast::FormalParame
         .rest
         .as_ref()
         .is_none_or(|rest| matches!(rest.rest.argument, BindingPattern::BindingIdentifier(_)))
-}
-
-/// Scoped IIFE guards must prove the exact table-load/alias pattern.
-fn string_literal_via_aliases(
-    expression: &Expression<'_>,
-    scoping: &Scoping,
-    aliases: &HashMap<SymbolId, u32>,
-) -> bool {
-    let mut used = HashSet::new();
-    eval_from_char_code_concat(expression, scoping, aliases, &mut used).as_deref() == Some("string")
-}
-
-fn typeof_table_assignment<'a>(
-    expression: &'a Expression<'a>,
-) -> Option<(&'a str, &'a str, &'a str)> {
-    let Expression::UnaryExpression(unary) = unparenthesized(expression) else {
-        return None;
-    };
-    if unary.operator.as_str() != "typeof" {
-        return None;
-    }
-    let Expression::AssignmentExpression(assignment) = unparenthesized(&unary.argument) else {
-        return None;
-    };
-    if assignment.operator.as_str() != "=" {
-        return None;
-    }
-    let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(alias) = &assignment.left else {
-        return None;
-    };
-    let Expression::ComputedMemberExpression(member) = unparenthesized(&assignment.right) else {
-        return None;
-    };
-    let Expression::Identifier(table) = unparenthesized(&member.object) else {
-        return None;
-    };
-    let Expression::Identifier(index) = unparenthesized(&member.expression) else {
-        return None;
-    };
-    Some((
-        alias.name.as_str(),
-        table.name.as_str(),
-        index.name.as_str(),
-    ))
-}
-
-fn typeof_identifier<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
-    let Expression::UnaryExpression(unary) = unparenthesized(expression) else {
-        return None;
-    };
-    if unary.operator.as_str() != "typeof" {
-        return None;
-    }
-    let Expression::Identifier(identifier) = unparenthesized(&unary.argument) else {
-        return None;
-    };
-    Some(identifier.name.as_str())
-}
-
-fn preceding_table_load<'a>(
-    body: &'a oxc_ast::ast::FunctionBody<'a>,
-    alias: &str,
-) -> Option<(&'a str, &'a str)> {
-    let [Statement::VariableDeclaration(declaration), Statement::ReturnStatement(_)] =
-        body.statements.as_slice()
-    else {
-        return None;
-    };
-    let [declarator] = declaration.declarations.as_slice() else {
-        return None;
-    };
-    let BindingPattern::BindingIdentifier(id) = &declarator.id else {
-        return None;
-    };
-    if id.name.as_str() != alias {
-        return None;
-    }
-    let Expression::ComputedMemberExpression(member) = declarator.init.as_ref()? else {
-        return None;
-    };
-    let Expression::Identifier(table) = unparenthesized(&member.object) else {
-        return None;
-    };
-    let Expression::Identifier(index) = unparenthesized(&member.expression) else {
-        return None;
-    };
-    Some((table.name.as_str(), index.name.as_str()))
-}
-
-fn fixed_decoder_iife_wrapper_proven(
-    function: &oxc_ast::ast::Function<'_>,
-    scoping: &Scoping,
-    aliases: &HashMap<SymbolId, u32>,
-) -> bool {
-    let Some(body) = function.body.as_ref() else {
-        return false;
-    };
-    let Some(nested) = fixed_decoder_iife_function(body) else {
-        return false;
-    };
-    if !fixed_decoder_iife_calls_proven(nested, scoping, aliases) {
-        return false;
-    }
-    let Some(Statement::ReturnStatement(statement)) = body.statements.last() else {
-        return false;
-    };
-    let Some(Expression::ConditionalExpression(conditional)) = statement.argument.as_ref() else {
-        return false;
-    };
-    let Expression::BinaryExpression(test) = unparenthesized(&conditional.test) else {
-        return false;
-    };
-    if !matches!(test.operator.as_str(), "==" | "===") {
-        return false;
-    }
-
-    let guard = typeof_table_assignment(&test.left).map_or_else(
-        || match typeof_table_assignment(&test.right) {
-            Some(parts) => {
-                string_literal_via_aliases(&test.left, scoping, aliases).then_some(parts)
-            }
-            None if string_literal_via_aliases(&test.right, scoping, aliases) => {
-                typeof_identifier(&test.left).and_then(|alias| {
-                    preceding_table_load(body, alias).map(|(table, index)| (alias, table, index))
-                })
-            }
-            None if string_literal_via_aliases(&test.left, scoping, aliases) => {
-                typeof_identifier(&test.right).and_then(|alias| {
-                    preceding_table_load(body, alias).map(|(table, index)| (alias, table, index))
-                })
-            }
-            None => None,
-        },
-        |parts| string_literal_via_aliases(&test.right, scoping, aliases).then_some(parts),
-    );
-    let Some((alias, _table, index)) = guard else {
-        return false;
-    };
-    if function
-        .params
-        .items
-        .first()
-        .and_then(|param| match &param.pattern {
-            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
-            _ => None,
-        })
-        != Some(index)
-    {
-        return false;
-    }
-
-    let Expression::CallExpression(call) = unparenthesized(&conditional.consequent) else {
-        return false;
-    };
-    let Some(called_nested) = rotation_iife_function(&call.callee) else {
-        return false;
-    };
-    if !std::ptr::eq(called_nested, nested)
-        || call.arguments.len() != 1
-        || call.arguments[0]
-            .as_expression()
-            .and_then(|argument| match unparenthesized(argument) {
-                Expression::Identifier(id) => Some(id.name.as_str()),
-                _ => None,
-            })
-            != Some(alias)
-    {
-        return false;
-    }
-    matches!(
-        unparenthesized(&conditional.alternate),
-        Expression::Identifier(id) if id.name.as_str() == alias
-    )
 }
 
 fn indexed_table_symbol(
@@ -1520,107 +1084,49 @@ fn standard_base64_table_for_function(
     }
 }
 
-fn indexed_table_symbols_for_function(
-    function: &oxc_ast::ast::Function<'_>,
-    scoping: &Scoping,
-) -> Vec<SymbolId> {
-    struct Probe<'c> {
-        scoping: &'c Scoping,
-        index_symbol: SymbolId,
-        tables: Vec<SymbolId>,
-    }
-    impl<'a> Visit<'a> for Probe<'_> {
-        fn visit_function(&mut self, _function: &oxc_ast::ast::Function<'a>, _flags: ScopeFlags) {
-            // Reads inside nested functions do not execute as part of this decoder
-            // invocation and must not contaminate the candidate table set.
-        }
-
-        fn visit_arrow_function_expression(
-            &mut self,
-            _function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-        ) {
-            // Same boundary as nested function expressions/declarations above.
-        }
-
-        fn visit_computed_member_expression(
-            &mut self,
-            member: &oxc_ast::ast::ComputedMemberExpression<'a>,
-        ) {
-            if !member.optional {
-                if let Expression::Identifier(index) = unparenthesized(&member.expression) {
-                    if index.reference_id.get().is_some_and(|reference_id| {
-                        statically_resolved_symbol(self.scoping, reference_id)
-                            == Some(self.index_symbol)
-                    }) {
-                        if let Expression::Identifier(table) = unparenthesized(&member.object) {
-                            if let Some(reference_id) = table.reference_id.get() {
-                                if let Some(symbol) =
-                                    statically_resolved_symbol(self.scoping, reference_id)
-                                {
-                                    self.tables.push(symbol);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            walk::walk_computed_member_expression(self, member);
-        }
-    }
-
-    let Some(first_param) = function.params.items.first() else {
-        return Vec::new();
-    };
-    let BindingPattern::BindingIdentifier(first_param) = &first_param.pattern else {
-        return Vec::new();
-    };
-    let Some(index_symbol) = first_param.symbol_id.get() else {
-        return Vec::new();
-    };
-    let Some(body) = function.body.as_ref() else {
-        return Vec::new();
-    };
-
-    let mut probe = Probe {
-        scoping,
-        index_symbol,
-        tables: Vec::new(),
-    };
-    probe.visit_function_body(body);
-    probe.tables.sort();
-    probe.tables.dedup();
-    probe.tables
-}
-
 #[derive(Debug)]
 struct DirectFnInfo {
     symbol: SymbolId,
     span: Span,
-    indexed_table_symbols: Vec<SymbolId>,
-    standard_base64_table: Option<SymbolId>,
-    fixed_base64_alphabet: Option<String>,
-    fixed_base64_algorithm_proven: bool,
+    table: SymbolId,
+    transform: DecoderTransform,
+    required_initializers: HashSet<SymbolId>,
 }
 
 struct DirectFnInfoCollector<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
     aliases: &'c HashMap<SymbolId, u32>,
-    reference_spans: &'c HashMap<ReferenceId, Span>,
     out: Vec<DirectFnInfo>,
 }
 
 struct ExactBodyReferences<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
+    aliases: &'c HashMap<SymbolId, u32>,
+    required_initializers: HashSet<SymbolId>,
     valid: bool,
 }
 
 impl<'a> Visit<'a> for ExactBodyReferences<'_> {
     fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
-        self.valid &= identifier.reference_id.get().is_some_and(|reference| {
-            self.facts.resolve_reference(self.scoping, reference) != ReferenceIdentity::Dynamic
-        });
+        let Some(reference) = identifier.reference_id.get() else {
+            self.valid = false;
+            return;
+        };
+        match self.facts.resolve_reference(self.scoping, reference) {
+            ReferenceIdentity::Dynamic => self.valid = false,
+            ReferenceIdentity::Lexical(symbol) if self.aliases.contains_key(&symbol) => {
+                if self
+                    .facts
+                    .initialized_reference(self.scoping, reference, identifier.span)
+                    != Some(symbol)
+                {
+                    self.required_initializers.insert(symbol);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1641,28 +1147,26 @@ impl<'a> Visit<'a> for DirectFnInfoCollector<'_> {
                     })
                     .collect::<HashSet<_>>();
                 if parameters.len() == f.params.items.len() {
-                    let standard_base64_table = standard_base64_table_for_function(f, self.scoping);
-                    let fixed_base64_alphabet = fixed_alphabet_for_function(
-                        f,
-                        symbol,
-                        self.scoping,
-                        self.aliases,
-                        self.reference_spans,
-                    );
-                    let fixed_base64_algorithm_proven =
-                        fixed_base64_alphabet.as_deref().is_some_and(|alphabet| {
-                            fixed_base64_algorithm_proven(
-                                f,
-                                self.scoping,
-                                self.aliases,
-                                self.reference_spans,
-                                alphabet,
-                            )
+                    let candidate = standard_base64_table_for_function(f, self.scoping)
+                        .map(|table| (table, DecoderTransform::StandardBase64))
+                        .or_else(|| {
+                            prove_fixed_base64_algorithm(f, self.scoping, self.facts, self.aliases)
+                                .map(|proof| {
+                                    (
+                                        proof.table,
+                                        DecoderTransform::FixedBase64 {
+                                            alphabet: proof.alphabet,
+                                            sanitized: proof.sanitized,
+                                        },
+                                    )
+                                })
                         });
-                    if standard_base64_table.is_some() || fixed_base64_algorithm_proven {
+                    if let Some((table, transform)) = candidate {
                         let mut probe = ExactBodyReferences {
                             scoping: self.scoping,
                             facts: self.facts,
+                            aliases: self.aliases,
+                            required_initializers: HashSet::new(),
                             valid: true,
                         };
                         probe.visit_function(f, flags);
@@ -1670,13 +1174,9 @@ impl<'a> Visit<'a> for DirectFnInfoCollector<'_> {
                             self.out.push(DirectFnInfo {
                                 symbol,
                                 span: f.span,
-                                indexed_table_symbols: indexed_table_symbols_for_function(
-                                    f,
-                                    self.scoping,
-                                ),
-                                standard_base64_table,
-                                fixed_base64_alphabet,
-                                fixed_base64_algorithm_proven,
+                                table,
+                                transform,
+                                required_initializers: probe.required_initializers,
                             });
                         }
                     }
@@ -1692,13 +1192,11 @@ fn all_functions(
     scoping: &Scoping,
     facts: &BindingFacts,
     aliases: &HashMap<SymbolId, u32>,
-    reference_spans: &HashMap<ReferenceId, Span>,
 ) -> Vec<DirectFnInfo> {
     let mut collector = DirectFnInfoCollector {
         scoping,
         facts,
         aliases,
-        reference_spans,
         out: Vec::new(),
     };
     collector.visit_program(program);
@@ -1814,7 +1312,7 @@ enum DecoderTransform {
     LowerAlphabetBase64Uri,
     LowerAlphabetBase64Rc4,
     StandardBase64,
-    FixedBase64Alphabet(String),
+    FixedBase64 { alphabet: String, sanitized: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -1839,14 +1337,18 @@ impl DecoderTransform {
             (Self::StandardBase64, Value::String(encoded)) => {
                 decode_standard_base64_latin1(&encoded).map(Value::String)
             }
-            (Self::FixedBase64Alphabet(alphabet), Value::String(encoded)) => {
-                decode_fixed_base64_latin1(&encoded, alphabet).map(Value::String)
-            }
+            (
+                Self::FixedBase64 {
+                    alphabet,
+                    sanitized,
+                },
+                Value::String(encoded),
+            ) => decode_fixed_base64_utf16(&encoded, alphabet, *sanitized).map(Value::String),
             (
                 Self::LowerAlphabetBase64Uri | Self::LowerAlphabetBase64Rc4 | Self::StandardBase64,
                 _,
             ) => None,
-            (Self::Plain | Self::FixedBase64Alphabet(_), value) => Some(value),
+            (Self::Plain | Self::FixedBase64 { .. }, value) => Some(value),
         }
     }
 }
@@ -2073,8 +1575,7 @@ fn function_has_external_write(
 
 #[derive(Debug)]
 struct DirectTableDecoder {
-    table: SymbolId,
-    table_read_initialized: bool,
+    required_initializers: Vec<SymbolId>,
     values: Vec<Option<Value>>,
     transform: DecoderTransform,
 }
@@ -2106,21 +1607,6 @@ impl DirectTableDecoder {
     }
 }
 
-fn direct_table_transform(
-    function: &DirectFnInfo,
-    table_symbol: SymbolId,
-) -> Option<DecoderTransform> {
-    if function.standard_base64_table == Some(table_symbol) {
-        Some(DecoderTransform::StandardBase64)
-    } else if function.fixed_base64_algorithm_proven {
-        Some(DecoderTransform::FixedBase64Alphabet(
-            function.fixed_base64_alphabet.clone()?,
-        ))
-    } else {
-        None
-    }
-}
-
 fn detect_direct_table_decoders(
     program: &oxc_ast::ast::Program<'_>,
     functions: &[DirectFnInfo],
@@ -2141,44 +1627,43 @@ fn detect_direct_table_decoders(
         {
             continue;
         }
-        let candidate_symbols = function.standard_base64_table.as_ref().map_or(
-            function.indexed_table_symbols.as_slice(),
-            std::slice::from_ref,
-        );
-        let mut candidates = candidate_symbols.iter().filter_map(|symbol| {
-            let array = arrays.get(symbol)?;
-            if !facts.source_local_data_binding(scoping, *symbol) {
-                return None;
-            }
-            let [reference] = scoping.get_resolved_reference_ids(*symbol) else {
-                return None;
-            };
-            let reference_flags = scoping.get_reference(*reference);
-            let span = reference_spans.get(reference)?;
-            if !reference_flags.is_read()
-                || reference_flags.is_write()
-                || reference_flags.flags().is_member_write_target()
-                || facts.resolved_symbol(scoping, *reference) != Some(*symbol)
-                || function.span.start > span.start
-                || span.end > function.span.end
-            {
-                return None;
-            }
-            let transform = direct_table_transform(function, *symbol)?;
-            Some(DirectTableDecoder {
-                table: *symbol,
-                table_read_initialized: facts.initialized_reference(scoping, *reference, *span)
-                    == Some(*symbol),
-                values: array.values.clone(),
-                transform,
-            })
-        });
-        let Some(candidate) = candidates.next() else {
+        let symbol = function.table;
+        let Some(array) = arrays.get(&symbol) else {
             continue;
         };
-        if candidates.next().is_none() {
-            out.insert(function.symbol, candidate);
+        if !facts.source_local_data_binding(scoping, symbol) {
+            continue;
         }
+        let [reference] = scoping.get_resolved_reference_ids(symbol) else {
+            continue;
+        };
+        let reference_flags = scoping.get_reference(*reference);
+        let Some(span) = reference_spans.get(reference) else {
+            continue;
+        };
+        if !reference_flags.is_read()
+            || reference_flags.is_write()
+            || reference_flags.flags().is_member_write_target()
+            || facts.resolved_symbol(scoping, *reference) != Some(symbol)
+            || function.span.start > span.start
+            || span.end > function.span.end
+        {
+            continue;
+        }
+        let mut required_initializers = function.required_initializers.clone();
+        if facts.initialized_reference(scoping, *reference, *span) != Some(symbol) {
+            required_initializers.insert(symbol);
+        }
+        let mut required_initializers = required_initializers.into_iter().collect::<Vec<_>>();
+        required_initializers.sort_unstable();
+        out.insert(
+            function.symbol,
+            DirectTableDecoder {
+                required_initializers,
+                values: array.values.clone(),
+                transform: function.transform.clone(),
+            },
+        );
     }
     out
 }
@@ -2214,17 +1699,18 @@ impl DirectTableCallCollector<'_> {
         let Some(rewrite) = decoder.rewrite(self.source, call) else {
             return Ok(None);
         };
-        if !decoder.table_read_initialized
-            && !self.facts.proves_initialized_through_observations(
+        let scope = self.scoping.get_reference(reference).scope_id();
+        for &dependency in &decoder.required_initializers {
+            if !self.facts.proves_initialized_through_observations(
                 self.scoping,
                 self.reference_spans,
-                decoder.table,
-                self.scoping.get_reference(reference).scope_id(),
+                dependency,
+                scope,
                 call.span,
                 self.budget,
-            )?
-        {
-            return Ok(None);
+            )? {
+                return Ok(None);
+            }
         }
         Ok(Some(rewrite))
     }
@@ -3510,13 +2996,7 @@ pub fn analyze_decoders(
     budget: &WorkBudget,
 ) -> Result<DecoderAnalysis, BudgetExceeded> {
     let from_char_code_aliases = crate::collect_from_char_code_aliases(program, scoping, facts);
-    let direct_functions = all_functions(
-        program,
-        scoping,
-        facts,
-        &from_char_code_aliases,
-        reference_spans,
-    );
+    let direct_functions = all_functions(program, scoping, facts, &from_char_code_aliases);
     let functions = all_function_declarations(program, scoping, facts);
 
     let rotations = collect_rotation_iifes(program, scoping, facts);

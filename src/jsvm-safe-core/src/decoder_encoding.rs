@@ -14,7 +14,7 @@ use base64::{
     },
     Engine as _,
 };
-use std::{collections::HashSet, sync::LazyLock};
+use std::sync::LazyLock;
 
 const FORGIVING_CONFIG: GeneralPurposeConfig = GeneralPurposeConfig::new()
     .with_decode_padding_mode(DecodePaddingMode::Indifferent)
@@ -97,55 +97,55 @@ pub fn decode_lower_alphabet_base64_rc4(input: &str, key: &str) -> Option<String
     String::from_utf16(&out).ok()
 }
 
-pub fn decode_fixed_base64_latin1(input: &str, alphabet: &str) -> Option<String> {
-    let alphabet = alphabet.chars().collect::<Vec<_>>();
-    if alphabet.len() != 65 {
-        return None;
+pub fn decode_fixed_base64_utf16(input: &str, alphabet: &str, sanitized: bool) -> Option<String> {
+    let mut lookup = [-1_i32; 128];
+    let mut alphabet_len = 0;
+    for (index, unit) in alphabet.encode_utf16().enumerate() {
+        let entry = lookup.get_mut(usize::from(unit))?;
+        if *entry != -1 {
+            return None;
+        }
+        *entry = i32::try_from(index).ok()?;
+        alphabet_len += 1;
     }
-    let unique = alphabet.iter().copied().collect::<HashSet<_>>();
-    if unique.len() != 65 {
+    if alphabet_len != 65 {
         return None;
     }
 
-    // Match the observed decoder rather than treating the alphabet as a
-    // generic RFC 4648 alphabet: it first strips everything outside this
-    // character class, then decodes in groups of four. Missing charAt()
-    // positions become "", and alphabet.indexOf("") is 0 in JavaScript.
-    let filtered = input
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
+    // Model the proven source algorithm, including nonstandard padding
+    // positions, UTF-16 charAt and indexOf's -1 result for unknown units.
+    // Missing positions are the empty string, whose indexOf result is 0.
+    let units = input
+        .encode_utf16()
+        .filter(|&unit| {
+            !sanitized
+                || u8::try_from(unit).is_ok_and(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                })
+        })
         .collect::<Vec<_>>();
-
-    let mut out = String::with_capacity(filtered.len().div_ceil(4) * 3);
-    let mut index = 0usize;
-    while index < filtered.len() {
-        let symbol = |offset: usize| -> Option<usize> {
-            filtered.get(index + offset).map_or(Some(0), |ch| {
-                alphabet.iter().position(|candidate| candidate == ch)
+    let mut out = Vec::with_capacity(units.len().div_ceil(4) * 3);
+    for chunk in units.chunks(4) {
+        let symbol = |index: usize| {
+            chunk.get(index).map_or(0, |&unit| {
+                lookup.get(usize::from(unit)).copied().unwrap_or(-1)
             })
         };
-        let a = symbol(0)?;
-        let b = symbol(1)?;
-        let c = symbol(2)?;
-        let d = symbol(3)?;
-
-        let mut push_code_unit = |value: usize| -> Option<()> {
-            // String.fromCharCode applies ToUint16. These decoder expressions
-            // are small, but mask explicitly so the modeled primitive is exact.
-            out.push(char::from_u32(u32::try_from(value & 0xffff).ok()?)?);
+        let (a, b, c, d) = (symbol(0), symbol(1), symbol(2), symbol(3));
+        let mut push = |value: i32| -> Option<()> {
+            out.push(u16::try_from(value & 0xffff).ok()?);
             Some(())
         };
-        push_code_unit((a << 2) | (b >> 4))?;
+        push((a << 2) | (b >> 4))?;
         if c != 64 {
-            push_code_unit(((b & 15) << 4) | (c >> 2))?;
+            push(((b & 15) << 4) | (c >> 2))?;
         }
         if d != 64 {
-            push_code_unit(((c & 3) << 6) | d)?;
+            push(((c & 3) << 6) | d)?;
         }
-        index += 4;
     }
-
-    Some(out)
+    // Never lossy-replace an unpaired surrogate in a proven literal.
+    String::from_utf16(&out).ok()
 }
 
 #[cfg(test)]
