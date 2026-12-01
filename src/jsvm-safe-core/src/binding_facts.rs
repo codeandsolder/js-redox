@@ -54,7 +54,7 @@ pub struct BindingFacts {
     hoisted_function_bindings: HashMap<ScopeId, SymbolId>,
     statement_list_functions: HashMap<SymbolId, ScopeId>,
     statement_list_declarations: HashSet<ScopeId>,
-    direct_calls: HashMap<ReferenceId, Span>,
+    closure_creation_sites: HashMap<ScopeId, (ScopeId, Span)>,
     scopes: Vec<Option<ScopeId>>,
     eval_sites: Vec<EvalSite>,
     parameter_regions: HashMap<ScopeId, Span>,
@@ -154,7 +154,7 @@ impl BindingFacts {
             hoisted_function_bindings: HashMap::new(),
             statement_list_functions: HashMap::new(),
             statement_list_declarations: HashSet::new(),
-            direct_calls: HashMap::new(),
+            closure_creation_sites: HashMap::new(),
             scopes: Vec::new(),
             eval_sites: Vec::new(),
             parameter_regions: HashMap::new(),
@@ -416,52 +416,64 @@ impl BindingFacts {
         false
     }
 
-    /// Discharge initialization at a specific use through a closed set of
-    /// direct calls to private hoisted functions. All incoming calls must
-    /// establish the same captured environment, not just one convenient
-    /// call site. A reference used as a value, an exported function, or an
-    /// ungrounded recursive cycle cannot provide this evidence.
-    pub(crate) fn proves_initialized_through_calls(
+    /// Discharge initialization through the creation of a closure or all
+    /// observations of a private, stable hoisted callable. A function value
+    /// cannot execute before it has been created or made available. For a
+    /// captured activation, an exposure after initialization is sufficient
+    /// even when the recipient invokes it through an opaque callback API.
+    /// A declaration exposed before initialization, an exported callable,
+    /// or an ungrounded recursive cycle cannot establish this evidence.
+    pub(crate) fn proves_initialized_through_observations(
         &self,
         scoping: &Scoping,
+        reference_spans: &HashMap<ReferenceId, Span>,
         symbol: SymbolId,
         scope: ScopeId,
         at: Span,
         budget: &work_budget::WorkBudget,
     ) -> Result<bool, work_budget::BudgetExceeded> {
-        self.proves_through_closed_calls(
+        self.proves_through_callable_observations(
             scoping,
+            reference_spans,
             scoping.symbol_scope_id(symbol),
-            scope,
-            at,
+            (scope, at),
             budget,
             |scope, at| self.proves_value_initialized(scoping, symbol, scope, at),
         )
     }
 
-    pub(crate) fn proves_execution_region_through_calls(
+    pub(crate) fn proves_execution_region_through_observations(
         &self,
         scoping: &Scoping,
+        reference_spans: &HashMap<ReferenceId, Span>,
         owner: ScopeId,
         region: Span,
         site: (ScopeId, Span),
         budget: &work_budget::WorkBudget,
     ) -> Result<bool, work_budget::BudgetExceeded> {
-        self.proves_through_closed_calls(scoping, owner, site.0, site.1, budget, |scope, at| {
-            self.execution_region_contains(scoping, owner, region, scope, at)
-        })
+        self.proves_through_callable_observations(
+            scoping,
+            reference_spans,
+            owner,
+            site,
+            budget,
+            |scope, at| self.execution_region_contains(scoping, owner, region, scope, at),
+        )
     }
 
-    fn proves_through_closed_calls(
+    /// The caller must establish that the state being proved persists in
+    /// the captured activation once the execution region has been entered.
+    /// This is an observation-order proof, not a proof of heap immutability.
+    fn proves_through_callable_observations(
         &self,
         scoping: &Scoping,
+        reference_spans: &HashMap<ReferenceId, Span>,
         owner: ScopeId,
-        scope: ScopeId,
-        at: Span,
+        site: (ScopeId, Span),
         budget: &work_budget::WorkBudget,
         established: impl Fn(ScopeId, Span) -> bool,
     ) -> Result<bool, work_budget::BudgetExceeded> {
-        let mut pending = vec![(scope, at)];
+        let mut pending = vec![site];
         let mut visited = HashSet::new();
         let mut grounded = false;
         while let Some((scope, at)) = pending.pop() {
@@ -480,11 +492,19 @@ impl BindingFacts {
             if !visited.insert(function_scope) {
                 continue;
             }
+            // An expression's closure captures the current environment at
+            // evaluation, unlike a hoisted declaration installed at entry.
+            // Reaching its creation site is a necessary predecessor of any
+            // invocation, including through an unknown API or a returned value.
+            if let Some(&creation) = self.closure_creation_sites.get(&function_scope) {
+                pending.push(creation);
+                continue;
+            }
             let Some(&function) = self.hoisted_function_bindings.get(&function_scope) else {
                 return Ok(false);
             };
             if !self.is_private(scoping, function)
-                || !self.binding_has_stable_value(scoping, function)
+                || !self.hoisted_callable_declaration(scoping, function, function_scope)
                 || !scoping
                     .scope_ancestors(scoping.symbol_scope_id(function))
                     .any(|ancestor| ancestor == owner)
@@ -497,13 +517,21 @@ impl BindingFacts {
             }
             budget.consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
             for &reference in references {
-                let Some(&span) = self.direct_calls.get(&reference) else {
+                let info = scoping.get_reference(reference);
+                let Some(&span) = reference_spans.get(&reference) else {
                     return Ok(false);
                 };
-                if self.resolved_symbol(scoping, reference) != Some(function) {
+                if !info.is_read()
+                    || info.is_write()
+                    || self.resolved_symbol(scoping, reference) != Some(function)
+                {
                     return Ok(false);
                 }
-                pending.push((scoping.get_reference(reference).scope_id(), span));
+                // Follow every read, not only direct calls. A read might
+                // immediately invoke a getter, construct, bind, or export
+                // a callback. Treat its evaluation as the earliest possible
+                // observation; later invocations cannot precede that read.
+                pending.push((info.scope_id(), span));
             }
         }
         Ok(grounded)
@@ -855,13 +883,6 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = call.callee.without_parentheses() {
-                if let Some(reference) = callee.reference_id.get() {
-                    self.direct_calls.insert(reference, call.span);
-                }
-            }
-        }
         if crate::is_potential_direct_eval(call) {
             if let Some(Some(scope)) = self.scopes.last() {
                 self.eval_sites.push(EvalSite {
@@ -1030,6 +1051,10 @@ impl<'a> Visit<'a> for BindingFacts {
             }
         }
         if node.r#type == FunctionType::FunctionExpression {
+            if let (Some(scope), Some(Some(parent))) = (node.scope_id.get(), self.scopes.last()) {
+                self.closure_creation_sites
+                    .insert(scope, (*parent, node.span));
+            }
             if let Some(symbol) = node.id.as_ref().and_then(|id| id.symbol_id.get()) {
                 self.named_function_expressions.insert(symbol);
             }
@@ -1039,6 +1064,10 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'a>) {
+        if let (Some(scope), Some(Some(parent))) = (node.scope_id.get(), self.scopes.last()) {
+            self.closure_creation_sites
+                .insert(scope, (*parent, node.span));
+        }
         if let Some(scope) = node.scope_id.get() {
             self.parameter_regions.insert(scope, node.params.span);
         }
