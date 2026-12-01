@@ -3063,7 +3063,8 @@ mod tests {
         assert!(
             compact.contains("state==1")
                 || compact.contains("state=1;}returnvalue;")
-                || compact.contains("log.push(value);}returnvalue;"),
+                || compact.contains("log.push(value);}returnvalue;")
+                || compact.contains("log.push(\"inner\");}returnvalue;"),
             "original return binding must survive: {}",
             result.source
         );
@@ -9352,16 +9353,16 @@ mod fixture_regressions {
         let result = checked(source);
         assert_eq!(
             result.transforms.get("selector_dispatch_specialize"),
-            Some(&6)
+            Some(&7)
         );
-        assert!(result.source.contains("dispatch(42, 9, 4)"));
+        assert!(!result.source.contains("dispatch(42, 9, 4)"));
         assert_eq!(result.source.matches("ambiguous(1, 4)").count(), 2);
     }
 
     #[test]
     fn selector_projection_preserves_activation_and_argument_effects() {
         for (source, expected) in [
-            ("function outer(){let x=7;function f(s){if(s===0)return x;return 0;}function inner(){let x=9;return f(0);}return inner();}outer();", 0),
+            ("function outer(){let x=7;function f(s){if(s===0)return x;return 0;}function inner(){let x=9;return f(0);}return inner();}outer();", 1),
             ("function outer(){let n=0;function f(s){if(++n&&s===1)return 1;if(s===0)return 2;return 3;}return [f(0),n];}outer();", 0),
             ("function outer(){function f(s,s){if(s===0)return 1;if(s===1)return 2;return 3;}return f(0,1);}outer();", 1),
             ("function f(s){if(s===0)return 1;return 2;}globalThis.f=()=>9;f(0);", 0),

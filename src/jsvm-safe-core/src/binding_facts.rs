@@ -821,7 +821,8 @@ impl BindingFacts {
     /// Resolve an invocation to the already instantiated lexical function.
     /// A body's declaration does not exist in its owner's separate
     /// parameter environment, including closures created in defaults.
-    pub(crate) fn hoisted_callable_at(
+    #[must_use = "Use the callable only when lexical instantiation is proven"]
+    pub fn hoisted_callable_at(
         &self,
         scoping: &Scoping,
         expression: &Expression<'_>,

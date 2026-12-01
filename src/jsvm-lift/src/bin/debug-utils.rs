@@ -66,6 +66,12 @@ enum Command {
         #[arg(long)]
         output_dir: PathBuf,
     },
+    /// Inspect Function(body) construction and bound allocation origins.
+    InspectGeneratedContexts {
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Extract normalized linked bytecode streams from a JavaScript source.
     ExtractLinkedStreams {
         file: PathBuf,
@@ -527,6 +533,16 @@ fn main() -> Result<()> {
                 &output_dir,
                 &budget,
             )
+        }
+        Command::InspectGeneratedContexts { input, output } => {
+            let source = fs::read_to_string(&input)
+                .with_context(|| format!("reading {}", input.display()))?;
+            let budget = work_budget::WorkBudget::new(
+                "generated-context-linkage",
+                work_budget::BudgetLimits::wall_time(std::time::Duration::from_secs(180)),
+            );
+            let report = jsvm_lift::framed_handlers::analyze_generated_contexts(&source, &budget)?;
+            jsvm_lift::report_file::write_new_json(&output, &report)
         }
         Command::ExtractLinkedStreams {
             file,

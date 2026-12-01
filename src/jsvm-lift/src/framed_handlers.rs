@@ -3,7 +3,9 @@
 //! The layout is an analyst-supplied hypothesis, not a VM execution proof.
 //! Only the contiguous matching prefix is traversed. No scanning for likely
 //! JavaScript substrings, resynchronization, or execution of the payload.
+mod context_linkage;
 mod materialize;
+pub use context_linkage::{analyze_generated_contexts, GeneratedContextReport};
 pub use materialize::materialize_handler_prefix;
 
 use anyhow::{anyhow, ensure, Context, Result};

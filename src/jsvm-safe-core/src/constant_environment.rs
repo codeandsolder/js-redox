@@ -146,6 +146,45 @@ impl ProvenConstantEnvironment {
         &self.initialization
     }
 
+    /// Identify an initialized lexical binding at an actual read, including
+    /// observations through captured callables. Unlike primitive reads, a
+    /// member-write receiver is allowed: the receiver's cell is read even
+    /// though a property may be changed. This does not prove a stable value.
+    ///
+    /// # Errors
+    /// Returns a budget error when callable-observation proof is exhausted.
+    pub fn initialized_binding_read(
+        &self,
+        expression: &Expression<'_>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<Option<SymbolId>, BudgetExceeded> {
+        let Expression::Identifier(identifier) = expression.without_parentheses() else {
+            return Ok(None);
+        };
+        let Some(reference) = identifier.reference_id.get() else {
+            return Ok(None);
+        };
+        let info = scoping.get_reference(reference);
+        let Some(symbol) = self.initialization.resolved_symbol(scoping, reference) else {
+            return Ok(None);
+        };
+        if !info.is_read() || info.is_write() {
+            return Ok(None);
+        }
+        let initialized = self
+            .initialization
+            .proves_initialized_through_observations(
+                scoping,
+                &self.reference_spans,
+                symbol,
+                info.scope_id(),
+                identifier.span,
+                budget,
+            )?;
+        Ok(initialized.then_some(symbol))
+    }
+
     /// Resolve a lexical primitive only when its initialization is proved
     /// for this exact reference, including all possible captured observations.
     #[must_use = "Use the returned value only when identifier resolution is proven"]

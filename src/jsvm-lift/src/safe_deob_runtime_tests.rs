@@ -875,6 +875,36 @@ fn depythonify_safe_deob_script_completion_runtime_equivalence() -> Result<()> {
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_stable_primitive_capture_runtime_equivalence() -> Result<()> {
+    let sources = [
+        "function outer(){var a=3,b=a+2;let c=b*4;const d=c+1;return [a,b,c,d]}outer();",
+        "function outer(){function f(){return b};var a=3,b=a+2;return f()}outer();",
+        "function outer(){var a=3;function f(){return a};function g(){return f()};return g()}outer();",
+        "function outer(){function f(){return a};return [f(),(a=3),f()];var a}outer();",
+        "function outer(){function f(){return a};let first=f();var a=3;return [first,f()]}outer();",
+        "function outer(){function f(){return a};let first;try{first=f()}catch(e){first=e.name}const a=3;return [first,f()]}outer();",
+        "function outer(){var a=3;function f(){return a};let original=f;f=()=>9;return [original(),f()]}outer();",
+        "function outer(){var a=3;function f(){return a};let read=f;a=4;return read()}outer();",
+        "function outer(){var a=3;function f(){eval('var a=4');return a};return f()}outer();",
+        "function outer(a){var a=3;arguments[0]=4;return a}outer(0);",
+        "function outer(){var a=3;try{throw 0}catch(a){var a=4;events.push(a)}return a}outer();",
+        "function outer(){var a=3;for(var a of [4,5])events.push(a);return a}outer();",
+        "function outer(flag){if(flag){var a=3}return a}[outer(false),outer(true)];",
+        "function outer(){const a=3;return ()=>a}outer()();",
+        "function outer(){let a=3;let f=()=>a;return f()}outer();",
+        "var a=3;let b=4;globalThis.a=7;[a,b];",
+        "function outer(){let arr=[];for(let i=0;i<2;i++){let x=3;arr.push(()=>x)}return arr.map(f=>f())}outer();",
+        "function outer(){let arr=[];for(let i=0;i<2;i++){var x=3;arr.push(()=>x)}return arr.map(f=>f())}outer();",
+        "function outer(){let x=2;while(false){x=9}return x}outer();",
+        "function outer(){let x=-0;return [x,1/x]}outer();",
+        "function outer(){var x=(events.push('init'),3);return x}outer();",
+        "function outer(){var x;var x=3;return x}outer();",
+    ];
+    script_eval_runtime_equivalence(&sources, "stable-primitive-capture")
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_selector_projection_runtime_equivalence() -> Result<()> {
     let sources = [
         "function outer(){let x=7;function f(s){if(s===0)return x;return 0;}function inner(){let x=9;return f(0);}return inner();}outer();",
