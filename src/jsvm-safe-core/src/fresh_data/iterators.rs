@@ -8,12 +8,13 @@ use super::{
     heap::{MethodCandidates, ReadPlan},
     AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Value,
 };
+use std::rc::Rc;
 
 /// The iterator object and the next method captured by `GetIterator`.
 /// The next property is not re-read between steps; return is looked up
 /// only on an abrupt close. Unknown protocol records remain opaque.
 pub(super) struct ProtocolIterator {
-    next: Vec<Option<ProtocolMethod>>,
+    next: Vec<Option<Rc<ProtocolMethod>>>,
     remaining: usize,
 }
 
@@ -111,6 +112,14 @@ pub(super) enum IteratorRecord {
     Done,
     Opaque,
     Known(ProtocolIterator),
+}
+
+/// Keep the record and the heap together while evaluating an array
+/// pattern. A default, target expression, or later step may distinguish
+/// paths that agree neither on their value nor on their exhausted state.
+pub(super) struct IteratorPath {
+    pub(super) record: IteratorRecord,
+    pub(super) environment: Environment,
 }
 
 pub(super) struct IteratorCollection {
@@ -250,6 +259,31 @@ impl Analyzer<'_, '_> {
         result.objects
     }
 
+    /// Keep acquisition and the initial next lookup on the same path.
+    /// The caller selects whether to retain the reaching heap or only the
+    /// captured record, using the same ordered descriptor operations.
+    fn acquire_protocol_alternatives<T>(
+        &mut self,
+        source: &Fact,
+        environment: &mut Environment,
+        mut project: impl FnMut(ProtocolMethod, &Environment) -> T,
+    ) -> Option<Vec<T>> {
+        let alternatives =
+            self.protocol_receivers(source, environment, |analyzer, receiver, candidate| {
+                let method = analyzer.protocol_method(receiver, None, candidate)?;
+                let receiver = analyzer.required_object_method(&method, candidate)?;
+                analyzer.protocol_receivers(
+                    &receiver,
+                    candidate,
+                    |analyzer, receiver, candidate| {
+                        let next = analyzer.protocol_method(receiver, Some("next"), candidate)?;
+                        Some(project(next, candidate))
+                    },
+                )
+            })?;
+        Some(alternatives.into_iter().flatten().collect())
+    }
+
     /// A complete acquisition proof may have both a successful record
     /// and an intrinsic failure path. Absence of the record after a
     /// proved throw is not an opaque operation.
@@ -258,28 +292,13 @@ impl Analyzer<'_, '_> {
         source: &Fact,
         environment: &mut Environment,
     ) -> Option<IteratorRecord> {
-        let receivers =
-            self.protocol_receivers(source, environment, |analyzer, receiver, candidate| {
-                let method = analyzer.protocol_method(receiver, None, candidate)?;
-                analyzer.required_object_method(&method, candidate)
-            });
-        if !environment.reachable() {
-            return Some(IteratorRecord::Done);
-        }
-        let mut receivers = receivers?.into_iter();
-        let first = receivers.next()?;
-        let receiver = receivers.try_fold(first, |left, right| {
-            self.heap_result(left.join(&right, self.budget))?
-        })?;
-        let next =
-            self.protocol_receivers(&receiver, environment, |analyzer, receiver, candidate| {
-                analyzer.protocol_method(receiver, Some("next"), candidate)
-            });
+        let next = self
+            .acquire_protocol_alternatives(source, environment, |method, _| Some(Rc::new(method)));
         if !environment.reachable() {
             return Some(IteratorRecord::Done);
         }
         Some(IteratorRecord::Known(ProtocolIterator {
-            next: next?.into_iter().map(Some).collect(),
+            next: next?,
             remaining: super::loops::MAX_ITERATIONS,
         }))
     }
@@ -298,6 +317,15 @@ impl Analyzer<'_, '_> {
         }
     }
 
+    fn charge_protocol_step(&mut self, iterator: &mut ProtocolIterator) -> Option<()> {
+        iterator.remaining = iterator.remaining.checked_sub(1)?;
+        if self.loop_fuel.is_some() {
+            self.consume_iteration()
+        } else {
+            self.heap_result(self.budget.consume(1))
+        }
+    }
+
     /// `IteratorStepValue`: next, result-object check, done, then value.
     /// A step's own abrupt completion never closes the iterator.
     pub(super) fn protocol_step(
@@ -306,12 +334,7 @@ impl Analyzer<'_, '_> {
         read_value: bool,
         environment: &mut Environment,
     ) -> Option<IteratorStep> {
-        iterator.remaining = iterator.remaining.checked_sub(1)?;
-        if self.loop_fuel.is_some() {
-            self.consume_iteration()?;
-        } else {
-            self.heap_result(self.budget.consume(1))?;
-        }
+        self.charge_protocol_step(iterator)?;
         let steps = self.protocol_alternatives(
             iterator.next.iter().enumerate(),
             environment,
@@ -367,48 +390,72 @@ impl Analyzer<'_, '_> {
         read_value: bool,
         environment: &mut Environment,
     ) -> Option<IteratorStep> {
-        // A result object is itself a receiver. Do not mix the done
-        // descriptor of one object with the value descriptor of another.
         let steps =
-            self.protocol_receivers(result, environment, |analyzer, receiver, candidate| {
-                analyzer.protocol_receiver_step(&receiver, read_value, candidate)
-            })?;
+            self.protocol_result_alternatives(result, read_value, environment, |step, _| step)?;
         if !environment.reachable() {
             return Some(IteratorStep::Done);
         }
         self.join_iterator_steps(steps.into_iter())
     }
 
-    fn protocol_receiver_step(
+    fn protocol_result_alternatives<T>(
         &mut self,
         result: &Fact,
         read_value: bool,
         environment: &mut Environment,
-    ) -> Option<IteratorStep> {
+        mut project: impl FnMut(IteratorStep, &Environment) -> T,
+    ) -> Option<Vec<T>> {
+        // A result object is itself a receiver. Do not mix the done
+        // descriptor of one object with the value descriptor of another.
+        let alternatives =
+            self.protocol_receivers(result, environment, |analyzer, receiver, candidate| {
+                analyzer.protocol_receiver_alternatives(
+                    &receiver,
+                    read_value,
+                    candidate,
+                    &mut project,
+                )
+            })?;
+        Some(alternatives.into_iter().flatten().collect())
+    }
+
+    fn protocol_receiver_alternatives<T>(
+        &mut self,
+        result: &Fact,
+        read_value: bool,
+        environment: &mut Environment,
+        project: &mut impl FnMut(IteratorStep, &Environment) -> T,
+    ) -> Option<Vec<T>> {
         let done = self.protocol_read(result, "done", environment)?.fact;
         if !environment.reachable() {
-            return Some(IteratorStep::Done);
+            return Some(Vec::new());
         }
-        match done {
-            Some(done) if done.truthy() => Some(IteratorStep::Done),
-            Some(_) => self.protocol_yield(result, read_value, environment),
-            None => {
-                // A successfully read but unknown value may be truthy or
-                // falsy. Evaluate value only on the latter alternative.
-                let steps = self.protocol_alternatives(
-                    [true, false].into_iter(),
-                    environment,
-                    |analyzer, done, candidate| {
-                        if done {
-                            Some(IteratorStep::Done)
-                        } else {
-                            analyzer.protocol_yield(result, read_value, candidate)
-                        }
-                    },
-                )?;
-                self.join_iterator_steps(steps.into_iter())
-            }
+        if let Some(done) = done {
+            let step = if done.truthy() {
+                IteratorStep::Done
+            } else {
+                self.protocol_yield(result, read_value, environment)?
+            };
+            return Some(if environment.reachable() {
+                vec![project(step, environment)]
+            } else {
+                Vec::new()
+            });
         }
+        // A successfully read but unknown value may be truthy or falsy.
+        // Project each normal outcome before joining the reaching heaps.
+        self.protocol_alternatives(
+            [true, false].into_iter(),
+            environment,
+            |analyzer, done, candidate| {
+                let step = if done {
+                    IteratorStep::Done
+                } else {
+                    analyzer.protocol_yield(result, read_value, candidate)?
+                };
+                Some(project(step, candidate))
+            },
+        )
     }
 
     fn protocol_yield(
@@ -632,23 +679,159 @@ impl Analyzer<'_, '_> {
         }
     }
 
-    /// An exhausted binding/assignment record supplies undefined without
-    /// invoking next. Elisions perform `IteratorStep`, not `IteratorStepValue`.
-    pub(super) fn advance_iterator(
+    fn acquire_pattern_paths(
         &mut self,
-        iterator: &mut IteratorRecord,
-        read_value: bool,
+        source: Option<&Fact>,
         environment: &mut Environment,
-    ) -> Option<Evaluation> {
-        let fact = match self.step_record(iterator, read_value, environment)? {
-            IteratorStep::Done => Some(Fact::Primitive(Value::Undefined)),
-            IteratorStep::Value(value) => value,
-            IteratorStep::Mixed(value) => {
-                self.heap_result(value.join(Some(Fact::Primitive(Value::Undefined)), self.budget))?
+    ) -> Option<Vec<IteratorPath>> {
+        if let Some(source) = source {
+            let alternatives =
+                self.acquire_protocol_alternatives(source, environment, |method, candidate| {
+                    IteratorPath {
+                        record: IteratorRecord::Known(ProtocolIterator {
+                            next: vec![Some(Rc::new(method))],
+                            remaining: super::loops::MAX_ITERATIONS,
+                        }),
+                        environment: candidate.clone(),
+                    }
+                });
+            if let Some(alternatives) = alternatives {
+                return Some(alternatives);
             }
-            IteratorStep::Opaque => None,
-        };
-        Some(Evaluation { fact, inert: false })
+        }
+        if self.failure.is_some() {
+            return None;
+        }
+        if !environment.reachable() {
+            return Some(Vec::new());
+        }
+        self.invalidate(environment);
+        Some(vec![IteratorPath {
+            record: IteratorRecord::Opaque,
+            environment: environment.clone(),
+        }])
+    }
+
+    /// Run array-pattern consumers against each reaching iterator/heap
+    /// pair. The path work is budgeted; only completed patterns join.
+    pub(super) fn iterator_pattern<E: Copy>(
+        &mut self,
+        source: Option<&Fact>,
+        elements: impl IntoIterator<Item = E>,
+        environment: &mut Environment,
+        mut element: impl FnMut(&mut Self, E, IteratorPath) -> Option<Vec<IteratorPath>>,
+        mut finish: impl FnMut(&mut Self, IteratorPath) -> Option<Environment>,
+    ) -> Option<()> {
+        let observations = self.begin_observations(true);
+        let base = environment.clone();
+        let result = (|| {
+            environment.track_paths(self.next_identity);
+            let mut paths = self.acquire_pattern_paths(source, environment)?;
+            for item in elements {
+                if paths.is_empty() {
+                    break;
+                }
+                self.heap_result(super::heap::charge(self.budget, paths.len()))?;
+                let mut next = Vec::new();
+                for path in paths {
+                    next.extend(
+                        element(self, item, path)?
+                            .into_iter()
+                            .filter(|path| path.environment.reachable()),
+                    );
+                }
+                paths = next;
+            }
+            environment.terminate();
+            for path in paths {
+                self.heap_result(self.budget.consume(1))?;
+                let candidate = finish(self, path)?;
+                if !candidate.reachable() {
+                    continue;
+                }
+                if environment.reachable() {
+                    self.heap_result(environment.join_returns(&candidate, self.budget))?;
+                } else {
+                    *environment = candidate;
+                }
+            }
+            Some(())
+        })();
+        self.finish_observations(observations, result.is_some())?;
+        if result.is_none() && self.failure.is_none() {
+            // An unsupported normal continuation must not inherit the
+            // accumulator's temporary terminated state.
+            *environment = base;
+            self.invalidate(environment);
+        }
+        result
+    }
+
+    /// Advance one reaching record without joining the exhausted and
+    /// yielding paths before the consumer evaluates its default/target.
+    pub(super) fn advance_pattern_path(
+        &mut self,
+        mut path: IteratorPath,
+        read_value: bool,
+    ) -> Option<Vec<(IteratorPath, Option<Fact>)>> {
+        if !path.environment.reachable() {
+            return Some(Vec::new());
+        }
+        if matches!(path.record, IteratorRecord::Done) {
+            return Some(vec![(path, Some(Fact::Primitive(Value::Undefined)))]);
+        }
+        if let IteratorRecord::Known(iterator) = &mut path.record {
+            if self.charge_protocol_step(iterator).is_some() {
+                let [Some(method)] = iterator.next.as_slice() else {
+                    unreachable!("array pattern paths own one active record");
+                };
+                let result = self.required_object_method(method, &mut path.environment);
+                if let Some(result) = result {
+                    let alternatives = self.protocol_result_alternatives(
+                        &result,
+                        read_value,
+                        &mut path.environment,
+                        |step, candidate| {
+                            let (record, value) = match step {
+                                IteratorStep::Done => (
+                                    IteratorRecord::Done,
+                                    Some(Fact::Primitive(Value::Undefined)),
+                                ),
+                                IteratorStep::Value(value) => (
+                                    IteratorRecord::Known(ProtocolIterator {
+                                        next: vec![Some(Rc::clone(method))],
+                                        remaining: iterator.remaining,
+                                    }),
+                                    value,
+                                ),
+                                IteratorStep::Mixed(_) | IteratorStep::Opaque => {
+                                    unreachable!("result paths have not joined")
+                                }
+                            };
+                            (
+                                IteratorPath {
+                                    record,
+                                    environment: candidate.clone(),
+                                },
+                                value,
+                            )
+                        },
+                    );
+                    if let Some(alternatives) = alternatives {
+                        return Some(alternatives);
+                    }
+                }
+            }
+        }
+        if self.failure.is_some() {
+            return None;
+        }
+        if !path.environment.reachable() {
+            return Some(Vec::new());
+        }
+        self.invalidate(&mut path.environment);
+        path.record = IteratorRecord::Opaque;
+        Some(vec![(path, None)])
     }
 
     /// Collect the proved prefix, then summarize any unknown tail.
