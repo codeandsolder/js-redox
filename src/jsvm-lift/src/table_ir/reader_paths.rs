@@ -516,6 +516,24 @@ mod tests {
                 "{body}: {report}"
             );
         }
+        let report = analyze("const limit=n.r();for(let i=0;i<limit;i++)n.s();")?;
+        assert_eq!(
+            report["counted_loops"][0]["limit"]["origin"]["property"],
+            "r"
+        );
+        assert_eq!(
+            report["counted_loops"][0]["iterations"],
+            json!({"minimum":0,"maximum":65535})
+        );
+        assert_eq!(
+            report["counted_loops"][0]["per_iteration"],
+            json!({"minimum":3,"maximum":3})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn signed_reader_ranges_refine_both_loop_directions() -> Result<()> {
         for (body, minimum, maximum) in [
             (
                 "const limit=n.v();for(let i=0;i<limit;i++)n.b();",
@@ -537,19 +555,6 @@ mod tests {
                 "{body}: {report}"
             );
         }
-        let report = analyze("const limit=n.r();for(let i=0;i<limit;i++)n.s();")?;
-        assert_eq!(
-            report["counted_loops"][0]["limit"]["origin"]["property"],
-            "r"
-        );
-        assert_eq!(
-            report["counted_loops"][0]["iterations"],
-            json!({"minimum":0,"maximum":65535})
-        );
-        assert_eq!(
-            report["counted_loops"][0]["per_iteration"],
-            json!({"minimum":3,"maximum":3})
-        );
         Ok(())
     }
 
@@ -616,7 +621,6 @@ mod tests {
             "for(var i=0;i<5;i++){var i=0;n.r();}",
             "for(var i=0;i<5;i++){const reset=()=>{i=0};unknown(reset);n.r();}",
             "for(let i=0;i<3;i++){while(flag)n.r();}",
-            "for(let i=0;i<3;i++){with(other){i=0;}n.r();}",
         ] {
             let report = analyze(body)?;
             assert_eq!(
@@ -625,6 +629,9 @@ mod tests {
             );
             assert_eq!(report["counted_loops"], json!([]), "{body}: {report}");
         }
+        let dynamic = analyze("for(let i=0;i<3;i++){with(other){i=0;}n.r();}")?;
+        assert_eq!(dynamic["status"], "unavailable");
+        assert_eq!(dynamic["reason"], "dynamic_scope");
         Ok(())
     }
 

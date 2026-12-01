@@ -44,7 +44,7 @@ impl ReaderSpec {
     }
 }
 
-fn coordinates(span: Span) -> [u32; 2] {
+const fn coordinates(span: Span) -> [u32; 2] {
     [span.start, span.end]
 }
 
@@ -183,7 +183,7 @@ struct ProofContext<'s, 'a> {
     readers: &'s BTreeMap<String, ReaderSpec>,
 }
 
-impl<'s, 'a> ProofContext<'s, 'a> {
+impl<'a> ProofContext<'_, 'a> {
     fn scoping(&self) -> &Scoping {
         self.semantic.scoping()
     }
