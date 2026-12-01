@@ -68,6 +68,8 @@ struct TableVm {
     handler_count: usize,
     producer_method: Option<String>,
     linked_transducer_function_id: Option<String>,
+    linked_transducer_start: Option<u32>,
+    linked_transducer_end: Option<u32>,
     architecture: String,
 }
 
@@ -395,19 +397,24 @@ fn lift_table_vm(
 ) -> Result<TableVmIr> {
     let table =
         matching_table(report, vm).context("scan report has no exact linked handler table")?;
-    let linked = vm.linked_transducer_function_id.as_deref().and_then(|id| {
-        report
-            .byte_transducers
-            .iter()
-            .find(|transducer| transducer.function_id == id)
-    });
-    let context = EvidenceContext::new(
-        &analysis.index,
-        analysis.scoping,
-        analysis.facts,
-        linked,
-        budget,
-    )?;
+    let linked = match (
+        vm.linked_transducer_function_id.as_deref(),
+        vm.linked_transducer_start,
+        vm.linked_transducer_end,
+    ) {
+        (None, None, None) => None,
+        (Some(id), Some(start), Some(end)) => Some(
+            report
+                .byte_transducers
+                .iter()
+                .find(|candidate| {
+                    candidate.function_id == id && candidate.start == start && candidate.end == end
+                })
+                .context("scan report has no exact linked transducer")?,
+        ),
+        _ => anyhow::bail!("incomplete linked transducer coordinates"),
+    };
+    let context = EvidenceContext::new(&analysis.index, analysis.scoping, analysis.facts, linked);
     let mut property_stats = BTreeMap::new();
     let evidence = table
         .handlers
@@ -484,6 +491,8 @@ fn lift_table_vms(
             vm.dispatcher_function_id.as_str(),
             vm.producer_method.as_deref(),
             vm.linked_transducer_function_id.as_deref(),
+            vm.linked_transducer_start,
+            vm.linked_transducer_end,
         )) {
             continue;
         }

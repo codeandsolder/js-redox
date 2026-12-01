@@ -119,6 +119,8 @@ pub struct TableVmCandidate {
     pub dispatcher_end: u32,
     pub producer_method: Option<String>,
     pub linked_transducer_function_id: Option<String>,
+    pub linked_transducer_start: Option<u32>,
+    pub linked_transducer_end: Option<u32>,
     pub architecture: String,
 }
 
@@ -1286,6 +1288,8 @@ impl<'s> Analyzer<'s> {
             dispatcher_end: call.end,
             producer_method: producer.map(|producer| producer.method.clone()),
             linked_transducer_function_id: linked.map(|transducer| transducer.function_id.clone()),
+            linked_transducer_start: linked.map(|transducer| transducer.start),
+            linked_transducer_end: linked.map(|transducer| transducer.end),
             architecture: if linked.is_some() {
                 "stateful-byte-transducer+function-table".into()
             } else {

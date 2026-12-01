@@ -73,13 +73,13 @@ fn binding(
 /// Index the exact AST function spans once, not one reparsed substring per handler.
 pub(super) struct HandlerIndex<'a> {
     functions: HashMap<Span, HandlerFunction<'a>>,
-    lookups: Vec<&'a oxc_ast::ast::ComputedMemberExpression<'a>>,
+    lookups: HashMap<Span, &'a oxc_ast::ast::ComputedMemberExpression<'a>>,
 }
 
 impl<'a> HandlerIndex<'a> {
     pub(super) fn new(semantic: &Semantic<'a>, budget: &WorkBudget) -> Result<Self> {
         let mut functions = HashMap::new();
-        let mut lookups = Vec::new();
+        let mut lookups = HashMap::new();
         let mut poller = BudgetPoller::new(budget, 256);
         for node in semantic.nodes().iter() {
             if !poller.poll(1) {
@@ -92,7 +92,9 @@ impl<'a> HandlerIndex<'a> {
                 AstKind::ArrowFunctionExpression(function) => {
                     functions.insert(function.span, HandlerFunction::Arrow(function));
                 }
-                AstKind::ComputedMemberExpression(member) => lookups.push(member),
+                AstKind::ComputedMemberExpression(member) => {
+                    lookups.insert(member.span, member);
+                }
                 _ => {}
             }
         }
@@ -104,41 +106,35 @@ impl<'a> HandlerIndex<'a> {
         self.functions.get(&span).copied()
     }
 
-    /// The scanner's stream name is a hypothesis. Require all matching
-    /// computed receiver references in the linked transducer to agree on
-    /// identity before using it in a different handler scope.
+    /// Re-identify the exact nested transition lookup selected by the
+    /// scanner, then resolve the actual byte-stream receiver. Another
+    /// same-spelled lookup in this transition or function is not evidence.
     fn stream_binding(
         &self,
         transducer: &ByteTransducer,
         scoping: &Scoping,
         facts: &BindingFacts,
-        budget: &WorkBudget,
-    ) -> Result<Option<Binding>> {
-        let mut found = None;
-        let mut poller = BudgetPoller::new(budget, 256);
-        for lookup in &self.lookups {
-            if !poller.poll(1) {
-                break;
-            }
-            if lookup.span.start < transducer.start || lookup.span.end > transducer.end {
-                continue;
-            }
-            let Expression::Identifier(identifier) = lookup.object.without_parentheses() else {
-                continue;
-            };
-            if identifier.name.as_str() != transducer.byte_stream {
-                continue;
-            }
-            let Some(current) = binding(&lookup.object, scoping, facts) else {
-                return Ok(None);
-            };
-            if found.as_ref().is_some_and(|previous| previous != &current) {
-                return Ok(None);
-            }
-            found = Some(current);
+    ) -> Option<Binding> {
+        let outer = self
+            .lookups
+            .get(&Span::new(transducer.start, transducer.end))?;
+        let Expression::ComputedMemberExpression(_) = outer.object.without_parentheses() else {
+            return None;
+        };
+        let Expression::ComputedMemberExpression(lookup) = outer.expression.without_parentheses()
+        else {
+            return None;
+        };
+        if outer.optional || lookup.optional {
+            return None;
         }
-        poller.finish()?;
-        Ok(found)
+        let Expression::Identifier(identifier) = lookup.object.without_parentheses() else {
+            return None;
+        };
+        if identifier.name.as_str() != transducer.byte_stream {
+            return None;
+        }
+        binding(&lookup.object, scoping, facts)
     }
 }
 
@@ -433,18 +429,15 @@ impl<'s, 'a> EvidenceContext<'s, 'a> {
         scoping: &'s Scoping,
         facts: &'s BindingFacts,
         transducer: Option<&ByteTransducer>,
-        budget: &WorkBudget,
-    ) -> Result<Self> {
-        let stream = match transducer {
-            Some(transducer) => index.stream_binding(transducer, scoping, facts, budget)?,
-            None => None,
-        };
-        Ok(Self {
+    ) -> Self {
+        let stream =
+            transducer.and_then(|candidate| index.stream_binding(candidate, scoping, facts));
+        Self {
             index,
             scoping,
             facts,
             stream,
-        })
+        }
     }
 
     pub(super) fn analyze(
@@ -610,7 +603,25 @@ mod tests {
         };
         let transducer = stream
             .map(|name| -> Result<_> {
-                let span = function("reader").context("reader")?;
+                let reader = function("reader").context("reader")?;
+                let span = index
+                    .lookups
+                    .values()
+                    .filter(|lookup| {
+                        reader.start <= lookup.span.start
+                            && lookup.span.end <= reader.end
+                            && matches!(
+                                lookup.object.without_parentheses(),
+                                Expression::ComputedMemberExpression(_)
+                            )
+                            && matches!(
+                                lookup.expression.without_parentheses(),
+                                Expression::ComputedMemberExpression(_)
+                            )
+                    })
+                    .map(|lookup| lookup.span)
+                    .next()
+                    .context("nested transition lookup")?;
                 Ok(ByteTransducer {
                     function_id: String::new(),
                     start: span.start,
@@ -626,13 +637,7 @@ mod tests {
                 })
             })
             .transpose()?;
-        let context = EvidenceContext::new(
-            &index,
-            semantic.scoping(),
-            &facts,
-            transducer.as_ref(),
-            &budget,
-        )?;
+        let context = EvidenceContext::new(&index, semantic.scoping(), &facts, transducer.as_ref());
         let mut stats = BTreeMap::new();
         let evidence = context.analyze(function(name).context("handler")?, &mut stats, &budget)?;
         Ok((evidence, stats))
@@ -695,7 +700,7 @@ mod tests {
     fn stream_identity_and_alias_initialization_are_not_spelling_heuristics() -> Result<()> {
         let source = r"
           const bytes = [];
-          function reader() { return bytes[this.ip++]; }
+          function reader() { return transitions[this.state][bytes[this.ip++]]; }
           function handler(p) {
             bytes[p.ip++];
             { let bytes = []; bytes[p.fake++]; }
