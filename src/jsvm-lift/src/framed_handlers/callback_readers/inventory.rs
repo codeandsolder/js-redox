@@ -54,7 +54,7 @@ pub(super) fn collect<'a>(
                     budget.consume(1)?;
                     match ancestor.kind() {
                         AstKind::ArrowFunctionExpression(_) => {
-                            result.entry(id).or_default().arguments_exposed = true
+                            result.entry(id).or_default().arguments_exposed = true;
                         }
                         AstKind::Function(_) => {
                             result.entry(id).or_default().arguments_exposed = true;

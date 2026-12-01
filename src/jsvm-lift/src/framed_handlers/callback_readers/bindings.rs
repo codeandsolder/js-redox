@@ -12,10 +12,10 @@ use work_budget::{BudgetExceeded, WorkBudget};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Binding {
-    binding_span: Coordinates,
-    pub(super) reader_span: Coordinates,
+    declaration: Coordinates,
+    reader: Coordinates,
     /// None denotes an initialized formal parameter.
-    initializer_span: Option<Coordinates>,
+    initializer: Option<Coordinates>,
 }
 
 pub(super) struct Bindings {
@@ -74,9 +74,9 @@ impl Bindings {
             result.symbols.insert(
                 symbol,
                 Binding {
-                    binding_span: super::coordinates(scoping.symbol_span(symbol)),
-                    reader_span: *reader_span,
-                    initializer_span: None,
+                    declaration: super::coordinates(scoping.symbol_span(symbol)),
+                    reader: *reader_span,
+                    initializer: None,
                 },
             );
         }
@@ -125,13 +125,13 @@ impl Bindings {
         let facts = index.constants.binding_facts();
         let symbol = facts.resolved_symbol(scoping, reference)?;
         let binding = self.symbols.get(&symbol)?;
-        if binding.initializer_span.is_some()
+        if binding.initializer.is_some()
             && facts.initialized_reference(scoping, reference, identifier.span) != Some(symbol)
         {
             return None;
         }
         self.consumed.insert(reference);
-        Some(binding.reader_span)
+        Some(binding.reader)
     }
 
     pub(super) fn closed(
@@ -153,7 +153,7 @@ impl Bindings {
 
     pub(super) fn evidence(&self) -> Vec<Binding> {
         let mut bindings = self.symbols.values().copied().collect::<Vec<_>>();
-        bindings.sort_unstable_by_key(|binding| binding.binding_span);
+        bindings.sort_unstable_by_key(|binding| binding.declaration);
         bindings
     }
 }
@@ -177,7 +177,7 @@ fn stable_alias(
     };
     let reference_id = identifier.reference_id.get()?;
     let symbol = facts.resolved_symbol(scoping, reference_id)?;
-    if binding.initializer_span.is_some()
+    if binding.initializer.is_some()
         && facts.initialized_reference(scoping, reference_id, identifier.span) != Some(symbol)
     {
         return None;
@@ -205,9 +205,9 @@ fn stable_alias(
     Some((
         alias,
         Binding {
-            binding_span: super::coordinates(scoping.symbol_span(alias)),
-            reader_span: binding.reader_span,
-            initializer_span: Some(super::coordinates(initializer.span())),
+            declaration: super::coordinates(scoping.symbol_span(alias)),
+            reader: binding.reader,
+            initializer: Some(super::coordinates(initializer.span())),
         },
     ))
 }

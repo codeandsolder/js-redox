@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use work_budget::WorkBudget;
 
 #[derive(Debug, Serialize)]
-pub(crate) struct MatchedCall {
+pub struct MatchedCall {
     pub(crate) span: [u32; 2],
     pub(crate) property: String,
     pub(crate) width: usize,
@@ -46,7 +46,7 @@ struct ReaderPathObservation {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct PathSummary {
+pub struct PathSummary {
     pub(crate) bounds: PathCosts,
     #[serde(skip_serializing_if = "Option::is_none")]
     structural_bounds: Option<PathCosts>,
@@ -67,7 +67,7 @@ pub struct ReaderPathReport {
     observation: Observation<ReaderPathObservation>,
 }
 
-pub(crate) fn immediate_owner(semantic: &Semantic<'_>, node: NodeId) -> Option<NodeId> {
+pub fn immediate_owner(semantic: &Semantic<'_>, node: NodeId) -> Option<NodeId> {
     semantic
         .nodes()
         .ancestors_enumerated(node)
@@ -92,7 +92,7 @@ fn immediately_in(semantic: &Semantic<'_>, node: NodeId, root: NodeId) -> bool {
 /// fallthrough through case tests. Those approximations cannot bound an
 /// event in the affected expression, even on non-exceptional paths.
 /// Keep costs elsewhere in such constructs available.
-pub(crate) fn unsupported_event(
+pub fn unsupported_event(
     semantic: &Semantic<'_>,
     node: NodeId,
     span: oxc_span::Span,
@@ -142,7 +142,7 @@ pub(crate) fn unsupported_event(
 }
 
 #[derive(Default)]
-pub(crate) struct ReaderDomains {
+pub struct ReaderDomains {
     pub(crate) readers: BTreeMap<String, ReaderSpec>,
     pub(crate) effects: BTreeMap<String, usize>,
     pub(crate) callbacks: BTreeMap<String, CostRange>,
@@ -200,7 +200,7 @@ fn partition_calls(calls: Vec<DirectCall>, domains: &ReaderDomains) -> CallParti
     result
 }
 
-pub(crate) fn add_weight(
+pub fn add_weight(
     weights: &mut HashMap<BlockNodeId, CostRange>,
     block: BlockNodeId,
     width: CostRange,
@@ -420,7 +420,7 @@ fn summarize_if_supported(
     summarize_paths(semantic, root, weights, candidates, budget)
 }
 
-pub(crate) fn summarize_paths(
+pub fn summarize_paths(
     semantic: &Semantic<'_>,
     root: NodeId,
     weights: &HashMap<BlockNodeId, CostRange>,

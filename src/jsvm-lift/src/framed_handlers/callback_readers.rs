@@ -23,7 +23,6 @@ use bindings::{Binding, Bindings};
 use inventory::FunctionNodes;
 use jsvm_safe_core::StaticPrimitiveValue;
 use oxc_ast::ast::{ArrayExpressionElement, CallExpression, Expression, ObjectPropertyKind};
-use oxc_span::GetSpan;
 use oxc_syntax::node::NodeId;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -410,7 +409,7 @@ impl<'a> Analyzer<'_, 'a> {
         })
     }
 
-    fn finish(&mut self, frame: Frame<'a>) -> Result<Option<ActivationProof>> {
+    fn finish(&self, frame: Frame<'a>) -> Result<Option<ActivationProof>> {
         let index = self.index.index;
         let (root, scope, _) = frame
             .activation
@@ -488,16 +487,21 @@ impl<'a> Analyzer<'_, 'a> {
                     let Some(frame) = self.frame(activation)? else {
                         return Ok(None);
                     };
-                    let children = frame
-                        .calls
-                        .iter()
-                        .filter_map(|call| match &call.target {
-                            CallTarget::Forward(activation) => Some(activation.clone()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    tasks.push(Task::Finish(frame));
-                    tasks.extend(children.into_iter().rev().map(Task::Evaluate));
+                    let continuation = tasks.len();
+                    tasks.extend(
+                        frame
+                            .calls
+                            .iter()
+                            .rev()
+                            .filter_map(|call| match &call.target {
+                                CallTarget::Forward(activation) => {
+                                    Some(Task::Evaluate(activation.clone()))
+                                }
+                                _ => None,
+                            }),
+                    );
+                    // Resume only after every child has reached its summary.
+                    tasks.insert(continuation, Task::Finish(frame));
                 }
                 Task::Finish(frame) => {
                     let key = frame.activation.key();
@@ -532,7 +536,7 @@ impl<'a> Analyzer<'_, 'a> {
     }
 }
 
-fn bounded(paths: &PathCosts) -> Option<CostRange> {
+const fn bounded(paths: &PathCosts) -> Option<CostRange> {
     match paths {
         PathCosts::Bounded { minimum, maximum } => Some(CostRange {
             minimum: *minimum,
@@ -589,7 +593,7 @@ mod tests {
 
     #[test]
     fn callback_counts_cover_fallthrough_counted_regions_and_builtin_mapping() -> Result<()> {
-        let helpers = "function decode(r){const tag=r();if(tag&128)return tag&127;switch(tag){case 92:return(function(cb){for(let length=cb()<<16|cb()<<8|cb(),i=0;i<length;i++)cb();return 0})(r);case 105:return Array.from({length:8},r);case 74:r();case 115:r();case 109:r();case 28:return r();}}";
+        let helpers = "function decode(r){const tag=r();if(tag&128)return tag&127;switch(tag){case 92:return(function(cb){for(let length=cb()<<16|cb()<<8|cb(),i=0;i<length;i++)cb();return 0})(r);case 105:return Array.from({ length: 8 },r);case 74:r();case 115:r();case 109:r();case 28:return r();}}";
         let proof = evidence(helpers, &format!("()=>decode({BYTE})"))?;
         assert_eq!(
             proof["cost"],
@@ -620,7 +624,7 @@ mod tests {
     fn callback_ranges_compose_with_existing_handler_recurrences() -> Result<()> {
         use crate::table_ir::{analyze_reader_paths, reader_paths::ReaderDomains};
         let source = carrier(
-            "function decode(r){if(r()&1) return Array.from({length:8},r);return r()}",
+            "function decode(r){if(r()&1) return Array.from({ length: 8 },r);return r()}",
             &format!("()=>decode({BYTE})"),
         );
         let budget = WorkBudget::unlimited("test");
@@ -662,7 +666,7 @@ mod tests {
     #[ignore = "requires Node; semantic CI invokes explicitly"]
     fn callback_reader_runtime_equivalence() -> Result<()> {
         let cases = [
-            "function decode(r){const cb=r;const tag=cb();if(tag&128)return tag&127;switch(tag){case 92:return(function(a){for(let length=(a()&3)<<2|(a()&3),i=0;i<length;i++)a();return 0})(cb);case 105:return Array.from({length:8},cb);case 74:cb();case 115:cb();case 109:cb();case 28:return cb();}}",
+            "function decode(r){const cb=r;const tag=cb();if(tag&128)return tag&127;switch(tag){case 92:return(function(a){for(let length=(a()&3)<<2|(a()&3),i=0;i<length;i++)a();return 0})(cb);case 105:return Array.from({ length: 8 },cb);case 74:cb();case 115:cb();case 109:cb();case 28:return cb();}}",
             "function decode(r){const tag=r(),a=r,b=a;if(tag&1)return nested(a)+nested(b);return Array.from([1,2,3],b)}function nested(cb){return cb()+cb()}",
         ];
         let wrapper = format!("()=>decode({BYTE})");
@@ -696,9 +700,9 @@ mod tests {
             "function decode(r){'use strict';sink(arguments);return r()}",
             "function decode(r){sink(()=>arguments[0]);return r()}",
             "function decode(r){while(flag)r()}",
-            "function decode(r){let Array=other;return Array.from({length:8},r)}",
-            "function decode(r){return Array.from({length:8,[Symbol.iterator]:other},r)}",
-            "function decode(r){return Array.from({length:unknown},r)}",
+            "function decode(r){let Array=other;return Array.from({ length: 8 },r)}",
+            "function decode(r){return Array.from({ length: 8, [Symbol.iterator]: other },r)}",
+            "function decode(r){return Array.from({ length: unknown },r)}",
             "function decode(r){return (function(a=r){return a()})(r)}",
         ] {
             let proof = evidence(helpers, &format!("()=>decode({BYTE})"))?;
