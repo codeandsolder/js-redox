@@ -1705,6 +1705,7 @@ fn has_direct_eval(program: &oxc_ast::ast::Program<'_>) -> bool {
 
 fn remove_unused_proven_helpers(
     scoping: &Scoping,
+    facts: &binding_facts::BindingFacts,
     decoder_helpers: &HashMap<SymbolId, Span>,
     pure_functions: &HashMap<SymbolId, PureFunction>,
     direct_eval_present: bool,
@@ -1723,7 +1724,9 @@ fn remove_unused_proven_helpers(
                 .map(|(symbol, function)| (*symbol, function.declaration_span())),
         )
         .filter(|(symbol, _)| {
-            scoping.symbol_scope_id(*symbol) != root_scope && scoping.symbol_is_unused(*symbol)
+            scoping.symbol_scope_id(*symbol) != root_scope
+                && scoping.symbol_is_unused(*symbol)
+                && facts.removable_function_binding(scoping, *symbol)
         })
         .map(|(_, span)| Replacement {
             start: span.start as usize,
@@ -1954,6 +1957,7 @@ fn transform_once(
     let numeric_state_risks = NumericStateAliasRisks::analyze(&program);
     initial_replacements.extend(remove_unused_proven_helpers(
         scoping,
+        &constants.initialization,
         &decoder_analysis.removable_helpers,
         &pure_functions,
         has_direct_eval(&program),
@@ -6292,6 +6296,21 @@ mod tests {
         assert_eq!(result.source.matches("log.push('guard')").count(), 1);
         assert_eq!(result.source.matches("get value()").count(), 1);
         assert!(result.source.contains("arguments[0]"), "{}", result.source);
+    }
+
+    #[test]
+    fn proven_helper_pruning_requires_inert_declaration_execution() {
+        for (source, removable) in [
+            ("'use strict';7;{function helper(a){return a+1}}", true),
+            ("function run(){function helper(a){return a+1}return 7}run();", true),
+            ("7;{function helper(a){return a+1}};typeof globalThis.helper;", false),
+            ("function run(){if(true){function helper(a){return a+1}}return typeof helper}run();", false),
+            ("function f(helper){function helper(a){return a+1}return typeof arguments[0]}f(0);", false),
+            ("function run(){function helper(a){return a+1}return eval('helper(2)')}run();", false),
+        ] {
+            let result = deobfuscate(source, 16).unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(result.transforms.contains_key("remove_unused_proven_helper"), removable, "{source} -> {}", result.source);
+        }
     }
 
     #[test]
