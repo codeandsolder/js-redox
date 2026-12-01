@@ -15,7 +15,7 @@ permissions:
 jobs:
   rust:
     name: Rust quality gate
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@a0281aff28adef2919ced28a710cd90910fd662f # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@877a91d0f5d259eea5811823351df1fed4a8f738 # main
     with:
       rust-components: "rustfmt clippy"
       node-version: "26.13.1"
