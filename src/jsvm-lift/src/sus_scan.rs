@@ -11,8 +11,9 @@ use jsvm_safe_core::{
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpression, ArrayExpressionElement, BinaryExpression, CallExpression,
-    ComputedMemberExpression, Expression, Function, NewExpression, ObjectExpression,
+    Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionExpression,
+    AssignmentExpression, BinaryExpression, CallExpression, ComputedMemberExpression, Expression,
+    Function, NewExpression, ObjectExpression,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -178,6 +179,7 @@ fn capped_u32(value: usize, cap: u32) -> u32 {
 struct Collector<'s> {
     source: &'s str,
     blob_min_len: usize,
+    decoder_candidates: structures::DecoderCandidates,
     signals: Vec<RawSignal>,
 }
 
@@ -727,7 +729,22 @@ impl Collector<'_> {
 impl<'a> Visit<'a> for Collector<'_> {
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         self.record_structural_function(it);
+        self.decoder_candidates
+            .enter(&it.params, it.span, !it.generator && !it.r#async);
         walk::walk_function(self, it, flags);
+        self.decoder_candidates.leave();
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.decoder_candidates
+            .enter(&it.params, it.span, !it.r#async);
+        walk::walk_arrow_function_expression(self, it);
+        self.decoder_candidates.leave();
+    }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        self.decoder_candidates.record_assignment(it);
+        walk::walk_assignment_expression(self, it);
     }
 
     fn visit_expression(&mut self, it: &Expression<'a>) {
@@ -774,11 +791,13 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        self.decoder_candidates.record_lookup(it);
         self.record_computed_lookup(it);
         walk::walk_computed_member_expression(self, it);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.decoder_candidates.record_call(it);
         self.record_call(it);
         walk::walk_call_expression(self, it);
     }
@@ -1258,7 +1277,11 @@ fn materialize_clusters(
             .filter(|(_, count)| *count >= 3)
             .map(|(subject, count)| RepeatedSubject { subject, count })
             .collect::<Vec<_>>();
-        repeated_subjects.sort_by_key(|item| std::cmp::Reverse(item.count));
+        repeated_subjects.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.subject.cmp(&b.subject))
+        });
         selected.push(SusCluster {
             score: candidate.score,
             density_per_kib: candidate.density_per_kib,
@@ -1345,10 +1368,22 @@ fn analyze_program(
     let mut collector = Collector {
         source,
         blob_min_len: options.blob_min_len,
+        decoder_candidates: structures::DecoderCandidates::default(),
         signals: Vec::new(),
     };
     if !fatal_error {
         collector.visit_program(program);
+        for signal in
+            structures::direct_table_decoder_signals(program, &collector.decoder_candidates)
+        {
+            collector.push(
+                signal.kind,
+                signal.weight,
+                signal.span,
+                signal.subject,
+                signal.detail,
+            );
+        }
     }
     if !opaque_parse_spans.is_empty() {
         collector
@@ -1666,7 +1701,7 @@ pub fn build_report(
         .sum();
     let total_actionable_signals = files.iter().map(|file| file.actionable_signal_count).sum();
     Ok(SusScanReport {
-        schema: "js-sus-scan/v8",
+        schema: "js-sus-scan/v9",
         window_bytes: options.window_bytes,
         min_score: options.min_score,
         min_signals: options.min_signals,
@@ -1691,6 +1726,33 @@ mod tests {
     };
     use anyhow::{Context, Result};
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn repeated_subject_ties_have_deterministic_order() -> Result<()> {
+        let source = "sink(z[0], a[0], z[1], a[1], z[2], a[2], z[3], a[3]);";
+        let report = analyze_source(source, std::path::Path::new("ties.js"), &options())?;
+        let tied = report
+            .clusters
+            .iter()
+            .find(|cluster| {
+                cluster
+                    .repeated_subjects
+                    .iter()
+                    .filter(|s| s.count == 4)
+                    .count()
+                    == 2
+            })
+            .context("cluster with two equally frequent indexed subjects")?;
+        assert_eq!(
+            tied.repeated_subjects
+                .iter()
+                .filter(|s| s.count == 4)
+                .map(|s| s.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn dotted_member_suffix_checks_keep_javascript_case_semantics() {
@@ -1972,6 +2034,36 @@ mod tests {
             &options,
         )?;
         assert!(actionable_kind_count(&direct, "direct_table_decoder") >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_table_decoder_resolves_bindings_and_reaching_values() -> Result<()> {
+        let options = options();
+        let cases = [
+            ("const t=['QQ==']; function f(i){ return atob(t[i]); }", 1),
+            ("const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }", 1),
+            ("const t=['QQ==']; const f=i=>atob(t[i]);", 1),
+            ("const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}", 1),
+            ("const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}", 1),
+            ("function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}", 0),
+            ("const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }", 0),
+            ("const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}", 0),
+            ("const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}", 0),
+            ("const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}", 0),
+            ("const t=['QQ==']; function f(i){return atob(()=>t[i]);}", 0),
+            ("const t=['QQ==']; function f(i,atob){return atob(t[i]);}", 0),
+            ("const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}", 1),
+            ("const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}", 0),
+        ];
+        for (source, expected) in cases {
+            let report = analyze_source(source, std::path::Path::new("decoder.js"), &options)?;
+            assert_eq!(
+                actionable_kind_count(&report, "direct_table_decoder"),
+                expected,
+                "{source}"
+            );
+        }
         Ok(())
     }
 
