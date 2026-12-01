@@ -1,4 +1,7 @@
+mod argument_origin;
 mod handler_ast;
+mod isolated_context;
+pub(crate) use isolated_context::analyze_isolated_context;
 
 use anyhow::{ensure, Context, Result};
 use handler_ast::{EvidenceContext, HandlerEvidence, HandlerIndex};
@@ -34,6 +37,7 @@ struct PropertyStats {
     direct_calls: usize,
     direct_arg_counts: BTreeMap<usize, usize>,
     indexed: usize,
+    indexed_writes: usize,
     length_accesses: usize,
     length_writes: usize,
     push_calls: usize,

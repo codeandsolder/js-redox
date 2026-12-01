@@ -40,6 +40,8 @@ enum Recovery {
         readable_sha256: Option<String>,
         presentation: Option<PresentationMetrics>,
         readable_error: Option<String>,
+        context: Option<PathBuf>,
+        context_error: Option<String>,
     },
 }
 
@@ -55,6 +57,7 @@ struct Manifest {
     interpretation: &'static str,
     carrier: Carrier,
     payload: &'static str,
+    context_argument: Option<u32>,
     prefix: HandlerPrefix,
     bodies: BTreeMap<String, BodyArtifacts>,
 }
@@ -63,6 +66,7 @@ fn recover_body(
     directory: &Path,
     relative: &Path,
     wrapper: Option<&str>,
+    context_argument: Option<u32>,
     budget: &WorkBudget,
 ) -> Result<Recovery> {
     let Some(wrapper) = wrapper else {
@@ -129,6 +133,25 @@ fn recover_body(
                 (None, None, None, Some(error.to_string()))
             }
         };
+    let (context, context_error) = if let Some(index) = context_argument {
+        let child = budget.child(
+            "handler-context",
+            BudgetLimits::wall_time(Duration::from_secs(10)),
+        );
+        match crate::table_ir::analyze_isolated_context(&outcome.source, index, &child) {
+            Ok(report) => {
+                let path = relative.join("context.json");
+                write_new_json(&directory.join(&path), &report)?;
+                (Some(path), None)
+            }
+            Err(error) => {
+                budget.checkpoint()?;
+                (None, Some(error.to_string()))
+            }
+        }
+    } else {
+        (None, None)
+    };
     Ok(Recovery::Recovered {
         wrapper: wrapper_path,
         safe: safe_path,
@@ -138,6 +161,8 @@ fn recover_body(
         readable_sha256,
         presentation,
         readable_error,
+        context,
+        context_error,
     })
 }
 
@@ -154,6 +179,7 @@ pub fn materialize_handler_prefix(
     input: &Path,
     literal_start: Option<u32>,
     layout: HandlerLayout,
+    context_argument: Option<u32>,
     directory: &Path,
     budget: &WorkBudget,
 ) -> Result<()> {
@@ -192,14 +218,20 @@ pub fn materialize_handler_prefix(
             .get(record.body_start..record.body_end)
             .context("body range")?;
         write_bytes(&directory.join(&raw), body)?;
-        let recovery = recover_body(directory, &relative, wrapper.as_deref(), budget)?;
+        let recovery = recover_body(
+            directory,
+            &relative,
+            wrapper.as_deref(),
+            context_argument,
+            budget,
+        )?;
         bodies.insert(hash, BodyArtifacts { raw, recovery });
     }
     budget.checkpoint()?;
     write_new_json(
         &directory.join("manifest.json"),
         &Manifest {
-            schema: "js-framed-handlers/v1",
+            schema: "js-framed-handlers/v2",
             interpretation: "explicit_layout_only; no VM execution or installed-handler proof",
             carrier: Carrier {
                 input: input.to_owned(),
@@ -207,6 +239,7 @@ pub fn materialize_handler_prefix(
                 literal_span,
             },
             payload: "payload.bin",
+            context_argument,
             prefix,
             bodies,
         },
@@ -246,7 +279,7 @@ mod tests {
             encoding: BodyEncoding::Latin1,
         };
         let budget = WorkBudget::unlimited("test");
-        materialize_handler_prefix(&source, None, layout, &output, &budget)?;
+        materialize_handler_prefix(&source, None, layout, Some(0), &output, &budget)?;
         let manifest: Value = serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
         assert_eq!(
             manifest["prefix"]["records"]
@@ -272,6 +305,18 @@ mod tests {
         let safe = fs::read(output.join(valid["recovery"]["safe"].as_str().context("safe path")?))?;
         assert_eq!(proof["input_sha256"], sha256_hex(&wrapper));
         assert_eq!(proof["output_sha256"], sha256_hex(&safe));
+        let context: Value = serde_json::from_slice(&fs::read(
+            output.join(
+                valid["recovery"]["context"]
+                    .as_str()
+                    .context("context path")?,
+            ),
+        )?)?;
+        assert_eq!(context["source_sha256"], sha256_hex(&safe));
+        assert_eq!(context["status"], "observed");
+        assert_eq!(context["argument_index"], 0);
+        assert_eq!(manifest["context_argument"], 0);
+
         let readable = fs::read(
             output.join(
                 valid["recovery"]["readable"]
@@ -285,7 +330,9 @@ mod tests {
             manifest["bodies"][sha256_hex(b"}")]["recovery"]["status"],
             "invalid_body"
         );
-        assert!(materialize_handler_prefix(&source, None, layout, &output, &budget).is_err());
+        assert!(
+            materialize_handler_prefix(&source, None, layout, Some(0), &output, &budget).is_err()
+        );
         Ok(())
     }
 }

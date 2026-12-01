@@ -152,9 +152,25 @@ pub(super) fn member_key(member: &MemberExpression<'_>) -> Option<String> {
 }
 
 #[derive(Debug)]
-struct Access {
-    span: Span,
-    path: Vec<String>,
+pub(super) struct Access {
+    pub(super) span: Span,
+    pub(super) path: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct DirectCall {
+    pub(super) span: [u32; 2],
+    pub(super) path: Vec<String>,
+    pub(super) arguments: Vec<[u32; 2]>,
+    pub(super) has_spread: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct IndexedAccess {
+    pub(super) span: [u32; 2],
+    pub(super) property: String,
+    pub(super) index_span: [u32; 2],
+    pub(super) write_target: bool,
 }
 
 #[derive(Debug)]
@@ -162,7 +178,9 @@ pub(super) struct HandlerEvidence {
     pub(super) parameter: Option<String>,
     statements: Vec<Span>,
     implicit_return: bool,
-    accesses: Vec<Access>,
+    pub(super) accesses: Vec<Access>,
+    pub(super) calls: Vec<DirectCall>,
+    pub(super) indexed_accesses: Vec<IndexedAccess>,
     stream_receivers: Vec<Span>,
 }
 
@@ -170,10 +188,14 @@ struct Collector<'s> {
     scoping: &'s Scoping,
     facts: &'s BindingFacts,
     root: Option<SymbolId>,
+    argument_reads: Option<&'s HashSet<Span>>,
     aliases: HashSet<SymbolId>,
     stream: Option<&'s Binding>,
     stats: &'s mut BTreeMap<String, PropertyStats>,
     accesses: Vec<Access>,
+    calls: Vec<DirectCall>,
+    indexed_accesses: Vec<IndexedAccess>,
+    indexed_write_spans: HashSet<Span>,
     stream_receivers: Vec<Span>,
     poller: BudgetPoller,
 }
@@ -183,6 +205,13 @@ impl Collector<'_> {
         let mut expression = expression.without_parentheses();
         let mut keys = Vec::new();
         while let Some(member) = expression.as_member_expression() {
+            if self
+                .argument_reads
+                .is_some_and(|reads| reads.contains(&member.span()))
+            {
+                keys.reverse();
+                return Some(keys);
+            }
             // Only direct context properties and their methods contribute
             // to this inventory. Deeper expressions still visit their
             // constituent member nodes, so materializing their full paths
@@ -230,6 +259,14 @@ impl Collector<'_> {
     }
 
     fn mutation(&mut self, member: &MemberExpression<'_>) {
+        if let MemberExpression::ComputedMemberExpression(computed) = member {
+            if let Some([property]) = self.expression_path(&computed.object).as_deref() {
+                self.property_stats(property).indexed_writes += 1;
+                if self.argument_reads.is_some() {
+                    self.indexed_write_spans.insert(member.span());
+                }
+            }
+        }
         match self.member_path(member).as_deref() {
             Some([property]) => self.property_stats(property).mutations += 1,
             Some([property, length]) if length == "length" => {
@@ -292,6 +329,15 @@ impl<'a> Visit<'a> for Collector<'_> {
         if let MemberExpression::ComputedMemberExpression(computed) = member {
             if let Some([property]) = self.expression_path(&computed.object).as_deref() {
                 self.property_stats(property).indexed += 1;
+                if self.argument_reads.is_some() {
+                    let index = computed.expression.span();
+                    self.indexed_accesses.push(IndexedAccess {
+                        span: [computed.span.start, computed.span.end],
+                        property: property.clone(),
+                        index_span: [index.start, index.end],
+                        write_target: self.indexed_write_spans.contains(&computed.span),
+                    });
+                }
             }
             self.observe_bytecode_lookup(computed);
         }
@@ -305,6 +351,18 @@ impl<'a> Visit<'a> for Collector<'_> {
         if let Some(path) = self.expression_path(&call.callee) {
             let count = (!call.arguments.iter().any(oxc_ast::ast::Argument::is_spread))
                 .then_some(call.arguments.len());
+            if self.argument_reads.is_some() && !path.is_empty() {
+                self.calls.push(DirectCall {
+                    span: [call.span.start, call.span.end],
+                    path: path.clone(),
+                    arguments: call
+                        .arguments
+                        .iter()
+                        .map(|arg| [arg.span().start, arg.span().end])
+                        .collect(),
+                    has_spread: count.is_none(),
+                });
+            }
             match path.as_slice() {
                 [property] => {
                     let stats = self.property_stats(property);
@@ -446,6 +504,16 @@ impl<'s, 'a> EvidenceContext<'s, 'a> {
         stats: &mut BTreeMap<String, PropertyStats>,
         budget: &WorkBudget,
     ) -> Result<HandlerEvidence> {
+        self.analyze_with_origin(span, None, stats, budget)
+    }
+
+    pub(super) fn analyze_with_origin(
+        &self,
+        span: Span,
+        argument_reads: Option<&HashSet<Span>>,
+        stats: &mut BTreeMap<String, PropertyStats>,
+        budget: &WorkBudget,
+    ) -> Result<HandlerEvidence> {
         let function = self
             .index
             .function(span)
@@ -462,10 +530,14 @@ impl<'s, 'a> EvidenceContext<'s, 'a> {
             scoping: self.scoping,
             facts: self.facts,
             root,
+            argument_reads,
             aliases: HashSet::new(),
             stream: self.stream.as_ref(),
             stats,
             accesses: Vec::new(),
+            calls: Vec::new(),
+            indexed_accesses: Vec::new(),
+            indexed_write_spans: HashSet::new(),
             stream_receivers: Vec::new(),
             poller: BudgetPoller::new(budget, 256),
         };
@@ -485,6 +557,8 @@ impl<'s, 'a> EvidenceContext<'s, 'a> {
             statements,
             implicit_return: function.expression().is_some(),
             accesses: collector.accesses,
+            calls: collector.calls,
+            indexed_accesses: collector.indexed_accesses,
             stream_receivers: collector.stream_receivers,
         })
     }

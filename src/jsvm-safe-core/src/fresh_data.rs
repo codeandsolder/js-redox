@@ -467,12 +467,9 @@ impl Analyzer<'_, '_> {
     }
 
     fn implicit_arguments_cell(&self, identifier: &IdentifierReference<'_>) -> Option<CellId> {
-        if identifier.name != "arguments" {
-            return None;
-        }
         let owner = self
             .bindings
-            .implicit_arguments_owner(self.scoping, identifier.reference_id.get()?)?;
+            .implicit_arguments_reference_owner(self.scoping, identifier)?;
         Some(CellId::arguments(self.scope_instances.get(owner, || true)?))
     }
 
