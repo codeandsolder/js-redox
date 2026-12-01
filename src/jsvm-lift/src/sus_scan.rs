@@ -1277,7 +1277,11 @@ fn materialize_clusters(
             .filter(|(_, count)| *count >= 3)
             .map(|(subject, count)| RepeatedSubject { subject, count })
             .collect::<Vec<_>>();
-        repeated_subjects.sort_by_key(|item| std::cmp::Reverse(item.count));
+        repeated_subjects.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.subject.cmp(&b.subject))
+        });
         selected.push(SusCluster {
             score: candidate.score,
             density_per_kib: candidate.density_per_kib,
@@ -1722,6 +1726,33 @@ mod tests {
     };
     use anyhow::{Context, Result};
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn repeated_subject_ties_have_deterministic_order() -> Result<()> {
+        let source = "sink(z[0], a[0], z[1], a[1], z[2], a[2], z[3], a[3]);";
+        let report = analyze_source(source, std::path::Path::new("ties.js"), &options())?;
+        let tied = report
+            .clusters
+            .iter()
+            .find(|cluster| {
+                cluster
+                    .repeated_subjects
+                    .iter()
+                    .filter(|s| s.count == 4)
+                    .count()
+                    == 2
+            })
+            .context("cluster with two equally frequent indexed subjects")?;
+        assert_eq!(
+            tied.repeated_subjects
+                .iter()
+                .filter(|s| s.count == 4)
+                .map(|s| s.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn dotted_member_suffix_checks_keep_javascript_case_semantics() {
