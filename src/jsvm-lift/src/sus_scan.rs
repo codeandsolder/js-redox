@@ -1814,7 +1814,6 @@ mod tests {
             "function dispatch(a,b,s){if(s===1)return a+b;if(s===2)return a^b;return 0}",
             "const dispatch=(s,a,b)=>s===1?a+b:s===2?a^b:0;",
             "const dispatch={run(a,s,b){if(s===1)return a+b;if(s===2)return a^b;return 0}};",
-            "function dispatch(a,s,s){if(s===1)return ~a;if(s===2)return -a;return 0}",
             "function dispatch(s,a,b){if(s===(1+1))return (a+2)*b;if(s===3)return a^b;return 0}",
             "function dispatch(s,a,b){if(s===1)return a&&b;if(s===2)return a||b;return 0}",
             "function dispatch({s,a,b}){if(s===1)return a+b;if(s===2)return a^b;return 0}",
@@ -1832,6 +1831,14 @@ mod tests {
                 report.signal_kinds
             );
         }
+        // Duplicate formal names are only valid in a non-strict classic script.
+        let duplicate = analyze_source(
+            "function dispatch(a,s,s){if(s===1)return ~a;if(s===2)return -a;return 0}",
+            PathBuf::from("dispatch.cjs").as_path(),
+            &options(),
+        )?;
+        assert!(!duplicate.fatal_error);
+        assert_eq!(actionable_kind_count(&duplicate, "selector_dispatcher"), 1);
         for source in [
             "function translate(s){if(s===1)return gl.UNSIGNED_BYTE;if(s===2)return gl.FLOAT;if(s===3)return gl.INT;if(s===4)return gl.SHORT;return null}",
             "function deserialize(s){if(s===-1)return api.fromPrimitive(undefined);if(s===-2)return api.fromPrimitive(NaN);if(s===-3)return api.fromPrimitive(Infinity);if(s===-4)return api.fromPrimitive(-0);return cache[s]}",
