@@ -3,10 +3,10 @@
 //! Unknown protocol calls invalidate the heap; the rest array itself is
 //! nevertheless a fresh ordinary allocation after successful exhaustion.
 use super::{
-    activation::ReturnDomain,
+    activation::{ReturnDomain, ReturnSummary},
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::{MethodCandidates, ReadPlan},
-    Analyzer, Environment, Fact, Value,
+    Access, Analyzer, Environment, Fact, Value,
 };
 use std::rc::Rc;
 
@@ -24,55 +24,6 @@ pub(super) struct ProtocolIterator {
 struct ProtocolMethod {
     receiver: Fact,
     candidates: MethodCandidates,
-}
-
-/// Object-result checks belong to the invocation's consumer. Keep
-/// successful objects and intrinsic `TypeError` alternatives distinct
-/// before the ordinary value lattice would collapse them.
-struct ProtocolObjects {
-    objects: Option<Fact>,
-    invalid: bool,
-}
-
-impl ReturnDomain for Option<ProtocolObjects> {
-    fn classify(
-        value: Option<Fact>,
-        _environment: &Environment,
-        _budget: &work_budget::WorkBudget,
-    ) -> Result<Self, work_budget::BudgetExceeded> {
-        Ok(value.map(|value| match value {
-            value @ Fact::Objects(_) => ProtocolObjects {
-                objects: Some(value),
-                invalid: false,
-            },
-            Fact::Primitive(_) => ProtocolObjects {
-                objects: None,
-                invalid: true,
-            },
-        }))
-    }
-
-    fn root(&self) -> Option<&Fact> {
-        self.as_ref()?.objects.as_ref()
-    }
-
-    fn join(
-        self,
-        other: Self,
-        budget: &work_budget::WorkBudget,
-    ) -> Result<Self, work_budget::BudgetExceeded> {
-        let (Some(left), Some(right)) = (self, other) else {
-            return Ok(None);
-        };
-        let objects = match (left.objects, right.objects) {
-            (Some(left), Some(right)) => left.join(&right, budget)?,
-            (left, right) => left.or(right),
-        };
-        Ok(Some(ProtocolObjects {
-            objects,
-            invalid: left.invalid || right.invalid,
-        }))
-    }
 }
 
 pub(super) enum IteratorRecord {
@@ -100,23 +51,89 @@ pub(super) struct CollectionPath {
 }
 
 impl Analyzer<'_, '_> {
-    fn protocol_method(
+    /// Execute each descriptor alternative through the same disjunctive
+    /// return consumer. In particular a getter may mutate caller-owned
+    /// state before returning a method or a result field.
+    fn protocol_read_paths<T, D: ReturnDomain>(
         &mut self,
-        receiver: Fact,
-        key: Option<&str>,
-        environment: &mut Environment,
-    ) -> Option<ProtocolMethod> {
-        let access = self.heap_result(environment.method_plan(&receiver, key, self.budget))?;
-        let candidates = match self.access_normal(access, environment)? {
-            ReadPlan::Value(methods) => methods,
-            ReadPlan::Call { getters, data } => {
-                self.execute_getters(getters, data.map(Some), environment)??
-            }
+        access: Access<ReadPlan<T>>,
+        mut environment: Environment,
+        wrap: impl Fn(T) -> D,
+    ) -> Option<Vec<ReturnSummary<D>>> {
+        let plan = self.access_normal(access, &mut environment);
+        if self.failure.is_some() {
+            return None;
+        }
+        let Some(plan) = plan else {
+            return Some(if environment.reachable() {
+                vec![self.opaque_return(environment)]
+            } else {
+                Vec::new()
+            });
         };
-        Some(ProtocolMethod {
-            receiver,
-            candidates,
-        })
+        let (getters, data) = match plan {
+            ReadPlan::Value(value) => {
+                return Some(vec![ReturnSummary {
+                    value: wrap(value),
+                    environment,
+                    opaque: false,
+                }])
+            }
+            ReadPlan::Call { getters, data } => (getters, data),
+        };
+        let mut paths = Vec::new();
+        if let Some(data) = data {
+            paths.push(ReturnSummary {
+                value: wrap(data),
+                environment: environment.clone(),
+                opaque: false,
+            });
+        }
+        for getter in getters {
+            paths.extend(self.invoke_local_method_paths(
+                &getter.callee,
+                &getter.receiver,
+                environment.clone(),
+            )?);
+        }
+        Some(paths)
+    }
+
+    fn protocol_method_paths(
+        &mut self,
+        receiver: &Fact,
+        key: Option<&str>,
+        environment: Environment,
+    ) -> Option<Vec<ReturnSummary<Option<ProtocolMethod>>>> {
+        let access = self.heap_result(environment.method_plan(receiver, key, self.budget))?;
+        let methods = self.protocol_read_paths(access, environment, Some)?;
+        methods
+            .into_iter()
+            .map(|path| {
+                let value = match path.value {
+                    Some(candidates) => Some(ProtocolMethod {
+                        receiver: self.heap_result(receiver.copy(self.budget))?,
+                        candidates,
+                    }),
+                    None => None,
+                };
+                Some(ReturnSummary {
+                    value,
+                    environment: path.environment,
+                    opaque: path.opaque,
+                })
+            })
+            .collect()
+    }
+
+    fn protocol_field_paths(
+        &mut self,
+        receiver: &Fact,
+        key: &str,
+        environment: Environment,
+    ) -> Option<Vec<ReturnSummary<Option<Fact>>>> {
+        let access = self.heap_result(environment.read_plan(receiver, key, self.budget))?;
+        self.protocol_read_paths(access, environment, |value| value)
     }
 
     /// Split the receiver identity union without constructing an
@@ -145,47 +162,33 @@ impl Analyzer<'_, '_> {
         Some(paths)
     }
 
-    /// Both iterator acquisition and stepping require an object result.
-    /// Check it on each receiver/method path before joining.
-    fn required_object_method(
+    /// Check the object requirement on the actual exit, before any
+    /// successful return is combined with an invalid primitive return.
+    fn object_method_paths(
         &mut self,
         method: &ProtocolMethod,
-        environment: &mut Environment,
-    ) -> Option<Fact> {
+        environment: Environment,
+    ) -> Option<Vec<ReturnSummary<Option<Fact>>>> {
         let methods = &method.candidates;
-        let Some(callee) = &methods.callable else {
-            self.intrinsic_throw(environment)?;
-            return None;
-        };
-        if methods.missing || methods.invalid {
-            self.intrinsic_throw_path(environment)?;
+        if methods.invalid || methods.missing {
+            self.intrinsic_throw_path(&environment)?;
         }
-        self.invoke_object_method(callee, &method.receiver, environment)
-    }
-
-    fn invoke_object_method(
-        &mut self,
-        callee: &Fact,
-        receiver: &Fact,
-        environment: &mut Environment,
-    ) -> Option<Fact> {
-        let result = self.invoke_local_method_result::<Option<ProtocolObjects>>(
-            callee,
-            receiver,
-            Vec::new(),
-            environment,
-        )?;
-        if !environment.reachable() {
-            return None;
+        let mut paths = Vec::new();
+        if let Some(callee) = &methods.callable {
+            for path in self.invoke_local_method_paths::<Option<Fact>>(
+                callee,
+                &method.receiver,
+                environment,
+            )? {
+                if !matches!(path.value, Some(Fact::Objects(_))) {
+                    self.intrinsic_throw_path(&path.environment)?;
+                }
+                if !matches!(path.value, Some(Fact::Primitive(_))) {
+                    paths.push(path);
+                }
+            }
         }
-        let result = result?;
-        if result.invalid {
-            self.intrinsic_throw_path(environment)?;
-        }
-        if result.objects.is_none() {
-            environment.terminate();
-        }
-        result.objects
+        Some(paths)
     }
 
     fn charge_protocol_step(&mut self, iterator: &mut ProtocolIterator) -> Option<()> {
@@ -207,41 +210,39 @@ impl Analyzer<'_, '_> {
         require_object: bool,
         environment: &mut Environment,
     ) -> Option<()> {
-        let receiver = self.heap_result(iterator.next.receiver.copy(self.budget))?;
-        let method = self.protocol_method(receiver, Some("return"), environment)?;
-        self.close_method(&method, require_object, environment)
-    }
-
-    fn close_method(
-        &mut self,
-        method: &ProtocolMethod,
-        require_object: bool,
-        environment: &mut Environment,
-    ) -> Option<()> {
-        let methods = &method.candidates;
-        if methods.invalid {
-            self.intrinsic_throw_path(environment)?;
-        }
-        let skipped = methods
-            .missing
-            .then(|| (environment.clone(), self.next_identity));
-        if let Some(callee) = &methods.callable {
-            if require_object {
-                let object = self.invoke_object_method(callee, &method.receiver, environment);
-                if environment.reachable() {
-                    object?;
+        let receiver = &iterator.next.receiver;
+        let methods = self.protocol_method_paths(receiver, Some("return"), environment.clone())?;
+        let mut joined = environment.clone();
+        joined.terminate();
+        for path in methods {
+            let Some(method) = path.value else {
+                self.merge_reaching_heap(&mut joined, path.environment)?;
+                continue;
+            };
+            // Missing return skips the call; noncallable return always
+            // throws. A pending throw suppresses only the object check.
+            if method.candidates.missing {
+                self.merge_reaching_heap(&mut joined, path.environment.clone())?;
+            }
+            if method.candidates.invalid {
+                self.intrinsic_throw_path(&path.environment)?;
+            }
+            if let Some(callee) = &method.candidates.callable {
+                for returned in self.invoke_local_method_paths::<Option<Fact>>(
+                    callee,
+                    receiver,
+                    path.environment,
+                )? {
+                    if require_object && !matches!(returned.value, Some(Fact::Objects(_))) {
+                        self.intrinsic_throw_path(&returned.environment)?;
+                    }
+                    if !require_object || !matches!(returned.value, Some(Fact::Primitive(_))) {
+                        self.merge_reaching_heap(&mut joined, returned.environment)?;
+                    }
                 }
-            } else {
-                self.invoke_local_method(callee, &method.receiver, Vec::new(), environment)?;
-            }
-        } else if !methods.missing {
-            environment.terminate();
-        }
-        if let Some((skipped, first_new)) = skipped {
-            if !self.join_heap(environment, &skipped, first_new) {
-                return None;
             }
         }
+        *environment = joined;
         Some(())
     }
 
@@ -370,38 +371,36 @@ impl Analyzer<'_, '_> {
             );
         };
         let mut paths = Vec::new();
-        for (source, mut candidate) in self.receiver_paths(source, environment.clone())? {
-            let receiver = self
-                .protocol_method(source, None, &mut candidate)
-                .and_then(|method| self.required_object_method(&method, &mut candidate));
-            if self.failure.is_some() {
-                return None;
-            }
-            if !candidate.reachable() {
-                continue;
-            }
-            let Some(receiver) = receiver else {
-                paths.extend(self.opaque_iterator_path(candidate));
-                continue;
-            };
-            for (receiver, mut candidate) in self.receiver_paths(&receiver, candidate)? {
-                let next = self.protocol_method(receiver, Some("next"), &mut candidate);
-                if self.failure.is_some() {
-                    return None;
-                }
-                if !candidate.reachable() {
+        for (source, candidate) in self.receiver_paths(source, environment.clone())? {
+            for lookup in self.protocol_method_paths(&source, None, candidate)? {
+                let Some(method) = lookup.value else {
+                    paths.extend(self.opaque_iterator_path(lookup.environment));
                     continue;
-                }
-                if let Some(next) = next {
-                    paths.push(IteratorPath {
-                        record: IteratorRecord::Known(ProtocolIterator {
-                            next: Rc::new(next),
-                            remaining: super::loops::MAX_ITERATIONS,
-                        }),
-                        environment: candidate,
-                    });
-                } else {
-                    paths.extend(self.opaque_iterator_path(candidate));
+                };
+                for returned in self.object_method_paths(&method, lookup.environment)? {
+                    let Some(receiver) = returned.value else {
+                        paths.extend(self.opaque_iterator_path(returned.environment));
+                        continue;
+                    };
+                    for (receiver, candidate) in
+                        self.receiver_paths(&receiver, returned.environment)?
+                    {
+                        for next in
+                            self.protocol_method_paths(&receiver, Some("next"), candidate)?
+                        {
+                            if let Some(method) = next.value {
+                                paths.push(IteratorPath {
+                                    record: IteratorRecord::Known(ProtocolIterator {
+                                        next: Rc::new(method),
+                                        remaining: super::loops::MAX_ITERATIONS,
+                                    }),
+                                    environment: next.environment,
+                                });
+                            } else {
+                                paths.extend(self.opaque_iterator_path(next.environment));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -466,7 +465,7 @@ impl Analyzer<'_, '_> {
     ) -> Option<Vec<(IteratorPath, Option<Fact>)>> {
         let IteratorPath {
             record,
-            mut environment,
+            environment,
         } = path;
         if !environment.reachable() {
             return Some(Vec::new());
@@ -492,9 +491,23 @@ impl Analyzer<'_, '_> {
             IteratorRecord::Known(iterator) => iterator,
         };
         if self.charge_protocol_step(&mut iterator).is_some() {
-            if let Some(result) = self.required_object_method(&iterator.next, &mut environment) {
-                return self.result_iterator_paths(&result, &iterator, read_value, environment);
+            let mut paths = Vec::new();
+            for returned in self.object_method_paths(&iterator.next, environment)? {
+                if let Some(result) = returned.value {
+                    paths.extend(self.result_iterator_paths(
+                        &result,
+                        &iterator,
+                        read_value,
+                        returned.environment,
+                    )?);
+                } else {
+                    paths.extend(
+                        self.opaque_iterator_path(returned.environment)
+                            .map(|path| (path, None)),
+                    );
+                }
             }
+            return Some(paths);
         }
         if self.failure.is_some() {
             return None;
@@ -515,71 +528,56 @@ impl Analyzer<'_, '_> {
         environment: Environment,
     ) -> Option<Vec<(IteratorPath, Option<Fact>)>> {
         let mut paths = Vec::new();
-        for (result, mut candidate) in self.receiver_paths(result, environment)? {
-            let done = self.read_descriptor(&result, "done", &mut candidate);
-            if self.failure.is_some() {
-                return None;
-            }
-            if !candidate.reachable() {
-                continue;
-            }
-            let Some(done) = done else {
-                paths.extend(
-                    self.opaque_iterator_path(candidate)
-                        .map(|path| (path, None)),
-                );
-                continue;
-            };
-            let decision = done.fact.as_ref().map(Fact::truthy);
-            if decision == Some(true) {
-                paths.push((
-                    IteratorPath {
-                        record: IteratorRecord::Done,
-                        environment: candidate,
-                    },
-                    Some(Fact::Primitive(Value::Undefined)),
-                ));
-                continue;
-            }
-            if decision.is_none() {
-                // A successfully read unknown done may be truthy. Keep
-                // that path without evaluating value or closing the record.
-                paths.push((
-                    IteratorPath {
-                        record: IteratorRecord::Done,
-                        environment: candidate.clone(),
-                    },
-                    Some(Fact::Primitive(Value::Undefined)),
-                ));
-            }
-            let value = if read_value {
-                self.read_descriptor(&result, "value", &mut candidate)
-                    .map(|value| value.fact)
-            } else {
-                Some(None)
-            };
-            if self.failure.is_some() {
-                return None;
-            }
-            if !candidate.reachable() {
-                continue;
-            }
-            if let Some(value) = value {
-                paths.push((
-                    IteratorPath {
-                        record: IteratorRecord::Known(ProtocolIterator {
-                            next: Rc::clone(&iterator.next),
-                            remaining: iterator.remaining,
-                        }),
-                        environment: candidate,
-                    },
-                    value,
-                ));
-            } else {
-                paths.extend(
-                    self.opaque_iterator_path(candidate)
-                        .map(|path| (path, None)),
-                );
+        for (result, candidate) in self.receiver_paths(result, environment)? {
+            for done in self.protocol_field_paths(&result, "done", candidate)? {
+                if done.opaque {
+                    paths.extend(
+                        self.opaque_iterator_path(done.environment)
+                            .map(|path| (path, None)),
+                    );
+                    continue;
+                }
+                let decision = done.value.as_ref().map(Fact::truthy);
+                if decision != Some(false) {
+                    paths.push((
+                        IteratorPath {
+                            record: IteratorRecord::Done,
+                            environment: done.environment.clone(),
+                        },
+                        Some(Fact::Primitive(Value::Undefined)),
+                    ));
+                }
+                if decision == Some(true) {
+                    continue;
+                }
+                let values = if read_value {
+                    self.protocol_field_paths(&result, "value", done.environment)?
+                } else {
+                    vec![ReturnSummary {
+                        value: None,
+                        environment: done.environment,
+                        opaque: false,
+                    }]
+                };
+                for value in values {
+                    if value.opaque {
+                        paths.extend(
+                            self.opaque_iterator_path(value.environment)
+                                .map(|path| (path, None)),
+                        );
+                        continue;
+                    }
+                    paths.push((
+                        IteratorPath {
+                            record: IteratorRecord::Known(ProtocolIterator {
+                                next: Rc::clone(&iterator.next),
+                                remaining: iterator.remaining,
+                            }),
+                            environment: value.environment,
+                        },
+                        value.value,
+                    ));
+                }
             }
         }
         Some(paths)
