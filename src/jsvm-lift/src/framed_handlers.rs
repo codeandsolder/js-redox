@@ -7,8 +7,10 @@ mod byte_packing;
 mod context_linkage;
 mod materialize;
 mod operand_reader;
+mod reader_consumption;
 pub use context_linkage::{analyze_generated_contexts, GeneratedContextReport};
 pub use materialize::materialize_handler_prefix;
+pub use reader_consumption::{analyze_handler_reader_paths, HandlerReaderPathsReport};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oxc_allocator::Allocator;
