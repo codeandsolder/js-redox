@@ -251,7 +251,12 @@ impl Analyzer<'_, '_> {
                     self.merge_reaching_heap(&mut joined, returned.environment)?;
                 }
             } else {
-                self.merge_reaching_heap(&mut joined, path.environment)?;
+                // A successfully evaluated getter can still return an
+                // unclassified method. Missing, invalid and effectful
+                // callable alternatives are all possible, not just skip.
+                let mut candidate = path.environment;
+                self.invalidate(&mut candidate);
+                self.merge_reaching_heap(&mut joined, candidate)?;
             }
         }
         *environment = joined;

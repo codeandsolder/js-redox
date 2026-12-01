@@ -1418,6 +1418,10 @@ fn depythonify_safe_deob_protocol_return_exits_runtime_equivalence() -> Result<(
         "function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},get return(){if(flag){r[0]=7;return 0;}r[0]=9;return ()=>({});}};}};try{let [x]=o;return 0}catch{return r[0]}};[f(true),f(false)];",
         "function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},return(){if(flag){r[0]=7;return 0}r[0]=7;throw 9}};}};try{for(let x of o){throw 3}}catch(e){let a=[r[0],e];return a[0]}};[f(true),f(false)];",
         "function f(flag){let r=[0];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(flag){r[0]=1;return {__proto__:null,done:false,value:6};}r[0]=2;return {__proto__:null,done:false,value:6};}};}};for(let x of o){let a=[x+r[0]];return a[0]}};[f(true),f(false)];",
+        "function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=()=>{r[0]=9;return {}};return c}}}};let [x]=o;return r[0]};[f(true),f(false)];",
+        "function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=0;return c}}}};try{let [x]=o}catch(e){r[0]=9}return r[0]};[f(true),f(false)];",
+        "function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=()=>{r[0]=9;return {}};return c}}}};try{for(let x of o){throw 3}}catch(e){return r[0]}};[f(true),f(false)];",
+        "function f(flag){let r=[7];let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=()=>{r[0]=9;return {}};return c}}}};for(let x of o){break}return r[0]};[f(true),f(false)];",
     ];
     script_eval_runtime_equivalence(&sources, "protocol-return-exits")
 }
