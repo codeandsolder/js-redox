@@ -16,7 +16,7 @@ use oxc_syntax::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use work_budget::{BudgetExceeded, WorkBudget};
 
-pub(super) struct CallableUses<'c> {
+pub struct CallableUses<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
     completion: CompletionLiveness,

@@ -43,7 +43,7 @@ pub fn collect_reference_spans(program: &oxc_ast::ast::Program<'_>) -> HashMap<R
     collector.spans
 }
 
-pub(super) fn assignment_identifier<'a>(
+pub fn assignment_identifier<'a>(
     expression: &'a Expression<'a>,
 ) -> Option<(
     &'a oxc_ast::ast::IdentifierReference<'a>,
