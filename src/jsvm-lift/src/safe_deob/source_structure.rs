@@ -26,12 +26,12 @@ pub struct SourceStructure {
     pub empty_statements: u64,
     pub sequence_expressions: u64,
     pub maximum_sequence_length: usize,
-    /// Number of BindingIdentifier AST occurrences, not unique spellings or symbols.
+    /// Number of `BindingIdentifier` AST occurrences, not unique spellings or symbols.
     pub binding_identifiers: u64,
     /// Binding identifier occurrences whose spelling is at most three Unicode characters.
     /// This is a syntactic proxy for minification, not a judgment of name quality.
     pub short_binding_identifiers: u64,
-    /// IdentifierReference AST occurrences, including unresolved references.
+    /// `IdentifierReference` AST occurrences, including unresolved references.
     pub identifier_references: u64,
     pub short_identifier_references: u64,
     /// Number of consecutive if nodes connected by direct alternate edges.

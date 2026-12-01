@@ -66,7 +66,9 @@ pub struct ReadableSource {
 }
 
 /// Produce an analyst-only view with lexical name recovery and intrinsic alias
-/// inlining. Counts describe the two sequential presentation passes, not proof
+/// inlining.
+///
+/// Counts describe the two sequential presentation passes, not proof
 /// rewrites or distinct final bindings. The original source is unchanged.
 ///
 /// # Errors
