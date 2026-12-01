@@ -147,6 +147,12 @@ pub(super) struct ReaderEvidence {
     writes: Vec<CursorWrite>,
 }
 
+impl ReaderEvidence {
+    pub(super) const fn width(&self) -> usize {
+        self.width
+    }
+}
+
 pub(super) const ASSUMPTIONS: &str = "successful straight-line activation; captured initialized lexical memory binding; ordinary side-effect-free numeric data reads and writable cursor cell; byte-valued stream cells disjoint from cursor cell; safe-integer addresses and cursor arithmetic; no runtime installation or reaching-heap claim";
 
 #[derive(Clone, Copy)]

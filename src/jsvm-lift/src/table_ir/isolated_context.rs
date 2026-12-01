@@ -7,8 +7,8 @@ use super::{
 use anyhow::{Context, Result};
 use jsvm_safe_core::BindingFacts;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
-use oxc_semantic::SemanticBuilder;
+use oxc_ast::ast::{Function, Statement};
+use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
@@ -22,22 +22,23 @@ struct ContextReport {
     argument_index: u32,
     interpretation: &'static str,
     #[serde(flatten)]
-    outcome: Outcome,
+    outcome: Observation<ContextObservation>,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-enum Outcome {
-    Unavailable {
-        reason: &'static str,
-    },
-    Observed {
-        argument_reads: Vec<[u32; 2]>,
-        property_stats: BTreeMap<String, PropertyStats>,
-        member_accesses: Vec<MemberAccess>,
-        calls: Vec<super::handler_ast::DirectCall>,
-        indexed_accesses: Vec<super::handler_ast::IndexedAccess>,
-    },
+pub(super) enum Observation<T> {
+    Unavailable { reason: &'static str },
+    Observed(T),
+}
+
+#[derive(Serialize)]
+pub(super) struct ContextObservation {
+    argument_reads: Vec<[u32; 2]>,
+    property_stats: BTreeMap<String, PropertyStats>,
+    member_accesses: Vec<MemberAccess>,
+    pub(super) calls: Vec<super::handler_ast::DirectCall>,
+    indexed_accesses: Vec<super::handler_ast::IndexedAccess>,
 }
 
 #[derive(Serialize)]
@@ -46,32 +47,41 @@ struct MemberAccess {
     path: Vec<String>,
 }
 
-fn analyze(source: &str, index: u32, budget: &WorkBudget) -> Result<Outcome> {
+/// Reuse exactly the same lexical argument origin and handler inventory
+/// for source views and optional control-flow consumers, without reparsing.
+pub(super) fn with_isolated_context<T>(
+    source: &str,
+    index: u32,
+    budget: &WorkBudget,
+    with_cfg: bool,
+    observe: impl FnOnce(&Semantic<'_>, &Function<'_>, ContextObservation) -> Result<T>,
+) -> Result<Observation<T>> {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     if !parsed.is_clean() {
-        return Ok(Outcome::Unavailable {
+        return Ok(Observation::Unavailable {
             reason: "parse_failure",
         });
     }
     let [Statement::FunctionDeclaration(function)] = parsed.program.body.as_slice() else {
-        return Ok(Outcome::Unavailable {
+        return Ok(Observation::Unavailable {
             reason: "not_isolated_function",
         });
     };
     // These are Function(body) wrappers. There are no mapped formal cells
     // whose assignment could change the chosen arguments entry.
     if !function.params.items.is_empty() || function.params.rest.is_some() {
-        return Ok(Outcome::Unavailable {
+        return Ok(Observation::Unavailable {
             reason: "nonempty_formal_parameters",
         });
     }
     let built = SemanticBuilder::new()
         .with_build_nodes(true)
+        .with_cfg(with_cfg)
         .with_check_syntax_error(true)
         .build(&parsed.program);
     if !built.diagnostics.is_empty() {
-        return Ok(Outcome::Unavailable {
+        return Ok(Observation::Unavailable {
             reason: "semantic_diagnostics",
         });
     }
@@ -83,7 +93,7 @@ fn analyze(source: &str, index: u32, budget: &WorkBudget) -> Result<Outcome> {
         match argument_origin::analyze(semantic, &facts, scope, function.span, index, budget)? {
             argument_origin::ArgumentOrigin::ReadOnly(reads) => reads,
             argument_origin::ArgumentOrigin::Unavailable(reason) => {
-                return Ok(Outcome::Unavailable { reason })
+                return Ok(Observation::Unavailable { reason })
             }
         };
     let handlers = HandlerIndex::new(semantic, budget)?;
@@ -96,7 +106,7 @@ fn analyze(source: &str, index: u32, budget: &WorkBudget) -> Result<Outcome> {
         .map(|span| [span.start, span.end])
         .collect::<Vec<_>>();
     argument_reads.sort_unstable();
-    Ok(Outcome::Observed {
+    let observation = ContextObservation {
         argument_reads,
         property_stats,
         member_accesses: evidence
@@ -109,7 +119,12 @@ fn analyze(source: &str, index: u32, budget: &WorkBudget) -> Result<Outcome> {
             .collect(),
         calls: evidence.calls,
         indexed_accesses: evidence.indexed_accesses,
-    })
+    };
+    Ok(Observation::Observed(observe(
+        semantic,
+        function,
+        observation,
+    )?))
 }
 
 pub fn analyze_isolated_context(
@@ -122,7 +137,7 @@ pub fn analyze_isolated_context(
         source_sha256: crate::sha256_hex(source.as_bytes()),
         argument_index: index,
         interpretation: "syntactic observations; assumes supplied argument exists; no ambient reflection or runtime caller proof",
-        outcome: analyze(source, index, budget)?,
+        outcome: with_isolated_context(source, index, budget, false, |_, _, observation| Ok(observation))?,
     })
 }
 

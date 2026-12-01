@@ -7,7 +7,7 @@ use crate::{
     global_builtin::{collect_global_aliases, global_constructor, GlobalAliases},
     sha256_hex,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use jsvm_safe_core::{exact_computed_property_key, ProvenConstantEnvironment};
 use oxc_allocator::Allocator;
 use oxc_ast::{
@@ -82,6 +82,103 @@ pub struct GeneratedContextReport {
     operand_reader_assumptions: &'static str,
     bind_sites: Vec<BindSite>,
     allocations: Vec<Allocation>,
+}
+
+/// A selected source-site ABI hypothesis, not a reaching heap proof.
+#[derive(Debug, Serialize)]
+pub(super) struct ReaderHypothesis {
+    source_sha256: String,
+    bind_span: Coordinates,
+    allocation_span: Coordinates,
+    argument_index: u32,
+    slots: BTreeMap<String, ReaderSlot>,
+    ambiguous_slots: Vec<String>,
+    unresolved_assignment_spans: Vec<Coordinates>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReaderSlot {
+    assignment_span: Coordinates,
+    callable_span: Coordinates,
+    evidence: ReaderEvidence,
+}
+
+impl ReaderHypothesis {
+    pub(super) fn widths(&self) -> BTreeMap<String, usize> {
+        self.slots
+            .iter()
+            .map(|(key, slot)| (key.clone(), slot.evidence.width()))
+            .collect()
+    }
+}
+
+impl GeneratedContextReport {
+    pub(super) fn reader_hypothesis(
+        &self,
+        bind_start: u32,
+        argument_index: u32,
+    ) -> Result<ReaderHypothesis> {
+        let mut candidates = self
+            .bind_sites
+            .iter()
+            .filter(|site| site.bind_span[0] == bind_start);
+        let site = candidates
+            .next()
+            .context("no generated bind site at supplied offset")?;
+        ensure!(candidates.next().is_none(), "ambiguous generated bind site");
+        let index = usize::try_from(argument_index)?;
+        let argument = site
+            .arguments
+            .iter()
+            .find(|argument| argument.index == index)
+            .context("no bound argument at supplied index")?;
+        let allocation_span = argument
+            .allocation_span
+            .context("bound argument allocation unresolved")?;
+        let allocation = self
+            .allocations
+            .iter()
+            .find(|allocation| allocation.span == allocation_span)
+            .context("missing bound allocation evidence")?;
+        let mut assignments = BTreeMap::<&str, Vec<&SlotAssignment>>::new();
+        let mut unresolved_assignment_spans = Vec::new();
+        for assignment in &allocation.direct_assignments {
+            if let Some(property) = assignment.property.as_deref() {
+                assignments.entry(property).or_default().push(assignment);
+            } else {
+                unresolved_assignment_spans.push(assignment.assignment_span);
+            }
+        }
+        let mut slots = BTreeMap::new();
+        let mut ambiguous_slots = Vec::new();
+        for (property, assignments) in assignments {
+            let [assignment] = assignments.as_slice() else {
+                ambiguous_slots.push(property.to_owned());
+                continue;
+            };
+            if let (Some(evidence), Some(callable_span)) =
+                (&assignment.operand_reader, assignment.callable_span)
+            {
+                slots.insert(
+                    property.to_owned(),
+                    ReaderSlot {
+                        assignment_span: assignment.assignment_span,
+                        callable_span,
+                        evidence: evidence.clone(),
+                    },
+                );
+            }
+        }
+        Ok(ReaderHypothesis {
+            source_sha256: self.source_sha256.clone(),
+            bind_span: site.bind_span,
+            allocation_span,
+            argument_index,
+            slots,
+            ambiguous_slots,
+            unresolved_assignment_spans,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]

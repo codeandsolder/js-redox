@@ -72,6 +72,18 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Bound direct certified-reader byte costs along normal handler paths.
+    InspectHandlerReaderPaths {
+        carrier: PathBuf,
+        #[arg(long)]
+        bind_start: u32,
+        #[arg(long)]
+        context_argument: u32,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(required = true)]
+        handlers: Vec<PathBuf>,
+    },
     /// Extract normalized linked bytecode streams from a JavaScript source.
     ExtractLinkedStreams {
         file: PathBuf,
@@ -542,6 +554,28 @@ fn main() -> Result<()> {
                 work_budget::BudgetLimits::wall_time(std::time::Duration::from_secs(180)),
             );
             let report = jsvm_lift::framed_handlers::analyze_generated_contexts(&source, &budget)?;
+            jsvm_lift::report_file::write_new_json(&output, &report)
+        }
+        Command::InspectHandlerReaderPaths {
+            carrier,
+            bind_start,
+            context_argument,
+            output,
+            handlers,
+        } => {
+            let source = fs::read_to_string(&carrier)
+                .with_context(|| format!("reading {}", carrier.display()))?;
+            let budget = work_budget::WorkBudget::new(
+                "handler-reader-paths",
+                work_budget::BudgetLimits::wall_time(std::time::Duration::from_secs(180)),
+            );
+            let report = jsvm_lift::framed_handlers::analyze_handler_reader_paths(
+                &source,
+                bind_start,
+                context_argument,
+                &handlers,
+                &budget,
+            )?;
             jsvm_lift::report_file::write_new_json(&output, &report)
         }
         Command::ExtractLinkedStreams {

@@ -44,6 +44,7 @@ pub mod bundle_unpack;
 
 pub mod browser_decode;
 pub mod cfg_order;
+mod cfg_path_cost;
 
 pub mod effect_shape;
 
