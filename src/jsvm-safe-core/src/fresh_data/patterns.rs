@@ -274,7 +274,7 @@ impl Analyzer<'_, '_> {
         }
         let destination = destination?;
         let mut next = Vec::new();
-        for (mut path, value) in self.advance_pattern_path(path, true)? {
+        for (mut path, value) in self.advance_iterator_path(path, true)? {
             self.iterator_prefix(
                 &path.record,
                 &mut path.environment,
@@ -308,7 +308,7 @@ impl Analyzer<'_, '_> {
                 } else {
                     Some(
                         analyzer
-                            .advance_pattern_path(path, false)?
+                            .advance_iterator_path(path, false)?
                             .into_iter()
                             .map(|(path, _)| path)
                             .collect(),

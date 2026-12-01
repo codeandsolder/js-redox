@@ -679,7 +679,7 @@ impl Analyzer<'_, '_> {
         }
     }
 
-    fn acquire_pattern_paths(
+    pub(super) fn acquire_iterator_paths(
         &mut self,
         source: Option<&Fact>,
         environment: &mut Environment,
@@ -726,7 +726,7 @@ impl Analyzer<'_, '_> {
         let base = environment.clone();
         let result = (|| {
             environment.track_paths(self.next_identity);
-            let mut paths = self.acquire_pattern_paths(source, environment)?;
+            let mut paths = self.acquire_iterator_paths(source, environment)?;
             for item in elements {
                 if paths.is_empty() {
                     break;
@@ -767,9 +767,9 @@ impl Analyzer<'_, '_> {
         result
     }
 
-    /// Advance one reaching record without joining the exhausted and
-    /// yielding paths before the consumer evaluates its default/target.
-    pub(super) fn advance_pattern_path(
+    /// Advance one reaching record without joining exhausted and yielding
+    /// paths before the consumer evaluates its continuation.
+    pub(super) fn advance_iterator_path(
         &mut self,
         mut path: IteratorPath,
         read_value: bool,
@@ -783,7 +783,7 @@ impl Analyzer<'_, '_> {
         if let IteratorRecord::Known(iterator) = &mut path.record {
             if self.charge_protocol_step(iterator).is_some() {
                 let [Some(method)] = iterator.next.as_slice() else {
-                    unreachable!("array pattern paths own one active record");
+                    unreachable!("iterator paths own one active record");
                 };
                 let result = self.required_object_method(method, &mut path.environment);
                 if let Some(result) = result {
