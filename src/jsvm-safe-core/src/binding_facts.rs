@@ -735,7 +735,9 @@ impl BindingFacts {
     }
 
     /// One initialized lexical cell retains its value within the lifetime
-    /// of that cell. Unlike ordinary static-write stability, this excludes
+    /// of that cell.
+    ///
+    /// Unlike ordinary static-write stability, this excludes
     /// hoisted var initializers (which may execute repeatedly) and live
     /// module imports. Mutable ambient or exported cells are not private.
     /// The caller still proves initialization at the actual read.
