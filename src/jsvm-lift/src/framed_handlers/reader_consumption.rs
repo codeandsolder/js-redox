@@ -57,7 +57,7 @@ pub fn analyze_handler_reader_paths(
         reports.push(analyze_file(input, context_argument, &domains, budget)?);
     }
     Ok(HandlerReaderPathsReport {
-        schema: "js-handler-reader-paths/v4",
+        schema: "js-handler-reader-paths/v5",
         interpretation: "conditional source-level direct-reader costs; selected bound context and certified slot values assumed at matched calls; ordinary successful call execution and no exceptional transfer; structural CFG paths may be infeasible; counted-loop refinements assume reader byte domains and exact initialized integer induction, and ranges may overapproximate correlations; unclassified, indirect and implicit effects can change runtime cursor consumption; certified_forward_paths counts fixed operand readers, other certified forward effects, and interprocedural callback-reader displacement ranges, not net cursor movement; not instruction lengths, installed-handler identity or payload linkage",
         hypothesis,
         handlers: reports,

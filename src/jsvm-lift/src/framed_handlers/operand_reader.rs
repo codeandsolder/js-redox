@@ -10,7 +10,7 @@ use super::{
     context_linkage::Coordinates,
     cursor_effect::{
         AuxiliaryAddress, CursorEffectEvidence, EffectValue, IntegerExpression, MemoryEvent,
-        StreamOrigin,
+        PropertyKey, StreamOrigin,
     },
 };
 use crate::numeric::{eval_js_bitwise_i64, exact_i64};
@@ -18,7 +18,7 @@ use jsvm_safe_core::{ProvenConstantEnvironment, StaticPrimitiveValue};
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, ComputedMemberExpression, Expression,
     FormalParameters, Function, IdentifierReference, SimpleAssignmentTarget, Statement,
-    VariableDeclaration, VariableDeclarationKind,
+    StaticMemberExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -43,6 +43,7 @@ enum Value {
     Undefined,
     Argument(usize),
     AuxiliaryRead(usize),
+    PropertyRead(usize),
     SymbolicInteger(usize),
     PackedIndex {
         base: i64,
@@ -60,6 +61,7 @@ impl Value {
             Self::Undefined => EffectValue::Undefined,
             Self::Argument(index) => EffectValue::Argument { index },
             Self::AuxiliaryRead(event) => EffectValue::AuxiliaryRead { event },
+            Self::PropertyRead(event) => EffectValue::PropertyRead { event },
             Self::SymbolicInteger(expression) => EffectValue::SymbolicInteger { expression },
             Self::PackedIndex { base, packing } => EffectValue::PackedIndex { base, packing },
         })
@@ -68,7 +70,17 @@ impl Value {
     const fn is_opaque_integer(self) -> bool {
         matches!(
             self,
-            Self::Argument(_) | Self::AuxiliaryRead(_) | Self::SymbolicInteger(_)
+            Self::Argument(_)
+                | Self::AuxiliaryRead(_)
+                | Self::PropertyRead(_)
+                | Self::SymbolicInteger(_)
+        )
+    }
+
+    const fn can_be_object(self) -> bool {
+        matches!(
+            self,
+            Self::Argument(_) | Self::AuxiliaryRead(_) | Self::PropertyRead(_)
         )
     }
 
@@ -154,10 +166,14 @@ enum Address {
     Symbolic(EffectValue),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Target {
     Local(SymbolId),
     Memory(SymbolId, Address),
+    Property {
+        receiver: EffectValue,
+        key: PropertyKey,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -497,8 +513,14 @@ impl Interpreter<'_> {
         if member.optional {
             return None;
         }
-        let Value::Memory(memory) = self.eval(&member.object)? else {
-            return None;
+        let receiver = self.eval(&member.object)?;
+        let Value::Memory(memory) = receiver else {
+            self.origin?;
+            if !receiver.can_be_object() {
+                return None;
+            }
+            let key = self.property_key(&member.expression)?;
+            return self.property_target(receiver, key);
         };
         if self.origin.is_some_and(|origin| {
             coordinates(self.scoping.symbol_span(memory)) != origin.memory_binding_span
@@ -517,6 +539,41 @@ impl Interpreter<'_> {
         Some(Target::Memory(memory, address))
     }
 
+    fn property_key(&mut self, expression: &Expression<'_>) -> Option<PropertyKey> {
+        if let Some(name) = jsvm_safe_core::exact_computed_property_key(expression, |expr| {
+            self.constants.exact_primitive(expr, self.scoping)
+        }) {
+            return Some(PropertyKey::Named { name });
+        }
+        Some(PropertyKey::Computed {
+            value: self.eval(expression)?.effect()?,
+        })
+    }
+
+    fn property_target(&self, receiver: Value, key: PropertyKey) -> Option<Target> {
+        self.origin?;
+        if !receiver.can_be_object() {
+            return None;
+        }
+        Some(Target::Property {
+            receiver: receiver.effect()?,
+            key,
+        })
+    }
+
+    fn static_member(&mut self, member: &StaticMemberExpression<'_>) -> Option<Target> {
+        if member.optional {
+            return None;
+        }
+        let receiver = self.eval(&member.object)?;
+        self.property_target(
+            receiver,
+            PropertyKey::Named {
+                name: member.property.name.to_string(),
+            },
+        )
+    }
+
     fn target(&mut self, target: &SimpleAssignmentTarget<'_>) -> Option<Target> {
         match target {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) => {
@@ -526,6 +583,7 @@ impl Interpreter<'_> {
                     .then_some(Target::Local(symbol))
             }
             SimpleAssignmentTarget::ComputedMemberExpression(member) => self.member(member),
+            SimpleAssignmentTarget::StaticMemberExpression(member) => self.static_member(member),
             _ => None,
         }
     }
@@ -600,6 +658,15 @@ impl Interpreter<'_> {
                 });
                 Some(Value::AuxiliaryRead(event))
             }
+            Target::Property { receiver, key } => {
+                let event = self.events.len();
+                self.event(MemoryEvent::ReadProperty {
+                    span: coordinates(span),
+                    receiver,
+                    key,
+                });
+                Some(Value::PropertyRead(event))
+            }
         }
     }
 
@@ -635,6 +702,14 @@ impl Interpreter<'_> {
                     value: value.effect()?,
                 });
             }
+            (Target::Property { receiver, key }, value) => {
+                self.event(MemoryEvent::WriteProperty {
+                    span: coordinates(span),
+                    receiver,
+                    key,
+                    value: value.effect()?,
+                });
+            }
         }
         Some(value)
     }
@@ -649,6 +724,10 @@ impl Interpreter<'_> {
             Expression::Identifier(identifier) => self.identifier(expression, identifier),
             Expression::ComputedMemberExpression(member) => {
                 let target = self.member(member)?;
+                self.read(target, member.span)
+            }
+            Expression::StaticMemberExpression(member) => {
+                let target = self.static_member(member)?;
                 self.read(target, member.span)
             }
             Expression::SequenceExpression(sequence) => {
@@ -685,7 +764,7 @@ impl Interpreter<'_> {
                 let value = if operator == "=" {
                     self.eval(&assignment.right)?
                 } else {
-                    let old = self.read(target, assignment.left.span())?;
+                    let old = self.read(target.clone(), assignment.left.span())?;
                     let right = self.eval(&assignment.right)?;
                     self.binary(old, operator.strip_suffix('=')?, right)?
                 };
@@ -693,7 +772,7 @@ impl Interpreter<'_> {
             }
             Expression::UpdateExpression(update) => {
                 let target = self.target(&update.argument)?;
-                let old = self.read(target, update.argument.span())?;
+                let old = self.read(target.clone(), update.argument.span())?;
                 let delta = if update.operator.as_str() == "++" {
                     1
                 } else {
