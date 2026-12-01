@@ -641,12 +641,18 @@ impl BindingFacts {
             && !self.parameters.contains(&symbol)
     }
 
-    pub(crate) fn implicit_arguments_owner(
+    /// Identify the ordinary activation that owns this implicit arguments
+    /// reference. Explicit lexical bindings and dynamic lookups are excluded.
+    #[must_use = "Use the resolved activation instead of matching the name alone"]
+    pub fn implicit_arguments_reference_owner(
         &self,
         scoping: &Scoping,
-        reference: ReferenceId,
+        identifier: &oxc_ast::ast::IdentifierReference<'_>,
     ) -> Option<ScopeId> {
-        let reference = scoping.get_reference(reference);
+        if identifier.name != "arguments" {
+            return None;
+        }
+        let reference = scoping.get_reference(identifier.reference_id.get()?);
         if reference.symbol_id().is_some() {
             return None;
         }

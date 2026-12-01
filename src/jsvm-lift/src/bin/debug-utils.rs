@@ -59,6 +59,9 @@ enum Command {
         /// JSON description of header fields and body encoding.
         #[arg(long)]
         layout: PathBuf,
+        /// Explicit supplied argument index for lexical context observations.
+        #[arg(long)]
+        context_argument: Option<u32>,
         /// Fresh directory for raw bytes, isolated wrappers and proof reports.
         #[arg(long)]
         output_dir: PathBuf,
@@ -508,6 +511,7 @@ fn main() -> Result<()> {
             input,
             literal_start,
             layout,
+            context_argument,
             output_dir,
         } => {
             let layout = serde_json::from_slice(&fs::read(&layout)?)?;
@@ -519,6 +523,7 @@ fn main() -> Result<()> {
                 &input,
                 literal_start,
                 layout,
+                context_argument,
                 &output_dir,
                 &budget,
             )
