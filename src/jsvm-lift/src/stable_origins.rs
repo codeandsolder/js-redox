@@ -9,12 +9,12 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
-pub(crate) enum ResolvedOrigin<'a> {
+pub(super) enum ResolvedOrigin<'a> {
     Expression(&'a Expression<'a>),
     Hoisted(&'a Function<'a>),
 }
 
-pub(crate) struct StableOrigins<'s, 'a> {
+pub(super) struct StableOrigins<'s, 'a> {
     scoping: &'s Scoping,
     facts: &'s BindingFacts,
     initializers: HashMap<SymbolId, &'a Expression<'a>>,
@@ -22,7 +22,7 @@ pub(crate) struct StableOrigins<'s, 'a> {
 }
 
 impl<'s, 'a> StableOrigins<'s, 'a> {
-    pub(crate) fn new(
+    pub(super) fn new(
         semantic: &'s Semantic<'a>,
         facts: &'s BindingFacts,
         budget: &WorkBudget,
@@ -68,7 +68,7 @@ impl<'s, 'a> StableOrigins<'s, 'a> {
     /// The caller supplies its initialization proof; ordinary reads can use
     /// the region proof below, while constant environments can additionally
     /// certify captured reads through callable observations.
-    pub(crate) fn resolve(
+    pub(super) fn resolve(
         &self,
         mut expression: &'a Expression<'a>,
         budget: &WorkBudget,
@@ -113,7 +113,7 @@ impl<'s, 'a> StableOrigins<'s, 'a> {
         }
     }
 
-    pub(crate) fn resolve_initialized(
+    pub(super) fn resolve_initialized(
         &self,
         expression: &'a Expression<'a>,
         budget: &WorkBudget,
