@@ -33,25 +33,35 @@ fn opcode_field(packing: BytePacking, origin: StreamOrigin, width: usize) -> Opt
 }
 
 pub(super) fn dispatch_fetch(proof: &CursorEffectEvidence) -> Option<(i64, IntegerField)> {
+    let [path] = proof.paths.as_slice() else {
+        return None;
+    };
+    let width = path.forward_width?;
     if proof.parameters != 0
-        || !proof.integer_expressions.is_empty()
-        || !matches!(proof.returned, EffectValue::Undefined)
+        || !path.integer_expressions.is_empty()
+        || !matches!(path.returned, EffectValue::Undefined)
     {
         return None;
     }
     let mut lookup = None;
     let mut copied = false;
     let mut destinations = Vec::new();
-    for (index, event) in proof.events.iter().enumerate() {
+    for (index, event) in path.events.iter().enumerate() {
         match event {
-            MemoryEvent::ReadCursor { .. }
+            MemoryEvent::ReadCursor {
+                value: EffectValue::Cursor { .. },
+                ..
+            }
             | MemoryEvent::ReadStream { .. }
-            | MemoryEvent::WriteCursor { .. } => {}
+            | MemoryEvent::WriteCursor {
+                value: EffectValue::Cursor { .. },
+                ..
+            } => {}
             MemoryEvent::ReadAuxiliary {
                 address: AuxiliaryAddress::PackedIndex { base, packing },
                 ..
             } if lookup.is_none() => {
-                let field = opcode_field(*packing, proof.origin, proof.width)?;
+                let field = opcode_field(*packing, proof.origin, width)?;
                 lookup = Some((index, *base, field, packing.dense_offsets()?));
             }
             MemoryEvent::WriteAuxiliary {

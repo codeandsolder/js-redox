@@ -57,8 +57,8 @@ pub fn analyze_handler_reader_paths(
         reports.push(analyze_file(input, context_argument, &domains, budget)?);
     }
     Ok(HandlerReaderPathsReport {
-        schema: "js-handler-reader-paths/v5",
-        interpretation: "conditional source-level direct-reader costs; selected bound context and certified slot values assumed at matched calls; ordinary successful call execution and no exceptional transfer; structural CFG paths may be infeasible; counted-loop refinements assume reader byte domains and exact initialized integer induction, and ranges may overapproximate correlations; unclassified, indirect and implicit effects can change runtime cursor consumption; certified_forward_paths counts fixed operand readers, other certified forward effects, and interprocedural callback-reader displacement ranges, not net cursor movement; not instruction lengths, installed-handler identity or payload linkage",
+        schema: "js-handler-reader-paths/v6",
+        interpretation: "conditional source-level direct-reader costs; selected bound context and certified slot values assumed at matched calls; ordinary successful call execution and no exceptional transfer; structural CFG paths may be infeasible; counted-loop refinements assume reader byte domains and exact initialized integer induction, and ranges may overapproximate correlations; unclassified, indirect and implicit effects can change runtime cursor consumption; certified_forward_paths counts fixed operand readers, other certified forward effect ranges, and interprocedural callback-reader displacement ranges; guarded effects without a forward width are classified but contribute no recognized forward cost, not a zero-displacement claim; not net cursor movement; not instruction lengths, installed-handler identity or payload linkage",
         hypothesis,
         handlers: reports,
     })
@@ -121,8 +121,52 @@ mod tests {
             1
         );
         assert_eq!(
-            report["hypothesis"]["cursor_effect_slots"]["2"]["evidence"]["width"],
+            report["hypothesis"]["cursor_effect_slots"]["2"]["evidence"]["paths"][0]
+                ["forward_width"],
             0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_ranged_forward_effects_from_cursor_relocations() -> Result<()> {
+        let carrier = r"function factory(m) {
+            const c=[];
+            c[0]=()=>m[1000+m[3]++];
+            c[1]=(flag)=>{if(flag){m[8]=m[1000+m[3]++];}else{m[8]=m[1000+m[3]++];m[9]=m[1000+m[3]++];}};
+            c[2]=()=>{m[3]=m[9];};
+            return Function(body).bind(null,c);
+        }";
+        let bind_start = u32::try_from(carrier.find("Function(body).bind").context("bind site")?)?;
+        let scratch = tempfile::TempDir::new()?;
+        let path = scratch.path().join("handler.js");
+        fs::write(
+            &path,
+            "function anonymous(){const n=arguments[0];n[1](true);n[2]();n[0]();}",
+        )?;
+        let report = serde_json::to_value(analyze_handler_reader_paths(
+            carrier,
+            bind_start,
+            0,
+            &[path],
+            &WorkBudget::unlimited("test"),
+        )?)?;
+        let handler = &report["handlers"][0];
+        let calls = handler["cursor_effect_calls"]
+            .as_array()
+            .context("ordered effect calls")?;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["forward_cost"], json!({"minimum":1,"maximum":2}));
+        assert_eq!(calls[1]["forward_cost"], serde_json::Value::Null);
+        assert_eq!(handler["unclassified_context_calls"], json!([]));
+        assert_eq!(handler["other_immediate_call_spans"], json!([]));
+        assert_eq!(
+            handler["bounds"],
+            json!({"status":"bounded","minimum":1,"maximum":1})
+        );
+        assert_eq!(
+            handler["certified_forward_paths"]["bounds"],
+            json!({"status":"bounded","minimum":2,"maximum":3})
         );
         Ok(())
     }

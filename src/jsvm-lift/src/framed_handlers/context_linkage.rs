@@ -139,10 +139,12 @@ impl ReaderHypothesis {
             .collect()
     }
 
-    pub(super) fn cursor_effects(&self) -> BTreeMap<String, usize> {
+    pub(super) fn cursor_effects(
+        &self,
+    ) -> BTreeMap<String, Option<crate::cfg_path_cost::CostRange>> {
         self.cursor_effect_slots
             .iter()
-            .map(|(key, slot)| (key.clone(), slot.evidence.width))
+            .map(|(key, slot)| (key.clone(), slot.evidence.forward_cost()))
             .collect()
     }
     pub(super) fn callback_readers(&self) -> BTreeMap<String, crate::cfg_path_cost::CostRange> {
@@ -770,11 +772,11 @@ pub fn analyze_generated_contexts(
     }
     let framed_installers = super::installer::discover(&index, &bind_sites, &allocations, budget)?;
     Ok(GeneratedContextReport {
-        schema: "js-generated-context-linkage/v6",
+        schema: "js-generated-context-linkage/v7",
         source_sha256: sha256_hex(source.as_bytes()),
         interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
         operand_reader_assumptions: ASSUMPTIONS,
-        cursor_effect_assumptions: "unique shared fixed-reader stream origin; successful ordinary synchronous straight-line activation with simple formal parameters; ordinary nonintercepted data memory; byte-valued stream cells disjoint from cursor and auxiliary writes; all symbolic auxiliary addresses must be safe-integer Numbers disjoint from the distinguished cursor; symbolic arithmetic operands and results must be safe-integer Numbers (no string/object coercion); otherwise auxiliary values are opaque; property receivers reached through opaque reads or arguments must be ordinary objects distinct from the distinguished memory, with nonintercepted data properties and side-effect-free primitive property keys; property writes must not change the distinguished memory or invoke implicit user code; integer constants denote mathematical integers without distinguishing signed zero; contiguous recognized stream reads and equal forward cursor displacement; no installed slot or dispatch-role claim",
+        cursor_effect_assumptions: "unique shared fixed-reader stream origin; successful ordinary synchronous acyclic activations with simple formal parameters; ordered guarded paths represent all supported syntactic alternatives, including infeasible ones; ordinary nonintercepted data memory; entry-relative stream read cells are bytes disjoint from cursor and auxiliary writes; symbolic auxiliary addresses must be safe-integer Numbers disjoint from the distinguished cursor; symbolic arithmetic operands, cursor values and results must be safe-integer Numbers (no string/object coercion); otherwise captured stable initialized binding values, arguments and auxiliary reads are opaque; property receivers reached through them must be ordinary objects distinct from the distinguished memory, with nonintercepted data properties and side-effect-free primitive property keys; property writes must not change the distinguished memory or invoke implicit user code; integer constants denote mathematical integers without distinguishing signed zero; each path has an exact forward width only for contiguous entry-relative stream reads with equal final relative cursor displacement and no nonrelative cursor write; guards are truthiness predicates over earlier events or captured values; no installed slot or dispatch-role claim",
         callback_reader_assumptions: super::callback_readers::ASSUMPTIONS,
         installer_assumptions: super::installer::ASSUMPTIONS,
         framed_installers,
@@ -1021,13 +1023,16 @@ mod effect_tests {
     fn cursor_effects_preserve_order_and_distinguish_opaque_values() -> Result<()> {
         for (body, width, parameters) in CASES {
             let evidence = effect(body)?;
-            assert_eq!(evidence["width"], width, "{body}: {evidence}");
+            assert_eq!(
+                evidence["paths"][0]["forward_width"], width,
+                "{body}: {evidence}"
+            );
             assert_eq!(evidence["parameters"], parameters, "{body}");
             assert_eq!(evidence["origin"]["cursor_address"], 3, "{body}");
             assert_eq!(evidence["origin"]["stream_base"], 1000, "{body}");
         }
         let dispatch = effect(CASES[0].0)?;
-        let kinds = dispatch["events"]
+        let kinds = dispatch["paths"][0]["events"]
             .as_array()
             .context("event array")?
             .iter()
@@ -1044,50 +1049,56 @@ mod effect_tests {
                 "write_auxiliary"
             ]
         );
-        assert_eq!(dispatch["events"][3]["address"]["base"], 100);
+        assert_eq!(dispatch["paths"][0]["events"][3]["address"]["base"], 100);
         assert_eq!(
-            dispatch["events"][4]["value"],
+            dispatch["paths"][0]["events"][4]["value"],
             json!({"kind":"auxiliary_read","event":3})
         );
-        assert_eq!(dispatch["returned"], json!({"kind":"undefined"}));
-        let push = effect(CASES[1].0)?;
-        assert_eq!(push["events"][0]["kind"], "read_auxiliary");
-        assert_eq!(push["events"][1]["kind"], "write_auxiliary");
         assert_eq!(
-            push["events"][3]["address"]["value"],
+            dispatch["paths"][0]["returned"],
+            json!({"kind":"undefined"})
+        );
+        let push = effect(CASES[1].0)?;
+        assert_eq!(push["paths"][0]["events"][0]["kind"], "read_auxiliary");
+        assert_eq!(push["paths"][0]["events"][1]["kind"], "write_auxiliary");
+        assert_eq!(
+            push["paths"][0]["events"][3]["address"]["value"],
             json!({"kind":"auxiliary_read","event":0})
         );
         assert_eq!(
-            push["events"][3]["value"],
+            push["paths"][0]["events"][3]["value"],
             json!({"kind":"auxiliary_read","event":2})
         );
-        assert_eq!(push["integer_expressions"][0]["operator"], "add");
-        let get = effect(CASES[8].0)?;
-        assert_eq!(get["events"][6]["kind"], "read_property");
         assert_eq!(
-            get["events"][6]["receiver"],
+            push["paths"][0]["integer_expressions"][0]["operator"],
+            "add"
+        );
+        let get = effect(CASES[8].0)?;
+        assert_eq!(get["paths"][0]["events"][6]["kind"], "read_property");
+        assert_eq!(
+            get["paths"][0]["events"][6]["receiver"],
             json!({"kind":"auxiliary_read","event":4})
         );
         assert_eq!(
-            get["events"][6]["key"],
+            get["paths"][0]["events"][6]["key"],
             json!({"kind":"computed","value":{"kind":"auxiliary_read","event":2}})
         );
         assert_eq!(
-            get["events"][7]["value"],
+            get["paths"][0]["events"][7]["value"],
             json!({"kind":"property_read","event":6})
         );
         let set = effect(CASES[9].0)?;
-        assert_eq!(set["events"][8]["kind"], "write_property");
+        assert_eq!(set["paths"][0]["events"][8]["kind"], "write_property");
         assert_eq!(
-            set["events"][8]["receiver"],
+            set["paths"][0]["events"][8]["receiver"],
             json!({"kind":"auxiliary_read","event":5})
         );
         assert_eq!(
-            set["events"][8]["key"],
+            set["paths"][0]["events"][8]["key"],
             json!({"kind":"computed","value":{"kind":"auxiliary_read","event":2}})
         );
         assert_eq!(
-            set["events"][8]["value"],
+            set["paths"][0]["events"][8]["value"],
             json!({"kind":"auxiliary_read","event":7})
         );
         Ok(())
@@ -1096,21 +1107,17 @@ mod effect_tests {
     #[test]
     fn cursor_effects_reject_unmodeled_control_and_cursor_aliases() -> Result<()> {
         for body in [
-            "()=>{memory[3]=memory[7];}",
-            "()=>{memory[3]=0;}",
-            "()=>{memory[3]++;}",
-            "()=>{memory[3]--;}",
             "()=>{memory[1000+memory[3]]=1;}",
             "()=>{let b=memory[1000+memory[3]++];memory[b]=b;}",
-            "()=>{let b=memory[1000+memory[3]++];other[5]=b;}",
             "()=>{if(flag)memory[8]=1;}",
+            "function(q){if(q)memory[8]=1;else unknown();}",
+            "function(q){if(q)while(q)memory[8]=1;}",
+            "()=>{memory[3]=void 0;}",
+            "()=>{memory[10][other.x]=unknown();}",
             "()=>{unknown();}",
             "()=>memory[10]?.x",
-            "()=>other.x",
             "()=>memory.x",
             "()=>memory[1000+memory[3]++].x",
-            "()=>memory[10][other]",
-            "()=>{memory[10].x=other;}",
             "function(q=1){memory[8]=q;}",
             "function(...q){memory[8]=q;}",
             "async()=>{memory[8]=1;}",
@@ -1126,18 +1133,84 @@ mod effect_tests {
         Ok(())
     }
 
+    const GUARDED_CASES: [&str; 10] = [
+        "function(q){const t=memory[14];if(!t)return other.result=q,void(memory[18]=1);const g=memory[t+2];memory[19]=memory[t+1];memory[14]=memory[t];memory[7]=t;memory[memory[7]++]=q;memory[3]=g;}",
+        "function(q){if(q)return memory[1000+memory[3]++];return memory[1000+memory[3]++]*256+memory[1000+memory[3]++];}",
+        "function(q){let a=memory[9];if(q){a=memory[10];if(memory[14])return a;}else{a=other;}memory[8]=a;return a;}",
+        "function(q){memory[3]=memory[7];return memory[3]+q;}",
+        "function(){memory[3]=0;}",
+        "function(){memory[3]++;}",
+        "function(){memory[3]--;}",
+        "function(){const b=memory[1000+memory[3]++];other[5]=b;return other[5];}",
+        "function(){memory[10].field=other;return memory[10].field;}",
+        "function(q){if(0)unknown();if(!q){memory[8]=q;return q;}memory[8]=2;return memory[8];}",
+    ];
+
+    #[test]
+    fn guarded_effects_preserve_return_suffix_and_relocated_cursor() -> Result<()> {
+        let evidence = effect(GUARDED_CASES[0])?;
+        let paths = evidence["paths"].as_array().context("guarded paths")?;
+        assert_eq!(paths.len(), 2);
+        let terminal = &paths[0];
+        let restored = &paths[1];
+        assert_eq!(terminal["events"][1]["kind"], "guard");
+        assert_eq!(terminal["events"][1]["truthy"], false);
+        assert_eq!(terminal["events"][2]["kind"], "write_property");
+        assert_eq!(
+            terminal["events"][2]["receiver"]["kind"],
+            "captured_binding"
+        );
+        assert_eq!(terminal["forward_width"], 0);
+        assert_eq!(
+            terminal["events"]
+                .as_array()
+                .context("terminal events")?
+                .len(),
+            4
+        );
+        assert_eq!(restored["events"][1]["truthy"], true);
+        assert!(restored["forward_width"].is_null());
+        let events = restored["events"].as_array().context("restore events")?;
+        let last = events.last().context("restore cursor write")?;
+        assert_eq!(last["kind"], "write_cursor");
+        assert_eq!(last["value"], restored["exit_cursor"]);
+        assert_eq!(last["value"]["kind"], "auxiliary_read");
+        assert_eq!(restored["returned"]["kind"], "undefined");
+        let ranged = effect(GUARDED_CASES[1])?;
+        assert_eq!(ranged["paths"][0]["forward_width"], 1);
+        assert_eq!(ranged["paths"][1]["forward_width"], 2);
+        let nested = effect(GUARDED_CASES[2])?;
+        assert_eq!(nested["paths"].as_array().context("nested paths")?.len(), 3);
+        let relocation = effect(GUARDED_CASES[3])?;
+        assert!(relocation["paths"][0]["forward_width"].is_null());
+        assert_eq!(
+            relocation["paths"][0]["exit_cursor"]["kind"],
+            "auxiliary_read"
+        );
+        assert_eq!(
+            relocation["paths"][0]["returned"]["kind"],
+            "symbolic_integer"
+        );
+        for body in &GUARDED_CASES[4..] {
+            assert!(effect(body)?.is_object(), "{body}");
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires Node; semantic CI invokes explicitly"]
     fn cursor_effect_runtime_equivalence() -> Result<()> {
         let cases = CASES
             .iter()
-            .map(|(body, _, _)| Ok(json!({"body":body,"effect":effect(body)?})))
+            .map(|(body, _, _)| *body)
+            .chain(GUARDED_CASES)
+            .map(|body| Ok(json!({"body":body,"effect":effect(body)?})))
             .collect::<Result<Vec<_>>>()?;
         crate::test_support::check_node_case_count(
             "cursor-effect-runtime",
             &cases,
             include_str!("cursor_effect_runtime.cjs"),
-            CASES.len() * 3 * 256,
+            cases.len() * 3 * 256,
         )
     }
 }
