@@ -6,8 +6,9 @@
 use jsvm_safe_core::{eval_static_primitive, statically_resolved_symbol, StaticPrimitiveValue};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, BindingProperty, CallExpression, Expression, IdentifierReference,
-    ImportDeclaration, ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind, Program,
+    AssignmentExpression, AssignmentTarget, BindingPattern, BindingProperty, CallExpression,
+    ExportNamedDeclaration, Expression, IdentifierReference, ImportDeclaration,
+    ImportDeclarationSpecifier, ModuleExportName, ObjectProperty, ObjectPropertyKind, Program,
     VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
@@ -459,6 +460,57 @@ enum SyntaxAlias {
     Import(String),
 }
 
+/// A source-spelled role is useful only when all informative observations
+/// at the same evidence level agree. Do not select one arbitrarily from
+/// several public aliases or several distinct data-property roles.
+#[derive(Default)]
+enum NameAgreement {
+    #[default]
+    Absent,
+    Unique(String),
+    Ambiguous,
+}
+
+impl NameAgreement {
+    fn observe(&mut self, name: &str) {
+        match self {
+            Self::Absent => *self = Self::Unique(name.to_owned()),
+            Self::Unique(existing) if existing != name => *self = Self::Ambiguous,
+            _ => {}
+        }
+    }
+
+    fn unique(&self) -> Option<&str> {
+        match self {
+            Self::Unique(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct NamedRoles {
+    exported: NameAgreement,
+    property: NameAgreement,
+}
+
+impl NamedRoles {
+    fn preferred(&self) -> Option<&str> {
+        // A public module name is a more direct description of the binding
+        // than a property into which its value is subsequently placed.
+        match &self.exported {
+            NameAgreement::Absent => self.property.unique(),
+            exported => exported.unique(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RoleKind {
+    Export,
+    Property,
+}
+
 #[derive(Default)]
 struct NameUsages {
     name_reference_scopes: BTreeMap<String, BTreeSet<ScopeId>>,
@@ -467,6 +519,7 @@ struct NameUsages {
     special_references: BTreeMap<(u32, u32), SyntaxAlias>,
     special_bindings: BTreeMap<SymbolId, SyntaxAlias>,
     direct_exports: BTreeSet<SymbolId>,
+    named_roles: BTreeMap<SymbolId, NamedRoles>,
     dynamic_scope: bool,
 }
 
@@ -487,6 +540,29 @@ impl ScopedReferences<'_> {
                 .insert(self.scoping.get_reference(reference).scope_id());
         } else {
             self.usages.unscoped_names.insert(id.name.to_string());
+        }
+    }
+
+    fn record_named_role(&mut self, id: &IdentifierReference<'_>, name: &str, kind: RoleKind) {
+        if !minified_binding(&id.name)
+            || minified_binding(name)
+            || name.len() > 80
+            || name == "__proto__"
+            || !meaningful_property_name(name)
+        {
+            return;
+        }
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|reference| statically_resolved_symbol(self.scoping, reference))
+        else {
+            return;
+        };
+        let roles = self.usages.named_roles.entry(symbol).or_default();
+        match kind {
+            RoleKind::Export => roles.exported.observe(name),
+            RoleKind::Property => roles.property.observe(name),
         }
     }
 
@@ -574,7 +650,55 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
                 }
             }
         }
+        if !property.shorthand {
+            if let Expression::Identifier(id) = property.value.without_parentheses() {
+                if minified_binding(&id.name) {
+                    if let Some(name) =
+                        jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
+                    {
+                        self.record_named_role(id, &name, RoleKind::Property);
+                    }
+                }
+            }
+        }
         walk::walk_object_property(self, property);
+    }
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        if assignment.operator == oxc_syntax::operator::AssignmentOperator::Assign {
+            if let Expression::Identifier(id) = assignment.right.without_parentheses() {
+                let name = match &assignment.left {
+                    AssignmentTarget::StaticMemberExpression(member) => {
+                        Some(member.property.name.as_str())
+                    }
+                    AssignmentTarget::ComputedMemberExpression(member) => {
+                        member.static_property_name().and_then(|name| name.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    self.record_named_role(id, name, RoleKind::Property);
+                }
+            }
+        }
+        walk::walk_assignment_expression(self, assignment);
+    }
+    fn visit_export_named_declaration(&mut self, export: &ExportNamedDeclaration<'a>) {
+        // Only local named exports contain real lexical references.
+        // Re-exports from a different module use a distinct AST node.
+        for specifier in &export.specifiers {
+            let ModuleExportName::IdentifierReference(id) = &specifier.local else {
+                continue;
+            };
+            let name = match &specifier.exported {
+                ModuleExportName::IdentifierName(name) => Some(name.name.as_str()),
+                ModuleExportName::IdentifierReference(name) => Some(name.name.as_str()),
+                ModuleExportName::StringLiteral(name) => name.value.as_str(),
+            };
+            if let Some(name) = name {
+                self.record_named_role(id, name, RoleKind::Export);
+            }
+        }
+        walk::walk_export_named_declaration(self, export);
     }
     fn visit_export_specifier(&mut self, specifier: &oxc_ast::ast::ExportSpecifier<'a>) {
         if specifier.local.span() == specifier.exported.span() {
@@ -598,7 +722,8 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
         walk::walk_import_specifier(self, specifier);
     }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if matches!(&call.callee, Expression::Identifier(id) if id.name == "eval") {
+        if matches!(call.callee.without_parentheses(), Expression::Identifier(id) if id.name == "eval")
+        {
             self.usages.dynamic_scope = true;
         }
         walk::walk_call_expression(self, call);
@@ -695,9 +820,6 @@ fn rename_in_program(
         imported.visit_program(program);
         candidates.by_symbol.extend(imported.candidates);
     }
-    if candidates.by_symbol.is_empty() {
-        return None;
-    }
     let mut visitor = ScopedReferences {
         scoping,
         usages: NameUsages::default(),
@@ -707,22 +829,42 @@ fn rename_in_program(
     if usages.dynamic_scope {
         return None;
     }
+    // Initializer/import evidence takes priority; use explicit outgoing
+    // roles as an additional name candidate when that evidence is absent
+    // or cannot be reserved without capturing a reference.
+    let mut options = candidates
+        .by_symbol
+        .into_iter()
+        .map(|(symbol, name)| (symbol, vec![name]))
+        .collect::<BTreeMap<_, _>>();
+    for (&symbol, roles) in &usages.named_roles {
+        if let Some(name) = roles.preferred() {
+            let names = options.entry(symbol).or_default();
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
     let mut edits = Vec::<(usize, usize, String)>::new();
     let mut count = 0;
     let mut planned = BTreeMap::<String, NameReservations>::new();
-    for (symbol, name) in candidates.by_symbol {
+    for (symbol, names) in options {
         if usages.direct_exports.contains(&symbol)
             || !scoping.symbol_redeclarations(symbol).is_empty()
             || scoping.symbol_is_mutated(symbol)
-            || scoping.symbol_name(symbol) == name
-            || usages.unscoped_names.contains(&name)
-            || !planned
-                .entry(name.clone())
-                .or_insert_with(|| NameReservations::from_references(scoping, &usages, &name))
-                .reserve(scoping, symbol, &name)
         {
             continue;
         }
+        let Some(name) = names.into_iter().find(|name| {
+            scoping.symbol_name(symbol) != name
+                && !usages.unscoped_names.contains(name)
+                && planned
+                    .entry(name.clone())
+                    .or_insert_with(|| NameReservations::from_references(scoping, &usages, name))
+                    .reserve(scoping, symbol, name)
+        }) else {
+            continue;
+        };
         let span = scoping.symbol_span(symbol);
         let binding_text = match usages.special_bindings.get(&symbol) {
             Some(SyntaxAlias::Import(original)) => format!("{original} as {name}"),
@@ -1244,6 +1386,79 @@ console.log(Page, b, x);
         ] {
             assert_eq!(named(source), source, "{source}");
         }
+    }
+
+    #[test]
+    fn recovers_local_bindings_from_explicit_public_exports() {
+        let source = "function a() {} const b = 7; export {a as formatDate, b as responseCode}; consume(a,b);";
+        let out = named(source);
+        assert!(out.contains("function formatDate() {}"), "{out}");
+        assert!(out.contains("const responseCode = 7"), "{out}");
+        assert!(
+            out.contains("export {formatDate as formatDate, responseCode as responseCode}"),
+            "{out}"
+        );
+        assert!(out.contains("consume(formatDate,responseCode)"), "{out}");
+    }
+
+    #[test]
+    fn recovers_consistent_named_object_roles_and_property_writes() {
+        let source = r"
+function first(a,b) { const result = {responseCode: a}; result['contentType'] = b; return [result,a,b]; }
+function second(a) { return {responseCode: (a)}; }
+";
+        let out = named(source);
+        assert!(
+            out.contains("function first(responseCode,contentType)"),
+            "{out}"
+        );
+        assert!(out.contains("result['contentType'] = contentType"), "{out}");
+        assert!(
+            out.contains("return [result,responseCode,contentType]"),
+            "{out}"
+        );
+        assert!(out.contains("function second(responseCode)"), "{out}");
+    }
+
+    #[test]
+    fn ignores_conflicting_roles_and_unresolved_or_mutable_bindings() {
+        for source in [
+            "function f(a) { return {responseCode: a, statusText: a}; }",
+            "const a = 1; export {a as responseCode, a as statusText};",
+            "function f(a) { const result = {responseCode:a}; a = 2; return result; }",
+            "const result = {responseCode: a};",
+            "const a = 1; export {other as responseCode} from './other.js'; consume(a);",
+            "function f(a) { return {__proto__: a}; }",
+            "function f(a, key) { return {[key]: a}; }",
+            "function f(a) { obj.responseCode += a; return a; }",
+            "function f(a) { return {foo: a}; }",
+        ] {
+            assert_eq!(named(source), source, "{source}");
+        }
+    }
+
+    #[test]
+    fn prefers_source_names_and_public_exports_over_other_roles() {
+        let source = "const a = obj.responseCode; const b = 7; const result = {statusText:a, contentType:b}; export {a as statusText, b as bodyLength};";
+        let out = named(source);
+        assert!(
+            out.contains("const responseCode = obj.responseCode"),
+            "{out}"
+        );
+        assert!(out.contains("const bodyLength = 7"), "{out}");
+        assert!(
+            out.contains("{statusText:responseCode, contentType:bodyLength}"),
+            "{out}"
+        );
+        let source = "const responseCode=1; const a=obj.responseCode; export {a as statusText};";
+        let out = named(source);
+        assert!(out.contains("const statusText=obj.responseCode"), "{out}");
+    }
+
+    #[test]
+    fn parenthesized_eval_prevents_lexical_renames() {
+        let source = "function f(a) { (eval)('a'); return {responseCode:a}; }";
+        assert_eq!(named(source), source);
     }
 
     #[test]
