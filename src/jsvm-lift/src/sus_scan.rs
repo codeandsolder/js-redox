@@ -180,6 +180,7 @@ struct Collector<'s> {
     source: &'s str,
     blob_min_len: usize,
     decoder_candidates: structures::DecoderCandidates,
+    selector_candidates: structures::SelectorCandidates,
     signals: Vec<RawSignal>,
 }
 
@@ -731,14 +732,20 @@ impl<'a> Visit<'a> for Collector<'_> {
         self.record_structural_function(it);
         self.decoder_candidates
             .enter(&it.params, it.span, !it.generator && !it.r#async);
+        self.selector_candidates
+            .enter(&it.params, it.span, !it.generator && !it.r#async);
         walk::walk_function(self, it, flags);
+        self.selector_candidates.leave();
         self.decoder_candidates.leave();
     }
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         self.decoder_candidates
             .enter(&it.params, it.span, !it.r#async);
+        self.selector_candidates
+            .enter(&it.params, it.span, !it.r#async);
         walk::walk_arrow_function_expression(self, it);
+        self.selector_candidates.leave();
         self.decoder_candidates.leave();
     }
 
@@ -767,6 +774,7 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
+        self.selector_candidates.comparison(it);
         self.record_binary_plus(it);
         if matches!(it.operator.as_str(), "^" | "<<" | ">>" | ">>>") {
             self.push(
@@ -1075,7 +1083,8 @@ fn is_actionable_signal(kind: &str) -> bool {
     // Keep them in raw evidence, but do not let them alone keep a body in residual debt.
     !matches!(
         kind,
-        "indexed_lookup"
+        "numeric_selector_dispatch"
+            | "indexed_lookup"
             | "numeric_decoder_call_candidate"
             | "computed_dispatch_call"
             | "string_plus_chain"
@@ -1369,13 +1378,16 @@ fn analyze_program(
         source,
         blob_min_len: options.blob_min_len,
         decoder_candidates: structures::DecoderCandidates::default(),
+        selector_candidates: structures::SelectorCandidates::default(),
         signals: Vec::new(),
     };
     if !fatal_error {
         collector.visit_program(program);
-        for signal in
-            structures::direct_table_decoder_signals(program, &collector.decoder_candidates)
-        {
+        for signal in structures::semantic_structural_signals(
+            program,
+            &collector.decoder_candidates,
+            &collector.selector_candidates,
+        ) {
             collector.push(
                 signal.kind,
                 signal.weight,
@@ -1701,7 +1713,7 @@ pub fn build_report(
         .sum();
     let total_actionable_signals = files.iter().map(|file| file.actionable_signal_count).sum();
     Ok(SusScanReport {
-        schema: "js-sus-scan/v9",
+        schema: "js-sus-scan/v10",
         window_bytes: options.window_bytes,
         min_score: options.min_score,
         min_signals: options.min_signals,
@@ -1794,6 +1806,69 @@ mod tests {
         Ok(crate::test_support::workspace_root()?
             .join("corpus/generated/sus-scanner")
             .join(name))
+    }
+
+    #[test]
+    fn selector_evidence_tracks_lexical_selected_operations() -> Result<()> {
+        for source in [
+            "function dispatch(a,b,s){if(s===1)return a+b;if(s===2)return a^b;return 0}",
+            "const dispatch=(s,a,b)=>s===1?a+b:s===2?a^b:0;",
+            "const dispatch={run(a,s,b){if(s===1)return a+b;if(s===2)return a^b;return 0}};",
+            "function dispatch(s,a,b){if(s===(1+1))return (a+2)*b;if(s===3)return a^b;return 0}",
+            "function dispatch(s,a,b){if(s===1)return a&&b;if(s===2)return a||b;return 0}",
+            "function dispatch({s,a,b}){if(s===1)return a+b;if(s===2)return a^b;return 0}",
+            "function dispatch(s,a=3,b=7){if(s===1)return a+b;if(s===2)return a^b;return 0}",
+            "const dispatch=([s,a,b])=>s===1?a+b:s===2?a^b:0;",
+            "function dispatch(s,...[a,b]){if(s===1)return a+b;if(s===2)return a^b;return 0}",
+        ] {
+            let report =
+                analyze_source(source, PathBuf::from("dispatch.js").as_path(), &options())?;
+            assert!(!report.fatal_error, "{source}");
+            assert_eq!(
+                actionable_kind_count(&report, "selector_dispatcher"),
+                1,
+                "{source}: {:?}",
+                report.signal_kinds
+            );
+        }
+        // Duplicate formal names are only valid in a non-strict classic script.
+        let duplicate = analyze_source(
+            "function dispatch(a,s,s){if(s===1)return ~a;if(s===2)return -a;return 0}",
+            PathBuf::from("dispatch.cjs").as_path(),
+            &options(),
+        )?;
+        assert!(!duplicate.fatal_error);
+        assert_eq!(actionable_kind_count(&duplicate, "selector_dispatcher"), 1);
+        for source in [
+            "function translate(s){if(s===1)return gl.UNSIGNED_BYTE;if(s===2)return gl.FLOAT;if(s===3)return gl.INT;if(s===4)return gl.SHORT;return null}",
+            "function deserialize(s){if(s===-1)return api.fromPrimitive(undefined);if(s===-2)return api.fromPrimitive(NaN);if(s===-3)return api.fromPrimitive(Infinity);if(s===-4)return api.fromPrimitive(-0);return cache[s]}",
+            "function adjust(s,x){if(s===1)return x+1;if(s===2)return x-1;if(s===3)return x*2;if(s===4)return x/2;return x}",
+            "function unrelated(s,a,b){const nested=(s)=>s===1?1:s===2?2:s===3?3:s===4?4:0;return a+b}",
+            "function shadowed(s,a,b){{let s=1;if(s===1)return a+b;if(s===2)return a^b}return 0}",
+            "function sameOperator(s,a,b){if(s===1)return a+b;if(s===2)return b+a;return 0}",
+            "function differentInputs(s,a,b,c){if(s===1)return a+b;if(s===2)return a^c;return 0}",
+            "function differentInputs(s,{a,b,c}){if(s===1)return a+b;if(s===2)return a^c;return 0}",
+            "function redeclared(s,a,b){if(s===1)return a+b;if(s===2)return a^b;function s(){}return 0}",
+
+            "function effect(s,a,b){if(effectful()&&s===1)return a+b;if(s===2)return a^b;return 0}",
+            "function unreachable(s,a,b){return a+b;if(s===1)return a+b;if(s===2)return a^b}",
+            "function sameReturn(s,a,b){if(s===1||s===2)return a+b;return 0}",
+        ] {
+            let report = analyze_source(source, PathBuf::from("ordinary.js").as_path(), &options())?;
+            assert!(!report.fatal_error, "{source}");
+            assert_eq!(actionable_kind_count(&report, "selector_dispatcher"), 0, "{source}: {:?}", report.signal_kinds);
+            assert_eq!(actionable_kind_count(&report, "numeric_selector_dispatch"), 0, "{source}");
+        }
+        let report = analyze_source(
+            "function translate(s){if(s===1)return gl.A;if(s===2)return gl.B;if(s===3)return gl.C;if(s===4)return gl.D;return null}",
+            PathBuf::from("enum.js").as_path(), &options(),
+        )?;
+        assert_eq!(kind_count(&report, "numeric_selector_dispatch"), 1);
+        assert_eq!(
+            actionable_kind_count(&report, "numeric_selector_dispatch"),
+            0
+        );
+        Ok(())
     }
 
     #[test]
