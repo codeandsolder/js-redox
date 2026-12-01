@@ -2,7 +2,11 @@
 //! The caller supplies source-grounded reader result domains. Only exact
 //! local lexical cells, stable initialized bounds and monotone integer
 //! recurrences enter the graph contraction; no recovered code is executed.
-use super::reader_paths::MatchedCall;
+use super::{
+    integer_domain::{IntegerDomain, MAX_SAFE_INTEGER},
+    reader_limit::{self, ExpressionProof, Leaf},
+    reader_paths::MatchedCall,
+};
 use crate::cfg_path_cost::{CostRange, CountedRegion};
 use anyhow::{Context, Result};
 use jsvm_safe_core::{eval_static_primitive, exact_i64, BindingFacts, StaticPrimitiveValue};
@@ -23,8 +27,6 @@ use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use work_budget::WorkBudget;
-
-const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReaderSpec {
@@ -148,6 +150,10 @@ enum LimitOrigin {
         property: String,
         width: usize,
         signed: bool,
+    },
+    Expression {
+        span: [u32; 2],
+        proof: ExpressionProof,
     },
 }
 
@@ -279,6 +285,57 @@ impl<'a> ProofContext<'_, 'a> {
         }
     }
 
+    /// One shared leaf resolver for the direct and composed limit proofs.
+    /// The caller provides the latest permitted initializer position.
+    fn limit_leaf(
+        &self,
+        expression: &'a Expression<'a>,
+        before: u32,
+        fold: bool,
+    ) -> Option<Leaf<'a>> {
+        let expression = expression.without_parentheses();
+        let structural = match expression {
+            Expression::BinaryExpression(binary) => matches!(
+                binary.operator.as_str(),
+                "+" | "-" | "*" | "&" | "|" | "^" | "<<" | ">>" | ">>>"
+            ),
+            Expression::UnaryExpression(unary) => {
+                matches!(unary.operator.as_str(), "+" | "-" | "~")
+            }
+            _ => false,
+        };
+        if fold || !structural {
+            if let Some(value) = integer(expression) {
+                return Some(Leaf::Literal(value));
+            }
+        }
+        if let Some(call) = self.calls.get(&coordinates(expression.span())) {
+            let reader = self.readers.get(&call.property)?;
+            let (minimum, maximum) = reader.range()?;
+            return Some(Leaf::Reader {
+                property: call.property.clone(),
+                width: reader.width,
+                signed: reader.signed,
+                range: IntegerDomain::range(minimum, maximum)?,
+            });
+        }
+        let id = identifier(expression)?;
+        let reference = id.reference_id.get()?;
+        let symbol = self
+            .facts
+            .initialized_reference(self.scoping(), reference, id.span)?;
+        let initializer = self.initializer(symbol)?;
+        // A lexical cell with a unique initializer may still execute that
+        // initializer repeatedly. It must precede the tested loop.
+        if initializer.span().end > before {
+            return None;
+        }
+        Some(Leaf::Alias {
+            binding_span: coordinates(self.scoping().symbol_span(symbol)),
+            initializer,
+        })
+    }
+
     fn limit(
         &self,
         mut expression: &'a Expression<'a>,
@@ -287,66 +344,69 @@ impl<'a> ProofContext<'_, 'a> {
     ) -> Result<Option<Limit>> {
         let mut binding_spans = Vec::new();
         let mut seen = HashSet::new();
+        let before = loop_
+            .test
+            .as_ref()
+            .map_or(loop_.span.start, |test| test.span().start);
         loop {
             budget.consume(1)?;
             expression = expression.without_parentheses();
-            if let Some(value) = integer(expression) {
-                return Ok(Some(Limit {
-                    minimum: value,
-                    maximum: value,
-                    origin: LimitOrigin::Literal {
+            let (range, origin) = match self.limit_leaf(expression, before, true) {
+                Some(Leaf::Literal(value)) => (
+                    IntegerDomain::range(value, value).context("invalid exact integer limit")?,
+                    LimitOrigin::Literal {
                         span: coordinates(expression.span()),
                     },
-                    binding_spans,
-                }));
-            }
-            if let Some(call) = self.calls.get(&coordinates(expression.span())) {
-                let Some(reader) = self.readers.get(&call.property) else {
-                    return Ok(None);
-                };
-                let Some((minimum, maximum)) = reader.range() else {
-                    return Ok(None);
-                };
-                return Ok(Some(Limit {
-                    minimum,
-                    maximum,
-                    origin: LimitOrigin::Reader {
-                        span: call.span,
-                        property: call.property.clone(),
-                        width: reader.width,
-                        signed: reader.signed,
+                ),
+                Some(Leaf::Reader {
+                    property,
+                    width,
+                    signed,
+                    range,
+                }) => (
+                    range,
+                    LimitOrigin::Reader {
+                        span: coordinates(expression.span()),
+                        property,
+                        width,
+                        signed,
                     },
-                    binding_spans,
-                }));
-            }
-            let Some(id) = identifier(expression) else {
-                return Ok(None);
+                ),
+                Some(Leaf::Alias {
+                    binding_span,
+                    initializer,
+                }) => {
+                    if !seen.insert(binding_span) {
+                        return Ok(None);
+                    }
+                    binding_spans.push(binding_span);
+                    expression = initializer;
+                    continue;
+                }
+                None => {
+                    let Some(proof) = reader_limit::evaluate(
+                        expression,
+                        |leaf| self.limit_leaf(leaf, before, false),
+                        budget,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    (
+                        proof.range(),
+                        LimitOrigin::Expression {
+                            span: coordinates(expression.span()),
+                            proof,
+                        },
+                    )
+                }
             };
-            let Some(reference) = id.reference_id.get() else {
-                return Ok(None);
-            };
-            let Some(symbol) = self
-                .facts
-                .initialized_reference(self.scoping(), reference, id.span)
-            else {
-                return Ok(None);
-            };
-            let Some(initializer) = self.initializer(symbol) else {
-                return Ok(None);
-            };
-            if !seen.insert(symbol)
-                || initializer.span().end
-                    > loop_
-                        .test
-                        .as_ref()
-                        .map_or(loop_.span.start, |test| test.span().start)
-            {
-                return Ok(None);
-            }
-            // Stable declaration identity is not stable dynamic evaluation
-            // if the same initializer executes again in this loop body.
-            binding_spans.push(coordinates(self.scoping().symbol_span(symbol)));
-            expression = initializer;
+            return Ok(Some(Limit {
+                minimum: range.minimum,
+                maximum: range.maximum,
+                origin,
+                binding_spans,
+            }));
         }
     }
 
