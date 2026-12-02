@@ -635,6 +635,7 @@ mod tests {
             readers: hypothesis.readers(),
             effects: hypothesis.cursor_effects(),
             callbacks: hypothesis.callback_readers(),
+            memory_slots: hypothesis.memory_slots(),
         };
         let report = serde_json::to_value(analyze_reader_paths(
             "function anonymous(){const n=arguments[0],len=n[0]();for(let i=0;i<len;i++)n[1]();n[0]();}",

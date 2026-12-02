@@ -103,12 +103,12 @@ impl<'s, 'a> StableOrigins<'s, 'a> {
                     == Some(symbol))
                 .then_some(ResolvedOrigin::Hoisted(function)));
             }
-            let Some(initializer) = self.initializers.get(&symbol) else {
-                return Ok(None);
-            };
             if !prove_read(expression, symbol)? {
                 return Ok(None);
             }
+            let Some(initializer) = self.initializers.get(&symbol) else {
+                return Ok(None);
+            };
             expression = initializer;
         }
     }

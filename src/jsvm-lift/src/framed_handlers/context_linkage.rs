@@ -55,6 +55,8 @@ struct SlotAssignment {
     property: Option<String>,
     key_span: Coordinates,
     value_span: Coordinates,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stable_value_bindings: Vec<Coordinates>,
     operator: String,
     constant_value: Option<String>,
     callable_span: Option<Coordinates>,
@@ -106,6 +108,7 @@ pub(super) struct ReaderHypothesis {
     slots: BTreeMap<String, ReaderSlot>,
     cursor_effect_origin: Option<StreamOrigin>,
     cursor_effect_slots: BTreeMap<String, CursorEffectSlot>,
+    memory_slots: BTreeMap<String, MemorySlot>,
     callback_reader_slots: BTreeMap<String, CallbackReaderSlot>,
     ambiguous_slots: Vec<String>,
     unresolved_assignment_spans: Vec<Coordinates>,
@@ -123,6 +126,17 @@ struct CursorEffectSlot {
     assignment_span: Coordinates,
     callable_span: Coordinates,
     evidence: CursorEffectEvidence,
+}
+
+/// A selected slot's assigned value comes from the same initialized lexical
+/// cell as the fixed readers' memory. This is source-site identity, not
+/// a proof of slot contents at an arbitrary later call.
+#[derive(Debug, Serialize)]
+struct MemorySlot {
+    assignment_span: Coordinates,
+    value_span: Coordinates,
+    stable_value_bindings: Vec<Coordinates>,
+    memory_binding_span: Coordinates,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,6 +162,10 @@ impl ReaderHypothesis {
             .map(|(key, slot)| (key.clone(), slot.evidence.forward_cost()))
             .collect()
     }
+    pub(super) fn memory_slots(&self) -> BTreeSet<String> {
+        self.memory_slots.keys().cloned().collect()
+    }
+
     pub(super) fn callback_readers(&self) -> BTreeMap<String, crate::cfg_path_cost::CostRange> {
         self.callback_reader_slots
             .iter()
@@ -176,11 +194,11 @@ impl GeneratedContextReport {
         Ok(evidence)
     }
 
-    pub(super) fn reader_hypothesis(
+    fn selected_allocation(
         &self,
         bind_start: u32,
         argument_index: u32,
-    ) -> Result<ReaderHypothesis> {
+    ) -> Result<(&BindSite, &Allocation)> {
         let mut candidates = self
             .bind_sites
             .iter()
@@ -203,6 +221,15 @@ impl GeneratedContextReport {
             .iter()
             .find(|allocation| allocation.span == allocation_span)
             .context("missing bound allocation evidence")?;
+        Ok((site, allocation))
+    }
+
+    pub(super) fn reader_hypothesis(
+        &self,
+        bind_start: u32,
+        argument_index: u32,
+    ) -> Result<ReaderHypothesis> {
+        let (site, allocation) = self.selected_allocation(bind_start, argument_index)?;
         let mut assignments = BTreeMap::<&str, Vec<&SlotAssignment>>::new();
         let mut unresolved_assignment_spans = Vec::new();
         for assignment in &allocation.direct_assignments {
@@ -214,6 +241,7 @@ impl GeneratedContextReport {
         }
         let mut slots = BTreeMap::new();
         let mut cursor_effect_slots = BTreeMap::new();
+        let mut memory_slots = BTreeMap::new();
         let mut callback_reader_slots = BTreeMap::new();
         let mut ambiguous_slots = Vec::new();
         for (property, assignments) in assignments {
@@ -254,16 +282,31 @@ impl GeneratedContextReport {
                         evidence: evidence.clone(),
                     },
                 );
+            } else if let Some(memory) = allocation.cursor_effect_origin.filter(|origin| {
+                assignment
+                    .stable_value_bindings
+                    .contains(&origin.memory_binding_span)
+            }) {
+                memory_slots.insert(
+                    property.to_owned(),
+                    MemorySlot {
+                        assignment_span: assignment.assignment_span,
+                        value_span: assignment.value_span,
+                        stable_value_bindings: assignment.stable_value_bindings.clone(),
+                        memory_binding_span: memory.memory_binding_span,
+                    },
+                );
             }
         }
         Ok(ReaderHypothesis {
             source_sha256: self.source_sha256.clone(),
             bind_span: site.bind_span,
-            allocation_span,
+            allocation_span: allocation.span,
             argument_index,
             slots,
             cursor_effect_origin: allocation.cursor_effect_origin,
             cursor_effect_slots,
+            memory_slots,
             callback_reader_slots,
             ambiguous_slots,
             unresolved_assignment_spans,
@@ -306,6 +349,30 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
                     budget,
                 )? == Some(symbol))
             })
+    }
+
+    fn stable_value_bindings(
+        &self,
+        expression: &'a Expression<'a>,
+        budget: &WorkBudget,
+    ) -> Result<Vec<Coordinates>, BudgetExceeded> {
+        let facts = self.constants.binding_facts();
+        let scoping = self.semantic.scoping();
+        let mut bindings = Vec::new();
+        self.origins
+            .resolve(expression, budget, |expression, symbol| {
+                if !facts.binding_has_stable_cell_value(scoping, symbol)
+                    || self
+                        .constants
+                        .initialized_binding_read(expression, scoping, budget)?
+                        != Some(symbol)
+                {
+                    return Ok(false);
+                }
+                bindings.push(coordinates(scoping.symbol_span(symbol)));
+                Ok(true)
+            })?;
+        Ok(bindings)
     }
 
     fn generated(
@@ -549,6 +616,11 @@ fn slot_assignments<'a>(
             property,
             key_span: coordinates(key_span),
             value_span: coordinates(assignment.right.span()),
+            stable_value_bindings: if simple {
+                index.stable_value_bindings(&assignment.right, budget)?
+            } else {
+                Vec::new()
+            },
             operator: assignment.operator.as_str().to_owned(),
             constant_value: if simple {
                 index.constant(&assignment.right)
@@ -700,7 +772,7 @@ pub fn analyze_generated_contexts(
     }
     let framed_installers = super::installer::discover(&index, &bind_sites, &allocations, budget)?;
     Ok(GeneratedContextReport {
-        schema: "js-generated-context-linkage/v7",
+        schema: "js-generated-context-linkage/v8",
         source_sha256: sha256_hex(source.as_bytes()),
         interpretation: "lexical source-site linkage conditional on ordinary Function and Function.prototype.bind semantics; direct assignment sites only, not reaching heap, literal own properties, execution, or carrier payload linkage",
         operand_reader_assumptions: ASSUMPTIONS,
