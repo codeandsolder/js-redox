@@ -2,10 +2,10 @@
 //!
 //! Arithmetic forms are integer linear combinations of bitwise expressions.
 //! Each bitwise expression is a Boolean function *independently at each bit*.
-//! Therefore comparing the zero vector and every single-bit assignment is a
-//! complete equivalence proof for every possible combination of 32-bit inputs,
-//! not a randomized equivalence test. The original JS arithmetic must also be
-//! exact, and all identifier reads must be primitive and free of effects.
+//! Therefore evaluating the zero vector and every single-bit assignment
+//! derives a complete per-bit truth table for every 32-bit input, rather
+//! than searching a fixed catalog of candidate output expressions. The
+//! original arithmetic must be exact and identifier reads effect-free.
 use crate::{
     bitwise_ast::{integer_literal, unparen},
     fragment, statically_resolved_symbol, BindingFacts,
@@ -19,6 +19,8 @@ use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod synthesis;
 
 const MAX_VARIABLES: usize = 4;
 const MAX_TERMS: usize = 48;
@@ -200,38 +202,6 @@ fn form(expr: &Expression<'_>, scoping: &Scoping, primitive: &BTreeSet<SymbolId>
     result.bounded().then_some(result)
 }
 
-// A linear combination of per-bit Boolean functions has no cross-bit terms.
-// Hence the following is an *exhaustive proof*, even for 4 * 32 input bits:
-// equality at all-zero and at all 2^k assignments of each individual bit
-// implies equality at arbitrary simultaneous assignments on all 32 bits.
-fn equivalent(form: &Form, candidate: &Bits, variables: &[SymbolId]) -> bool {
-    let mut values = BTreeMap::new();
-    for &symbol in variables {
-        values.insert(symbol, 0);
-    }
-    if form.evaluate(&values) != candidate.evaluate(&values).map(i64::from) {
-        return false;
-    }
-    for bit in 0..32 {
-        for selector in 1..(1usize << variables.len()) {
-            for (index, &symbol) in variables.iter().enumerate() {
-                values.insert(
-                    symbol,
-                    if (selector & (1 << index)) != 0 {
-                        i32::from_ne_bytes((1u32 << bit).to_ne_bytes())
-                    } else {
-                        0
-                    },
-                );
-            }
-            if form.evaluate(&values) != candidate.evaluate(&values).map(i64::from) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// Bitwise operators always return a primitive Number with positive zero.
 /// Arithmetic can create *negative* zero despite having the same mathematical
 /// integer value; prove the entire expression cannot return -0 before replacing
@@ -280,66 +250,15 @@ fn simplify(
     scoping: &Scoping,
     primitive: &BTreeSet<SymbolId>,
 ) -> Option<String> {
-    if !cannot_be_negative_zero(expr, primitive, scoping) {
+    if primitive.is_empty() || !cannot_be_negative_zero(expr, primitive, scoping) {
         return None;
     }
     let value = form(expr, scoping, primitive)?;
     if value.variables.is_empty() {
         return None;
     }
-    let variables = value.variables.iter().copied().collect::<Vec<_>>();
-    let names = variables
-        .iter()
-        .map(|&symbol| scoping.symbol_name(symbol).to_string())
-        .collect::<Vec<_>>();
-    let initial_size = fragment(source, expr.span()).len();
-    let mut alternatives = Vec::<(String, Bits)>::new();
-    for (index, &symbol) in variables.iter().enumerate() {
-        alternatives.push((names[index].clone(), Bits::Variable(symbol)));
-        alternatives.push((
-            format!("~{}", names[index]),
-            Bits::Not(Box::new(Bits::Variable(symbol))),
-        ));
-        // Single-variable masks are frequent in state guards, byte flags,
-        // and protocol fields. The candidates are domain-independent; the
-        // exhaustive equivalence check decides which, if any, is valid.
-        for bit in 0..32 {
-            let mask = i32::from_ne_bytes((1u32 << bit).to_ne_bytes());
-            alternatives.push((
-                format!("{} & {mask}", names[index]),
-                Bits::And(
-                    Box::new(Bits::Variable(symbol)),
-                    Box::new(Bits::Constant(mask)),
-                ),
-            ));
-        }
-    }
-    for i in 0..variables.len() {
-        for j in i + 1..variables.len() {
-            let a = Bits::Variable(variables[i]);
-            let b = Bits::Variable(variables[j]);
-            let na = &names[i];
-            let nb = &names[j];
-            for (op, bit_expr) in [
-                ("|", Bits::Or(Box::new(a.clone()), Box::new(b.clone()))),
-                ("&", Bits::And(Box::new(a.clone()), Box::new(b.clone()))),
-                ("^", Bits::Xor(Box::new(a.clone()), Box::new(b.clone()))),
-            ] {
-                alternatives.push((format!("{na} {op} {nb}"), bit_expr));
-            }
-            for (op, inner) in [
-                ("|", Bits::Or(Box::new(a.clone()), Box::new(b.clone()))),
-                ("&", Bits::And(Box::new(a.clone()), Box::new(b.clone()))),
-                ("^", Bits::Xor(Box::new(a), Box::new(b))),
-            ] {
-                alternatives.push((format!("~({na} {op} {nb})"), Bits::Not(Box::new(inner))));
-            }
-        }
-    }
-    alternatives.sort_unstable_by_key(|(text, _)| text.len());
-    alternatives.into_iter().find_map(|(text, candidate)| {
-        (text.len() < initial_size && equivalent(&value, &candidate, &variables)).then_some(text)
-    })
+    let candidate = synthesis::recover(&value, scoping)?;
+    (candidate.len() < fragment(source, expr.span()).len()).then_some(candidate)
 }
 
 fn root_assignment<'e, 'a>(
@@ -421,7 +340,7 @@ fn private_int32_cell(scoping: &Scoping, bindings: &BindingFacts, symbol: Symbol
 }
 
 /// Semantic writes include destructuring and iteration targets, not just
-/// AssignmentExpression and UpdateExpression. Invalidate only the cells
+/// `AssignmentExpression` and `UpdateExpression`. Invalidate only the cells
 /// actually written, before using any input type facts about this RHS.
 struct InvalidateWrites<'a> {
     scoping: &'a Scoping,
@@ -463,16 +382,18 @@ impl Int32Flow<'_> {
         }
     }
 
-    fn rewrite(&mut self, expression: &Expression<'_>) {
+    fn rewrite(&mut self, expression: &Expression<'_>) -> bool {
         if let Some(text) = simplify(expression, self.source, self.scoping, &self.numeric) {
             self.replacements.push((expression.span(), text));
+            true
+        } else {
+            false
         }
     }
 
     fn evaluate(&mut self, expression: &Expression<'_>) -> bool {
         self.invalidate(|writes| writes.visit_expression(expression));
-        self.rewrite(expression);
-        is_int32(expression, self.scoping, &self.numeric)
+        self.rewrite(expression) || is_int32(expression, self.scoping, &self.numeric)
     }
 
     fn commit(&mut self, symbol: SymbolId, int32: bool) {
@@ -695,7 +616,10 @@ mod tests {
 
     #[test]
     fn extreme_coefficients_are_rejected_without_overflow() {
-        let term = super::Form::bitwise(super::Bits::Constant(1), Default::default());
+        let term = super::Form::bitwise(
+            super::Bits::Constant(1),
+            std::collections::BTreeSet::default(),
+        );
         assert!(term.scaled(i64::MIN).is_none());
         assert!(!super::Form::literal(i64::MIN).bounded());
     }

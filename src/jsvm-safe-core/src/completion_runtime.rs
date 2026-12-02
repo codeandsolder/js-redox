@@ -461,7 +461,7 @@ fn node_confirms_bitwise_deferred_observations() -> Result<(), Box<dyn std::erro
     verify_runtime_cases(&cases)
 }
 
-pub(super) const BITWISE_WRITE_CASES: &[(&str, bool, &str)] = &[
+pub const BITWISE_WRITE_CASES: &[(&str, bool, &str)] = &[
         ("static-for-of", false, "function f(x){let a,b,c;a=x|0;b=class{static{for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
         ("static-for-in", false, "function f(x){let a,b,c;a=x|0;b=class{static{for(a in {'10':1}){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
         ("static-destructure", false, "function f(x){let a,b,c;a=x|0;b=class{static{for([a] of [['10']]){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
@@ -488,7 +488,7 @@ fn node_confirms_bitwise_exact_writes() -> Result<(), Box<dyn std::error::Error>
     verify_runtime_cases(&cases)
 }
 
-pub(super) const BITWISE_INITIALIZER_CASES: &[(&str, bool, &str)] = &[
+pub const BITWISE_INITIALIZER_CASES: &[(&str, bool, &str)] = &[
     ("const-sequence", true, "function f(x,y){const a=x|0,b=y|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
     ("let-sequence", true, "function f(x,y){let a=x|0,b=y|0,c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
     ("var-with-bare-redeclaration", true, "function f(x,y){var a=x|0;var b=y|0;var a;return (a+b)-(a&b);}emit('result',f(3,5));"),
@@ -504,3 +504,45 @@ pub(super) const BITWISE_INITIALIZER_CASES: &[(&str, bool, &str)] = &[
     ("catch-assignment", true, "function f(x,y){try{throw '10';}catch(a){a=x|0;const b=y|0;return (a+b)-(a&b);}}emit('result',f(3,5));"),
     ("throw-value", true, "function f(x,y){const a=x|0,b=y|0;throw (a+b)-(a&b);}try{f(3,5);}catch(e){emit('result',e);}"),
 ];
+
+#[test]
+#[ignore = "requires Node; compare general per-bit synthesis with original exact arithmetic"]
+fn node_confirms_general_bitwise_synthesis() -> Result<(), Box<dyn std::error::Error>> {
+    let expressions = [
+        ("three-input-mux", true, "(a&b&c)+(a&b&~c)+(~a&c)"),
+        (
+            "three-input-xor",
+            true,
+            "(a&~b&~c)+(~a&b&~c)+(~a&~b&c)+(a&b&c)",
+        ),
+        ("four-input-mux", true, "(a&b&c)+(a&b&~c)+(a&~b&d)+(~a&c&d)"),
+        ("multi-bit-mask", true, "(a&b&255)+(a&~b&255)+(c&~255)"),
+        ("xor-mask", true, "(a&16711935)+(~a&~16711935)"),
+        ("constant-zero", true, "(a&b)+(a&~b)-a"),
+        ("constant-ones", true, "(a&b)+(a&~b)+~a"),
+        ("addition-carry", false, "a+b"),
+        ("subtraction-borrow", false, "a-b"),
+        ("out-of-range", false, "2*a"),
+        ("negative-zero", false, "-1*(a&0)"),
+    ];
+    let mut cases = Vec::new();
+    for (label, should_rewrite, expression) in expressions {
+        let source = format!("function f(w,x,y,z){{const a=w|0,b=x|0,c=y|0,d=z|0;return {expression};}}emit('small',f(3,5,7,9));emit('signed',f(-2147483648,-1,2147483647,0));emit('zero',f(0,0,0,0));emit('mixed',f(choice?0x12345678:-17,0x76543210,-5,0x55555555));");
+        let recovered = deobfuscate_with_source_mode(
+            &source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("general-bitwise-synthesis"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        assert_eq!(
+            recovered.transforms.contains_key("bitwise_algebra"),
+            should_rewrite,
+            "{label}: {:?} -> {}",
+            recovered.transforms,
+            recovered.source
+        );
+        cases.push(json!([label, source, recovered.source]));
+    }
+    verify_runtime_cases(&cases)
+}
