@@ -17,6 +17,7 @@ use oxc_syntax::{reference::ReferenceId, symbol::SymbolId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use work_budget::WorkBudget;
 
+#[derive(Clone, Copy)]
 pub struct Context<'a> {
     pub scoping: &'a Scoping,
     pub source: &'a str,
@@ -45,15 +46,8 @@ impl StateDomain<'_> {
         visit: impl FnOnce(&mut ExceptionStateWrites<'_>),
     ) -> Option<BTreeSet<u64>> {
         self.budget.consume(1).ok()?;
-        let mut writes = ExceptionStateWrites {
-            symbol: self.symbol,
-            state_name: self.name,
-            scoping: self.scoping,
-            source: self.source,
-            targets: BTreeSet::new(),
-            modeled_writes: BTreeSet::new(),
-            unsafe_write: false,
-        };
+        let mut writes =
+            ExceptionStateWrites::new(self.symbol, self.name, self.scoping, self.source);
         visit(&mut writes);
         writes
             .accounts_for_writes(span, self.reference_spans)
@@ -204,9 +198,6 @@ pub fn prune(
     let Statement::TryStatement(protected) = &loop_stmt.body else {
         return None;
     };
-    if !confined_exception_state(symbol, context.scoping) {
-        return None;
-    }
     let state = StateDomain {
         symbol,
         name: context.scoping.symbol_name(symbol),
@@ -216,28 +207,37 @@ pub fn prune(
         reference_spans: context.reference_spans,
         budget: context.budget,
     };
-    // One finite domain covers every source-ordered ladder in the protected
-    // regions. An unknown write in a discarded case need not block an
-    // independent ladder, and a catch/finally case can seed a later try case.
+    // Index the direct ladders before visiting unrelated bodies or
+    // checking confinement for a candidate that is never dispatched.
+    let mut ladders = Vec::new();
+    let mut opaque = Vec::new();
+    collect_ladders(&protected.block.body, &state, &mut opaque, &mut ladders);
+    if let Some(handler) = &protected.handler {
+        collect_ladders(&handler.body.body, &state, &mut opaque, &mut ladders);
+    }
+    if let Some(finalizer) = &protected.finalizer {
+        collect_ladders(&finalizer.body, &state, &mut opaque, &mut ladders);
+    }
+    if ladders.is_empty() || !confined_exception_state(symbol, context.scoping) {
+        return None;
+    }
+    // One finite domain covers all protected regions, including writes
+    // before/after a ladder and while binding the caught exception.
     let mut entry = state.writes(loop_stmt.test.span(), |writes| {
         writes.visit_expression(&loop_stmt.test);
     })?;
     entry.insert(initial);
-    let mut ladders = Vec::new();
-    collect_ladders(&protected.block.body, &state, &mut entry, &mut ladders)?;
-    if let Some(handler) = &protected.handler {
-        if let Some(parameter) = &handler.param {
-            entry.extend(state.writes(parameter.span, |writes| {
-                writes.visit_catch_parameter(parameter)
-            })?);
-        }
-        collect_ladders(&handler.body.body, &state, &mut entry, &mut ladders)?;
+    if let Some(parameter) = protected
+        .handler
+        .as_ref()
+        .and_then(|handler| handler.param.as_ref())
+    {
+        entry.extend(state.writes(parameter.span, |writes| {
+            writes.visit_catch_parameter(parameter);
+        })?);
     }
-    if let Some(finalizer) = &protected.finalizer {
-        collect_ladders(&finalizer.body, &state, &mut entry, &mut ladders)?;
-    }
-    if ladders.is_empty() {
-        return None;
+    for statement in opaque {
+        entry.extend(state.statement_writes(statement)?);
     }
     let mut seen = entry;
     let mut queue = VecDeque::from_iter(seen.iter().copied());
@@ -262,15 +262,14 @@ pub fn prune(
 fn collect_ladders<'node, 'ast>(
     statements: &'node [Statement<'ast>],
     state: &StateDomain<'_>,
-    entry: &mut BTreeSet<u64>,
+    opaque: &mut Vec<&'node Statement<'ast>>,
     ladders: &mut Vec<Ladder<'node, 'ast>>,
-) -> Option<()> {
+) {
     for statement in statements {
         if let Some(ladder) = Ladder::index(statement, state) {
             ladders.push(ladder);
         } else {
-            entry.extend(state.statement_writes(statement)?);
+            opaque.push(statement);
         }
     }
-    Some(())
 }

@@ -27,7 +27,7 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 
-pub(super) mod exception_cases;
+pub mod exception_cases;
 
 #[derive(Debug, Clone)]
 enum Next {
@@ -1773,7 +1773,19 @@ struct ExceptionStateWrites<'s> {
     unsafe_write: bool,
 }
 
-impl ExceptionStateWrites<'_> {
+impl<'s> ExceptionStateWrites<'s> {
+    fn new(symbol: SymbolId, state_name: &'s str, scoping: &'s Scoping, source: &'s str) -> Self {
+        Self {
+            symbol,
+            state_name,
+            scoping,
+            source,
+            targets: BTreeSet::new(),
+            modeled_writes: BTreeSet::new(),
+            unsafe_write: false,
+        }
+    }
+
     /// Every semantic write to the state binding inside a case/catch must be
     /// represented by a successfully parsed finite numeric assignment.
     /// This includes destructuring, iteration targets and other AST shapes
@@ -1926,35 +1938,10 @@ fn inert_exception_transition(statement: &Statement<'_>, state: &str) -> Option<
 /// Function parameters are excluded: in sloppy JS, `arguments` may alias
 /// parameter bindings even without an explicit lexical reference.
 fn confined_exception_state(symbol: SymbolId, scoping: &Scoping) -> bool {
-    let binding_scope = scoping.symbol_scope_id(symbol);
-    if binding_scope == scoping.root_scope_id()
-        || !scoping
-            .symbol_flags(symbol)
-            .contains(oxc_semantic::SymbolFlags::BlockScopedVariable)
-    {
-        return false;
-    }
-    if scoping.scope_descendants_from_root().any(|scope| {
-        (scope == binding_scope || scoping.scope_is_descendant_of(scope, binding_scope))
-            && (scoping.scope_flags(scope).contains_direct_eval()
-                || scoping.scope_flags(scope).is_with())
-    }) {
-        return false;
-    }
-    scoping.get_resolved_references(symbol).all(|reference| {
-        for scope in scoping.scope_ancestors(reference.scope_id()) {
-            if scope == binding_scope {
-                return true;
-            }
-            let flags = scoping.scope_flags(scope);
-            if flags.is_function() || flags.is_arrow() || flags.is_class_static_block() {
-                // Any nested closure, including a read-only one, can leak
-                // access or call code that mutates a captured state.
-                return false;
-            }
-        }
-        false
-    })
+    scoping
+        .symbol_flags(symbol)
+        .contains(oxc_semantic::SymbolFlags::BlockScopedVariable)
+        && exception_state_is_unaliased(symbol, scoping)
 }
 
 /// Only a direct inert numeric assignment to the original lexical binding
@@ -2022,15 +2009,8 @@ impl SequentialExceptionScan<'_> {
         if self.has_state_write(statement.span()) {
             return false;
         }
-        let mut writes = ExceptionStateWrites {
-            symbol: self.symbol,
-            state_name: self.state,
-            scoping: self.scoping,
-            source: self.source,
-            targets: BTreeSet::new(),
-            modeled_writes: BTreeSet::new(),
-            unsafe_write: false,
-        };
+        let mut writes =
+            ExceptionStateWrites::new(self.symbol, self.state, self.scoping, self.source);
         writes.visit_statement(statement);
         !writes.unsafe_write && writes.targets.is_empty()
     }
@@ -2039,15 +2019,8 @@ impl SequentialExceptionScan<'_> {
         if self.has_state_write(expression.span()) {
             return false;
         }
-        let mut writes = ExceptionStateWrites {
-            symbol: self.symbol,
-            state_name: self.state,
-            scoping: self.scoping,
-            source: self.source,
-            targets: BTreeSet::new(),
-            modeled_writes: BTreeSet::new(),
-            unsafe_write: false,
-        };
+        let mut writes =
+            ExceptionStateWrites::new(self.symbol, self.state, self.scoping, self.source);
         writes.visit_expression(expression);
         !writes.unsafe_write && writes.targets.is_empty()
     }
@@ -4569,15 +4542,8 @@ fn reachable_exception_states(
                     // A conditional, expression-nested or otherwise
                     // unsequenced write can throw before or after any of its
                     // finite state assignments. Keep all possible values.
-                    let mut state_writes = ExceptionStateWrites {
-                        symbol,
-                        state_name: state,
-                        scoping,
-                        source,
-                        targets: BTreeSet::new(),
-                        modeled_writes: BTreeSet::new(),
-                        unsafe_write: false,
-                    };
+                    let mut state_writes =
+                        ExceptionStateWrites::new(symbol, state, scoping, source);
                     state_writes.visit_statement(body);
                     if !state_writes.accounts_for_writes(body.span(), reference_spans) {
                         return None;
@@ -5046,15 +5012,7 @@ fn exception_dispatch_setup<'a, 'ast>(
     };
     let handler = protected.handler.as_ref()?;
 
-    let mut writes = ExceptionStateWrites {
-        symbol,
-        state_name: state,
-        scoping,
-        source,
-        targets: BTreeSet::new(),
-        modeled_writes: BTreeSet::new(),
-        unsafe_write: false,
-    };
+    let mut writes = ExceptionStateWrites::new(symbol, state, scoping, source);
     writes.visit_statement(dispatcher);
     if !writes.accounts_for_writes(dispatcher.span(), catch_scope.reference_spans) {
         return None;

@@ -871,6 +871,20 @@ and Annex B function declarations block the merge. This lets a catch retry
 enter the middle of the same cycle without cloning or losing its recovery
 case; the remaining outer dispatcher handles states outside that cycle.
 
+Observable script/eval loop completions use two independent proof paths.
+Source-preserving exception-case pruning closes a finite numeric domain for
+a private initialized lexical state cell over all direct dispatcher ladders
+in the protected try/catch/finally regions, including catch binding and
+loop-test writes. It retains original reachable case bodies, iterations,
+fallback and abrupt-transfer targets, including their `UpdateEmpty` semantics.
+Unknown writes in unreachable cases do not prevent pruning; unknown reachable
+writes, aliased state and discarded Annex B declarations do. A stronger
+structural rewrite can also use a common exact normal-exit certificate from
+the reaching interpreter, restoring the original primitive completion after
+the rewritten loop. The certificate excludes escaping break/continue.
+Independently dead cell writes retain their original inert numeric RHS
+when the statement's completion remains demanded.
+
 Numeric-state control-flow recovery also structures single-entry reducible
 cycles with early exits from the middle of their bodies. The original
 state-transition graph determines a common exit; every emitted path must
