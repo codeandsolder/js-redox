@@ -1,14 +1,16 @@
-//! Low-priority presentation roles from explicit call/construct origins.
+//! Low-priority presentation roles from explicit result origins.
 //!
 //! Names describe the source operation, not a proven type, return value,
 //! effect or callee identity. Existing source metadata and outgoing roles
 //! are deliberately stronger evidence.
-use super::{exact_member_key, meaningful_property_name, minified_binding};
+use super::{
+    exact_member_key, meaningful_property_name, member_path, minified_binding, name_from_path,
+};
 use jsvm_safe_core::{
     eval_static_primitive, statically_resolved_symbol, statically_unresolved_global_reference,
     StaticPrimitiveValue,
 };
-use oxc_ast::ast::{Argument, ChainElement, Expression};
+use oxc_ast::ast::{Argument, ChainElement, Expression, IdentifierReference};
 use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::BTreeMap;
@@ -25,7 +27,148 @@ struct Root {
     global: bool,
 }
 
-pub(super) struct OperationOrigin {
+impl Root {
+    fn new(identifier: &IdentifierReference<'_>, scoping: &Scoping) -> Self {
+        Self {
+            spelling: identifier.name.to_string(),
+            global: identifier.reference_id.get().is_some_and(|reference| {
+                statically_unresolved_global_reference(scoping, reference)
+            }),
+            symbol: identifier
+                .reference_id
+                .get()
+                .and_then(|reference| statically_resolved_symbol(scoping, reference)),
+        }
+    }
+
+    fn recovered<'a>(&self, sources: &'a NameSources<'_>) -> Option<&'a str> {
+        let symbol = self.symbol?;
+        sources
+            .direct
+            .get(&symbol)
+            .or_else(|| sources.inherited.get(&symbol))?
+            .first()
+            .map(String::as_str)
+    }
+}
+
+struct NameSources<'a> {
+    direct: &'a BTreeMap<SymbolId, Vec<String>>,
+    inherited: &'a BTreeMap<SymbolId, Vec<String>>,
+}
+
+enum ResultLeaf {
+    Operation(OperationOrigin),
+    Member(Vec<String>),
+    Named(Root),
+}
+
+impl ResultLeaf {
+    fn names(&self, sources: &NameSources<'_>) -> Vec<String> {
+        match self {
+            Self::Operation(operation) => operation.names(sources),
+            Self::Member(path) => {
+                let mut names = name_from_path(path).into_iter().collect::<Vec<_>>();
+                if let Some(terminal) = path.last().filter(|name| {
+                    name.len() <= 80 && meaningful_property_name(name) && !names.contains(name)
+                }) {
+                    names.push(terminal.clone());
+                }
+                names
+            }
+            Self::Named(root) => root
+                .recovered(sources)
+                .or_else(|| {
+                    (!minified_binding(&root.spelling) && meaningful_property_name(&root.spelling))
+                        .then_some(root.spelling.as_str())
+                })
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+/// A descriptive role must agree across all non-default result alternatives.
+/// Primitive defaults and the falsy result of a short-circuit guard have no
+/// competing descriptive role. This describes the source expression's role,
+/// not a proof of its reaching value or that any branch executes.
+pub(super) struct ResultOrigins(Vec<ResultLeaf>);
+
+impl ResultOrigins {
+    pub(super) fn from_initializer(expression: &Expression<'_>, scoping: &Scoping) -> Option<Self> {
+        let mut pending = vec![expression];
+        let mut leaves = Vec::new();
+        // Bare lexical copies use the separate initialized-cell proof.
+        if matches!(expression.without_parentheses(), Expression::Identifier(_)) {
+            return None;
+        }
+        while let Some(expression) = pending.pop() {
+            let expression = expression.without_parentheses();
+            match expression {
+                Expression::AwaitExpression(awaited) => pending.push(&awaited.argument),
+                Expression::SequenceExpression(sequence) => {
+                    pending.push(sequence.expressions.last()?);
+                }
+                Expression::AssignmentExpression(assignment) if assignment.operator.is_assign() => {
+                    pending.push(&assignment.right);
+                }
+                Expression::ConditionalExpression(conditional) => {
+                    pending.push(&conditional.alternate);
+                    pending.push(&conditional.consequent);
+                }
+                Expression::LogicalExpression(logical) => {
+                    pending.push(&logical.right);
+                    if !logical.operator.is_and() {
+                        pending.push(&logical.left);
+                    }
+                }
+                Expression::Identifier(identifier) => {
+                    let root = Root::new(identifier, scoping);
+                    // The standard primitive globals are defaults only if
+                    // the source read actually refers to the global name.
+                    if !(root.global
+                        && matches!(root.spelling.as_str(), "undefined" | "NaN" | "Infinity"))
+                    {
+                        leaves.push(ResultLeaf::Named(root));
+                    }
+                }
+                _ => {
+                    if let Some(operation) = OperationOrigin::from_initializer(expression, scoping)
+                    {
+                        leaves.push(ResultLeaf::Operation(operation));
+                    } else if let Some(path) = member_path(expression) {
+                        leaves.push(ResultLeaf::Member(path));
+                    } else {
+                        // Only independently known primitive values count
+                        // as defaults. An unnamed call, object or dynamic
+                        // property could represent a different role.
+                        eval_static_primitive(expression)?;
+                    }
+                }
+            }
+        }
+        (!leaves.is_empty()).then_some(Self(leaves))
+    }
+
+    fn names(&self, sources: &NameSources<'_>) -> Vec<String> {
+        let mut leaves = self.0.iter();
+        let Some(first) = leaves.next() else {
+            return Vec::new();
+        };
+        let mut names = first.names(sources);
+        for leaf in leaves {
+            if names.is_empty() {
+                break;
+            }
+            let other = leaf.names(sources);
+            names.retain(|name| other.contains(name));
+        }
+        names
+    }
+}
+
+struct OperationOrigin {
     kind: OperationKind,
     root: Option<Root>,
     suffix: Vec<String>,
@@ -47,53 +190,40 @@ impl<'e, 'a> Operation<'e, 'a> {
         }
     }
 
-    /// Follow result-bearing source wrappers without assuming the
-    /// operation actually executes or a call result has a particular type.
-    fn from_expression(mut expression: &'e Expression<'a>) -> Option<Self> {
-        loop {
-            match expression.without_parentheses() {
-                Expression::AwaitExpression(awaited) => expression = &awaited.argument,
-                Expression::SequenceExpression(sequence) => {
-                    expression = sequence.expressions.last()?;
-                }
-                Expression::CallExpression(call) => return Some(Self::call(call)),
-                Expression::NewExpression(new) => {
-                    return Some(Self {
-                        kind: OperationKind::Construct,
-                        callee: &new.callee,
-                        arguments: &new.arguments,
-                    })
-                }
-                Expression::ChainExpression(chain) => {
-                    let ChainElement::CallExpression(call) = &chain.expression else {
-                        return None;
-                    };
-                    return Some(Self::call(call));
-                }
-                _ => return None,
+    fn from_expression(expression: &'e Expression<'a>) -> Option<Self> {
+        match expression.without_parentheses() {
+            Expression::CallExpression(call) => Some(Self::call(call)),
+            Expression::NewExpression(new) => Some(Self {
+                kind: OperationKind::Construct,
+                callee: &new.callee,
+                arguments: &new.arguments,
+            }),
+            Expression::ChainExpression(chain) => {
+                let ChainElement::CallExpression(call) = &chain.expression else {
+                    return None;
+                };
+                Some(Self::call(call))
             }
+            _ => None,
         }
     }
 }
 
 impl OperationOrigin {
-    pub(super) fn from_initializer(expression: &Expression<'_>, scoping: &Scoping) -> Option<Self> {
+    fn from_initializer(expression: &Expression<'_>, scoping: &Scoping) -> Option<Self> {
         let operation = Operation::from_expression(expression)?;
         let mut callee = operation.callee;
         let mut suffix = Vec::new();
         let root = loop {
             callee = callee.without_parentheses();
             if let Expression::Identifier(identifier) = callee {
-                break Some(Root {
-                    spelling: identifier.name.to_string(),
-                    global: identifier.reference_id.get().is_some_and(|reference| {
-                        statically_unresolved_global_reference(scoping, reference)
-                    }),
-                    symbol: identifier
-                        .reference_id
-                        .get()
-                        .and_then(|reference| statically_resolved_symbol(scoping, reference)),
-                });
+                break Some(Root::new(identifier, scoping));
+            }
+            // Bundlers routinely detach a call receiver using a sequence.
+            // Its callee value still comes from the final expression.
+            if let Expression::SequenceExpression(sequence) = callee {
+                callee = sequence.expressions.last()?;
+                continue;
             }
             let member = if let Expression::ChainExpression(chain) = callee {
                 chain.expression.as_member_expression()
@@ -125,15 +255,10 @@ impl OperationOrigin {
         })
     }
 
-    fn names(&self, direct: &BTreeMap<SymbolId, Vec<String>>) -> Vec<String> {
+    fn names(&self, sources: &NameSources<'_>) -> Vec<String> {
         let root = self.root.as_ref().and_then(|root| {
-            root.symbol
-                .and_then(|symbol| direct.get(&symbol))
-                .and_then(|names| names.first())
-                .map_or_else(
-                    || useful_root(&root.spelling, self.kind),
-                    |name| Some(name.as_str()),
-                )
+            root.recovered(sources)
+                .or_else(|| useful_root(&root.spelling, self.kind))
         });
         let parts: Vec<&str> = root
             .into_iter()
@@ -347,18 +472,19 @@ fn push_name(names: &mut Vec<String>, parts: &[&str], suffix: &str) {
 }
 
 pub(super) fn candidates(
-    origins: &BTreeMap<SymbolId, OperationOrigin>,
+    origins: &BTreeMap<SymbolId, ResultOrigins>,
     scoping: &Scoping,
     direct: &BTreeMap<SymbolId, Vec<String>>,
     inherited: &BTreeMap<SymbolId, Vec<String>>,
 ) -> BTreeMap<SymbolId, Vec<String>> {
+    let sources = NameSources { direct, inherited };
     let mut result = BTreeMap::new();
     let mut ordinals = BTreeMap::<(ScopeId, String), usize>::new();
     for (&symbol, origin) in origins {
         if direct.contains_key(&symbol) || inherited.contains_key(&symbol) {
             continue;
         }
-        let mut names = origin.names(direct);
+        let mut names = origin.names(&sources);
         let Some(first) = names.first() else { continue };
         let ordinal = ordinals
             .entry((scoping.symbol_scope_id(symbol), first.clone()))
