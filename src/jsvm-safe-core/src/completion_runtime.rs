@@ -105,7 +105,7 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
     Ok(())
 }
 
-fn verify_runtime_cases(cases: &[Value]) -> Result<(), Box<dyn std::error::Error>> {
+pub fn verify_runtime_cases(cases: &[Value]) -> Result<(), Box<dyn std::error::Error>> {
     let mut child = Command::new("node")
         .arg("-e")
         .arg(include_str!("completion_runtime.cjs"))
@@ -291,6 +291,8 @@ const RESULT_REGION_CASES: &[(&str, bool, &str)] = &[
     ("chain-nonterminal-fallback", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',5);state=2;}else if(state===2){emit('last',choice);state=3;}else{emit('fallback',-0);let q=(state=9,0);}}catch(e){state=9;}}"),
     ("cycle-dynamic-completion", true, "{let n=0;let state=1;while(state!==9)try{if(state===1){emit('first',++n);state=2;}else if(state===2){if(n<2){state=1;}else{emit('last',choice?-0:'done');let q=(state=9,0);}}}catch(e){state=9;}}"),
     ("cycle-multiple-entry", true, "{let n=0;let state=1;while(state!==9)try{if(state===1){emit('first',++n);if(choice&&n===1)throw 7;state=2;}else if(state===2){if(n<2){state=1;}else{emit('last',choice?-0:false);let q=(state=9,0);}}}catch(e){emit('caught',e);state=2;}}"),
+    ("compound-test", true, "{let state=1;while(state<9&&state!==4)try{if(state===1){emit('first',5);state=2;}else if(state===2){emit('last',choice?-0:false);let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("signed-zero-test", false, "{let state=1;while(1/state>0)try{if(state===1){emit('first',5);state=choice?-0:0;}else if(state===0){emit('last',-0);state=-0;}}catch(e){state=-0;}}"),
     ("loop-test-effects", false, "{let state=1;while(emit('test',state!==9))try{if(state===1){state=2;}else if(state===2){emit('last',-0);let q=(state=9,0);}}catch(e){state=9;}}"),
     ("per-iteration-finally", false, "{let state=1;while(state!==9)try{if(state===1){state=2;}else if(state===2){emit('last',-0);let q=(state=9,0);}}finally{emit('finally',state);}}"),
     ("external-transfer", false, "OUTER:{let state=1;while(state!==9)try{if(state===1){if(choice){emit('jump',-0);break OUTER;}state=2;}else if(state===2){emit('last',-0);let q=(state=9,0);}}catch(e){state=9;}}"),

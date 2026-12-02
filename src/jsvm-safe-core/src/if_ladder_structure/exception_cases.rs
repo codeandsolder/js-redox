@@ -6,10 +6,13 @@
 //! No assumption about a reachable body's completion value is necessary:
 //! the same body executes under the same `IfStatement` `UpdateEmpty` boundary.
 use super::{
-    comparison_number, confined_exception_state, fragment, state_test, unparen,
-    ExceptionStateWrites, HoistedVars,
+    confined_exception_state, fragment, state_test, unparen, ExceptionStateWrites, HoistedVars,
 };
-use crate::{value_eval::known_bool, BindingFacts};
+use crate::{
+    numeric::js_number_from_u64,
+    value_eval::{known_bool_with_resolver, Value},
+    BindingFacts,
+};
 use oxc_ast::ast::{Expression, IfStatement, Statement, WhileStatement};
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
@@ -75,31 +78,17 @@ impl StateDomain<'_> {
             })
             .then_some(label)
     }
-    /// A constant true predicate or an exact numeric inequality is
-    /// nonthrowing and pure for this closed initialized Number domain.
-    /// Excluding its exit label makes every skipped test necessarily true.
-    fn repeatable_exit(&self, test: &Expression<'_>) -> Option<Option<u64>> {
-        if known_bool(test) == Some(true) {
-            return Some(None);
-        }
-        let Expression::BinaryExpression(binary) = unparen(test) else {
-            return None;
+    /// Prove the skipped test pure, nonthrowing and true for this
+    /// particular numeric label. Zero labels represent either sign;
+    /// both must satisfy the predicate (e.g. division can distinguish them).
+    fn repeatable_test(&self, test: &Expression<'_>, label: u64) -> bool {
+        let proves = |value| {
+            known_bool_with_resolver(test, &|expression| {
+                (self.bindings.initialized_read(self.scoping, expression) == Some(self.symbol))
+                    .then_some(Value::Number(value))
+            }) == Some(true)
         };
-        let strict = match binary.operator.as_str() {
-            "!=" => false,
-            "!==" => true,
-            _ => return None,
-        };
-        for (binding, other) in [(&binary.left, &binary.right), (&binary.right, &binary.left)] {
-            if self
-                .bindings
-                .initialized_read(self.scoping, unparen(binding))
-                == Some(self.symbol)
-            {
-                return Some(Some(comparison_number(other, strict)?));
-            }
-        }
-        None
+        proves(js_number_from_u64(label)) && (label != 0 || proves(-0.0))
     }
 }
 

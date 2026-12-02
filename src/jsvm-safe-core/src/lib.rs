@@ -3407,41 +3407,6 @@ mod tests {
     }
 
     #[test]
-    fn exception_dispatcher_preserves_catch_root_to_single_entry_candidate() {
-        let source = r#"
-            function f(log) {
-                let state = 1, first = true;
-                while (true) try {
-                    if (state == 1) {
-                        if (first) { first = false; throw Error("retry"); }
-                        state = 2;
-                    } else if (state == 2) { log.push("resumed"); state = 3; }
-                    else if (state == 3) return log;
-                } catch (error) { log.push(error.message); state = 2; }
-            }
-        "#;
-        let result = deobfuscate(source, 12);
-        assert!(result.is_some(), "valid source");
-        let Some(result) = result else { unreachable!() };
-        let flat: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            flat.contains("if(state==2)"),
-            "catch-entry body remains: {}",
-            result.source
-        );
-        assert_eq!(
-            flat.matches("log.push(\"resumed\")").count(),
-            1,
-            "{}",
-            result.source
-        );
-    }
-
-    #[test]
     fn exception_dispatcher_merges_target_that_can_throw() {
         let source = r#"
             function f(log) {
@@ -3818,42 +3783,6 @@ mod tests {
     }
 
     #[test]
-    fn exception_dispatcher_diamond_preserves_independent_side_catch_root() {
-        let source = r#"
-            function f(flag, log) {
-                let state = 1, first = true;
-                while (true) try {
-                    if (state == 1) {
-                        if (first) { first = false; throw Error("retry"); }
-                        state = flag ? 2 : 3;
-                    } else if (state == 2) { log.push("left"); state = 4; }
-                    else if (state == 3) { log.push("right"); state = 4; }
-                    else if (state == 4) { log.push("join"); return log; }
-                } catch (error) { log.push(error.message); state = 2; }
-            }
-        "#;
-        let result = deobfuscate(source, 12);
-        assert!(result.is_some(), "valid source");
-        let Some(result) = result else { unreachable!() };
-        let flat: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            flat.contains("if(state==2)"),
-            "catch-root entry must survive: {}",
-            result.source
-        );
-        assert_eq!(
-            flat.matches("log.push(\"join\")").count(),
-            1,
-            "{}",
-            result.source
-        );
-    }
-
-    #[test]
     fn exception_dispatcher_composes_diamond_with_disjoint_linear_region() {
         let source = r#"
             function f(flag, log) {
@@ -3989,49 +3918,6 @@ mod tests {
         }
         assert_eq!(
             flat.matches("return[state,log]").count(),
-            1,
-            "{}",
-            result.source
-        );
-    }
-
-    #[test]
-    fn exception_dispatcher_deep_region_rejects_external_side_predecessor() {
-        let source = r#"
-            function f(flag, log) {
-                let state = 1;
-                while (true) try {
-                    if (state == 1) state = flag ? 2 : 3;
-                    else if (state == 2) { log.push("L1"); state = 5; }
-                    else if (state == 3) { log.push("R1"); state = 6; }
-                    else if (state == 5) { log.push("L2"); state = 7; }
-                    else if (state == 6) { log.push("R2"); state = 7; }
-                    else if (state == 7) { log.push("join"); return log; }
-                    else if (state == 9) state = 5;
-                } catch (error) { log.push(error.message); state = 9; }
-            }
-        "#;
-        let result = deobfuscate(source, 12);
-        assert!(result.is_some(), "valid source");
-        let Some(result) = result else { unreachable!() };
-        let flat: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            flat.contains("if(state==7)"),
-            "external side entry was absorbed: {}",
-            result.source
-        );
-        assert_eq!(
-            flat.matches("log.push(\"L2\")").count(),
-            1,
-            "{}",
-            result.source
-        );
-        assert_eq!(
-            flat.matches("log.push(\"join\")").count(),
             1,
             "{}",
             result.source
@@ -4209,42 +4095,6 @@ mod tests {
     }
 
     #[test]
-    fn exception_dispatcher_dag_rejects_independent_catch_entry_inside_region() {
-        let source = r#"
-            function f(choice, log) {
-                let state = 1;
-                while (true) try {
-                    if (state == 1) state = choice === 0 ? 2 : choice === 1 ? 3 : 4;
-                    else if (state == 2) { log.push("a"); state = 7; }
-                    else if (state == 3) { log.push("b"); state = 7; }
-                    else if (state == 4) { log.push("c"); state = 7; }
-                    else if (state == 7) { log.push("join"); return log; }
-                    else if (state == 9) state = 4;
-                } catch (error) { log.push(error.message); state = 9; }
-            }
-        "#;
-        let result = deobfuscate(source, 12);
-        assert!(result.is_some(), "valid source");
-        let Some(result) = result else { unreachable!() };
-        let compact: String = result
-            .source
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        assert!(
-            compact.contains("if(state==7)"),
-            "multi-entry join must remain: {}",
-            result.source
-        );
-        assert_eq!(
-            compact.matches("log.push(\"join\")").count(),
-            1,
-            "{}",
-            result.source
-        );
-    }
-
-    #[test]
     fn exception_dispatcher_dag_rejects_internal_cycle() {
         let source = r#"
             function f(flag, log) {
@@ -4319,32 +4169,6 @@ mod tests {
             result.source
         );
         assert!(compact.contains("throwError("), "{}", result.source);
-    }
-
-    #[test]
-    fn exception_dispatcher_preserves_implicit_same_state_catch_retry() {
-        let source = r#"
-            function f() {
-                let state = 1;
-                let attempts = 0, caught = 0;
-                while (true) try {
-                    if (state == 1) state = 2;
-                    else if (state == 2) {
-                        attempts++;
-                        if (attempts == 1) throw Error("retry");
-                        state = 3;
-                    } else if (state == 3) return [state, attempts, caught];
-                } catch (error) { caught++; }
-            }
-        "#;
-        let result = deobfuscate(source, 12);
-        assert!(result.is_some(), "valid source");
-        let Some(result) = result else { unreachable!() };
-        assert!(
-            result.source.contains("state == 2") || result.source.contains("state==2"),
-            "catch may retry state 2; its dispatcher case cannot disappear: {}",
-            result.source
-        );
     }
 
     #[test]
@@ -6131,141 +5955,6 @@ mod tests {
     }
 
     #[test]
-    fn exception_dispatcher_finite_catch_domain_rejects_unhandled_value() {
-        let source = r#"
-            function f(flag, log) {
-                let state = 1;
-                let selector = 46;
-                while (true) try {
-                    if (state == 1) { selector = flag ? 13 : 92; state = 2; }
-                    else if (state == 2) { log.push("effect"); state = 3; }
-                    else if (state == 3) return [state, log];
-                } catch (error) {
-                    if (selector === 46) throw error;
-                    if (selector == 92) { state = 3; }
-                }
-            }
-        "#;
-        let Some(result) = deobfuscate(source, 12) else {
-            unreachable!("syntactically valid source")
-        };
-        let flat: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            flat.contains("if(state==2)"),
-            "unhandled 13 permits same-state catch retry: {}",
-            result.source
-        );
-    }
-
-    #[test]
-    fn exception_dispatcher_finite_catch_domain_rejects_selector_mutation_in_catch() {
-        let source = r#"
-            function f(flag, log) {
-                let state = 1;
-                let selector = 46;
-                while (true) try {
-                    if (state == 1) { selector = flag ? 92 : 46; state = 2; }
-                    else if (state == 2) { log.push("effect"); state = 3; }
-                    else if (state == 3) return [state, log];
-                } catch (error) {
-                    selector = 13;
-                    if (selector == 46) throw error;
-                    if (selector == 92) { state = 3; }
-                }
-            }
-        "#;
-        let Some(result) = deobfuscate(source, 12) else {
-            unreachable!("syntactically valid source")
-        };
-        let flat: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            flat.contains("if(state==2)"),
-            "catch can overwrite selector before comparing: {}",
-            result.source
-        );
-    }
-
-    #[test]
-    fn exception_dispatcher_finite_catch_domain_rejects_unknown_outside_write() {
-        let source = r#"
-            function f(flag, log) {
-                let state = 1;
-                let selector = 46;
-                function overwrite() { selector = 13; }
-                while (true) try {
-                    if (state == 1) { if (flag) selector = 92; state = 2; }
-                    else if (state == 2) { log.push("effect"); state = 3; }
-                    else if (state == 3) return [state, log];
-                } catch (error) {
-                    if (selector == 46) throw error;
-                    if (selector == 92) { state = 3; }
-                }
-            }
-        "#;
-        let Some(result) = deobfuscate(source, 12) else {
-            unreachable!("syntactically valid source")
-        };
-        let flat: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            flat.contains("if(state==2)"),
-            "external lexical write breaks finite-domain proof: {}",
-            result.source
-        );
-    }
-
-    #[test]
-    fn exception_dispatcher_finite_catch_rejects_captured_selector_mutator() {
-        let source = r#"
-            function f(log) {
-                let state = 1;
-                let selector = 46;
-                let change;
-                let attempts = 0;
-                while (true) try {
-                    if (state == 1) {
-                        change = () => { selector = 46; };
-                        selector = 92;
-                        state = 2;
-                    } else if (state == 2) {
-                        log.push("effect");
-                        if (attempts++ == 0) throw Error("retry");
-                        state = 3;
-                    } else if (state == 3) return [state, selector, attempts, log];
-                } catch (error) {
-                    if (selector == 46) throw error;
-                    change();
-                    if (selector == 92) { state = 3; }
-                }
-            }
-        "#;
-        let Some(result) = deobfuscate(source, 12) else {
-            unreachable!("syntactically valid source")
-        };
-        let flat: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            flat.contains("if(state==2)"),
-            "captured selector mutation must retain catch retry entry: {}",
-            result.source
-        );
-    }
-
-    #[test]
     fn exception_dispatcher_finite_catch_handles_short_circuit_sequence() {
         let source = r#"
             function f(flag, log, selector, state, observed) {
@@ -6300,37 +5989,6 @@ mod tests {
             compact.matches("log.push(\"effect\")").count(),
             1,
             "{}",
-            result.source
-        );
-    }
-
-    #[test]
-    fn exception_dispatcher_finite_catch_preserves_nonexecuted_short_circuit_write() {
-        let source = r#"
-            function f(flag, log) {
-                let state = 1;
-                let selector = 46;
-                while (true) try {
-                    if (state == 1) { if (flag) selector = 92; state = 2; }
-                    else if (state == 2) { log.push("effect"); state = 3; }
-                    else if (state == 3) return [state, log];
-                } catch (error) {
-                    if (selector == 46) throw error;
-                    selector == 92 || (state = 3);
-                }
-            }
-        "#;
-        let Some(result) = deobfuscate(source, 12) else {
-            unreachable!("valid input");
-        };
-        let compact: String = result
-            .source
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            compact.contains("if(state==2)"),
-            "true || must NOT be treated as executing the state assignment: {}",
             result.source
         );
     }

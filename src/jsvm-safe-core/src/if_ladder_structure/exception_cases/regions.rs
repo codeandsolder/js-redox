@@ -155,13 +155,12 @@ pub fn recover(
     state: &StateDomain<'_>,
     loop_stmt: &WhileStatement<'_>,
 ) -> Option<String> {
-    let exit = state.repeatable_exit(&loop_stmt.test)?;
     let mut graph = BTreeMap::new();
     let mut nodes = BTreeSet::new();
     for (&label, &index) in &ladder.first {
         state.budget.consume(1).ok()?;
         let body = &ladder.arms.get(index)?.consequent;
-        if Some(label) == exit
+        if !state.repeatable_test(&loop_stmt.test, label)
             || !ladder.reachable.contains(&index)
             || statement_has_loop_control(body)
             || DeclarationHazard::Relocate.present(&[body])

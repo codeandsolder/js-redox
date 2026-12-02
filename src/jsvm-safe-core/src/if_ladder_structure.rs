@@ -27,6 +27,8 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 
+#[cfg(test)]
+mod entry_tests;
 pub mod exception_cases;
 
 #[derive(Debug, Clone)]
