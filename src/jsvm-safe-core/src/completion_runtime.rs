@@ -500,7 +500,7 @@ pub(super) const BITWISE_INITIALIZER_CASES: &[(&str, bool, &str)] = &[
     ("negative-zero", false, "function f(x){const a=-0,b=x|0;return (a+b)-b;}emit('result',f(0));"),
     ("unsigned-not-int32", false, "function f(x,y){const a=x>>>0,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,0));"),
     ("bigint-not-number", false, "function f(x,y){const a=x|y,b=y|x;return (a+b)-(a&b);}emit('result',f(3n,5n));"),
-    ("catch-var-target", false, "function f(x,y){var a;try{throw '10';}catch(a){var a=x|0;const b=y|0;return (a+b)-(a&b);}}emit('result',f(3,5));"),
+    ("catch-var-target", true, "function f(x,y){var a='10';const outer=()=>a;try{throw 0;}catch(a){var a=x|0;const b=y|0,c=(a+b)-(a&b);emit('outer',outer());return c;}}emit('result',f(3,5));"),
     ("catch-assignment", true, "function f(x,y){try{throw '10';}catch(a){a=x|0;const b=y|0;return (a+b)-(a&b);}}emit('result',f(3,5));"),
     ("throw-value", true, "function f(x,y){const a=x|0,b=y|0;throw (a+b)-(a&b);}try{f(3,5);}catch(e){emit('result',e);}"),
 ];

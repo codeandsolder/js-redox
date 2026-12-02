@@ -912,9 +912,18 @@ does not infer outgoing edges from arms with ambiguous spellings;
 such an arm may still be the final member of a proven chain.
 
 The same execution-boundary facts protect straight-line bitwise
-integer algebra: deferred writes can invalidate an operand's Int32
+integer algebra. Deferred writes can invalidate an operand's Int32
 type before a later coercion or call, whereas read-only captures
-cannot change that type.
+cannot change that type. Semantic write references (including
+destructuring and iteration targets inside immediate class execution)
+invalidate only the affected cells. A successful assignment establishes
+a type only for an ordinary writable private binding, not the immutable
+self-name of a sloppy function expression. Declaration initializers
+establish types in evaluation order using exact binding targets;
+unrelated destructuring preserves facts but its computed keys and
+defaults can invalidate them. The algebra proof consumes these facts
+in assignment/initializer expressions, pure guards and return/throw
+values, preserving signed-zero and Number/BigInt distinctions.
 
 Numeric-state control-flow recovery also structures single-entry reducible
 cycles with early exits from the middle of their bodies. The original
