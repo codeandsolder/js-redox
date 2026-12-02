@@ -848,7 +848,7 @@ impl Collector<'_, '_> {
         // completions. It also recovers cases the structural proof cannot
         // handle, such as breaks, opaque fallback bodies or finally clauses.
         for (symbol, initial) in candidates {
-            if let Some(edits) = if_ladder_structure::exception_cases::prune(
+            if let Some(rewrite) = if_ladder_structure::exception_cases::prune(
                 loop_stmt,
                 symbol,
                 initial,
@@ -860,8 +860,13 @@ impl Collector<'_, '_> {
                     budget: self.budget,
                 },
             ) {
-                for (span, code) in edits {
-                    self.push(span, code, "exception_case_pruned");
+                let kind = if rewrite.grouped {
+                    "exception_case_region"
+                } else {
+                    "exception_case_pruned"
+                };
+                for (span, code) in rewrite.edits {
+                    self.push(span, code, kind);
                 }
                 return;
             }

@@ -6,9 +6,10 @@
 //! No assumption about a reachable body's completion value is necessary:
 //! the same body executes under the same `IfStatement` `UpdateEmpty` boundary.
 use super::{
-    confined_exception_state, fragment, state_test, unparen, ExceptionStateWrites, HoistedVars,
+    comparison_number, confined_exception_state, fragment, state_test, unparen,
+    ExceptionStateWrites, HoistedVars,
 };
-use crate::BindingFacts;
+use crate::{value_eval::known_bool, BindingFacts};
 use oxc_ast::ast::{Expression, IfStatement, Statement, WhileStatement};
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
@@ -16,6 +17,8 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::{reference::ReferenceId, symbol::SymbolId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use work_budget::WorkBudget;
+
+mod regions;
 
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
@@ -71,6 +74,32 @@ impl StateDomain<'_> {
                 self.bindings.initialized_read(self.scoping, unparen(side)) == Some(self.symbol)
             })
             .then_some(label)
+    }
+    /// A constant true predicate or an exact numeric inequality is
+    /// nonthrowing and pure for this closed initialized Number domain.
+    /// Excluding its exit label makes every skipped test necessarily true.
+    fn repeatable_exit(&self, test: &Expression<'_>) -> Option<Option<u64>> {
+        if known_bool(test) == Some(true) {
+            return Some(None);
+        }
+        let Expression::BinaryExpression(binary) = unparen(test) else {
+            return None;
+        };
+        let strict = match binary.operator.as_str() {
+            "!=" => false,
+            "!==" => true,
+            _ => return None,
+        };
+        for (binding, other) in [(&binary.left, &binary.right), (&binary.right, &binary.left)] {
+            if self
+                .bindings
+                .initialized_read(self.scoping, unparen(binding))
+                == Some(self.symbol)
+            {
+                return Some(Some(comparison_number(other, strict)?));
+            }
+        }
+        None
     }
 }
 
@@ -140,11 +169,7 @@ impl<'node, 'ast> Ladder<'node, 'ast> {
         let mut discarded = false;
         for (index, branch) in self.arms.iter().enumerate() {
             if self.reachable.contains(&index) {
-                alternatives.push(format!(
-                    "if ({}) {}",
-                    fragment(source, branch.test.span()),
-                    fragment(source, branch.consequent.span()),
-                ));
+                alternatives.push(case_text(branch, source));
             } else {
                 hoisted.visit_statement(&branch.consequent);
                 discarded = true;
@@ -185,6 +210,19 @@ impl<'node, 'ast> Ladder<'node, 'ast> {
     }
 }
 
+fn case_text(branch: &IfStatement<'_>, source: &str) -> String {
+    format!(
+        "if ({}) {}",
+        fragment(source, branch.test.span()),
+        fragment(source, branch.consequent.span()),
+    )
+}
+
+pub struct CaseRewrite {
+    pub edits: Vec<(Span, String)>,
+    pub grouped: bool,
+}
+
 /// Source-order pruning requires no normal-exit value certificate. Unknown
 /// calls, breaks, continues and throws are allowed within a retained arm:
 /// only mutation of the numeric dispatch cell must have a finite domain.
@@ -194,7 +232,7 @@ pub fn prune(
     symbol: SymbolId,
     initial: u64,
     context: Context<'_>,
-) -> Option<Vec<(Span, String)>> {
+) -> Option<CaseRewrite> {
     let Statement::TryStatement(protected) = &loop_stmt.body else {
         return None;
     };
@@ -256,7 +294,35 @@ pub fn prune(
         .iter()
         .filter_map(|ladder| Some((ladder.span, ladder.render(state.source)?)))
         .collect::<Vec<_>>();
-    (!edits.is_empty()).then_some(edits)
+    if !edits.is_empty() {
+        return Some(CaseRewrite {
+            edits,
+            grouped: false,
+        });
+    }
+    // A region can omit repeated entry into the try only when there is
+    // exactly one direct dispatcher and no per-iteration finalizer.
+    let [dispatcher] = protected.block.body.as_slice() else {
+        return None;
+    };
+    if protected.finalizer.is_some() {
+        return None;
+    }
+    let ladder = ladders
+        .iter()
+        .find(|ladder| ladder.span == dispatcher.span())?;
+    // A failed prune due to a declaration hazard is not permission to
+    // reorder duplicate or unproven cases into a region.
+    if ladder.reachable.len() < ladder.arms.len()
+        || (0..ladder.arms.len()).any(|index| !ladder.reachable.contains(&index))
+    {
+        return None;
+    }
+    let code = regions::recover(ladder, &state, loop_stmt)?;
+    Some(CaseRewrite {
+        edits: vec![(ladder.span, code)],
+        grouped: true,
+    })
 }
 
 fn collect_ladders<'node, 'ast>(

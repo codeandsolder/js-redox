@@ -4061,7 +4061,7 @@ fn catch_finite_domain_always_replaces_state(
     reaching.iter().any(|(&selector, &(initial, init_span))| {
         let Some(values) = finite_catch_selector_domain(
             loop_stmt,
-            handler.body.span,
+            handler.span,
             FiniteSelectorSeed {
                 symbol: selector,
                 initial,
@@ -4352,7 +4352,7 @@ pub fn dead_intermediate_writes_in_structured_try(
     );
     if !catch_exits_or_overwrites
         || state_binding_read(symbol, scoping, |reads| {
-            reads.visit_block_statement(&handler.body);
+            reads.visit_catch_clause(handler);
         })
     {
         return Vec::new();
@@ -4609,7 +4609,7 @@ fn rewritten_exception_source(
     if !catch_retries_unchanged
         && exception_state_is_unaliased(symbol, scoping)
         && !state_binding_read(symbol, scoping, |reads| {
-            reads.visit_block_statement(&handler.body);
+            reads.visit_catch_clause(handler);
         })
     {
         let mut dead = Vec::new();
@@ -5026,8 +5026,8 @@ fn exception_dispatch_setup<'a, 'ast>(
     // normal dispatcher: those are transitions, not independent entries.
     // Only the catch handler can resume a failed iteration from a new state.
     writes.targets.clear();
-    writes.visit_block_statement(&handler.body);
-    if !writes.accounts_for_writes(handler.body.span, catch_scope.reference_spans) {
+    writes.visit_catch_clause(handler);
+    if !writes.accounts_for_writes(handler.span, catch_scope.reference_spans) {
         return None;
     }
 
