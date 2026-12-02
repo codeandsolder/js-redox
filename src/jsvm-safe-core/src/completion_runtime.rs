@@ -105,7 +105,7 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
     Ok(())
 }
 
-fn verify_runtime_cases(cases: &[Value]) -> Result<(), Box<dyn std::error::Error>> {
+pub fn verify_runtime_cases(cases: &[Value]) -> Result<(), Box<dyn std::error::Error>> {
     let mut child = Command::new("node")
         .arg("-e")
         .arg(include_str!("completion_runtime.cjs"))
@@ -152,6 +152,7 @@ const LIVE_EXCEPTION_CASES: &[(&str, bool, &str)] = &[
     ("effectful-loop-test", true, "{let state=1;while(emit('test',state!==9))try{if(state===1){state=2;}else if(state===2){state=9;}else if(state===99){emit('unreachable',5);state=9;}}catch(e){state=9;}}"),
     ("joint-ladders", true, "{let state=1;while(state!==9)try{if(state===1){state=2;}else if(state===99){state=unknown;emit('unreachable',1);} if(state===2){emit('body',-0);let q=(state=9);}else if(state===100){state=unknown;emit('unreachable',2);}}catch(e){state=9;}}"),
     ("catch-parameter-and-finally-ladders", true, "{let state=1;while(state!==9)try{if(state===1){state=2;throw {};}else if(state===99){state=unknown;emit('unreachable',1);}}catch({[state=3]: value}){if(state===3){emit('catch',-0);let q=(state=9);}else if(state===100){state=unknown;emit('unreachable',2);}}finally{if(state===9)emit('finally',8);else if(state===101){state=unknown;emit('unreachable',3);}}}"),
+    ("asi-removed-final-arm", true, "{let state=1;while(state!==9)try{if(state===1) emit('kept',5)\nelse if(state===99){emit('unreachable',5);}(emit('next',-0));let q=(state=9,0);}catch(e){emit('caught',e.name);state=9;}}"),
     ("unknown-catch-parameter-write", false, "{let state=1;while(state!==9)try{if(state===1){throw {};}else if(state===99){emit('unreachable',5);state=9;}}catch({[state=emit('key',9)]: value}){;}}"),
     ("unknown-write", false, "{let state=1;while(true)try{if(state===1){state=emit('opaque',choice?2:99);continue;}else if(state===2){emit('two',-0);break;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
     ("captured-binding", false, "{let state=1;while(true)try{if(state===1){let set=()=>{state=99;};set();continue;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
@@ -273,6 +274,94 @@ fn node_confirms_certified_exception_completion() -> Result<(), Box<dyn std::err
             recovered
                 .transforms
                 .contains_key("exception_state_pruned_with_completion"),
+            "{label}: {:?} -> {}",
+            recovered.transforms,
+            recovered.source
+        );
+        cases.push(json!([label, source, recovered.source]));
+    }
+    verify_runtime_cases(&cases)
+}
+
+const RESULT_REGION_CASES: &[(&str, bool, &str)] = &[
+    ("chain-dynamic-completion", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',5);state=2;}else if(state===2){emit('last',choice?-0:'done');let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("chain-empty-completion", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',5);state=2;}else if(state===2){let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("chain-catch-entry", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',5);if(choice)throw -0;state=2;}else if(state===2){emit('last',choice?-0:'done');let q=(state=9,0);}}catch(e){emit('caught',e);state=2;}}"),
+    ("chain-multiple", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',1);state=2;}else if(state===2){emit('second',2);state=3;}else if(state===3){emit('third',[choice,-0]);let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("chain-nonterminal-fallback", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',5);state=2;}else if(state===2){emit('last',choice);state=3;}else{emit('fallback',-0);let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("cycle-dynamic-completion", true, "{let n=0;let state=1;while(state!==9)try{if(state===1){emit('first',++n);state=2;}else if(state===2){if(n<2){state=1;}else{emit('last',choice?-0:'done');let q=(state=9,0);}}}catch(e){state=9;}}"),
+    ("cycle-multiple-entry", true, "{let n=0;let state=1;while(state!==9)try{if(state===1){emit('first',++n);if(choice&&n===1)throw 7;state=2;}else if(state===2){if(n<2){state=1;}else{emit('last',choice?-0:false);let q=(state=9,0);}}}catch(e){emit('caught',e);state=2;}}"),
+    ("compound-test", true, "{let state=1;while(state<9&&state!==4)try{if(state===1){emit('first',5);state=2;}else if(state===2){emit('last',choice?-0:false);let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("signed-zero-test", false, "{let state=1;while(1/state>0)try{if(state===1){emit('first',5);state=choice?-0:0;}else if(state===0){emit('last',-0);state=-0;}}catch(e){state=-0;}}"),
+    ("loop-test-effects", false, "{let state=1;while(emit('test',state!==9))try{if(state===1){state=2;}else if(state===2){emit('last',-0);let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("per-iteration-finally", false, "{let state=1;while(state!==9)try{if(state===1){state=2;}else if(state===2){emit('last',-0);let q=(state=9,0);}}finally{emit('finally',state);}}"),
+    ("external-transfer", false, "OUTER:{let state=1;while(state!==9)try{if(state===1){if(choice){emit('jump',-0);break OUTER;}state=2;}else if(state===2){emit('last',-0);let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("loop-break", false, "{let state=1;while(state!==9)try{if(state===1){if(choice){emit('break',-0);break;}state=2;}else if(state===2){emit('last',-0);let q=(state=9,0);}}catch(e){state=9;}}"),
+    ("unproven-commit", false, "{let state=1;while(state!==9)try{if(state===1){let q=(state=2,[emit('value',5)]);}else if(state===2){emit('last',-0);let q=(state=9,0);}}catch(e){state=9;}}"),
+];
+
+#[test]
+#[ignore = "requires Node; compare arbitrary completion in recovered exception regions"]
+fn node_confirms_exception_result_regions() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    let mut regions = 0;
+    for &(label, should_group, base) in RESULT_REGION_CASES {
+        for (index, source) in std::iter::once(base.to_owned())
+            .chain(contexts(base))
+            .enumerate()
+        {
+            let recovered = deobfuscate_with_source_mode(
+                &source,
+                32,
+                SafeSourceMode::CommonJs,
+                &WorkBudget::unlimited("exception-result-regions"),
+            )?
+            .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+            let count = recovered
+                .transforms
+                .get("exception_case_region")
+                .copied()
+                .unwrap_or(0);
+            if index == 0 {
+                assert_eq!(
+                    count != 0,
+                    should_group,
+                    "{label}: {:?} -> {}",
+                    recovered.transforms,
+                    recovered.source
+                );
+            }
+            regions += count;
+            cases.push(json!([label, source, recovered.source]));
+        }
+    }
+    verify_runtime_cases(&cases)?;
+    println!(
+        "{} cases, {} script/eval comparisons, {regions} recovered regions",
+        cases.len(),
+        cases.len() * 4
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Node; compare catch binding effects and reachable numeric states"]
+fn node_confirms_exception_catch_parameter_effects() -> Result<(), Box<dyn std::error::Error>> {
+    let inputs = [
+        ("catch-parameter-write", "function f(){let state=1;while(true)try{if(state===1)throw {};else if(state===2)return 'reachable';else if(state===99)return 'unreachable';}catch({[state=2]: value}){}}f();"),
+        ("catch-parameter-read", "function f(choice){let state=1;while(true)try{if(state===1){state=73;if(choice)throw {73: 'seventy-three',1: 'one'};state=2;}else if(state===2)return 'normal';}catch({[state]: value}){return value;}}f(choice);"),
+    ];
+    let mut cases = Vec::new();
+    for (label, source) in inputs {
+        let recovered = deobfuscate_with_source_mode(
+            source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("exception-catch-parameter-effects"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        assert!(
+            recovered.transforms.contains_key("exception_state_pruned"),
             "{label}: {:?} -> {}",
             recovered.transforms,
             recovered.source

@@ -885,6 +885,18 @@ the rewritten loop. The certificate excludes escaping break/continue.
 Independently dead cell writes retain their original inert numeric RHS
 when the statement's completion remains demanded.
 
+When no common exact result is available, a single protected numeric
+dispatcher whose skipped tests are proven pure and true for each selected
+numeric label (both zero signs), and no per-iteration finalizer
+can recover whole source regions without introducing a temporary result
+binding. Proven straight-line chains become fallthrough switches with an
+entry at every original case and an explicit undefined seed for each
+case's completion. Cyclic components run in membership-tested do/while
+loops, exiting through the pure loop test rather than a synthetic break
+that would overwrite the last result. Original lexical bodies, catch
+entry points and exception-visible writes are retained. Disposal and
+control-transfer relocation hazards exclude affected cases.
+
 Numeric-state control-flow recovery also structures single-entry reducible
 cycles with early exits from the middle of their bodies. The original
 state-transition graph determines a common exit; every emitted path must
