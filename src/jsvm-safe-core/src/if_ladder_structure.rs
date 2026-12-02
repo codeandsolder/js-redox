@@ -27,7 +27,7 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 
-pub(super) mod live_exception;
+pub(super) mod exception_cases;
 
 #[derive(Debug, Clone)]
 enum Next {
@@ -4168,6 +4168,12 @@ pub fn exception_state_is_unaliased(symbol: SymbolId, scoping: &Scoping) -> bool
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DeadExceptionWrite {
+    pub span: Span,
+    pub value: Span,
+}
+
 /// Backwards may-liveness over original structured statements. Unsupported
 /// control-flow shapes are conservatively live. A direct primitive assignment
 /// kills the earlier value only after the proof establishes its new value is
@@ -4178,7 +4184,7 @@ fn dead_exception_state_writes(
     live_after: bool,
     symbol: SymbolId,
     scoping: &Scoping,
-    dead: &mut Vec<Span>,
+    dead: &mut Vec<DeadExceptionWrite>,
     case_labels: &BTreeSet<u64>,
 ) -> bool {
     match statement {
@@ -4219,13 +4225,16 @@ fn dead_exception_state_writes(
                     && inert_literal_value(&assignment.right)
                     && number(&assignment.right).is_some()
                 {
-                    // An assignment expression statement has no observable
-                    // completion value in its surrounding function body.
+                    // A dead cell write can still supply an observable
+                    // statement value. Retain the proven inert RHS span.
                     if !live_after
                         && number(&assignment.right)
                             .is_some_and(|value| !case_labels.contains(&value))
                     {
-                        dead.push(expr.span);
+                        dead.push(DeadExceptionWrite {
+                            span: expr.span,
+                            value: assignment.right.span(),
+                        });
                     }
                     return false;
                 }
@@ -4323,7 +4332,7 @@ pub fn dead_intermediate_writes_in_structured_try(
     scoping: &Scoping,
     source: &str,
     catch_scope: CatchScopeEvidence<'_>,
-) -> Vec<Span> {
+) -> Vec<DeadExceptionWrite> {
     if known_bool(&loop_stmt.test) != Some(true) || !exception_state_is_unaliased(symbol, scoping) {
         return Vec::new();
     }
@@ -4382,7 +4391,7 @@ pub fn dead_intermediate_writes_in_structured_try(
     for statement in &protected.block.body {
         dead_exception_state_writes(statement, true, symbol, scoping, &mut dead, &labels.labels);
     }
-    dead.sort_by_key(|span| (span.start, span.end));
+    dead.sort_by_key(|write| (write.span.start, write.span.end));
     dead.dedup();
     dead
 }
@@ -4641,10 +4650,10 @@ fn rewritten_exception_source(
         }
         if !dead.is_empty() {
             let mut replacement = source.to_owned();
-            dead.sort_by_key(|span| std::cmp::Reverse(span.start));
-            for span in dead {
-                let start = usize::try_from(span.start).ok()?;
-                let end = usize::try_from(span.end).ok()?;
+            dead.sort_by_key(|write| std::cmp::Reverse(write.span.start));
+            for write in dead {
+                let start = usize::try_from(write.span.start).ok()?;
+                let end = usize::try_from(write.span.end).ok()?;
                 let width = end.checked_sub(start)?;
                 if width == 0
                     || !replacement.is_char_boundary(start)

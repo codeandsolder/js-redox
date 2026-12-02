@@ -55,13 +55,13 @@ fn contexts(base: &str) -> [String; 11] {
         format!("17;\n{base}\n;var unused;"),
         format!("17;\n{base}\n42;"),
         format!("17;{{\n{base}\n}}"),
-        format!("17;OUT:{{\n{base}\nbreak OUT;}}"),
+        format!("17;COMPOSED:{{\n{base}\nbreak COMPOSED;}}"),
         format!("17;try{{\n{base}\n}}finally{{emit('finally',8);}}"),
         format!("17;try{{emit('try',3);}}finally{{\n{base}\n}}"),
         format!("17;if(choice){{\n{base}\n}}else{{emit('alternate',-0);}}"),
         format!("17;switch(1){{case 1:{{\n{base}\n}}break;}}"),
         format!("17;for(let i=0;i<2;i++){{if(i===0){{emit('first',17);}}else{{\n{base}\n}}}}"),
-        format!("17;OUT:{{try{{\n{base}\n}}finally{{if(choice){{emit('abrupt',5);break OUT;}}}}}}"),
+        format!("17;COMPOSED:{{try{{\n{base}\n}}finally{{if(choice){{emit('abrupt',5);break COMPOSED;}}}}}}"),
     ]
 }
 
@@ -150,6 +150,9 @@ const LIVE_EXCEPTION_CASES: &[(&str, bool, &str)] = &[
     ("external-label", true, "OUT:{let state=1;while(true)try{if(state===1){emit('jump',-0);break OUT;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
     ("asi-arm", true, "{let state=1;while(state!==9)try{if(state===1) state=2\nelse if(state===99) emit('unreachable',5)\nelse if(state===2) state=9\n}catch(e){state=9;}}"),
     ("effectful-loop-test", true, "{let state=1;while(emit('test',state!==9))try{if(state===1){state=2;}else if(state===2){state=9;}else if(state===99){emit('unreachable',5);state=9;}}catch(e){state=9;}}"),
+    ("joint-ladders", true, "{let state=1;while(state!==9)try{if(state===1){state=2;}else if(state===99){state=unknown;emit('unreachable',1);} if(state===2){emit('body',-0);let q=(state=9);}else if(state===100){state=unknown;emit('unreachable',2);}}catch(e){state=9;}}"),
+    ("catch-parameter-and-finally-ladders", true, "{let state=1;while(state!==9)try{if(state===1){state=2;throw {};}else if(state===99){state=unknown;emit('unreachable',1);}}catch({[state=3]: value}){if(state===3){emit('catch',-0);let q=(state=9);}else if(state===100){state=unknown;emit('unreachable',2);}}finally{if(state===9)emit('finally',8);else if(state===101){state=unknown;emit('unreachable',3);}}}"),
+    ("unknown-catch-parameter-write", false, "{let state=1;while(state!==9)try{if(state===1){throw {};}else if(state===99){emit('unreachable',5);state=9;}}catch({[state=emit('key',9)]: value}){;}}"),
     ("unknown-write", false, "{let state=1;while(true)try{if(state===1){state=emit('opaque',choice?2:99);continue;}else if(state===2){emit('two',-0);break;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
     ("captured-binding", false, "{let state=1;while(true)try{if(state===1){let set=()=>{state=99;};set();continue;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
     ("annex-b", false, "{let state=1;while(true)try{if(state===1){emit('type',typeof hidden);break;}else if(state===99){function hidden(){}emit('unreachable',5);break;}}catch(e){throw e;}}"),
@@ -168,9 +171,7 @@ fn live_exception_cases() -> Result<Vec<Value>, Box<dyn std::error::Error>> {
         )?
         .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
         assert_eq!(
-            recovered
-                .transforms
-                .contains_key("live_exception_case_pruned"),
+            recovered.transforms.contains_key("exception_case_pruned"),
             should_prune,
             "{label}: {:?} -> {}",
             recovered.transforms,
@@ -197,12 +198,66 @@ fn live_exception_pruning_respects_domain_and_completion_boundaries(
 #[test]
 #[ignore = "requires Node; check original and pruned live exception completion"]
 fn node_confirms_live_exception_pruning() -> Result<(), Box<dyn std::error::Error>> {
-    let cases = live_exception_cases()?;
+    let mut cases = live_exception_cases()?;
+    let mut additional_prunes = 0;
+    for &(label, _, base) in LIVE_EXCEPTION_CASES {
+        for source in contexts(base) {
+            let recovered = deobfuscate_with_source_mode(
+                &source,
+                32,
+                SafeSourceMode::CommonJs,
+                &WorkBudget::unlimited("composed-live-exception-pruning"),
+            )?
+            .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+            additional_prunes += recovered
+                .transforms
+                .get("exception_case_pruned")
+                .copied()
+                .unwrap_or(0);
+            cases.push(json!([label, source, recovered.source]));
+        }
+    }
     verify_runtime_cases(&cases)?;
+    assert!(
+        additional_prunes >= LIVE_EXCEPTION_CASES.len(),
+        "{additional_prunes} additional prunes"
+    );
     println!(
-        "{} cases, {} script/eval comparisons",
+        "{} cases, {} script/eval comparisons, {} composed prunes",
         cases.len(),
-        cases.len() * 4
+        cases.len() * 4,
+        additional_prunes
     );
     Ok(())
+}
+
+const CERTIFIED_EXCEPTION_CASES: &[(&str, &str)] = &[
+    ("negative-zero", "{let state=1;while(true)try{if(state===1)state=2;else if(state===2)state=3;else if(state===3)throw 7;else if(state===99)state=3;}catch(e){-0;break;}}"),
+    ("string", "{let state=1;while(true)try{if(state===1)state=2;else if(state===2)state=3;else if(state===3)throw 7;else if(state===99)state=3;}catch(e){'done';break;}}"),
+    ("undefined", "{let state=1;while(true)try{if(state===1)state=2;else if(state===2)state=3;else if(state===3)throw 7;else if(state===99)state=3;}catch(e){void 0;break;}}"),
+];
+
+#[test]
+#[ignore = "requires Node; confirm exact normal-exit certificate with region restructuring"]
+fn node_confirms_certified_exception_completion() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    for &(label, source) in CERTIFIED_EXCEPTION_CASES {
+        let recovered = deobfuscate_with_source_mode(
+            source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("certified-exception-completion"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        assert!(
+            recovered
+                .transforms
+                .contains_key("exception_state_pruned_with_completion"),
+            "{label}: {:?} -> {}",
+            recovered.transforms,
+            recovered.source
+        );
+        cases.push(json!([label, source, recovered.source]));
+    }
+    verify_runtime_cases(&cases)
 }

@@ -4,7 +4,7 @@
 //! write in the surrounding loop and each reachable source case. Retain the
 //! original case bodies, loop iterations, catch/finally and transfer targets.
 //! No assumption about a reachable body's completion value is necessary:
-//! the same body executes under the same IfStatement UpdateEmpty boundary.
+//! the same body executes under the same `IfStatement` `UpdateEmpty` boundary.
 use super::{
     confined_exception_state, fragment, state_test, unparen, ExceptionStateWrites, HoistedVars,
 };
@@ -83,17 +83,21 @@ impl StateDomain<'_> {
 /// Index the first matching arm for each numeric value, but retain source
 /// ordering and all later duplicates for the declaration-hoisting check.
 struct Ladder<'node, 'ast> {
+    span: Span,
     arms: Vec<&'node IfStatement<'ast>>,
     first: BTreeMap<u64, usize>,
     fallback: Option<&'node Statement<'ast>>,
+    reachable: BTreeSet<usize>,
 }
 
 impl<'node, 'ast> Ladder<'node, 'ast> {
     fn index(statement: &'node Statement<'ast>, state: &StateDomain<'_>) -> Option<Self> {
         let mut ladder = Self {
+            span: statement.span(),
             arms: Vec::new(),
             first: BTreeMap::new(),
             fallback: None,
+            reachable: BTreeSet::new(),
         };
         let mut cursor = statement;
         while let Statement::IfStatement(branch) = cursor {
@@ -119,42 +123,29 @@ impl<'node, 'ast> Ladder<'node, 'ast> {
         Some(ladder)
     }
 
-    fn reachable(
-        &self,
-        state: &StateDomain<'_>,
-        initial: BTreeSet<u64>,
-    ) -> Option<BTreeSet<usize>> {
-        let mut seen = initial;
-        let mut queue = VecDeque::from_iter(seen.iter().copied());
-        let mut reachable = BTreeSet::new();
-        while let Some(value) = queue.pop_front() {
-            state.budget.consume(1).ok()?;
-            let index = self.first.get(&value).copied().unwrap_or(self.arms.len());
-            if !reachable.insert(index) {
-                continue;
-            }
-            let body = self
-                .arms
-                .get(index)
-                .map(|branch| &branch.consequent)
-                .or(self.fallback);
-            if let Some(body) = body {
-                for target in state.statement_writes(body)? {
-                    if seen.insert(target) {
-                        queue.push_back(target);
-                    }
-                }
-            }
+    fn observe(&mut self, value: u64, state: &StateDomain<'_>) -> Option<BTreeSet<u64>> {
+        state.budget.consume(1).ok()?;
+        let index = self.first.get(&value).copied().unwrap_or(self.arms.len());
+        if !self.reachable.insert(index) {
+            return Some(BTreeSet::new());
         }
-        Some(reachable)
+        let body = self
+            .arms
+            .get(index)
+            .map(|branch| &branch.consequent)
+            .or(self.fallback);
+        body.map_or_else(
+            || Some(BTreeSet::new()),
+            |body| state.statement_writes(body),
+        )
     }
 
-    fn render(&self, reachable: &BTreeSet<usize>, source: &str) -> Option<String> {
+    fn render(&self, source: &str) -> Option<String> {
         let mut hoisted = HoistedVars::default();
         let mut alternatives = Vec::new();
         let mut discarded = false;
         for (index, branch) in self.arms.iter().enumerate() {
-            if reachable.contains(&index) {
+            if self.reachable.contains(&index) {
                 alternatives.push(format!(
                     "if ({}) {}",
                     fragment(source, branch.test.span()),
@@ -166,7 +157,7 @@ impl<'node, 'ast> Ladder<'node, 'ast> {
             }
         }
         let fallback = self.fallback.filter(|fallback| {
-            if reachable.contains(&self.arms.len()) {
+            if self.reachable.contains(&self.arms.len()) {
                 true
             } else {
                 hoisted.visit_statement(fallback);
@@ -209,7 +200,7 @@ pub fn prune(
     symbol: SymbolId,
     initial: u64,
     context: Context<'_>,
-) -> Option<(Span, String)> {
+) -> Option<Vec<(Span, String)>> {
     let Statement::TryStatement(protected) = &loop_stmt.body else {
         return None;
     };
@@ -225,43 +216,61 @@ pub fn prune(
         reference_spans: context.reference_spans,
         budget: context.budget,
     };
-    // Writes outside the chosen ladder can occur before any later
-    // iteration, including exceptional and finally paths. Keep them all.
+    // One finite domain covers every source-ordered ladder in the protected
+    // regions. An unknown write in a discarded case need not block an
+    // independent ladder, and a catch/finally case can seed a later try case.
     let mut entry = state.writes(loop_stmt.test.span(), |writes| {
         writes.visit_expression(&loop_stmt.test);
     })?;
     entry.insert(initial);
+    let mut ladders = Vec::new();
+    collect_ladders(&protected.block.body, &state, &mut entry, &mut ladders)?;
     if let Some(handler) = &protected.handler {
-        entry.extend(state.writes(handler.span, |writes| writes.visit_catch_clause(handler))?);
+        if let Some(parameter) = &handler.param {
+            entry.extend(state.writes(parameter.span, |writes| {
+                writes.visit_catch_parameter(parameter)
+            })?);
+        }
+        collect_ladders(&handler.body.body, &state, &mut entry, &mut ladders)?;
     }
     if let Some(finalizer) = &protected.finalizer {
-        entry.extend(state.writes(finalizer.span, |writes| {
-            writes.visit_block_statement(finalizer)
-        })?);
+        collect_ladders(&finalizer.body, &state, &mut entry, &mut ladders)?;
     }
-    for (index, statement) in protected.block.body.iter().enumerate() {
-        let Some(ladder) = Ladder::index(statement, &state) else {
-            continue;
-        };
-        let mut roots = entry.clone();
-        let mut valid = true;
-        for (other_index, other) in protected.block.body.iter().enumerate() {
-            if index != other_index {
-                if let Some(targets) = state.statement_writes(other) {
-                    roots.extend(targets);
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if valid {
-            if let Some(reachable) = ladder.reachable(&state, roots) {
-                if let Some(text) = ladder.render(&reachable, state.source) {
-                    return Some((statement.span(), text));
+    if ladders.is_empty() {
+        return None;
+    }
+    let mut seen = entry;
+    let mut queue = VecDeque::from_iter(seen.iter().copied());
+    while let Some(value) = queue.pop_front() {
+        for ladder in &mut ladders {
+            for target in ladder.observe(value, &state)? {
+                if seen.insert(target) {
+                    queue.push_back(target);
                 }
             }
         }
     }
-    None
+    // A hoisting hazard in one ladder does not invalidate the proof for
+    // another: the domain was closed over the original, unedited source.
+    let edits = ladders
+        .iter()
+        .filter_map(|ladder| Some((ladder.span, ladder.render(state.source)?)))
+        .collect::<Vec<_>>();
+    (!edits.is_empty()).then_some(edits)
+}
+
+fn collect_ladders<'node, 'ast>(
+    statements: &'node [Statement<'ast>],
+    state: &StateDomain<'_>,
+    entry: &mut BTreeSet<u64>,
+    ladders: &mut Vec<Ladder<'node, 'ast>>,
+) -> Option<()> {
+    for statement in statements {
+        if let Some(ladder) = Ladder::index(statement, state) {
+            ladders.push(ladder);
+        } else {
+            entry.extend(state.statement_writes(statement)?);
+        }
+    }
+    Some(())
 }

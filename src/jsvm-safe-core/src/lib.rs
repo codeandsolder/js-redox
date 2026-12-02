@@ -550,6 +550,15 @@ impl Collector<'_, '_> {
         }
     }
 
+    /// Common exact normal exit, including the absence of an escaping
+    /// break/continue whose Completion Record a suffix could not repair.
+    fn certified_loop_completion(&self, span: Span) -> Option<String> {
+        self.completion
+            .needs_value(span)
+            .then(|| self.fresh_data.loop_completion(span)?.render())
+            .flatten()
+    }
+
     /// The reaching interpreter can certify a common normal exit for any
     /// fully modeled loop, independently of its numeric dispatcher shape.
     /// Otherwise retain the graph's own route-sensitive completion proof.
@@ -558,17 +567,11 @@ impl Collector<'_, '_> {
         span: Span,
         reconstruct: impl FnOnce(bool) -> Option<String>,
     ) -> Option<String> {
-        let live = self.completion.needs_value(span);
-        let suffix = live
-            .then(|| self.fresh_data.loop_completion(span)?.render())
-            .flatten();
-        if let Some(value) = suffix {
-            // Parenthesize the primitive so a string cannot become a
-            // directive. Abrupt transfers bypass this normal-exit suffix.
+        if let Some(value) = self.certified_loop_completion(span) {
             let code = reconstruct(false)?;
-            Some(format!("{{\n{code}\n;\n({value});\n}}"))
+            Some(completion::restore_normal_exit(&code, &value))
         } else {
-            reconstruct(live)
+            reconstruct(self.completion.needs_value(span))
         }
     }
 
@@ -767,80 +770,100 @@ impl Collector<'_, '_> {
         reaching: &HashMap<SymbolId, (u64, Span)>,
         completion_live: bool,
     ) {
-        if let Statement::TryStatement(protected) = &loop_stmt.body {
-            let mut rewritten = false;
-            for (&symbol, &(initial, init_span)) in reaching {
-                if !self.safe_numeric_state_binding(symbol)
-                    || !self.reaching_state_is_stable(symbol, init_span, loop_stmt.span)
-                {
-                    continue;
-                }
-                let replacement = if completion_live {
-                    if_ladder_structure::live_exception::prune(
-                        loop_stmt,
-                        symbol,
-                        initial,
-                        if_ladder_structure::live_exception::Context {
-                            scoping: self.scoping,
-                            source: self.source,
-                            bindings: &self.constants.initialization,
-                            reference_spans: self.reference_spans,
-                            budget: self.budget,
-                        },
-                    )
-                    .map(|(span, code)| (span, code, "live_exception_case_pruned"))
-                } else {
-                    if_ladder_structure::prune_exception_dispatcher(
-                        loop_stmt,
-                        self.scoping.symbol_name(symbol),
-                        initial,
-                        symbol,
-                        self.scoping,
-                        self.source,
-                        if_ladder_structure::CatchScopeEvidence {
-                            reaching,
-                            reference_spans: self.reference_spans,
-                        },
-                    )
-                    .and_then(|code| {
-                        Some((
-                            protected.block.body.first()?.span(),
-                            code,
-                            "exception_state_pruned",
-                        ))
-                    })
-                };
-                if let Some((span, code, kind)) = replacement {
-                    self.push(span, code, kind);
-                    rewritten = true;
-                    break;
+        let Statement::TryStatement(protected) = &loop_stmt.body else {
+            return;
+        };
+        let mut candidates = reaching
+            .iter()
+            .filter_map(|(&symbol, &(initial, init_span))| {
+                (self.safe_numeric_state_binding(symbol)
+                    && self.reaching_state_is_stable(symbol, init_span, loop_stmt.span))
+                .then_some((symbol, initial))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|&(symbol, _)| symbol);
+        let catch_scope = if_ladder_structure::CatchScopeEvidence {
+            reaching,
+            reference_spans: self.reference_spans,
+        };
+        let certified = self.certified_loop_completion(loop_stmt.span);
+        if !completion_live || certified.is_some() {
+            for &(symbol, initial) in &candidates {
+                if let Some(code) = if_ladder_structure::prune_exception_dispatcher(
+                    loop_stmt,
+                    self.scoping.symbol_name(symbol),
+                    initial,
+                    symbol,
+                    self.scoping,
+                    self.source,
+                    catch_scope,
+                ) {
+                    if let Some(dispatcher) = protected.block.body.first() {
+                        if let Some(value) = &certified {
+                            let span = dispatcher.span();
+                            let prefix =
+                                fragment(self.source, Span::new(loop_stmt.span.start, span.start));
+                            let suffix =
+                                fragment(self.source, Span::new(span.end, loop_stmt.span.end));
+                            // The old region proof establishes effects and control.
+                            // The independent reaching certificate restores the
+                            // original value only on normal loop exits.
+                            let loop_code = format!("{prefix}{code}\n;\n{suffix}");
+                            self.push(
+                                loop_stmt.span,
+                                completion::restore_normal_exit(&loop_code, value),
+                                "exception_state_pruned_with_completion",
+                            );
+                        } else {
+                            self.push(dispatcher.span(), code, "exception_state_pruned");
+                        }
+                        return;
+                    }
                 }
             }
-            // On subsequent fixed-point passes a recovered multi-entry
-            // dispatcher may use an OR guard, so the original CFG
-            // recognizer no longer matches its case shape. Reuse the
-            // same exceptional liveness proof on that structured AST.
-            // Never emit overlapping rewrites with a CFG reduction.
-            if !rewritten && !completion_live {
-                for (&symbol, &(_, init_span)) in reaching {
-                    if !self.safe_numeric_state_binding(symbol)
-                        || !self.reaching_state_is_stable(symbol, init_span, loop_stmt.span)
-                    {
-                        continue;
-                    }
-                    for span in if_ladder_structure::dead_intermediate_writes_in_structured_try(
-                        loop_stmt,
-                        symbol,
-                        self.scoping,
-                        self.source,
-                        if_ladder_structure::CatchScopeEvidence {
-                            reaching,
-                            reference_spans: self.reference_spans,
-                        },
-                    ) {
-                        self.push(span, ";".to_owned(), "dead_intermediate_state_write");
-                    }
+        }
+        // Reuse the same source-order state liveness proof for structured
+        // retries. Removing a dead cell write need not remove its live value.
+        for &(symbol, _) in &candidates {
+            let dead = if_ladder_structure::dead_intermediate_writes_in_structured_try(
+                loop_stmt,
+                symbol,
+                self.scoping,
+                self.source,
+                catch_scope,
+            );
+            if !dead.is_empty() {
+                for write in dead {
+                    let text = if self.completion.needs_value(write.span) {
+                        format!("({});", fragment(self.source, write.value))
+                    } else {
+                        ";".to_owned()
+                    };
+                    self.push(write.span, text, "dead_intermediate_state_write");
                 }
+                return;
+            }
+        }
+        // Source-preserving reachability is valid with arbitrary observable
+        // completions. It also recovers cases the structural proof cannot
+        // handle, such as breaks, opaque fallback bodies or finally clauses.
+        for (symbol, initial) in candidates {
+            if let Some(edits) = if_ladder_structure::exception_cases::prune(
+                loop_stmt,
+                symbol,
+                initial,
+                if_ladder_structure::exception_cases::Context {
+                    scoping: self.scoping,
+                    source: self.source,
+                    bindings: &self.constants.initialization,
+                    reference_spans: self.reference_spans,
+                    budget: self.budget,
+                },
+            ) {
+                for (span, code) in edits {
+                    self.push(span, code, "exception_case_pruned");
+                }
+                return;
             }
         }
     }
