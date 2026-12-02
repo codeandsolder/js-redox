@@ -1,6 +1,6 @@
 //! Explicit argument-origin context inventory for recovered generated bodies.
 use super::{
-    argument_origin,
+    argument_origin, closure_flow,
     handler_ast::{EvidenceContext, HandlerIndex},
     PropertyStats,
 };
@@ -22,7 +22,7 @@ struct ContextReport {
     argument_index: u32,
     interpretation: &'static str,
     #[serde(flatten)]
-    outcome: Observation<ContextObservation>,
+    outcome: Observation<ExtendedObservation>,
 }
 
 #[derive(Serialize)]
@@ -39,6 +39,13 @@ pub(super) struct ContextObservation {
     member_accesses: Vec<MemberAccess>,
     pub(super) calls: Vec<super::handler_ast::DirectCall>,
     indexed_accesses: Vec<super::handler_ast::IndexedAccess>,
+}
+
+#[derive(Serialize)]
+struct ExtendedObservation {
+    #[serde(flatten)]
+    context: ContextObservation,
+    callable_flow: closure_flow::CallableFlow,
 }
 
 #[derive(Serialize)]
@@ -134,11 +141,14 @@ pub fn analyze_isolated_context(
     budget: &WorkBudget,
 ) -> Result<impl Serialize> {
     Ok(ContextReport {
-        schema: "js-handler-context/v1",
+        schema: "js-handler-context/v2",
         source_sha256: crate::sha256_hex(source.as_bytes()),
         argument_index: index,
-        interpretation: "syntactic observations; assumes supplied argument exists; no ambient reflection or runtime caller proof",
-        outcome: with_isolated_context(source, index, budget, false, |_, _, _, observation| Ok(observation))?,
+        interpretation: "source-site observations; assumes supplied argument exists; callable origins follow initialized stable lexical aliases; member paths identify source loads and stores, not reaching heap values; deferred functions and explicit lexical captures do not contribute to immediate effects or prove execution",
+        outcome: with_isolated_context(source, index, budget, false, |semantic, facts, function, observation| {
+            let callable_flow = closure_flow::analyze(semantic, facts, function, &observation.argument_reads, budget)?;
+            Ok(ExtendedObservation { context: observation, callable_flow })
+        })?,
     })
 }
 
@@ -176,6 +186,128 @@ mod tests {
         assert_eq!(indexed.len(), 1);
         assert_eq!(indexed[0]["property"], "15");
         assert_eq!(indexed[0]["write_target"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn callable_publication_and_indirect_invocation_keep_exact_origins() -> Result<()> {
+        let source = r"function anonymous(){
+            const ctx=arguments[0], size=ctx[1](), captured=[1];
+            const fnValue=function(count){ctx[15][count]=captured[0]+size;};
+            const alias=fnValue;
+            ctx[15][ctx[15][ctx[44]]++]=alias;
+            const loaded=ctx[15][--ctx[15][ctx[44]]], alias2=loaded;
+            alias2(4);
+        }";
+        let result = serde_json::to_value(analyze_isolated_context(
+            source,
+            0,
+            &WorkBudget::unlimited("test"),
+        )?)?;
+        let flow = &result["callable_flow"];
+        let stores = flow["callable_stores"]
+            .as_array()
+            .context("callable stores")?;
+        assert_eq!(stores.len(), 1);
+        let bodies = flow["deferred_functions"]
+            .as_array()
+            .context("deferred functions")?;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(stores[0]["callable_span"], bodies[0]["function_span"]);
+        let members = stores[0]["destination"]["members"]
+            .as_array()
+            .context("destination path")?;
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["exact_key"], "15");
+        assert!(members[1]["exact_key"].is_null());
+        let captures = bodies[0]["captures"].as_array().context("captures")?;
+        let names = captures
+            .iter()
+            .filter_map(|capture| capture["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["ctx", "size", "captured"]);
+        assert_eq!(
+            bodies[0]["context_accesses"]
+                .as_array()
+                .context("deferred accesses")?
+                .len(),
+            2
+        );
+        // Deferred memory operations must not affect immediate handler counts.
+        assert_eq!(result["property_stats"]["15"]["indexed_writes"], 3);
+        let calls = flow["calls"].as_array().context("call origins")?;
+        assert_eq!(calls.len(), 2);
+        let indirect = &calls[1]["source"];
+        assert_eq!(indirect["kind"], "context_value");
+        let path = indirect["path"]["members"]
+            .as_array()
+            .context("load path")?;
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0]["exact_key"], "15");
+        let start = usize::try_from(path[1]["access_span"][0].as_u64().context("start")?)?;
+        let end = usize::try_from(path[1]["access_span"][1].as_u64().context("end")?)?;
+        assert_eq!(source.get(start..end), Some("ctx[15][--ctx[15][ctx[44]]]"));
+        Ok(())
+    }
+
+    #[test]
+    fn callable_origins_reject_mutable_tdz_and_shadowed_cells() -> Result<()> {
+        for body in [
+            "const ctx=arguments[0]; let a=()=>1; a=other; ctx[15][0]=a;",
+            "const ctx=arguments[0]; ctx[15][0]=a; const a=()=>1;",
+            "const ctx=arguments[0], a=()=>1; {const ctx=other; ctx[15][0]=a;}",
+            "const ctx=arguments[0]; let a=ctx[15][0]; a=other; a(4);",
+            "const ctx=arguments[0]; a(4); const a=ctx[15][0];",
+            "const ctx=arguments[0], a=ctx[15][0]; {const a=other; a(4);}",
+        ] {
+            let source = format!("function anonymous(){{{body}}}");
+            let result = serde_json::to_value(analyze_isolated_context(
+                &source,
+                0,
+                &WorkBudget::unlimited("test"),
+            )?)?;
+            let flow = &result["callable_flow"];
+            assert_eq!(flow["callable_stores"], serde_json::json!([]), "{body}");
+            assert_eq!(flow["calls"], serde_json::json!([]), "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn callable_paths_follow_context_snapshots_and_separate_nested_scopes() -> Result<()> {
+        let source = r"function anonymous(){
+            const ctx=arguments[0], registers=ctx[15];
+            function local(x){return x;}
+            const factory=()=>{const t=registers[1]; return t();};
+            registers[2]=local;
+            registers[3]=factory;
+            const t=registers[2];
+            t(7);
+            local(8);
+        }";
+        let result = serde_json::to_value(analyze_isolated_context(
+            source,
+            0,
+            &WorkBudget::unlimited("test"),
+        )?)?;
+        let flow = &result["callable_flow"];
+        let stores = flow["callable_stores"].as_array().context("stores")?;
+        assert_eq!(stores.len(), 2);
+        let bodies = flow["deferred_functions"].as_array().context("bodies")?;
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(stores[0]["callable_span"], bodies[0]["function_span"]);
+        assert_eq!(stores[1]["callable_span"], bodies[1]["function_span"]);
+        let calls = flow["calls"].as_array().context("calls")?;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["owner_span"], bodies[1]["function_span"]);
+        assert_eq!(calls[0]["source"]["kind"], "context_value");
+        assert_eq!(calls[1]["source"]["kind"], "context_value");
+        assert_eq!(calls[2]["source"]["kind"], "lexical_callable");
+        assert_eq!(
+            calls[2]["source"]["function_span"],
+            bodies[0]["function_span"]
+        );
+        assert_eq!(result["calls"], serde_json::json!([]));
         Ok(())
     }
 

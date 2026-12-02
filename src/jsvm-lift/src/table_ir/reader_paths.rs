@@ -33,9 +33,16 @@ struct RangedCall {
 }
 
 #[derive(Debug, Serialize)]
+struct EffectCall {
+    span: [u32; 2],
+    property: String,
+    forward_cost: Option<CostRange>,
+}
+
+#[derive(Debug, Serialize)]
 struct ReaderPathObservation {
     matched_calls: Vec<MatchedCall>,
-    cursor_effect_calls: Vec<MatchedCall>,
+    cursor_effect_calls: Vec<EffectCall>,
     callback_reader_calls: Vec<RangedCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     certified_forward_paths: Option<PathSummary>,
@@ -144,13 +151,13 @@ pub fn unsupported_event(
 #[derive(Default)]
 pub struct ReaderDomains {
     pub(crate) readers: BTreeMap<String, ReaderSpec>,
-    pub(crate) effects: BTreeMap<String, usize>,
+    pub(crate) effects: BTreeMap<String, Option<CostRange>>,
     pub(crate) callbacks: BTreeMap<String, CostRange>,
 }
 
 struct CallPartition {
     readers: Vec<MatchedCall>,
-    effects: Vec<MatchedCall>,
+    effects: Vec<EffectCall>,
     callbacks: Vec<RangedCall>,
     unclassified: Vec<DirectCall>,
 }
@@ -177,11 +184,11 @@ fn partition_calls(calls: Vec<DirectCall>, domains: &ReaderDomains) -> CallParti
                     });
                     continue;
                 }
-                if let Some(&width) = domains.effects.get(property) {
-                    result.effects.push(MatchedCall {
+                if let Some(&forward_cost) = domains.effects.get(property) {
+                    result.effects.push(EffectCall {
                         span: call.span,
                         property: property.clone(),
-                        width,
+                        forward_cost,
                     });
                     continue;
                 }
@@ -221,32 +228,41 @@ struct CallInventory<'a> {
     unsupported_effect: Option<&'static str>,
 }
 
+type CallCosts = HashMap<[u32; 2], (Option<CostRange>, bool)>;
+
+fn call_costs(partition: &CallPartition) -> Result<CallCosts> {
+    let mut costs = HashMap::new();
+    let readers = partition.readers.iter().map(|call| -> Result<_> {
+        Ok((
+            call.span,
+            (Some(CostRange::fixed(u64::try_from(call.width)?)), true),
+        ))
+    });
+    let effects = partition
+        .effects
+        .iter()
+        .map(|call| Ok((call.span, (call.forward_cost, false))));
+    let callbacks = partition
+        .callbacks
+        .iter()
+        .map(|call| Ok((call.span, (Some(call.cost), false))));
+    for entry in readers.chain(effects).chain(callbacks) {
+        let (span, cost) = entry?;
+        ensure!(
+            costs.insert(span, cost).is_none(),
+            "duplicate call coordinates"
+        );
+    }
+    Ok(costs)
+}
+
 fn collect_call_inventory<'a>(
     semantic: &Semantic<'a>,
     function: &Function<'_>,
     partition: &CallPartition,
     budget: &WorkBudget,
 ) -> Result<CallInventory<'a>> {
-    let mut pending = HashMap::new();
-    for (calls, reader) in [(&partition.readers, true), (&partition.effects, false)] {
-        for call in calls {
-            ensure!(
-                pending
-                    .insert(
-                        call.span,
-                        (CostRange::fixed(u64::try_from(call.width)?), reader)
-                    )
-                    .is_none(),
-                "duplicate reader call coordinates"
-            );
-        }
-    }
-    for call in &partition.callbacks {
-        ensure!(
-            pending.insert(call.span, (call.cost, false)).is_none(),
-            "duplicate callback call coordinates"
-        );
-    }
+    let mut pending = call_costs(partition)?;
     let context_spans = partition
         .unclassified
         .iter()
@@ -287,24 +303,26 @@ fn collect_call_inventory<'a>(
             }
             AstKind::ForStatement(statement) => loops.push(statement),
             AstKind::CallExpression(_) => {
-                if let Some((width, reader)) = pending.remove(&span) {
-                    if let Some(reason) = unsupported_event(semantic, node.id(), node.span()) {
-                        if reader {
-                            unsupported.get_or_insert(reason);
-                        } else {
-                            unsupported_effect.get_or_insert(reason);
+                if let Some((cost, reader)) = pending.remove(&span) {
+                    if let Some(width) = cost {
+                        if let Some(reason) = unsupported_event(semantic, node.id(), node.span()) {
+                            if reader {
+                                unsupported.get_or_insert(reason);
+                            } else {
+                                unsupported_effect.get_or_insert(reason);
+                            }
                         }
+                        let block = nodes.cfg_id(node.id());
+                        add_weight(
+                            if reader {
+                                &mut weights
+                            } else {
+                                &mut effect_weights
+                            },
+                            block,
+                            width,
+                        )?;
                     }
-                    let block = nodes.cfg_id(node.id());
-                    add_weight(
-                        if reader {
-                            &mut weights
-                        } else {
-                            &mut effect_weights
-                        },
-                        block,
-                        width,
-                    )?;
                 } else if !context_spans.contains(&span) {
                     other_immediate_call_spans.push(span);
                 }
@@ -353,10 +371,11 @@ fn observe(
         unclassified: unclassified_context_calls,
     } = partition;
     let root = function.node_id.get();
+    let has_forward_effect = cursor_effect_calls
+        .iter()
+        .any(|call| call.forward_cost.is_some());
     let candidates = if unsupported.is_none()
-        && (!matched_calls.is_empty()
-            || !cursor_effect_calls.is_empty()
-            || !callback_reader_calls.is_empty())
+        && (!matched_calls.is_empty() || has_forward_effect || !callback_reader_calls.is_empty())
     {
         let scope = function
             .scope_id
@@ -375,22 +394,21 @@ fn observe(
         Vec::new()
     };
     let paths = summarize_if_supported(semantic, root, &weights, &candidates, unsupported, budget)?;
-    let certified_forward_paths =
-        if cursor_effect_calls.is_empty() && callback_reader_calls.is_empty() {
-            None
-        } else {
-            for (block, width) in weights {
-                add_weight(&mut effect_weights, block, width)?;
-            }
-            Some(summarize_if_supported(
-                semantic,
-                root,
-                &effect_weights,
-                &candidates,
-                unsupported.or(unsupported_effect),
-                budget,
-            )?)
-        };
+    let certified_forward_paths = if !has_forward_effect && callback_reader_calls.is_empty() {
+        None
+    } else {
+        for (block, width) in weights {
+            add_weight(&mut effect_weights, block, width)?;
+        }
+        Some(summarize_if_supported(
+            semantic,
+            root,
+            &effect_weights,
+            &candidates,
+            unsupported.or(unsupported_effect),
+            budget,
+        )?)
+    };
     Ok(ReaderPathObservation {
         matched_calls,
         cursor_effect_calls,
