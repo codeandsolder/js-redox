@@ -1774,7 +1774,12 @@ struct ExceptionStateWrites<'s> {
 }
 
 impl<'s> ExceptionStateWrites<'s> {
-    fn new(symbol: SymbolId, state_name: &'s str, scoping: &'s Scoping, source: &'s str) -> Self {
+    const fn new(
+        symbol: SymbolId,
+        state_name: &'s str,
+        scoping: &'s Scoping,
+        source: &'s str,
+    ) -> Self {
         Self {
             symbol,
             state_name,

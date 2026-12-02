@@ -223,10 +223,9 @@ fn node_confirms_live_exception_pruning() -> Result<(), Box<dyn std::error::Erro
         "{additional_prunes} additional prunes"
     );
     println!(
-        "{} cases, {} script/eval comparisons, {} composed prunes",
+        "{} cases, {} script/eval comparisons, {additional_prunes} composed prunes",
         cases.len(),
-        cases.len() * 4,
-        additional_prunes
+        cases.len() * 4
     );
     Ok(())
 }

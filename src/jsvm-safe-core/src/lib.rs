@@ -6439,11 +6439,12 @@ mod tests {
             ("liveBranch", 0),
             ("mappedArgument", 1),
         ] {
-            let (_, body) = result
-                .source
-                .split_once(&format!("function {name}("))
-                .unwrap();
-            let body = body.split("\nfunction ").next().unwrap();
+            let Some((_, body)) = result.source.split_once(&format!("function {name}(")) else {
+                unreachable!("missing function {name}");
+            };
+            let body = body
+                .split_once("\nfunction ")
+                .map_or(body, |(first, _)| first);
             assert_eq!(
                 body.matches("state = 73;").count(),
                 expected,
