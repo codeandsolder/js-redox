@@ -578,7 +578,8 @@ pub const BITWISE_FLOW_CASES: &[(&str, bool, &str)] = &[
 #[ignore = "requires Node; verify exact numeric-cell facts and normal-completion alternatives"]
 fn node_confirms_bitwise_operand_flow() -> Result<(), Box<dyn std::error::Error>> {
     let mut cases = Vec::new();
-    for &(label, should_rewrite, source) in BITWISE_FLOW_CASES {
+    for &(label, should_rewrite, source) in BITWISE_FLOW_CASES.iter().chain(BITWISE_COERCION_CASES)
+    {
         let recovered = deobfuscate_with_source_mode(
             source,
             32,
@@ -596,3 +597,16 @@ fn node_confirms_bitwise_operand_flow() -> Result<(), Box<dyn std::error::Error>
     }
     verify_runtime_cases(&cases)
 }
+
+pub const BITWISE_COERCION_CASES: &[(&str, bool, &str)] = &[
+    ("unsigned-identity", true, "function f(x,y){let a=x>>>0,b=y|0;return (a&b)+(a&~b);}emit('result',f(choice?-1:3,5));"),
+    ("number-identity", true, "function f(x){let a=+x;return (a|a)+(a^a);}emit('fraction',f(3.75));emit('negative-zero',f(-0));emit('nan',f(NaN));emit('infinity',f(Infinity));"),
+    ("two-number-union", true, "function f(x,y){let a=+x,b=+y;return (a&b)+(a&~b)+(~a&b);}emit('fraction',f(3.75,5.25));emit('nonfinite',f(NaN,Infinity));emit('signed',f(-1.5,2147483648));"),
+    ("fractional-mask", true, "function f(x){let a=+x;return (a&1.9)+(a&~1.9);}emit('result',f(choice?4294967295:3.75));"),
+    ("primitive-mask", true, "function f(x){let a=x|0;return (a&'255')+(a&~'255');}emit('result',f(-1));"),
+    ("number-self-xor", true, "function f(x){let a=+x;return a^a;}emit('result',f(NaN));"),
+    ("raw-unsigned-arithmetic", false, "function f(x,y){let a=x>>>0,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,5));"),
+    ("raw-fraction-arithmetic", false, "function f(x,y){let a=+x,b=y|0;return (a+b)-(a&b);}emit('result',f(3.75,5));"),
+    ("unknown-object-coercion", false, "function f(x,y){let a=x,b=y|0;return (a&b)+(a&~b);}emit('result',f({valueOf(){return emit('coerce',3);}},5));"),
+    ("effectful-mask", false, "function f(x){let a=+x;return (a&emit('mask',255))+(a&~255);}emit('result',f(-1));"),
+];

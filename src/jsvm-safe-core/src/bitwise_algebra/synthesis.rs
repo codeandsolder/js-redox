@@ -6,8 +6,7 @@
 //! bit. These observations determine all 32 Boolean truth tables, including
 //! the negatively weighted sign bit. A carry, borrow, or out-of-range
 //! result violates that certificate and cannot be rendered as bitwise logic.
-use super::{Form, MAX_VARIABLES};
-use oxc_semantic::Scoping;
+use super::{Form, NumericKind, OperandFacts, MAX_VARIABLES};
 use oxc_syntax::symbol::SymbolId;
 use std::collections::BTreeMap;
 
@@ -191,6 +190,7 @@ impl Operator {
 struct Expr {
     text: String,
     precedence: u8,
+    raw_variable: Option<usize>,
 }
 
 impl Expr {
@@ -198,7 +198,26 @@ impl Expr {
         Self {
             text: text.into(),
             precedence: 5,
+            raw_variable: None,
         }
+    }
+
+    fn variable(name: &str, index: usize) -> Self {
+        Self {
+            raw_variable: Some(index),
+            ..Self::atom(name)
+        }
+    }
+
+    /// A standalone Number variable must explicitly retain the conversion
+    /// that every bitwise operator would otherwise perform automatically.
+    fn into_value(self, variables: &[SymbolId], facts: &OperandFacts<'_>) -> Option<String> {
+        if let Some(index) = self.raw_variable {
+            if facts.kind(*variables.get(index)?) != NumericKind::Int32 {
+                return Some(format!("{} | 0", self.text));
+            }
+        }
+        Some(self.text)
     }
 
     fn at(&self, precedence: u8) -> String {
@@ -213,6 +232,7 @@ impl Expr {
         Self {
             text: format!("~{}", self.at(4)),
             precedence: 4,
+            raw_variable: None,
         }
     }
 
@@ -226,6 +246,7 @@ impl Expr {
                 right.at(precedence)
             ),
             precedence,
+            raw_variable: None,
         }
     }
 }
@@ -277,7 +298,7 @@ impl<'a> BooleanSynthesis<'a> {
         }
         let mut best = None;
         for index in 0..self.names.len() {
-            let x = Expr::atom(self.names[index]);
+            let x = Expr::variable(self.names[index], index);
             if table == self.variables[index] {
                 choose(&mut best, x);
                 continue;
@@ -396,14 +417,16 @@ impl<'a> BooleanSynthesis<'a> {
     }
 }
 
-pub(super) fn recover(form: &Form, scoping: &Scoping) -> Option<String> {
+pub(super) fn recover(form: &Form, facts: &OperandFacts<'_>) -> Option<String> {
     let variables = form.variables.iter().copied().collect::<Vec<_>>();
     let groups = truth_tables(form, &variables)?;
     let names = variables
         .iter()
-        .map(|&id| scoping.symbol_name(id))
+        .map(|&id| facts.scoping.symbol_name(id))
         .collect::<Vec<_>>();
-    Some(BooleanSynthesis::new(&names)?.assemble(&groups)?.text)
+    BooleanSynthesis::new(&names)?
+        .assemble(&groups)?
+        .into_value(&variables, facts)
 }
 
 #[cfg(test)]
