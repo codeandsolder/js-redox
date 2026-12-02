@@ -610,3 +610,55 @@ pub const BITWISE_COERCION_CASES: &[(&str, bool, &str)] = &[
     ("unknown-object-coercion", false, "function f(x,y){let a=x,b=y|0;return (a&b)+(a&~b);}emit('result',f({valueOf(){return emit('coerce',3);}},5));"),
     ("effectful-mask", false, "function f(x){let a=+x;return (a&emit('mask',255))+(a&~255);}emit('result',f(-1));"),
 ];
+
+#[test]
+#[ignore = "requires Node; cross-product of numeric producers and arithmetic/bitwise consumers"]
+fn node_confirms_numeric_kind_matrix() -> Result<(), Box<dyn std::error::Error>> {
+    let producers = [
+        ("int32-or", "x|0", true, true),
+        ("int32-shift", "x>>>1", true, true),
+        ("int32-plus", "+(x|0)", true, true),
+        ("int32-choice", "choice?(x|0):(y|0)", true, true),
+        ("number-plus", "+x", false, true),
+        ("number-unsigned", "x>>>0", false, true),
+        ("number-negate", "-(x|0)", false, true),
+        ("number-divide", "x/3", false, true),
+        ("number-choice", "choice?(x>>>0):(y|0)", false, true),
+        ("unknown", "x", false, false),
+        ("unknown-bitwise", "x&x", false, false),
+    ];
+    let consumers = [
+        ("arithmetic", "(a+b)-(a&b)", true),
+        ("coerced-identity", "(a&b)+(a&~b)", false),
+        ("coerced-union", "(a&b)+(a&~b)+(~a&b)", false),
+        ("coerced-zero", "a^a", false),
+    ];
+    let inputs = r#"let calls=0;
+const inputs=[NaN,Infinity,-Infinity,-0,0,1,-1,2147483647,-2147483648,4294967295,4294967296,3.75,-3.75,9007199254740992,5n,{valueOf(){return emit('coerce',++calls);}}];
+for(const x of inputs){try{emit('value',probe(x,5));}catch(error){emit('error',error.name);}}"#;
+    let mut cases = Vec::new();
+    let mut recovered_count = 0;
+    for (producer_label, producer, int32, number) in producers {
+        for (consumer_label, consumer, needs_int32) in consumers {
+            let label = format!("{producer_label}-{consumer_label}");
+            let source =
+                format!("function probe(x,y){{let a={producer},b=y|0;return {consumer};}}{inputs}");
+            let recovered = deobfuscate_with_source_mode(
+                &source,
+                32,
+                SafeSourceMode::CommonJs,
+                &WorkBudget::unlimited("numeric-kind-matrix"),
+            )?
+            .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+            let changed = recovered.transforms.contains_key("bitwise_algebra");
+            let expected = if needs_int32 { int32 } else { number };
+            assert_eq!(changed, expected, "{label}: {}", recovered.source);
+            recovered_count += usize::from(changed);
+            cases.push(json!([label, source, recovered.source]));
+        }
+    }
+    let programs = cases.len();
+    let comparisons = programs * 4;
+    println!("{programs} numeric producer/consumer programs, {comparisons} script/eval comparisons, {recovered_count} proven recoveries; 16 input values per execution");
+    verify_runtime_cases(&cases)
+}

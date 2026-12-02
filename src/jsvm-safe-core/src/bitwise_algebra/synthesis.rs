@@ -213,8 +213,10 @@ impl Expr {
     /// that every bitwise operator would otherwise perform automatically.
     fn into_value(self, variables: &[SymbolId], facts: &OperandFacts<'_>) -> Option<String> {
         if let Some(index) = self.raw_variable {
-            if facts.kind(*variables.get(index)?) != NumericKind::Int32 {
-                return Some(format!("{} | 0", self.text));
+            match facts.kind(*variables.get(index)?) {
+                NumericKind::Int32 => {}
+                NumericKind::Number => return Some(format!("{} | 0", self.text)),
+                NumericKind::Unknown => return None,
             }
         }
         Some(self.text)
