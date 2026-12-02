@@ -313,7 +313,7 @@ fn exceptional_dispatch_entries_survive_region_recovery() -> Result<(), Box<dyn 
 fn node_confirms_independent_exception_entries() -> Result<(), Box<dyn std::error::Error>> {
     // The oracle toggles one throw at the first push. Subsequent pushes
     // succeed, allowing actual exceptional retry/side-entry paths to finish.
-    let setup = r#"
+    let setup = r"
         function makeLog() {
             const values = [];
             let fail = choice;
@@ -326,7 +326,7 @@ fn node_confirms_independent_exception_entries() -> Result<(), Box<dyn std::erro
             });
             return values;
         }
-    "#;
+    ";
     let mut cases = Vec::new();
     for fixture in FIXTURES {
         let output = recover(fixture)?;
