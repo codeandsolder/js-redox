@@ -906,19 +906,19 @@ consume(a,b,c,d,e,g,h);
     #[test]
     fn operation_names_do_not_replace_stronger_names_or_capture_references() {
         let source = r"
-const a = api.readResponse(), b = api.readResponse(), c = api.readResponse();
-const d = api.readResponse(), e = a;
+const a = service.readResponse(), b = service.readResponse(), c = service.readResponse();
+const d = service.readResponse(), e = a;
 const result = {responseCode:d};
-function f(readResponseResult){const t = api.readResponse();return t + readResponseResult;}
+function f(readResponseResult){const t = service.readResponse();return t + readResponseResult;}
 consume(a,b,c,d,e);
 ";
         let output = named(source);
         for expected in [
-            "readResponseResult = api.readResponse()",
-            "apiReadResponseResult = api.readResponse()",
-            "readResponseResult3 = api.readResponse()",
-            "responseCode = api.readResponse()",
-            "apiReadResponseResult = api.readResponse();return apiReadResponseResult + readResponseResult",
+            "readResponseResult = service.readResponse()",
+            "serviceReadResponseResult = service.readResponse()",
+            "readResponseResult3 = service.readResponse()",
+            "responseCode = service.readResponse()",
+            "serviceReadResponseResult = service.readResponse();return serviceReadResponseResult + readResponseResult",
         ] {
             assert!(output.contains(expected), "{expected}: {output}");
         }
@@ -929,9 +929,9 @@ consume(a,b,c,d,e);
             "const a = obj[key](); consume(a);",
             "const a = new f(); consume(a);",
             "const a = obj.map(fn); consume(a);",
-            "let a = api.readResponse(); a = 1; consume(a);",
-            "export const a = api.readResponse();",
-            "const a = api.readResponse(); eval('a');",
+            "let a = service.readResponse(); a = 1; consume(a);",
+            "export const a = service.readResponse();",
+            "const a = service.readResponse(); eval('a');",
         ] {
             assert_eq!(named(source), source, "{source}");
         }
