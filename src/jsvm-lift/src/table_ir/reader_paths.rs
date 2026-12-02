@@ -15,7 +15,7 @@ use oxc_semantic::Semantic;
 use oxc_span::GetSpan;
 use oxc_syntax::node::NodeId;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use work_budget::WorkBudget;
 
 #[derive(Debug, Serialize)]
@@ -39,11 +39,42 @@ struct EffectCall {
     forward_cost: Option<CostRange>,
 }
 
+/// The call is conditional on the selected memory slot's value and the
+/// ordinary intrinsic, not a proof of runtime method identity.
+#[derive(Debug, Serialize)]
+struct MemoryIntrinsicCall {
+    #[serde(flatten)]
+    call: DirectCall,
+    intrinsic: MemoryIntrinsic,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MemoryIntrinsic {
+    ArraySlice,
+}
+
+impl MemoryIntrinsic {
+    fn from_call(call: &DirectCall, memory_slots: &BTreeSet<String>) -> Option<Self> {
+        let [receiver, method] = call.path.as_slice() else {
+            return None;
+        };
+        if call.has_spread || !memory_slots.contains(receiver) {
+            return None;
+        }
+        match method.as_str() {
+            "slice" => Some(Self::ArraySlice),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ReaderPathObservation {
     matched_calls: Vec<MatchedCall>,
     cursor_effect_calls: Vec<EffectCall>,
     callback_reader_calls: Vec<RangedCall>,
+    memory_intrinsic_calls: Vec<MemoryIntrinsicCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     certified_forward_paths: Option<PathSummary>,
     unclassified_context_calls: Vec<DirectCall>,
@@ -153,12 +184,14 @@ pub struct ReaderDomains {
     pub(crate) readers: BTreeMap<String, ReaderSpec>,
     pub(crate) effects: BTreeMap<String, Option<CostRange>>,
     pub(crate) callbacks: BTreeMap<String, CostRange>,
+    pub(crate) memory_slots: BTreeSet<String>,
 }
 
 struct CallPartition {
     readers: Vec<MatchedCall>,
     effects: Vec<EffectCall>,
     callbacks: Vec<RangedCall>,
+    memory_intrinsics: Vec<MemoryIntrinsicCall>,
     unclassified: Vec<DirectCall>,
 }
 
@@ -167,6 +200,7 @@ fn partition_calls(calls: Vec<DirectCall>, domains: &ReaderDomains) -> CallParti
         readers: Vec::new(),
         effects: Vec::new(),
         callbacks: Vec::new(),
+        memory_intrinsics: Vec::new(),
         unclassified: Vec::new(),
     };
     for call in calls {
@@ -202,7 +236,13 @@ fn partition_calls(calls: Vec<DirectCall>, domains: &ReaderDomains) -> CallParti
                 }
             }
         }
-        result.unclassified.push(call);
+        if let Some(intrinsic) = MemoryIntrinsic::from_call(&call, &domains.memory_slots) {
+            result
+                .memory_intrinsics
+                .push(MemoryIntrinsicCall { call, intrinsic });
+        } else {
+            result.unclassified.push(call);
+        }
     }
     result
 }
@@ -267,6 +307,12 @@ fn collect_call_inventory<'a>(
         .unclassified
         .iter()
         .map(|call| call.span)
+        .chain(
+            partition
+                .memory_intrinsics
+                .iter()
+                .map(|call| call.call.span),
+        )
         .collect::<HashSet<_>>();
     let mut weights = HashMap::<BlockNodeId, CostRange>::new();
     let mut effect_weights = HashMap::<BlockNodeId, CostRange>::new();
@@ -368,6 +414,7 @@ fn observe(
         readers: matched_calls,
         effects: cursor_effect_calls,
         callbacks: callback_reader_calls,
+        memory_intrinsics: memory_intrinsic_calls,
         unclassified: unclassified_context_calls,
     } = partition;
     let root = function.node_id.get();
@@ -413,6 +460,7 @@ fn observe(
         matched_calls,
         cursor_effect_calls,
         callback_reader_calls,
+        memory_intrinsic_calls,
         certified_forward_paths,
         unclassified_context_calls,
         other_immediate_call_spans,
