@@ -603,6 +603,22 @@ impl Collector<'_, '_> {
         self.reconstruct_reaching_states_with(statements, &HashMap::<SymbolId, (f64, Span)>::new());
     }
 
+    /// Bitwise recovery changes only pure expression values. Its shared
+    /// per-cell privacy, identity and deferred-write proofs are independent
+    /// of the older name-based function-wide numeric-state gate.
+    fn collect_bitwise_rewrites(&mut self, statements: &[Statement<'_>]) {
+        if self.allow_effect_statements {
+            for (span, expression) in bitwise_algebra::scan(
+                statements,
+                self.source,
+                self.scoping,
+                &self.constants.initialization,
+            ) {
+                self.push(span, expression, "bitwise_algebra");
+            }
+        }
+    }
+
     /// Apply statement-list-local rewrites without changing AST traversal.
     ///
     /// Empty statements in a function body have a separate transform reason
@@ -617,21 +633,7 @@ impl Collector<'_, '_> {
         self.fold_sibling_state_guards(statements);
         self.reconstruct_while_pairs(statements);
         self.reconstruct_reaching_states(statements);
-        if self.allow_effect_statements
-            && self.function_context.depth > 0
-            && self.may_remove_dead_numeric_writes
-        {
-            // Dynamic eval, mapped arguments, and dynamic with-environments
-            // may alter bindings outside the visible statement list.
-            for (span, expression) in bitwise_algebra::scan(
-                statements,
-                self.source,
-                self.scoping,
-                &self.constants.initialization,
-            ) {
-                self.push(span, expression, "bitwise_algebra");
-            }
-        }
+        self.collect_bitwise_rewrites(statements);
         for stmt in statements {
             match stmt {
                 Statement::EmptyStatement(empty) => {
@@ -1234,6 +1236,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         self.lower_sibling_expression_statements(&program.body);
         self.reconstruct_while_pairs(&program.body);
         self.reconstruct_reaching_states(&program.body);
+        self.collect_bitwise_rewrites(&program.body);
         walk::walk_program(self, program);
     }
 
