@@ -138,13 +138,13 @@ fn property_binding_identifier<'a, 'ast>(
     }
 }
 
-#[derive(Default)]
-struct NameCandidates {
+struct NameCandidates<'s> {
+    scoping: &'s Scoping,
     by_symbol: BTreeMap<SymbolId, String>,
     has_lexical_copies: bool,
 }
 
-impl<'a> Visit<'a> for NameCandidates {
+impl<'a> Visit<'a> for NameCandidates<'_> {
     fn visit_import_specifier(&mut self, specifier: &oxc_ast::ast::ImportSpecifier<'a>) {
         let public = module_export_name(&specifier.imported);
         if let (Some(name), Some(symbol)) = (public, specifier.local.symbol_id.get()) {
@@ -168,7 +168,7 @@ impl<'a> Visit<'a> for NameCandidates {
                     Expression::Identifier(id)
                         if minified_binding(&binding.name) || minified_binding(&id.name)
                 );
-                let metadata = name_from_initializer(initializer, 4);
+                let metadata = name_from_initializer(initializer, 4, self.scoping);
                 let member = minified_binding(&binding.name)
                     .then(|| name_from_member_alias(initializer))
                     .flatten()
@@ -634,7 +634,7 @@ impl NameReservations {
 }
 
 fn candidate_names(
-    candidates: &NameCandidates,
+    candidates: &NameCandidates<'_>,
     roles_by_symbol: &BTreeMap<SymbolId, NamedRoles>,
 ) -> BTreeMap<SymbolId, Vec<String>> {
     // Initializer/import evidence takes priority; use explicit outgoing
@@ -670,7 +670,11 @@ fn rename_in_program(
         return None;
     }
     let scoping = semantic.semantic.scoping();
-    let mut candidates = NameCandidates::default();
+    let mut candidates = NameCandidates {
+        scoping,
+        by_symbol: BTreeMap::new(),
+        has_lexical_copies: false,
+    };
     candidates.visit_program(program);
     if let Some(imports) = imports {
         let mut imported = ImportedNameCandidates {
@@ -1061,11 +1065,33 @@ console.log(Qo.displayName, Qo.props);
             r#"var a = (e => (e.displayName = "WrongObject", {}))(function(){});"#,
             r#"var a = (e => (e.displayName = "NotFunction", e))({});"#,
             r"var a = (e => (e.displayName = make(), e))(function(){});",
-            r#"var a = (e => (e["displayName"] = "DynamicKey", e))(function(){});"#,
-            r#"var a = (e => (e.displayName = "WrongValue", e.displayName = "RightValue", e))(function(){});"#,
             r#"var a = (e => (e.displayName = "NoReturn", e.other))(function(){});"#,
             r#"var a = (e => (e.displayName = "NotAName", e))(...values);"#,
             r#"var a = async (e => (e.displayName = "NotDirect", e))(function(){});"#,
+        ] {
+            assert_eq!(named(source), source, "{source}");
+        }
+    }
+
+    #[test]
+    fn identity_decorator_uses_final_name_and_excludes_unaccounted_parameter_uses() {
+        for source in [
+            r#"var a = (e => (e["displayName"] = "FinalName", e))(function(){});"#,
+            r#"var a = (e => (e.displayName = "EarlierName", e.displayName = "FinalName", e))(function(){});"#,
+            r#"var a = (e => (e.displayName = getName(), e["display" + "Name"] = "FinalName", e))(function(){});"#,
+        ] {
+            let output = named(source);
+            assert!(output.starts_with("var FinalName ="), "{source}: {output}");
+        }
+        for source in [
+            r#"var a = (e => (e.displayName = "WrongName", e.props = (e = {}), e))(function(){});"#,
+            r#"var a = (e => (e.displayName = "WrongName", e.props = (e.displayName = "OtherName"), e))(function(){});"#,
+            r#"var a = (e => (e.displayName = "WrongName", e.props = escape(e), e))(function(){});"#,
+            r#"var a = (e => (e.displayName = "WrongName", e[key] = 1, e))(function(){});"#,
+            r#"var a = (e => (e.displayName = "WrongName", e.__proto__ = replacement, e))(function(){});"#,
+            r#"var a = (e => (e.displayName = "WrongName", e.displayName = getName(), e))(function(){});"#,
+            r#"function f(Object){var a = Object.assign(function(){}, {displayName: "WrongName"});return a;}"#,
+            r#"function f(Object){var a = Object.defineProperty(function(){}, "name", {value: "WrongName"});return a;}"#,
         ] {
             assert_eq!(named(source), source, "{source}");
         }

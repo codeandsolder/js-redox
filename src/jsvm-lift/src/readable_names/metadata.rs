@@ -1,11 +1,14 @@
 //! Descriptive source metadata; only the presentation copy uses these names.
 use jsvm_safe_core::{
-    eval_static_primitive, exact_property_key, is_prototype_setter, StaticPrimitiveValue,
+    eval_static_primitive, exact_computed_property_key, exact_property_key, is_prototype_setter,
+    statically_resolved_symbol, statically_unresolved_global_reference, StaticPrimitiveValue,
 };
 use oxc_ast::ast::{
-    BindingPattern, CallExpression, Expression, ObjectExpression, ObjectPropertyKind,
+    BindingPattern, CallExpression, Expression, MemberExpression, ObjectExpression,
+    ObjectPropertyKind,
 };
-use oxc_syntax::{identifier, keyword};
+use oxc_semantic::Scoping;
+use oxc_syntax::{identifier, keyword, symbol::SymbolId};
 use std::collections::BTreeSet;
 
 enum OwnProperty<'e, 'a> {
@@ -113,7 +116,7 @@ fn is_function_or_class(expression: &Expression<'_>) -> bool {
 /// Function names explicitly retained by bundlers or assigned through the
 /// standard descriptor API. This is source metadata, not a guess based on a
 /// minified symbol's usage. Only the presentation copy receives the rename.
-fn explicit_function_name(call: &CallExpression<'_>) -> Option<String> {
+fn explicit_function_name(call: &CallExpression<'_>, scoping: &Scoping) -> Option<String> {
     if call.optional || !is_function_or_class(call.arguments.first()?.as_expression()?) {
         return None;
     }
@@ -125,8 +128,12 @@ fn explicit_function_name(call: &CallExpression<'_>) -> Option<String> {
         let Expression::StaticMemberExpression(member) = &call.callee else {
             return None;
         };
+        let Expression::Identifier(object) = member.object.without_parentheses() else {
+            return None;
+        };
         if member.optional
-            || !matches!(&member.object, Expression::Identifier(id) if id.name == "Object")
+            || object.name != "Object"
+            || !statically_unresolved_global_reference(scoping, object.reference_id.get()?)
         {
             return None;
         }
@@ -186,11 +193,39 @@ fn explicit_function_name(call: &CallExpression<'_>) -> Option<String> {
     .then_some(name)
 }
 
-/// Recognize an immediately invoked identity decorator that annotates a
-/// function with a statically recorded displayName, then returns that same
-/// argument: (component => (component.displayName = "Transition", component)).
-fn identity_display_name(call: &CallExpression<'_>) -> Option<String> {
-    if call.optional || call.arguments.len() != 1 {
+fn lexical_read(expression: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
+        return None;
+    };
+    let reference = identifier.reference_id.get()?;
+    let info = scoping.get_reference(reference);
+    if !info.is_read() || info.is_write() {
+        return None;
+    }
+    statically_resolved_symbol(scoping, reference)
+}
+
+fn exact_member_key(member: &MemberExpression<'_>) -> Option<String> {
+    if member.optional() {
+        return None;
+    }
+    match member {
+        MemberExpression::StaticMemberExpression(member) => Some(member.property.name.to_string()),
+        MemberExpression::ComputedMemberExpression(member) => {
+            exact_computed_property_key(&member.expression, eval_static_primitive)
+        }
+        MemberExpression::PrivateFieldExpression(_) => None,
+    }
+}
+
+/// Identity decorators must return the actual parameter cell, with every
+/// parameter reference accounted for by a known member write or the return.
+/// Unknown RHS uses could reassign, escape, or otherwise modify the target.
+fn identity_display_name(call: &CallExpression<'_>, scoping: &Scoping) -> Option<String> {
+    if call.optional
+        || call.arguments.len() != 1
+        || !is_function_or_class(call.arguments.first()?.as_expression()?)
+    {
         return None;
     }
     let Expression::ArrowFunctionExpression(decorator) = call.callee.without_parentheses() else {
@@ -206,17 +241,16 @@ fn identity_display_name(call: &CallExpression<'_>) -> Option<String> {
     let BindingPattern::BindingIdentifier(binding) = &param.pattern else {
         return None;
     };
+    let symbol = binding.symbol_id.get()?;
     let Expression::SequenceExpression(sequence) =
         decorator.body.as_expression()?.without_parentheses()
     else {
         return None;
     };
     let (last, prefix) = sequence.expressions.split_last()?;
-    if !matches!(last.without_parentheses(), Expression::Identifier(id) if id.name == binding.name)
+    if lexical_read(last, scoping) != Some(symbol)
+        || scoping.get_resolved_reference_ids(symbol).len() != sequence.expressions.len()
     {
-        return None;
-    }
-    if !is_function_or_class(call.arguments.first()?.as_expression()?) {
         return None;
     }
     let mut name = None;
@@ -224,25 +258,21 @@ fn identity_display_name(call: &CallExpression<'_>) -> Option<String> {
         let Expression::AssignmentExpression(assignment) = expression.without_parentheses() else {
             return None;
         };
-        let oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) = &assignment.left
-        else {
-            return None;
-        };
+        let member = assignment.left.as_member_expression()?;
         if assignment.operator.as_str() != "="
-            || member.optional
-            || !matches!(member.object.without_parentheses(), Expression::Identifier(id) if id.name == binding.name)
+            || lexical_read(member.object(), scoping) != Some(symbol)
         {
             return None;
         }
-        if member.property.name == "displayName" {
-            if name.is_some() {
-                return None;
+        match exact_member_key(member)?.as_str() {
+            "__proto__" => return None,
+            "displayName" => {
+                name = match eval_static_primitive(&assignment.right) {
+                    Some(StaticPrimitiveValue::String(value)) => Some(value),
+                    _ => None,
+                };
             }
-            let StaticPrimitiveValue::String(candidate) = eval_static_primitive(&assignment.right)?
-            else {
-                return None;
-            };
-            name = Some(candidate);
+            _ => {}
         }
     }
     component_name(name?).filter(|name| name.len() <= 80)
@@ -251,16 +281,18 @@ fn identity_display_name(call: &CallExpression<'_>) -> Option<String> {
 pub(super) fn name_from_initializer(
     expression: &Expression<'_>,
     remaining_calls: usize,
+    scoping: &Scoping,
 ) -> Option<String> {
     match expression.without_parentheses() {
         Expression::ObjectExpression(object) => source_metadata_name(object),
         Expression::CallExpression(call) if remaining_calls > 0 && !call.optional => {
-            identity_display_name(call)
-                .or_else(|| explicit_function_name(call))
+            identity_display_name(call, scoping)
+                .or_else(|| explicit_function_name(call, scoping))
                 .or_else(|| {
                     name_from_initializer(
                         call.arguments.first()?.as_expression()?,
                         remaining_calls - 1,
+                        scoping,
                     )
                 })
         }
