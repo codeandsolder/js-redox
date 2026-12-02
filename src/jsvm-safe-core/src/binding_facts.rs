@@ -35,6 +35,21 @@ struct EvalSite {
     span: Span,
 }
 
+/// The field's computed name and decorators execute at class definition.
+/// Its nonstatic initializer instead runs in a later instance activation,
+/// which Oxc does not represent with a dedicated lexical scope.
+fn instance_initializer(kind: AstKind<'_>) -> Option<Span> {
+    match kind {
+        AstKind::PropertyDefinition(field) if !field.r#static => {
+            field.value.as_ref().map(GetSpan::span)
+        }
+        AstKind::AccessorProperty(field) if !field.r#static => {
+            field.value.as_ref().map(GetSpan::span)
+        }
+        _ => None,
+    }
+}
+
 /// Binding initialization, dynamic name resolution and eval exposure for
 /// one immutable AST/semantic snapshot.
 #[derive(Debug)]
@@ -49,6 +64,8 @@ pub struct BindingFacts {
     implicit_arguments_used: HashSet<ScopeId>,
     regions: HashMap<SymbolId, Vec<Span>>,
     node_spans: Vec<Span>,
+    instance_initializers: Vec<Span>,
+    instance_references: HashMap<ReferenceId, Span>,
     scope_entries: HashMap<ScopeId, u32>,
     hoisted_functions: HashSet<ScopeId>,
     hoisted_function_bindings: HashMap<ScopeId, SymbolId>,
@@ -149,6 +166,8 @@ impl BindingFacts {
             implicit_arguments_used: HashSet::new(),
             regions: HashMap::new(),
             node_spans: Vec::new(),
+            instance_initializers: Vec::new(),
+            instance_references: HashMap::new(),
             scope_entries: HashMap::new(),
             hoisted_functions: HashSet::new(),
             hoisted_function_bindings: HashMap::new(),
@@ -719,6 +738,49 @@ impl BindingFacts {
         None
     }
 
+    /// A reference belongs to the binding's own execution when no nested
+    /// function activation or deferred instance initializer separates them.
+    /// Static fields, computed names, and static blocks execute immediately.
+    pub(crate) fn reference_is_execution_local(
+        &self,
+        scoping: &Scoping,
+        symbol: SymbolId,
+        id: ReferenceId,
+    ) -> bool {
+        let reference = scoping.get_reference(id);
+        if reference.symbol_id() != Some(symbol) {
+            return false;
+        }
+        if self.instance_references.get(&id).is_some_and(|region| {
+            let declaration = scoping.symbol_span(symbol);
+            declaration.start < region.start || region.end < declaration.end
+        }) {
+            return false;
+        }
+        let owner = scoping.symbol_scope_id(symbol);
+        for scope in scoping.scope_ancestors(reference.scope_id()) {
+            if scope == owner {
+                return true;
+            }
+            if scoping.scope_flags(scope).is_function() {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Calls in another source case can execute a previously created writer.
+    /// A lexical write inventory for the current case alone is insufficient.
+    pub(crate) fn binding_has_deferred_write(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+        scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .any(|&id| {
+                scoping.get_reference(id).is_write()
+                    && !self.reference_is_execution_local(scoping, symbol, id)
+            })
+    }
+
     pub(crate) fn is_parameter(&self, symbol: SymbolId) -> bool {
         self.parameters.contains(&symbol)
     }
@@ -1007,9 +1069,15 @@ impl BindingFacts {
 impl<'a> Visit<'a> for BindingFacts {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         self.node_spans.push(kind.span());
+        if let Some(initializer) = instance_initializer(kind) {
+            self.instance_initializers.push(initializer);
+        }
     }
 
-    fn leave_node(&mut self, _: AstKind<'a>) {
+    fn leave_node(&mut self, kind: AstKind<'a>) {
+        if instance_initializer(kind).is_some() {
+            self.instance_initializers.pop();
+        }
         self.node_spans.pop();
     }
 
@@ -1025,6 +1093,13 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
+        if let Some(id) = identifier.reference_id.get() {
+            if let Some(&region) = self.instance_initializers.iter().rev().find(|region| {
+                region.start <= identifier.span.start && identifier.span.end <= region.end
+            }) {
+                self.instance_references.insert(id, region);
+            }
+        }
         if identifier.name == "arguments" {
             self.arguments_references
                 .extend(identifier.reference_id.get());
@@ -1255,6 +1330,82 @@ mod tests {
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
     use oxc_span::SourceType;
+
+    #[test]
+    fn execution_local_references_distinguish_deferred_field_values() {
+        for (source, local, deferred_write) in [
+            ("function f(){let x=1;class C{value=x;}}", false, false),
+            ("function f(){let x=1;class C{#value=x;}}", false, false),
+            ("function f(){let x=1;class C{value=(x=2);}}", false, true),
+            ("function f(){let x=1;class C{[x]=2;}}", true, false),
+            (
+                "function f(){let x=1;class C{static value=(x=2);}}",
+                true,
+                false,
+            ),
+            (
+                "function f(){let x=1;class C{static{consume(x);}}}",
+                true,
+                false,
+            ),
+            (
+                "function f(){let x=1;class C{value=class{static y=x;};}}",
+                false,
+                false,
+            ),
+            (
+                "function f(){let x=1;class C{value=class{[x]=3;};}}",
+                false,
+                false,
+            ),
+            ("class C{value=(()=>{let x=1;consume(x);})()}", true, false),
+            (
+                "class C{value=(()=>{let x=1;return class{y=x;};})()}",
+                false,
+                false,
+            ),
+            ("function f(){let x=1;return ()=>x;}", false, false),
+            ("function f(){let x=1;return ()=>{x=2;};}", false, true),
+            (
+                "function f(){let x=1;return ()=>{let y=x;y=3;};}",
+                false,
+                false,
+            ),
+        ] {
+            let allocator = Allocator::default();
+            let program = crate::parse_as(&allocator, source, SourceType::cjs())
+                .unwrap_or_else(|| unreachable!("{source}"));
+            let semantic = SemanticBuilder::new()
+                .with_check_syntax_error(true)
+                .build(&program);
+            assert!(semantic.diagnostics.is_empty(), "{source}");
+            let scoping = semantic.semantic.scoping();
+            let facts = BindingFacts::analyze(&program, scoping);
+            let symbol = scoping
+                .symbol_ids()
+                .find(|&symbol| scoping.symbol_name(symbol) == "x")
+                .unwrap_or_else(|| unreachable!("{source}"));
+            assert!(
+                !scoping.get_resolved_reference_ids(symbol).is_empty(),
+                "{source}"
+            );
+            assert_eq!(
+                scoping
+                    .get_resolved_reference_ids(symbol)
+                    .iter()
+                    .all(|&reference| {
+                        facts.reference_is_execution_local(scoping, symbol, reference)
+                    }),
+                local,
+                "{source}"
+            );
+            assert_eq!(
+                facts.binding_has_deferred_write(scoping, symbol),
+                deferred_write,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn stable_cell_proof_excludes_reinitializable_and_live_bindings() {

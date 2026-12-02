@@ -541,6 +541,7 @@ impl Collector<'_, '_> {
                     after,
                     self.source,
                     self.scoping,
+                    &self.constants.initialization,
                 ) {
                     if self.safe_numeric_state_binding(symbol) {
                         self.push(span, code, "numeric_state_guard_fold");
@@ -783,6 +784,7 @@ impl Collector<'_, '_> {
             .collect::<Vec<_>>();
         candidates.sort_unstable_by_key(|&(symbol, _)| symbol);
         let catch_scope = if_ladder_structure::CatchScopeEvidence {
+            bindings: &self.constants.initialization,
             reaching,
             reference_spans: self.reference_spans,
         };

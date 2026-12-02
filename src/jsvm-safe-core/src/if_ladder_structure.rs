@@ -9,6 +9,7 @@ use crate::{
     direct_identifier_name, fragment,
     numeric::exact_u64,
     value_eval::{eval, inert_literal_value, known_bool, Value},
+    BindingFacts,
 };
 use oxc_ast::ast::{
     ArrayExpressionElement, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression,
@@ -1939,16 +1940,15 @@ fn inert_exception_transition(statement: &Statement<'_>, state: &str) -> Option<
     exact_u64(value)
 }
 
-/// A call/getter outside the dispatcher can change a captured state
-/// binding before throwing. Only use statement-order exceptional analysis for
-/// a lexical local that cannot escape through closures or direct eval.
-/// Function parameters are excluded: in sloppy JS, `arguments` may alias
-/// parameter bindings even without an explicit lexical reference.
-fn confined_exception_state(symbol: SymbolId, scoping: &Scoping) -> bool {
+/// A private initialized lexical cell may be used by deferred code, but
+/// cannot be exposed through object-backed globals, mapped parameters or
+/// dynamic name resolution. The caller also proves the entry value and
+/// that every write lies in the initializer or this loop.
+fn private_exception_state(symbol: SymbolId, scoping: &Scoping) -> bool {
     scoping
         .symbol_flags(symbol)
         .contains(oxc_semantic::SymbolFlags::BlockScopedVariable)
-        && exception_state_is_unaliased(symbol, scoping)
+        && exception_state_has_local_storage(symbol, scoping)
 }
 
 /// Only a direct inert numeric assignment to the original lexical binding
@@ -3948,36 +3948,13 @@ struct CatchSelectorFiniteWrites<'s> {
     values: BTreeSet<u64>,
     modeled: BTreeSet<ReferenceId>,
     valid: bool,
-    nested_function_depth: usize,
 }
 
 impl<'a> Visit<'a> for CatchSelectorFiniteWrites<'_> {
-    fn visit_function(
-        &mut self,
-        function: &oxc_ast::ast::Function<'a>,
-        flags: oxc_syntax::scope::ScopeFlags,
-    ) {
-        self.nested_function_depth += 1;
-        walk::walk_function(self, function, flags);
-        self.nested_function_depth -= 1;
-    }
-
-    fn visit_arrow_function_expression(
-        &mut self,
-        function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
-        self.nested_function_depth += 1;
-        walk::walk_arrow_function_expression(self, function);
-        self.nested_function_depth -= 1;
-    }
-
     fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
         if let AssignmentTarget::AssignmentTargetIdentifier(id) = &expr.left {
             if let Some(reference) = id.reference_id.get() {
                 if self.scoping.get_reference(reference).symbol_id() == Some(self.symbol) {
-                    if self.nested_function_depth != 0 {
-                        self.valid = false;
-                    }
                     if expr.operator.as_str() == "=" {
                         if let Some(route) =
                             parse_target(&expr.right, id.name.as_str(), self.source)
@@ -4024,7 +4001,6 @@ fn finite_catch_selector_domain(
         values: BTreeSet::from([seed.initial]),
         modeled: BTreeSet::new(),
         valid: true,
-        nested_function_depth: 0,
     };
     finder.visit_while_statement(loop_stmt);
     if !finder.valid {
@@ -4057,34 +4033,42 @@ fn catch_finite_domain_always_replaces_state(
     state: &str,
     source: &str,
     scoping: &Scoping,
-    reaching: &HashMap<SymbolId, (u64, Span)>,
-    reference_spans: &HashMap<ReferenceId, Span>,
+    evidence: CatchScopeEvidence<'_>,
 ) -> bool {
-    reaching.iter().any(|(&selector, &(initial, init_span))| {
-        let Some(values) = finite_catch_selector_domain(
-            loop_stmt,
-            handler.span,
-            FiniteSelectorSeed {
-                symbol: selector,
-                initial,
-                span: init_span,
-            },
-            scoping,
-            reference_spans,
-            source,
-        ) else {
-            return false;
-        };
-        values.into_iter().all(|value| {
-            catch_block_always_replaces_state_or_exits(
-                &handler.body.body,
-                state,
-                source,
+    evidence
+        .reaching
+        .iter()
+        .any(|(&selector, &(initial, init_span))| {
+            if evidence
+                .bindings
+                .binding_has_deferred_write(scoping, selector)
+            {
+                return false;
+            }
+            let Some(values) = finite_catch_selector_domain(
+                loop_stmt,
+                handler.span,
+                FiniteSelectorSeed {
+                    symbol: selector,
+                    initial,
+                    span: init_span,
+                },
                 scoping,
-                Some((selector, value)),
-            )
+                evidence.reference_spans,
+                source,
+            ) else {
+                return false;
+            };
+            values.into_iter().all(|value| {
+                catch_block_always_replaces_state_or_exits(
+                    &handler.body.body,
+                    state,
+                    source,
+                    scoping,
+                    Some((selector, value)),
+                )
+            })
         })
-    })
 }
 
 /// An exact binding read, not a matching identifier spelling. Assignments
@@ -4119,33 +4103,30 @@ fn state_binding_read(
     reads.found
 }
 
-/// A local/parameter binding must not be captured by nested functions, or
-/// visible through direct eval/with. The caller has already excluded mapped
-/// arguments and function-local dynamic-eval aliases before CFG recovery.
-pub fn exception_state_is_unaliased(symbol: SymbolId, scoping: &Scoping) -> bool {
+fn exception_state_has_local_storage(symbol: SymbolId, scoping: &Scoping) -> bool {
     let owner = scoping.symbol_scope_id(symbol);
     if owner == scoping.root_scope_id() {
         return false;
     }
-    if scoping.scope_descendants_from_root().any(|scope| {
+    !scoping.scope_descendants_from_root().any(|scope| {
         (scope == owner || scoping.scope_is_descendant_of(scope, owner))
             && (scoping.scope_flags(scope).contains_direct_eval()
                 || scoping.scope_flags(scope).is_with())
-    }) {
-        return false;
-    }
-    scoping.get_resolved_references(symbol).all(|reference| {
-        for scope in scoping.scope_ancestors(reference.scope_id()) {
-            if scope == owner {
-                return true;
-            }
-            let flags = scoping.scope_flags(scope);
-            if flags.is_function() || flags.is_arrow() || flags.is_class_static_block() {
-                return false;
-            }
-        }
-        false
     })
+}
+
+/// Removing a state write requires more than finite reachability: an
+/// escaped callable or deferred instance initializer may read that cell.
+pub fn exception_state_is_unaliased(
+    symbol: SymbolId,
+    scoping: &Scoping,
+    bindings: &BindingFacts,
+) -> bool {
+    exception_state_has_local_storage(symbol, scoping)
+        && scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .all(|&reference| bindings.reference_is_execution_local(scoping, symbol, reference))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4313,7 +4294,9 @@ pub fn dead_intermediate_writes_in_structured_try(
     source: &str,
     catch_scope: CatchScopeEvidence<'_>,
 ) -> Vec<DeadExceptionWrite> {
-    if known_bool(&loop_stmt.test) != Some(true) || !exception_state_is_unaliased(symbol, scoping) {
+    if known_bool(&loop_stmt.test) != Some(true)
+        || !exception_state_is_unaliased(symbol, scoping, catch_scope.bindings)
+    {
         return Vec::new();
     }
     let Statement::TryStatement(protected) = &loop_stmt.body else {
@@ -4349,8 +4332,7 @@ pub fn dead_intermediate_writes_in_structured_try(
         state,
         source,
         scoping,
-        catch_scope.reaching,
-        catch_scope.reference_spans,
+        catch_scope,
     );
     if !catch_exits_or_overwrites
         || state_binding_read(symbol, scoping, |reads| {
@@ -4385,6 +4367,7 @@ pub fn dead_intermediate_writes_in_structured_try(
 /// condition's evaluation count.
 #[derive(Clone, Copy)]
 pub struct CatchScopeEvidence<'a> {
+    pub bindings: &'a BindingFacts,
     pub reaching: &'a HashMap<SymbolId, (u64, Span)>,
     pub reference_spans: &'a HashMap<ReferenceId, Span>,
 }
@@ -4592,6 +4575,7 @@ fn rewritten_exception_source(
     handler: &oxc_ast::ast::CatchClause<'_>,
     symbol: SymbolId,
     scoping: &Scoping,
+    bindings: &BindingFacts,
     source: &str,
     catch_retries_unchanged: bool,
     proof: ExceptionReachableCases<'_, '_>,
@@ -4609,7 +4593,7 @@ fn rewritten_exception_source(
     } = proof;
     let mut rewritten_source = ExceptionSourceRewrite::Unchanged;
     if !catch_retries_unchanged
-        && exception_state_is_unaliased(symbol, scoping)
+        && exception_state_is_unaliased(symbol, scoping, bindings)
         && !state_binding_read(symbol, scoping, |reads| {
             reads.visit_catch_clause(handler);
         })
@@ -4988,6 +4972,15 @@ fn exception_dispatch_setup<'a, 'ast>(
     {
         return None;
     }
+    // A deferred writer can be invoked in a different case than the one
+    // containing its source. The legacy per-case graph cannot account for
+    // these transitions; the joint finite-domain proof can.
+    if catch_scope
+        .bindings
+        .binding_has_deferred_write(scoping, symbol)
+    {
+        return None;
+    }
     let effects = ExceptionLoopEffectContext { scoping };
     if loop_stmt.test.may_have_side_effects(&effects) {
         return None;
@@ -5088,8 +5081,7 @@ fn catch_retries_current_exception_state(
             state,
             source,
             scoping,
-            catch_scope.reaching,
-            catch_scope.reference_spans,
+            catch_scope,
         )
 }
 
@@ -5123,7 +5115,7 @@ pub fn prune_exception_dispatcher(
         source,
         catch_scope,
     );
-    let confined_state = catch_retries_unchanged && confined_exception_state(symbol, scoping);
+    let confined_state = catch_retries_unchanged && private_exception_state(symbol, scoping);
     let source_cases = exception_source_case_bodies(dispatcher, state, trailing_exit)?;
 
     let mut roots = catch_roots;
@@ -5147,6 +5139,7 @@ pub fn prune_exception_dispatcher(
         handler,
         symbol,
         scoping,
+        catch_scope.bindings,
         source,
         catch_retries_unchanged,
         ExceptionReachableCases {
