@@ -86,7 +86,7 @@ fn append_expression_path(expression: &Expression<'_>, path: &mut Vec<String>) {
     }
 }
 
-fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
+fn member_path(expression: &Expression<'_>) -> Option<Vec<String>> {
     let expression = expression.without_parentheses();
     let member = if let Expression::ChainExpression(chain) = expression {
         chain.expression.as_member_expression()?
@@ -95,6 +95,10 @@ fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
     };
     let mut path = Vec::new();
     append_member_path(member, &mut path);
+    (!path.is_empty()).then_some(path)
+}
+
+fn name_from_path(path: &[String]) -> Option<String> {
     let (root, properties) = path.split_first()?;
     let mut name = String::new();
     if properties.is_empty() {
@@ -106,6 +110,10 @@ fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
         }
     }
     (name.len() <= 80 && meaningful_property_name(&name)).then_some(name)
+}
+
+fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
+    name_from_path(&member_path(expression)?)
 }
 
 fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
@@ -140,7 +148,7 @@ struct NameCandidates<'s> {
     scoping: &'s Scoping,
     by_symbol: BTreeMap<SymbolId, String>,
     has_lexical_copies: bool,
-    operations: BTreeMap<SymbolId, operations::OperationOrigin>,
+    results: BTreeMap<SymbolId, operations::ResultOrigins>,
 }
 
 impl<'a> Visit<'a> for NameCandidates<'_> {
@@ -177,9 +185,9 @@ impl<'a> Visit<'a> for NameCandidates<'_> {
                 } else if minified_binding(&binding.name) && !self.scoping.symbol_is_mutated(symbol)
                 {
                     if let Some(origin) =
-                        operations::OperationOrigin::from_initializer(initializer, self.scoping)
+                        operations::ResultOrigins::from_initializer(initializer, self.scoping)
                     {
-                        self.operations.insert(symbol, origin);
+                        self.results.insert(symbol, origin);
                     }
                 }
             }
@@ -680,7 +688,7 @@ fn rename_in_program(
         scoping,
         by_symbol: BTreeMap::new(),
         has_lexical_copies: false,
-        operations: BTreeMap::new(),
+        results: BTreeMap::new(),
     };
     candidates.visit_program(program);
     if let Some(imports) = imports {
@@ -715,7 +723,7 @@ fn rename_in_program(
         BTreeMap::new()
     };
     let operation_names =
-        operations::candidates(&candidates.operations, scoping, &options, &inherited);
+        operations::candidates(&candidates.results, scoping, &options, &inherited);
     let mut edits = Vec::<SourceEdit>::new();
     let mut count = 0;
     let mut planned = BTreeMap::<String, NameReservations>::new();
@@ -898,6 +906,78 @@ consume(a,b,c,d,e,g,h);
             output.contains("readResponseResult2 = obj?.readResponse?.()"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn joins_descriptive_roles_of_result_alternatives() {
+        for (source, expected) in [
+            (
+                "const a = flag ? request.responseCode : response.responseCode; consume(a);",
+                "const responseCode =",
+            ),
+            (
+                "const a = service.responseCode ?? 0; consume(a);",
+                "const serviceResponseCode =",
+            ),
+            (
+                "const a = payload.contentType || ''; consume(a);",
+                "const payloadContentType =",
+            ),
+            (
+                "const a = ready && service.readResponse(); consume(a);",
+                "const readResponseResult =",
+            ),
+            (
+                "const a = flag ? service.readResponse() : other.readResponse(); consume(a);",
+                "const readResponseResult =",
+            ),
+            (
+                "const a = service.readResponse() ?? undefined; consume(a);",
+                "const readResponseResult =",
+            ),
+            (
+                "const a = (prepare(), service.responseCode); consume(a);",
+                "const serviceResponseCode =",
+            ),
+            (
+                "const a = (destination = service.readResponse()); consume(a);",
+                "const readResponseResult =",
+            ),
+            (
+                "const a = (prepare(), service.readResponse)(); consume(a);",
+                "const readResponseResult =",
+            ),
+            (
+                "const a = (0, JSON.parse)(text); consume(a);",
+                "const parsedJson =",
+            ),
+            (
+                "const a = flag ? request.responseCode : 0; consume(a);",
+                "const requestResponseCode =",
+            ),
+        ] {
+            let output = named(source);
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
+    }
+
+    #[test]
+    fn joined_roles_refuse_conflicts_and_unresolved_result_alternatives() {
+        for source in [
+            "const a = flag ? request.responseCode : request.contentType; consume(a);",
+            "const a = service.readResponse() || opaque(); consume(a);",
+            "const a = service.readResponse() ?? other[key]; consume(a);",
+            "const a = flag ? service.readResponse() : other; consume(a);",
+            "const a = flag ? service.readResponse() : []; consume(a);",
+            "function f(undefined){const a = service.readResponse() ?? undefined;return a;}",
+            "let a = service.responseCode ?? 0; a = 1; consume(a);",
+            "const a = flag ? service.readResponse() : service.writeResponse(); consume(a);",
+            "const a = (0, service[key])(); consume(a);",
+            "const a = (destination += service.readResponse()); consume(a);",
+            "const a = flag && 0; consume(a);",
+        ] {
+            assert_eq!(named(source), source, "{source}");
+        }
     }
 
     #[test]

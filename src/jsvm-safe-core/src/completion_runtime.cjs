@@ -1,0 +1,66 @@
+// Test-only oracle for synthetic, bounded source transformations.
+// No recovered or external JavaScript is executed by this harness.
+const fs = require("node:fs");
+const vm = require("node:vm");
+const cases = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function encode(value) {
+  switch (typeof value) {
+    case "undefined":
+      return ["undefined"];
+    case "number":
+      return ["number", Object.is(value, -0) ? "-0" : String(value)];
+    case "bigint":
+      return ["bigint", String(value)];
+    case "string":
+    case "boolean":
+      return [typeof value, value];
+    case "object":
+      return value === null ? ["null"] : ["object", JSON.stringify(value)];
+    default:
+      throw new Error("Unsupported synthetic completion type " + typeof value);
+  }
+}
+
+function observe(source, choice, mode) {
+  const events = [];
+  const context = {
+    choice,
+    emit(label, value) {
+      events.push([label, encode(value)]);
+      return value;
+    },
+  };
+  const code = mode === "eval" ? "eval(" + JSON.stringify(source) + ")" : source;
+  const options = {};
+  options.timeout = 750;
+  let value;
+  try {
+    value = vm.runInNewContext(code, context, options);
+  } catch (error) {
+    if (error?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+      throw new Error("Unexpected timeout in bounded fixture: " + source);
+    }
+    const thrown = error && typeof error === "object" && typeof error.name === "string"
+      ? ["error", error.name, error.message]
+      : encode(error);
+    return ["throw", thrown, events];
+  }
+  return ["normal", encode(value), events];
+}
+
+const failures = [];
+let comparisons = 0;
+for (const [family, original, rewritten] of cases) {
+  for (const choice of [false, true]) {
+    for (const mode of ["script", "eval"]) {
+      const before = observe(original, choice, mode);
+      const after = observe(rewritten, choice, mode);
+      comparisons++;
+      if (JSON.stringify(before) !== JSON.stringify(after)) {
+        failures.push({ family, original, rewritten, choice, mode, before, after });
+      }
+    }
+  }
+}
+process.stdout.write(JSON.stringify({ comparisons, failures }));

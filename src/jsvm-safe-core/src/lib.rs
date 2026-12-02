@@ -8,6 +8,8 @@ mod bitwise_effects;
 mod browser_legacy;
 mod callable_observation;
 mod completion;
+#[cfg(test)]
+mod completion_runtime;
 mod constant_environment;
 mod control_flow;
 mod decoder;
