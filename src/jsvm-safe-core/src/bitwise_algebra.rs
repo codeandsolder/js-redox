@@ -170,35 +170,44 @@ impl OperandFacts<'_> {
     }
 }
 
+/// A Number is admissible only where the original syntax already applies
+/// `ToInt32`. Arithmetic operands still require the stronger signed Int32
+/// fact, so the proof never silently replaces fractional/unsigned values.
 fn bits(
     expr: &Expression<'_>,
     facts: &OperandFacts<'_>,
     used: &mut BTreeSet<SymbolId>,
+    coerced: bool,
 ) -> Option<Bits> {
     let expr = unparen(expr);
     if let Some(symbol) = facts.symbol(expr) {
-        if facts.kind(symbol) != NumericKind::Int32 {
+        let kind = facts.kind(symbol);
+        if kind != NumericKind::Int32 && !(coerced && kind.is_number()) {
             return None;
         }
         used.insert(symbol);
         return Some(Bits::Variable(symbol));
     }
-    if let Some(number) = integer_literal(expr) {
-        // ECMAScript ToInt32: modulo 2^32 followed by signed interpretation.
-        let low = u32::try_from(number.rem_euclid(1_i64 << 32)).ok()?;
-        return Some(Bits::Constant(i32::from_ne_bytes(low.to_ne_bytes())));
+    if coerced {
+        if let Some(value) = crate::value_eval::eval(expr) {
+            return Some(Bits::Constant(crate::value_eval::js_to_int32(
+                value.number(),
+            )));
+        }
     }
     match expr {
-        Expression::UnaryExpression(unary) if unary.operator.as_str() == "~" => {
-            Some(Bits::Not(Box::new(bits(&unary.argument, facts, used)?)))
-        }
-        Expression::BinaryExpression(binary) => {
-            let left = bits(&binary.left, facts, used)?;
-            let right = bits(&binary.right, facts, used)?;
+        Expression::UnaryExpression(unary) if unary.operator.as_str() == "~" => Some(Bits::Not(
+            Box::new(bits(&unary.argument, facts, used, true)?),
+        )),
+        Expression::BinaryExpression(binary)
+            if matches!(binary.operator.as_str(), "&" | "|" | "^") =>
+        {
+            let left = Box::new(bits(&binary.left, facts, used, true)?);
+            let right = Box::new(bits(&binary.right, facts, used, true)?);
             match binary.operator.as_str() {
-                "&" => Some(Bits::And(Box::new(left), Box::new(right))),
-                "|" => Some(Bits::Or(Box::new(left), Box::new(right))),
-                "^" => Some(Bits::Xor(Box::new(left), Box::new(right))),
+                "&" => Some(Bits::And(left, right)),
+                "|" => Some(Bits::Or(left, right)),
+                "^" => Some(Bits::Xor(left, right)),
                 _ => None,
             }
         }
@@ -235,7 +244,7 @@ fn form(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> Option<Form> {
             .then(|| Form::literal(number));
     }
     let mut used = BTreeSet::new();
-    let bitexpr = bits(expr, facts, &mut used)?;
+    let bitexpr = bits(expr, facts, &mut used, false)?;
     let result = Form::bitwise(bitexpr, used);
     result.bounded().then_some(result)
 }
@@ -286,7 +295,7 @@ fn simplify(expr: &Expression<'_>, source: &str, facts: &OperandFacts<'_>) -> Op
     if value.variables.is_empty() {
         return None;
     }
-    let candidate = synthesis::recover(&value, facts.scoping)?;
+    let candidate = synthesis::recover(&value, facts)?;
     (candidate.len() < fragment(source, expr.span()).len()).then_some(candidate)
 }
 
@@ -703,7 +712,10 @@ mod tests {
 
     #[test]
     fn exact_numeric_facts_across_effects_and_value_alternatives() -> Result<(), BudgetExceeded> {
-        for &(label, should_rewrite, source) in crate::completion_runtime::BITWISE_FLOW_CASES {
+        for &(label, should_rewrite, source) in crate::completion_runtime::BITWISE_FLOW_CASES
+            .iter()
+            .chain(crate::completion_runtime::BITWISE_COERCION_CASES)
+        {
             let (output, count) = recover(source)?;
             assert_eq!(count != 0, should_rewrite, "{label}: {output}");
         }
