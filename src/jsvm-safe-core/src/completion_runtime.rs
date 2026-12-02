@@ -546,3 +546,53 @@ fn node_confirms_general_bitwise_synthesis() -> Result<(), Box<dyn std::error::E
     }
     verify_runtime_cases(&cases)
 }
+
+pub const BITWISE_FLOW_CASES: &[(&str, bool, &str)] = &[
+    ("opaque-statement", true, "function f(x,y){let a=x|0;emit('opaque',x);let b=y|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("explicit-write", false, "function f(x,y){let a=x|0,b=y|0;emit('write',a='10');return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("mapped-arguments-private-locals", true, "function f(x,y){let a=x|0,b=y|0;arguments[0]='10';return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("mapped-arguments-parameters", false, "function f(a,b){a=a|0;b=b|0;arguments[0]='10';return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("strict-unmapped-parameters", true, "function f(a,b){'use strict';a=a|0;b=b|0;arguments[0]='10';return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("shadowed-arguments", true, "function f(x,y){let arguments=7;let a=x|0,b=y|0;emit('local',arguments);return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("eval-outside-binding-scope", true, "function f(x,y){eval('var other=3');{let a=x|0,b=y|0;return (a+b)-(a&b);}}emit('result',f(3,5));"),
+    ("eval-exposes-binding", false, r#"function f(x,y){let a=x|0,b=y|0;eval("a='10'");return (a+b)-(a&b);}emit('result',f(3,5));"#),
+    ("bitwise-compound", true, "function f(a,b){a|=0;b&=-1;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("compound-left-snapshot", true, "function f(x,y){let a=x|0; a|=(a='10',y);let b=y|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("compound-string-addition", false, "function f(x,y){let a=x|0;a+='10';let b=y|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("logical-compound", true, "function f(x,y){let a=x|0;a??='10';a||=y|0;let b=y|0;return (a+b)-(a&b);}emit('result',f(choice?0:3,5));"),
+    ("conditional-int32", true, "function f(x,y){let a=choice?(x|0):(y|0),b=y|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("conditional-unsigned-number", false, "function f(x,y){let a=choice?(x>>>0):(y|0),b=y|0;return (a+b)-(a&b);}emit('result',f(-1,5));"),
+    ("sequence-int32", true, "function f(x,y){let a=(emit('first',x),x|0),b=y|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("sequence-number", true, "function f(x,y){let n=(emit('first',x),x>>>0);let a=n&y,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,5));"),
+    ("unsigned-shift-one", true, "function f(x,y){let a=x>>>1,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,5));"),
+    ("unsigned-shift-wrap-zero", false, "function f(x,y){let a=x>>>32,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,5));"),
+    ("unsigned-shift-negative", true, "function f(x,y){let a=x>>>-1,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,5));"),
+    ("known-number-coercion", true, "function f(x,y){let n=+x;let a=n&y,b=y|0;return (a+b)-(a&b);}emit('result',f('3',5));"),
+    ("logical-result", true, "function f(x,y){let a=(x|0)||(y|0),b=y|0;return (a+b)-(a&b);}emit('result',f(choice?0:3,5));"),
+    ("private-script-block", true, "{let a=emit('a',3)|0,b=emit('b',5)|0,c=(a+b)-(a&b);emit('result',c);}"),
+    ("ambient-script-variables", false, "var a=emit('a',3)|0,b=emit('b',5)|0,c=(a+b)-(a&b);emit('result',c);"),
+    ("number-bigint-mixed-completion", true, "function f(x,y){let n=+x,a=n&y,b=5|0;return (a+b)-(a&b);}emit('result',f('3',choice?5:5n));"),
+];
+
+#[test]
+#[ignore = "requires Node; verify exact numeric-cell facts and normal-completion alternatives"]
+fn node_confirms_bitwise_operand_flow() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    for &(label, should_rewrite, source) in BITWISE_FLOW_CASES {
+        let recovered = deobfuscate_with_source_mode(
+            source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("bitwise-operand-flow"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        assert_eq!(
+            recovered.transforms.contains_key("bitwise_algebra"),
+            should_rewrite,
+            "{label}: {}",
+            recovered.source
+        );
+        cases.push(json!([label, source, recovered.source]));
+    }
+    verify_runtime_cases(&cases)
+}
