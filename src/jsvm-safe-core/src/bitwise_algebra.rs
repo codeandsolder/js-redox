@@ -13,7 +13,7 @@ use crate::{
     statically_resolved_symbol, BindingFacts,
 };
 use oxc_ast::ast::{AssignmentTarget, Expression, Statement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::symbol::SymbolId;
@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_VARIABLES: usize = 4;
 const MAX_TERMS: usize = 48;
-const MAX_COEFFICIENT: i64 = 64;
-const MAX_CONSTANT: i64 = 1_000_000;
+const MAX_COEFFICIENT: u64 = 64;
+const MAX_CONSTANT: u64 = 1_000_000;
 const MAX_ABS_VALUE: i64 = 1_i64 << 53;
 
 #[derive(Clone)]
@@ -90,15 +90,18 @@ impl Form {
     fn bounded(&self) -> bool {
         self.terms.len() <= MAX_TERMS
             && self.variables.len() <= MAX_VARIABLES
-            && self.constant.abs() <= MAX_CONSTANT
-            && self.terms.iter().all(|(c, _)| c.abs() <= MAX_COEFFICIENT)
+            && self.constant.unsigned_abs() <= MAX_CONSTANT
             && self
                 .terms
                 .iter()
-                .map(|(c, _)| i128::from(c.abs()))
+                .all(|(c, _)| c.unsigned_abs() <= MAX_COEFFICIENT)
+            && self
+                .terms
+                .iter()
+                .map(|(c, _)| i128::from(c.unsigned_abs()))
                 .sum::<i128>()
                 * i128::from(i32::MIN).abs()
-                + i128::from(self.constant.abs())
+                + i128::from(self.constant.unsigned_abs())
                 < i128::from(MAX_ABS_VALUE)
     }
 
@@ -341,6 +344,7 @@ fn simplify(
 fn root_assignment<'e, 'a>(
     expr: &'e Expression<'a>,
     scoping: &Scoping,
+    bindings: &BindingFacts,
 ) -> Option<(SymbolId, &'e Expression<'a>)> {
     let Expression::AssignmentExpression(assign) = unparen(expr) else {
         return None;
@@ -351,7 +355,7 @@ fn root_assignment<'e, 'a>(
     let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left else {
         return None;
     };
-    let symbol = statically_resolved_symbol(scoping, id.reference_id.get()?)?;
+    let symbol = bindings.fixed_assignment_reference(scoping, id.reference_id.get()?)?;
     Some((symbol, &assign.right))
 }
 
@@ -384,6 +388,9 @@ fn proven_number(expr: &Expression<'_>, scoping: &Scoping, numeric: &BTreeSet<Sy
 
 fn is_int32(expr: &Expression<'_>, scoping: &Scoping, numeric: &BTreeSet<SymbolId>) -> bool {
     match unparen(expr) {
+        Expression::Identifier(_) => {
+            symbol_from_expression(expr, scoping).is_some_and(|symbol| numeric.contains(&symbol))
+        }
         Expression::BinaryExpression(binary)
             if matches!(binary.operator.as_str(), "&" | "|" | "^" | "<<" | ">>") =>
         {
@@ -400,25 +407,39 @@ fn is_int32(expr: &Expression<'_>, scoping: &Scoping, numeric: &BTreeSet<SymbolI
     }
 }
 
-#[derive(Default)]
-struct NestedWrites(bool);
-
-impl<'a> Visit<'a> for NestedWrites {
-    fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
-        self.0 = true;
-        walk::walk_assignment_expression(self, it);
-    }
-
-    fn visit_update_expression(&mut self, it: &oxc_ast::ast::UpdateExpression<'a>) {
-        self.0 = true;
-        walk::walk_update_expression(self, it);
-    }
+/// Successful assignment establishes a type only for an ordinary writable
+/// private cell. Sloppy assignment to a named function expression's
+/// immutable self-binding can complete normally without changing its value.
+fn writable_int32_cell(scoping: &Scoping, bindings: &BindingFacts, symbol: SymbolId) -> bool {
+    let flags = scoping.symbol_flags(symbol);
+    flags.is_variable()
+        && !flags.is_const_variable()
+        && !flags.contains(oxc_semantic::SymbolFlags::FunctionExpression)
+        && bindings.is_private(scoping, symbol)
+        && !bindings.is_mapped_arguments_exposed(scoping, symbol)
+        && !bindings.implicit_arguments_symbol(scoping, symbol)
+        && !bindings.binding_has_deferred_write(scoping, symbol)
 }
 
-fn has_nested_writes(expr: &Expression<'_>) -> bool {
-    let mut visitor = NestedWrites::default();
-    visitor.visit_expression(expr);
-    visitor.0
+/// Semantic writes include destructuring and iteration targets, not just
+/// AssignmentExpression and UpdateExpression. Invalidate only the cells
+/// actually written, before using any input type facts about this RHS.
+struct InvalidateWrites<'a> {
+    scoping: &'a Scoping,
+    numeric: &'a mut BTreeSet<SymbolId>,
+}
+
+impl<'a> Visit<'a> for InvalidateWrites<'_> {
+    fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
+        if let Some(id) = identifier.reference_id.get() {
+            let reference = self.scoping.get_reference(id);
+            if reference.is_write() {
+                if let Some(symbol) = reference.symbol_id() {
+                    self.numeric.remove(&symbol);
+                }
+            }
+        }
+    }
 }
 
 /// Visit a straight-line statement list. Facts are invalidated at every
@@ -447,29 +468,23 @@ pub fn scan(
             numeric.clear();
             continue;
         };
-        let Some((target, rhs)) = root_assignment(&expr_stmt.expression, scoping) else {
+        let Some((target, rhs)) = root_assignment(&expr_stmt.expression, scoping, bindings) else {
             numeric.clear();
             continue;
         };
-        // A later operand evaluation may invoke a captured writer, including
-        // a class instance initializer without an Oxc function scope.
-        // Read-only captures do not invalidate primitive type facts.
-        if bindings.binding_has_deferred_write(scoping, target) {
-            numeric.clear();
-            continue;
-        }
-        if has_nested_writes(rhs) {
-            // A nested assignment or increment could invalidate *any*
-            // previously established primitive binding before the next
-            // statement. Never infer dependencies through such expressions.
-            numeric.clear();
+        if !numeric.is_empty() {
+            InvalidateWrites {
+                scoping,
+                numeric: &mut numeric,
+            }
+            .visit_expression(rhs);
         }
         if let Some(rewrite) = simplify(rhs, source, scoping, &numeric) {
             replacements.push((rhs.span(), rewrite));
         }
         let proven_int32 = is_int32(rhs, scoping, &numeric);
         numeric.remove(&target);
-        if proven_int32 {
+        if proven_int32 && writable_int32_cell(scoping, bindings, target) {
             numeric.insert(target);
         }
     }
@@ -551,6 +566,30 @@ mod tests {
             assert_eq!(count != 0, should_rewrite, "{output}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn exact_write_inventory_and_successful_cell_assignment() -> Result<(), BudgetExceeded> {
+        for (source, should_rewrite) in [
+            ("function f(x){let a,b,c;a=x|0;b=class{static{for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}", false),
+            ("function f(x){let a,b,c;a=x|0;b=class{static{for(a in {'10':1}){}}}|0;c=(a+b)-(a&b);return c;}", false),
+            ("function f(x){let a,b,c;a=x|0;b=class{static{for([a] of [['10']]){}}}|0;c=(a+b)-(a&b);return c;}", false),
+            ("function f(x,y){let a,b,c;a=x|0;b=class{static{let a;for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}", true),
+            ("function f(x,y){let a,b,c,other;a=x|0;b=(other=get(),y)|0;c=(a+b)-(a&b);return c;}", true),
+            ("function f(x,y){let a,b,c,d;a=x|0;b=y|0;d=a;c=(d+b)-(d&b);return c;}", true),
+            ("const fn=function name(x,y){let b,c;name=x|0;b=y|0;c=(name+b)-(name&b);return c;};", false),
+        ] {
+            let (output, count) = recover(source)?;
+            assert_eq!(count != 0, should_rewrite, "{output}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extreme_coefficients_are_rejected_without_overflow() {
+        let term = super::Form::bitwise(super::Bits::Constant(1), Default::default());
+        assert!(term.scaled(i64::MIN).is_none());
+        assert!(!super::Form::literal(i64::MIN).bounded());
     }
 
     #[test]

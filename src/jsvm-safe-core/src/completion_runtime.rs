@@ -460,3 +460,29 @@ fn node_confirms_bitwise_deferred_observations() -> Result<(), Box<dyn std::erro
     }
     verify_runtime_cases(&cases)
 }
+
+#[test]
+#[ignore = "requires Node; verify semantic iteration targets and writable bitwise cells"]
+fn node_confirms_bitwise_exact_writes() -> Result<(), Box<dyn std::error::Error>> {
+    let inputs = [
+        ("static-for-of", "function f(x){let a,b,c;a=x|0;b=class{static{for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("static-for-in", "function f(x){let a,b,c;a=x|0;b=class{static{for(a in {'10':1}){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("static-destructure", "function f(x){let a,b,c;a=x|0;b=class{static{for([a] of [['10']]){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("static-shadow", "function f(x){let a,b,c;a=x|0;b=class{static{let a;for(a of ['10']){emit('local',a);}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("disjoint-write", "function f(x,y){let a,b,c,other;a=x|0;b=(other=emit('other','10'),y)|0;c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
+        ("primitive-copy", "function f(x,y){let a,b,c,d;a=x|0;b=y|0;d=a;c=(d+b)-(d&b);return c;}emit('result',f(3,5));"),
+        ("immutable-name", "const fn=function name(x,y){let b,c;name=x|0;b=y|0;c=(name+b)-(name&b);return c;};emit('result',fn(3,5));"),
+    ];
+    let mut cases = Vec::new();
+    for (label, source) in inputs {
+        let recovered = deobfuscate_with_source_mode(
+            source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("bitwise-exact-writes"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        cases.push(json!([label, source, recovered.source]));
+    }
+    verify_runtime_cases(&cases)
+}
