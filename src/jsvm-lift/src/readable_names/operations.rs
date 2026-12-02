@@ -54,7 +54,7 @@ impl<'e, 'a> Operation<'e, 'a> {
             match expression.without_parentheses() {
                 Expression::AwaitExpression(awaited) => expression = &awaited.argument,
                 Expression::SequenceExpression(sequence) => {
-                    expression = sequence.expressions.last()?
+                    expression = sequence.expressions.last()?;
                 }
                 Expression::CallExpression(call) => return Some(Self::call(call)),
                 Expression::NewExpression(new) => {
@@ -300,7 +300,7 @@ fn informative_call(parts: &[&str]) -> bool {
 }
 
 /// Lower-camel source spellings while preserving acronym word boundaries:
-/// XMLHttpRequest -> xmlHttpRequest, URLSearchParams -> urlSearchParams.
+/// `XMLHttpRequest` -> `xmlHttpRequest`, `URLSearchParams` -> `urlSearchParams`.
 pub(super) fn append_name_part(output: &mut String, part: &str, first: bool) {
     if !first {
         let mut chars = part.chars();

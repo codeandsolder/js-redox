@@ -930,7 +930,7 @@ consume(a,b,c,d,e,f,g);
         let source = r"
 const a = service.readResponse(), b = service.readResponse(), c = service.readResponse();
 const d = service.readResponse(), e = a;
-const result = {responseCode:d};
+const result = { responseCode: d };
 function f(readResponseResult){const t = service.readResponse();return t + readResponseResult;}
 consume(a,b,c,d,e);
 ";
