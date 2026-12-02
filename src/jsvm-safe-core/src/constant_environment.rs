@@ -166,24 +166,12 @@ impl ProvenConstantEnvironment {
         let Some(reference) = identifier.reference_id.get() else {
             return Ok(None);
         };
-        let info = scoping.get_reference(reference);
-        let Some(symbol) = self.initialization.resolved_symbol(scoping, reference) else {
-            return Ok(None);
-        };
-        if !info.is_read() || info.is_write() {
-            return Ok(None);
-        }
-        let initialized = self
-            .initialization
-            .proves_initialized_through_observations(
-                scoping,
-                &self.reference_spans,
-                symbol,
-                info.scope_id(),
-                identifier.span,
-                budget,
-            )?;
-        Ok(initialized.then_some(symbol))
+        self.initialization.initialized_binding_reference(
+            scoping,
+            &self.reference_spans,
+            reference,
+            budget,
+        )
     }
 
     /// Resolve a lexical primitive only when its initialization is proved

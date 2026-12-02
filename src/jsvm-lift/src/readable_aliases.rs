@@ -3,18 +3,23 @@
 //! This assumes standard builtins retain their native data properties throughout
 //! the program. Never use this presentation transform for proof-gated executable
 //! output.
-use jsvm_safe_core::statically_unresolved_global_reference;
+use super::source_edits::{apply, SourceEdit};
+use jsvm_safe_core::{
+    eval_static_primitive, exact_computed_property_key, statically_unresolved_global_reference,
+    BindingFacts,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, Expression, IdentifierReference, ObjectProperty, Program,
     Statement,
 };
 use oxc_ast_visit::{walk, Visit};
-use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::symbol::SymbolId;
 use rolldown_redox::ecmascript::parse_program;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use work_budget::WorkBudget;
 
 // Generic property-chain analysis, restricted to standard intrinsic roots:
 // arbitrary object members may have getters or dynamic property mutations.
@@ -23,48 +28,63 @@ const INTRINSICS: &[&str] = &[
     "Reflect", "RegExp", "String", "Symbol",
 ];
 
-fn intrinsic_path(expr: &Expression<'_>, scoping: &Scoping) -> bool {
-    match expr {
-        Expression::Identifier(id) => id.reference_id.get().is_some_and(|r| {
-            INTRINSICS.contains(&id.name.as_str())
-                && statically_unresolved_global_reference(scoping, r)
-        }),
-        Expression::ParenthesizedExpression(p) => intrinsic_path(&p.expression, scoping),
-        Expression::StaticMemberExpression(m) => intrinsic_path(&m.object, scoping),
-        Expression::ComputedMemberExpression(m) => {
-            matches!(&m.expression, Expression::StringLiteral(s) if s.value.as_str().is_some())
-                && intrinsic_path(&m.object, scoping)
+/// The actual global root of a source member path. Dynamic member keys
+/// still identify the root for write tracking.
+fn global_root<'a>(mut expression: &'a Expression<'_>, scoping: &Scoping) -> Option<&'a str> {
+    loop {
+        expression = expression.without_parentheses();
+        if let Expression::Identifier(identifier) = expression {
+            return (INTRINSICS.contains(&identifier.name.as_str())
+                && statically_unresolved_global_reference(
+                    scoping,
+                    identifier.reference_id.get()?,
+                ))
+            .then_some(identifier.name.as_str());
         }
-        _ => false,
+        expression = expression.as_member_expression()?.object();
     }
 }
-fn root_name<'a>(expr: &'a Expression<'_>) -> Option<&'a str> {
-    match expr {
-        Expression::Identifier(id) => Some(id.name.as_str()),
-        Expression::ParenthesizedExpression(p) => root_name(&p.expression),
-        Expression::StaticMemberExpression(m) => root_name(&m.object),
-        Expression::ComputedMemberExpression(m) => root_name(&m.object),
-        _ => None,
+
+fn intrinsic_path<'a>(expression: &'a Expression<'_>, scoping: &Scoping) -> Option<&'a str> {
+    let mut current = expression.without_parentheses();
+    // An alias must name a member, not the global object itself.
+    current.as_member_expression()?;
+    while let Some(member) = current.as_member_expression() {
+        if member.optional() {
+            return None;
+        }
+        match member {
+            oxc_ast::ast::MemberExpression::StaticMemberExpression(_) => {}
+            oxc_ast::ast::MemberExpression::ComputedMemberExpression(computed) => {
+                exact_computed_property_key(&computed.expression, eval_static_primitive)?;
+            }
+            oxc_ast::ast::MemberExpression::PrivateFieldExpression(_) => return None,
+        }
+        current = member.object().without_parentheses();
     }
+    global_root(current, scoping)
 }
-// Assignment and update targets use one exact intrinsic-root parser.
-// Destructuring assignments remain unsupported by this proof.
+
+// Assignment and update targets use the same exact global identity.
+// Destructuring assignments remain outside this presentation proof.
 fn simple_assignment_root<'a>(
     target: &'a oxc_ast::ast::SimpleAssignmentTarget<'_>,
+    scoping: &Scoping,
 ) -> Option<&'a str> {
     use oxc_ast::ast::SimpleAssignmentTarget;
     match target {
-        SimpleAssignmentTarget::StaticMemberExpression(member) => root_name(&member.object),
-        SimpleAssignmentTarget::ComputedMemberExpression(member) => root_name(&member.object),
-        SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+        SimpleAssignmentTarget::StaticMemberExpression(member) => {
+            global_root(&member.object, scoping)
+        }
+        SimpleAssignmentTarget::ComputedMemberExpression(member) => {
+            global_root(&member.object, scoping)
+        }
+        SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => (INTRINSICS
+            .contains(&id.name.as_str())
+            && statically_unresolved_global_reference(scoping, id.reference_id.get()?))
+        .then_some(id.name.as_str()),
         _ => None,
     }
-}
-fn candidate(expr: &Expression<'_>, scoping: &Scoping) -> bool {
-    matches!(
-        expr,
-        Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
-    ) && intrinsic_path(expr, scoping)
 }
 struct Alias {
     symbol: SymbolId,
@@ -77,34 +97,45 @@ struct Decl {
     span: Span,
     fragments: Vec<Span>,
 }
-struct Collect<'s> {
+struct Collect<'s, 'a> {
     scoping: &'s Scoping,
+    program: &'s Program<'a>,
+    facts: Option<BindingFacts>,
     aliases: Vec<Alias>,
     declarations: BTreeMap<u32, Decl>,
 }
-impl Collect<'_> {
+impl Collect<'_, '_> {
     fn scan(&mut self, statements: &[Statement<'_>]) {
         for statement in statements {
             let Statement::VariableDeclaration(decl) = statement else {
                 continue;
             };
+            let previous = self.aliases.len();
             for var in &decl.declarations {
                 let (BindingPattern::BindingIdentifier(id), Some(value)) =
                     (&var.id, var.init.as_ref())
                 else {
                     continue;
                 };
-                if candidate(value, self.scoping) {
-                    if let Some(symbol) = id.symbol_id.get() {
-                        self.aliases.push(Alias {
-                            symbol,
-                            value: value.span(),
-                            binding: id.span,
-                            declaration: decl.span.start,
-                            root: root_name(value).unwrap_or_default().to_owned(),
-                        });
-                    }
+                let Some(root) = intrinsic_path(value, self.scoping) else {
+                    continue;
+                };
+                let facts = self
+                    .facts
+                    .get_or_insert_with(|| BindingFacts::analyze(self.program, self.scoping));
+                if let Some(symbol) = facts.stable_initializer_symbol(self.scoping, decl.kind, var)
+                {
+                    self.aliases.push(Alias {
+                        symbol,
+                        value: value.span(),
+                        binding: id.span,
+                        declaration: decl.span.start,
+                        root: root.to_owned(),
+                    });
                 }
+            }
+            if self.aliases.len() == previous {
+                continue;
             }
             self.declarations.insert(
                 decl.span.start,
@@ -116,20 +147,15 @@ impl Collect<'_> {
         }
     }
 }
-impl<'a> Visit<'a> for Collect<'_> {
-    fn visit_program(&mut self, p: &Program<'a>) {
-        self.scan(&p.body);
-        walk::walk_program(self, p);
-    }
-    fn visit_function_body(&mut self, b: &oxc_ast::ast::FunctionBody<'a>) {
-        self.scan(&b.statements);
-        walk::walk_function_body(self, b);
+impl<'a> Visit<'a> for Collect<'_, 'a> {
+    fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        self.scan(statements);
+        walk::walk_statements(self, statements);
     }
 }
 #[derive(Default)]
 struct Context {
-    refs: BTreeMap<SymbolId, Vec<Span>>,
-    reference_scopes: BTreeMap<u32, oxc_syntax::scope::ScopeId>,
+    reference_spans: HashMap<ReferenceId, Span>,
     calls: BTreeSet<u32>,
     shorthand: BTreeMap<u32, String>,
     exported: BTreeSet<SymbolId>,
@@ -150,18 +176,12 @@ impl References<'_> {
 }
 impl<'a> Visit<'a> for References<'_> {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        if let Some(reference_id) = id.reference_id.get() {
-            let reference = self.scoping.get_reference(reference_id);
-            if let Some(symbol) = reference.symbol_id() {
-                self.ctx.refs.entry(symbol).or_default().push(id.span);
-                self.ctx
-                    .reference_scopes
-                    .insert(id.span.start, reference.scope_id());
-            }
+        if let Some(reference) = id.reference_id.get() {
+            self.ctx.reference_spans.insert(reference, id.span);
         }
     }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::Identifier(id) = &call.callee {
+        if let Expression::Identifier(id) = call.callee.without_parentheses() {
             if id.name == "eval" {
                 self.ctx.dynamic = true;
             }
@@ -212,7 +232,7 @@ impl<'a> Visit<'a> for References<'_> {
         walk::walk_export_default_declaration(self, d);
     }
     fn visit_tagged_template_expression(&mut self, t: &oxc_ast::ast::TaggedTemplateExpression<'a>) {
-        if let Expression::Identifier(id) = &t.tag {
+        if let Expression::Identifier(id) = t.tag.without_parentheses() {
             if let Some(symbol) = self.symbol(id) {
                 self.ctx.tagged.insert(symbol);
             }
@@ -223,24 +243,21 @@ impl<'a> Visit<'a> for References<'_> {
         if let Some(root) = a
             .left
             .as_simple_assignment_target()
-            .and_then(simple_assignment_root)
-            .filter(|root| INTRINSICS.contains(root))
+            .and_then(|target| simple_assignment_root(target, self.scoping))
         {
             self.ctx.modified_intrinsics.insert(root.to_owned());
         }
         walk::walk_assignment_expression(self, a);
     }
     fn visit_update_expression(&mut self, u: &oxc_ast::ast::UpdateExpression<'a>) {
-        if let Some(root) =
-            simple_assignment_root(&u.argument).filter(|root| INTRINSICS.contains(root))
-        {
+        if let Some(root) = simple_assignment_root(&u.argument, self.scoping) {
             self.ctx.modified_intrinsics.insert(root.to_owned());
         }
         walk::walk_update_expression(self, u);
     }
     fn visit_unary_expression(&mut self, u: &oxc_ast::ast::UnaryExpression<'a>) {
         if u.operator.as_str() == "delete" {
-            if let Some(root) = root_name(&u.argument).filter(|root| INTRINSICS.contains(root)) {
+            if let Some(root) = global_root(&u.argument, self.scoping) {
                 self.ctx.modified_intrinsics.insert(root.to_owned());
             }
         }
@@ -252,21 +269,46 @@ impl<'a> Visit<'a> for References<'_> {
     }
 }
 
-type SourceEdit = (usize, usize, String);
-
 struct AliasEdits {
     accepted: BTreeMap<u32, Vec<Span>>,
     edits: Vec<SourceEdit>,
     count: usize,
 }
 
+fn initialized_alias_uses(
+    alias: &Alias,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+    context: &Context,
+    budget: &WorkBudget,
+) -> Option<Vec<Span>> {
+    let mut uses = Vec::new();
+    for &reference in scoping.get_resolved_reference_ids(alias.symbol) {
+        let info = scoping.get_reference(reference);
+        if info.flags().is_member_write_target()
+            || scoping
+                .find_binding(info.scope_id(), alias.root.as_str().into())
+                .is_some()
+            || facts
+                .initialized_binding_reference(scoping, &context.reference_spans, reference, budget)
+                .ok()?
+                != Some(alias.symbol)
+        {
+            return None;
+        }
+        uses.push(*context.reference_spans.get(&reference)?);
+    }
+    Some(uses)
+}
+
 fn plan_alias_edits(
     source: &str,
     program: &Program<'_>,
-    found: &Collect<'_>,
+    found: &Collect<'_, '_>,
     context: &Context,
 ) -> AliasEdits {
     let scoping = found.scoping;
+    let budget = WorkBudget::unlimited("readable alias initialization");
     let mut accepted = BTreeMap::<u32, Vec<Span>>::new();
     let mut edits = Vec::new();
     let mut count = 0;
@@ -275,13 +317,6 @@ fn plan_alias_edits(
             || context.exported.contains(&alias.symbol)
             || context.tagged.contains(&alias.symbol)
             || !scoping.symbol_redeclarations(alias.symbol).is_empty()
-            || scoping
-                .get_resolved_reference_ids(alias.symbol)
-                .iter()
-                .any(|id| {
-                    let r = scoping.get_reference(*id);
-                    r.is_write() || r.flags().is_member_write_target()
-                })
         {
             continue;
         }
@@ -312,23 +347,13 @@ fn plan_alias_edits(
         let Some(value) = source.get(alias.value.start as usize..alias.value.end as usize) else {
             continue;
         };
-        let uses = context
-            .refs
-            .get(&alias.symbol)
-            .map_or(&[][..], Vec::as_slice);
-        if uses.iter().any(|span| {
-            span.start <= alias.value.end
-                || context
-                    .reference_scopes
-                    .get(&span.start)
-                    .is_none_or(|scope| {
-                        scoping
-                            .find_binding(*scope, alias.root.as_str().into())
-                            .is_some()
-                    })
-        }) {
+        let Some(uses) = found
+            .facts
+            .as_ref()
+            .and_then(|facts| initialized_alias_uses(alias, scoping, facts, context, &budget))
+        else {
             continue;
-        }
+        };
         for span in uses {
             let replacement = context.shorthand.get(&span.start).map_or_else(
                 || {
@@ -382,20 +407,17 @@ fn rewrite_declaration(
         for fragment in remaining {
             let fragment_start = fragment.start as usize;
             let fragment_end = fragment.end as usize;
-            let mut part = source.get(fragment_start..fragment_end)?.to_owned();
-            let mut nested_edits: Vec<_> = edits
-                .iter()
-                .filter(|(s, e, _)| *s >= fragment_start && *e <= fragment_end)
-                .collect();
-            nested_edits.sort_by_key(|(s, _, _)| std::cmp::Reverse(*s));
-            let mut right = fragment_end;
-            for (s, e, new_text) in nested_edits {
-                if *s > *e || *e > right {
-                    return None;
-                }
-                part.replace_range(s - fragment_start..e - fragment_start, new_text);
-                right = *s;
+            let fragment = source.get(fragment_start..fragment_end)?;
+            let first = edits.partition_point(|(start, _, _)| *start < fragment_start);
+            let last = edits.partition_point(|(start, _, _)| *start < fragment_end);
+            let nested = edits.get(first..last)?;
+            if nested.iter().any(|(_, end, _)| *end > fragment_end) {
+                return None;
             }
+            let nested_edits = nested
+                .iter()
+                .map(|(s, e, text)| (s - fragment_start, e - fragment_start, text.as_str()));
+            let part = apply(fragment, nested_edits)?;
             parts.push(part);
         }
         format!("{prefix}{}{suffix}", parts.join(", "))
@@ -405,32 +427,43 @@ fn rewrite_declaration(
 
 impl AliasEdits {
     fn apply(self, source: &str, declarations: &BTreeMap<u32, Decl>) -> Option<String> {
-        let mut edits = self.edits;
-        // An alias may be referenced in a surviving initializer of its own
-        // declaration group. Incorporate those nested reference edits into
-        // each retained declarator before replacing the whole group.
-        // Overlapping absolute source edits would discard the whole pass.
-        let mut group_edits = Vec::new();
-        for (start, bindings) in self.accepted {
-            let group = &declarations[&start];
-            let replacement = rewrite_declaration(source, group, &bindings, &edits)?;
-            let group_start = group.span.start as usize;
-            let group_end = group.span.end as usize;
-            edits.retain(|(s, e, _)| !(*s >= group_start && *e <= group_end));
-            group_edits.push((group_start, group_end, replacement));
-        }
-        edits.extend(group_edits);
-        edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-        let mut result = source.to_string();
-        let mut right = source.len();
-        for (start, end, replacement) in edits {
-            if start > end || end > right {
+        let mut edits = BTreeMap::<usize, (usize, String)>::new();
+        for (start, end, text) in self.edits {
+            if edits.insert(start, (end, text)).is_some() {
                 return None;
             }
-            result.replace_range(start..end, &replacement);
-            right = start;
         }
-        Some(result)
+        // A retained initializer can contain another accepted declaration.
+        // Consume its edits first, then fold that replacement into the
+        // containing declaration. AST statement-list groups are disjoint
+        // or nested, so descending start order is bottom-up.
+        for (start, bindings) in self.accepted.into_iter().rev() {
+            let group = declarations.get(&start)?;
+            let group_start = group.span.start as usize;
+            let group_end = group.span.end as usize;
+            if edits
+                .range(..group_start)
+                .next_back()
+                .is_some_and(|(_, (end, _))| *end > group_start)
+            {
+                return None;
+            }
+            let nested = edits
+                .extract_if(group_start..group_end, |_, _| true)
+                .map(|(start, (end, text))| (start, end, text))
+                .collect::<Vec<_>>();
+            if nested.iter().any(|(_, end, _)| *end > group_end) {
+                return None;
+            }
+            let replacement = rewrite_declaration(source, group, &bindings, &nested)?;
+            edits.insert(group_start, (group_end, replacement));
+        }
+        apply(
+            source,
+            edits
+                .iter()
+                .map(|(start, (end, text))| (*start, *end, text.as_str())),
+        )
     }
 }
 
@@ -455,6 +488,8 @@ pub fn inline_readable_intrinsic_aliases(source: &str) -> Option<(String, usize)
         let scoping = semantic.semantic.scoping();
         let mut found = Collect {
             scoping,
+            program: &parsed.program,
+            facts: None,
             aliases: Vec::new(),
             declarations: BTreeMap::new(),
         };
@@ -532,6 +567,54 @@ mod tests {
             "{output}"
         );
     }
+    #[test]
+    fn composes_nested_declaration_edits_inside_retained_initializers() {
+        let source = "const f=Math.min, run=()=>{const g=Math.max, inner=()=>{const h=Object.keys;return h({})};return [f(1,2),g(3,4),inner()]};use(run());";
+        let output = rewrite(source);
+        for expected in [
+            "const run=()=>{const inner=()=>{;",
+            "(0, Object.keys)({})",
+            "(0, Math.min)(1,2)",
+            "(0, Math.max)(3,4)",
+        ] {
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
+        assert!(!output.contains("f=Math.min"), "{output}");
+        assert!(!output.contains("g=Math.max"), "{output}");
+        assert!(!output.contains("h=Object.keys"), "{output}");
+    }
+
+    #[test]
+    fn alias_reads_require_initialized_activation_not_textual_order() {
+        for source in [
+            "function f(){use(inner());var a=Math.min;function inner(){return a(1,2)}}",
+            "function f(){escape(inner);let a=Math.min;function inner(){return a(1,2)}}",
+            "function f(flag){if(flag){var a=Math.min;}return a(1,2)}",
+            "function f(){const a=Math.min;(eval)('a');return a(1,2)}",
+        ] {
+            assert_eq!(rewrite(source), source, "{source}");
+        }
+        for source in [
+            "function f(){function inner(){return a(1,2)}const a=Math.min;return inner()}",
+            "function f(){const a=Math.min;function inner(){return a(1,2)}return inner()}",
+            "function f(flag){if(flag){const a=Math.min;return a(1,2)}return 0}",
+            "function f(){const a=Math['m'+'in'];return (a)(1,2)}",
+            "function f(){const a=(Math.min);return (a)(1,2)}",
+        ] {
+            let output = rewrite(source);
+            assert!(!output.contains("const a="), "{source}: {output}");
+            assert!(output.contains("(0, "), "{source}: {output}");
+        }
+    }
+
+    #[test]
+    fn local_shadowed_intrinsic_writes_do_not_invalidate_global_aliases() {
+        let source = "const a=Math.min;function f(Math){Math.min=other;}use(a(1,2));";
+        let output = rewrite(source);
+        assert!(output.contains("use((0, Math.min)(1,2))"), "{output}");
+        assert!(output.contains("Math.min=other"), "{output}");
+    }
+
     #[test]
     fn literal_comment_markers_do_not_block_alias_inlining() {
         let source = "var f=Math.min, url='https://example.invalid/x/*not-a-comment*/', run=(x)=>f(x,2); use(run(1),url);";

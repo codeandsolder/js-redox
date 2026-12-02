@@ -258,7 +258,13 @@ The directory contract is intentionally simple:
   and nested bindings) and static property-reference aliases
   (`var x = Object.create` → `var objectCreate = Object.create`). These work
   with ordinary source objects and member paths, not a framework or built-in
-  whitelist. Renaming follows Oxc lexical identities and preserves shorthand
+  whitelist. Lower-priority operation-result labels preserve explicit call or
+  construction origins, including recovered local/import aliases, exact
+  computed keys, await and sequence-result wrappers. Ordinary unshadowed
+  intrinsic names can receive compact conventional labels; none of these
+  labels is a proven type or value. Metadata, export/property roles and
+  stable copies take precedence. Renaming follows Oxc lexical identities
+  and preserves shorthand
   object keys and public export names through explicit aliases. Existing
   meaningful identifiers, name collisions, reserved words and dynamic scopes
   are respected. The presentation layer also eliminates redundant aliases of
@@ -267,7 +273,11 @@ The directory contract is intentionally simple:
   A formerly detached call stays detached as (0, Object.create)(...), so its
   receiver is not accidentally rebound. It rejects alias writes/redeclarations,
   exports, dynamic scope, shadowed intrinsics, direct local builtin mutations,
-  and conditionally initialized aliases. This last simplification deliberately
+  and reads whose initialization cannot be proved. The initialization proof
+  follows closure creation and all possible observations of a private hoisted
+  callable rather than relying on textual declaration order. Nested declaration
+  edits compose from the inside out; source edits use validated original-byte
+  ranges. Alias elimination deliberately
   assumes standard intrinsic members have not been monkeypatched by other
   scripts and are ordinary native data properties: it is for source reading,
   **not a proof of cross-script runtime equivalence**. Arbitrary object

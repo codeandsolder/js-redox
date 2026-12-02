@@ -433,6 +433,42 @@ impl BindingFacts {
         false
     }
 
+    /// Identify an initialized lexical read, including captured observations
+    /// through a private hoisted callable. The reference spans must come
+    /// from this same AST/semantic snapshot. Reading a member-write receiver
+    /// is permitted; callers that require an unmodified object must separately
+    /// exclude such uses.
+    ///
+    /// # Errors
+    /// Returns the caller's budget error if observation proof is exhausted.
+    pub fn initialized_binding_reference(
+        &self,
+        scoping: &Scoping,
+        reference_spans: &HashMap<ReferenceId, Span>,
+        reference: ReferenceId,
+        budget: &work_budget::WorkBudget,
+    ) -> Result<Option<SymbolId>, work_budget::BudgetExceeded> {
+        let Some(symbol) = self.resolved_symbol(scoping, reference) else {
+            return Ok(None);
+        };
+        let info = scoping.get_reference(reference);
+        if !info.is_read() || info.is_write() {
+            return Ok(None);
+        }
+        let Some(&span) = reference_spans.get(&reference) else {
+            return Ok(None);
+        };
+        let initialized = self.proves_initialized_through_observations(
+            scoping,
+            reference_spans,
+            symbol,
+            info.scope_id(),
+            span,
+            budget,
+        )?;
+        Ok(initialized.then_some(symbol))
+    }
+
     /// Discharge initialization through the creation of a closure or all
     /// observations of a private, uniquely instantiated hoisted callable. A function value
     /// cannot execute before it has been created or made available. For a
