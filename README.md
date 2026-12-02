@@ -131,13 +131,22 @@ than silently burning the iteration limit. Cycle reports include the first
 and repeated iteration, period and source digest; they are distinct from an
 ordinary unchanged fixed point. Static decoder recovery uses the same guard.
 A bounded bitwise algebra pass recovers simpler 32-bit formulas from
-symbol-resolved, locally established primitive Int32 assignments. It compares
-linear combinations of bitwise Boolean expressions against shorter formulas
-using an exhaustive per-bit identity check (not random sampling), while
-rejecting possible BigInt/object coercions, direct eval, captured bindings,
-intervening writes, potentially observable negative zero, and arithmetic
-outside the exact JS Number range. This can turn obfuscated byte composition
-into ordinary `low | high` without special-casing any provider or function.
+symbol-resolved, locally established primitive Int32 facts. It derives
+Boolean truth tables for each output bit of an exact linear combination of
+bitwise expressions, using the signed weight of the sign bit. Up to four
+input symbols are supported: all Boolean assignments are evaluated in
+parallel as 16-bit selector masks. Relative to the all-zero input, each
+input-bit contribution must preserve or toggle only its corresponding
+output bit; carries, borrows and non-Int32 results outside that certificate
+are rejected. Equal truth tables are grouped into arbitrary word masks.
+Memoized Boolean decomposition and mask composition choose the shortest
+of the generated formulas, emitting it only if shorter than the input.
+This is exhaustive equivalence within the admitted arithmetic domain,
+not a proof of globally minimal expression size. Possible BigInt/object
+coercions, direct eval, deferred writes, potentially observable negative
+zero and arithmetic outside the exact JS Number range remain excluded.
+This can turn obfuscated byte composition into ordinary `low | high`
+without special-casing any provider or function.
 A complementary effect-preserving algebra pass rewrites bounded affine
 combinations involving complemented bitwise XOR, retaining the original
 number and evaluation order of JavaScript coercions even when operand values

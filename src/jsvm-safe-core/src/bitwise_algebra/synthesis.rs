@@ -11,7 +11,7 @@ use oxc_semantic::Scoping;
 use oxc_syntax::symbol::SymbolId;
 use std::collections::BTreeMap;
 
-fn signed_mask(mask: u32) -> i32 {
+const fn signed_mask(mask: u32) -> i32 {
     i32::from_ne_bytes(mask.to_ne_bytes())
 }
 
@@ -540,7 +540,7 @@ mod tests {
 
     fn random_bits(state: &mut u64, variables: &[SymbolId], depth: usize) -> super::super::Bits {
         use super::super::Bits;
-        if depth == 0 || next_word(state) & 3 == 0 {
+        if depth == 0 || next_word(state).trailing_zeros() >= 2 {
             return if next_word(state) & 1 == 0 {
                 Bits::Constant(signed_mask(next_word(state)))
             } else {
