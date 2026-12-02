@@ -370,3 +370,31 @@ fn node_confirms_exception_catch_parameter_effects() -> Result<(), Box<dyn std::
     }
     verify_runtime_cases(&cases)
 }
+
+const DEFERRED_STATE_CASES: &[(&str, &str)] = &[
+    ("class-field-read", "function f(){let state=1;class Snapshot{x=state;}while(true)try{if(state===1){state=73;emit('snapshot',new Snapshot().x);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
+    ("private-field-read", "function f(){let state=1;class Snapshot{#x=state;get x(){return this.#x;}}while(true)try{if(state===1){state=73;emit('snapshot',new Snapshot().x);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
+    ("nested-field-read", "function f(){let state=1;class Outer{inner=class{value=state;};}while(true)try{if(state===1){state=73;let ctor=new Outer().inner;emit('snapshot',new ctor().value);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
+    ("computed-key-immediate", "function f(){let state=1;class Snapshot{[emit('key',state)]=3;}while(true)try{if(state===1){state=73;emit('snapshot',new Snapshot()[1]);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
+    ("static-initializer-immediate", "function f(){let state=1;class Snapshot{static value=state;}while(true)try{if(state===1){state=73;emit('snapshot',Snapshot.value);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
+    ("deferred-class-write", "function f(){let state=1,C;while(true)try{if(state===1){C=class{x=(state=3);};state=2;}else if(state===2){new C();throw 0;}else if(state===3)return 'done';else if(state===99)return 'dead';}catch(e){}}f();"),
+    ("deferred-closure-write", "function f(){let state=1,change;while(true)try{if(state===1){change=()=>{state=3;};state=2;}else if(state===2){change();throw 0;}else if(state===3)return 'done';else if(state===99)return 'dead';}catch(e){}}f();"),
+];
+
+#[test]
+#[ignore = "requires Node; verify deferred state reads and writes across dispatch boundaries"]
+fn node_confirms_deferred_state_observations() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    for &(label, source) in DEFERRED_STATE_CASES {
+        let recovered = deobfuscate_with_source_mode(
+            source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("deferred-state-observations"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        println!("{label}: {:?}\n{}", recovered.transforms, recovered.source);
+        cases.push(json!([label, source, recovered.source]));
+    }
+    verify_runtime_cases(&cases)
+}

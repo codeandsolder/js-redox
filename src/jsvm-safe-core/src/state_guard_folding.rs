@@ -13,6 +13,7 @@ use crate::{
     statement_hazards::DeclarationHazard,
     statically_resolved_symbol,
     value_eval::{eval, inert_literal_value, Value},
+    BindingFacts,
 };
 use oxc_ast::ast::{AssignmentTarget, Expression, Statement};
 use oxc_semantic::Scoping;
@@ -101,6 +102,7 @@ pub fn fold_adjacent_state_guard(
     after: &Statement<'_>,
     source: &str,
     scoping: &Scoping,
+    bindings: &BindingFacts,
 ) -> Option<(Span, String, SymbolId)> {
     let Statement::IfStatement(branch) = before else {
         return None;
@@ -117,7 +119,7 @@ pub fn fold_adjacent_state_guard(
     let (test_symbol, tested_value) = numeric_guard_label(&guard.test, scoping)?;
     if yes_symbol != no_symbol
         || yes_symbol != test_symbol
-        || !exception_state_is_unaliased(yes_symbol, scoping)
+        || !exception_state_is_unaliased(yes_symbol, scoping, bindings)
     {
         return None;
     }

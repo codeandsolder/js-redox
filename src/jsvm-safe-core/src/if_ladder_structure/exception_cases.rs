@@ -248,7 +248,7 @@ pub fn prune(
     if let Some(finalizer) = &protected.finalizer {
         collect_ladders(&finalizer.body, &state, &mut opaque, &mut ladders);
     }
-    if ladders.is_empty() || !confined_exception_state(symbol, context.scoping) {
+    if ladders.is_empty() || !confined_exception_state(symbol, context.scoping, context.bindings) {
         return None;
     }
     // One finite domain covers all protected regions, including writes

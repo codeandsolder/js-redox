@@ -897,6 +897,15 @@ that would overwrite the last result. Original lexical bodies, catch
 entry points and exception-visible writes are retained. Disposal and
 control-transfer relocation hazards exclude affected cases.
 
+State confinement distinguishes lexical containment from execution
+ownership. Nonstatic class field initializers can read or mutate outer
+cells later, just like nested callables; their computed names and static
+initializers execute immediately. Shared binding facts track the deferred
+initializer region and its exact referenced symbol. Deferred writes
+invalidate the case-local transition/exception-root proof, while
+deferred reads retain intermediate state writes that a constructor
+could observe.
+
 Numeric-state control-flow recovery also structures single-entry reducible
 cycles with early exits from the middle of their bodies. The original
 state-transition graph determines a common exit; every emitted path must
