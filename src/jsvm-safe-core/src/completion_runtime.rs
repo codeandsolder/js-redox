@@ -1,0 +1,131 @@
+//! Differential audit of composed statement rewrites, including their
+//! actually observable script/direct-eval completion and effects.
+use crate::{deobfuscate_with_source_mode, SafeSourceMode};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    process::{Command, Stdio},
+};
+use work_budget::WorkBudget;
+
+const BASES: &[(&str, &str)] = &[
+    ("remove_inert_literal_statement", "1;"),
+    ("remove_empty_block_statement", "emit('value',7);{}"),
+    ("flatten_redundant_block", "{{emit('nested',-0);}}"),
+    ("dead_numeric_state_write", "{let q;q=7;}"),
+    ("dead_branch", "if(true){emit('selected',-0);}else{emit('discarded',4);}"),
+    ("normalize_empty_if", "if(emit('test',choice)){}else{}"),
+    ("normalize_empty_if", "if(emit('test',choice)){}else{emit('other',false);}"),
+    ("constant_switch", "switch(1){case 0:emit('skip',8);break;case 1:emit('case',-0);break;}"),
+    ("constant_switch", "switch(3){case 1:emit('skip',8);}"),
+    ("constant_switch", "switch(1){case 1:emit('fall',7);default:;}"),
+    ("boolean_switch_structured", "switch(!!choice){case true:emit('case',-0);break;case false:;}"),
+    ("boolean_switch_structured", "switch(!!choice){case (emit('label',0),true):emit('body',7);break;default:;}"),
+    ("boolean_switch_structured", "switch(!!choice){case true:emit('yes',1);break;case emit('dynamic',false):;break;default:emit('default',3);}"),
+    ("never_entered_loop", "while(false){emit('skip',9);}"),
+    ("single_iteration_while", "while(true){emit('while',-0);break;}"),
+    ("single_iteration_while", "while(true){break;}"),
+    ("single_iteration_do_while", "do{emit('do',NaN);}while(false);"),
+    ("single_iteration_do_while", "do{}while(false);"),
+    ("single_iteration_for", "for(emit('init',1);true;emit('update',2)){emit('for',-0);break;}"),
+    ("single_iteration_for", "for(var q=emit('init',1);true;emit('update',2)){break;}"),
+    ("single_iteration_for", "for(let q=emit('init',1);true;emit('update',2)){emit('for',q);break;}"),
+    ("effect_statement_lowering", "(emit('prefix',1),choice)&&(emit('body',-0),7);"),
+    ("effect_statement_lowering", "choice?(emit('yes',2),-0):(emit('no',3),void 0);"),
+    ("if_test_sequence_lowering", "if((emit('test',0),choice)){emit('body',2);}"),
+    ("if_guard_binary_left_sequence_lowering", "if((emit('left',0),choice)===true){emit('body',2);}"),
+    ("if_guard_member_prefix_lowering", "if((emit('object',0),{value:choice}).value){emit('body',2);}"),
+    ("if_binary_rhs_effect_lifting", "if(choice===(emit('right',0),true)){emit('body',2);}"),
+    ("assignment_conditional_lowering", "{let q=0;q=choice?(emit('yes',2),4):(emit('no',3),5);}"),
+    ("member_object_sequence_lowering", "{let obj={};(emit('object',0),obj).value=emit('assigned',7);}"),
+    ("empty_iife_eliminated", "(function(){})(emit('arg',9));"),
+    ("ordered_switch_unflatten", "for(let a=[1,2],i=0;i<a.length;){switch(a[i++]){case 1:emit('A',1);continue;case 2:;break;}break;}"),
+    ("if_ladder_structured", "{let s;for(s=1;s!=9;)if(s==1){emit('first',3);s=2;}else if(s==2){let q=(s=9,[]);}}"),
+    ("dead_branch", "try{if(true){throw 7;}}catch(e){emit('catch',e);}"),
+    ("dead_branch", "OUTER:{if(true){emit('before',-0);break OUTER;}emit('unreachable',0);}"),
+    ("single_iteration_while", "OUTER:{while(true){if(choice){emit('abrupt',7);break OUTER;}emit('body',-0);break;}}"),
+];
+
+/// The same transform is observed in a direct statement list, through Empty
+/// inheritance, under normal/abrupt labels, in try/finally, and across a
+/// repeated loop accumulator. The matrix contains only finite programs.
+fn contexts(base: &str) -> [String; 11] {
+    [
+        format!("17;\n{base}"),
+        format!("17;\n{base}\n;var unused;"),
+        format!("17;\n{base}\n42;"),
+        format!("17;{{\n{base}\n}}"),
+        format!("17;OUT:{{\n{base}\nbreak OUT;}}"),
+        format!("17;try{{\n{base}\n}}finally{{emit('finally',8);}}"),
+        format!("17;try{{emit('try',3);}}finally{{\n{base}\n}}"),
+        format!("17;if(choice){{\n{base}\n}}else{{emit('alternate',-0);}}"),
+        format!("17;switch(1){{case 1:{{\n{base}\n}}break;}}"),
+        format!("17;for(let i=0;i<2;i++){{if(i===0){{emit('first',17);}}else{{\n{base}\n}}}}"),
+        format!("17;OUT:{{try{{\n{base}\n}}finally{{if(choice){{emit('abrupt',5);break OUT;}}}}}}"),
+    ]
+}
+
+#[test]
+#[ignore = "requires Node; differential audit of specialized statement completion"]
+fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut cases = Vec::new();
+    let mut covered = BTreeMap::<&str, usize>::new();
+    for &(family, base) in BASES {
+        let count = covered.entry(family).or_default();
+        for source in contexts(base) {
+            let result = deobfuscate_with_source_mode(
+                &source,
+                32,
+                SafeSourceMode::CommonJs,
+                &WorkBudget::unlimited("specialized-statement-completion-matrix"),
+            )?
+            .ok_or_else(|| {
+                std::io::Error::other(format!("Valid synthetic source rejected: {source}"))
+            })?;
+            *count += result.transforms.get(family).copied().unwrap_or(0);
+            cases.push(json!([family, source, result.source]));
+        }
+    }
+    let mut child = Command::new("node")
+        .arg("-e")
+        .arg(include_str!("completion_runtime.cjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing oracle stdin"))?;
+    serde_json::to_writer(stdin, &cases)?;
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["comparisons"], json!(cases.len() * 4));
+    assert_eq!(
+        report["failures"],
+        json!([]),
+        "{}",
+        serde_json::to_string_pretty(&report)?
+    );
+    let absent = covered
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(family, _)| *family)
+        .collect::<Vec<_>>();
+    assert!(
+        absent.is_empty(),
+        "Expected transform families not exercised: {absent:?}; {covered:?}"
+    );
+    println!(
+        "{} cases, {} comparisons, actual transform coverage: {covered:?}",
+        cases.len(),
+        cases.len() * 4
+    );
+    Ok(())
+}
