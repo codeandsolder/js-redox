@@ -1101,6 +1101,50 @@ fn numeric_helper_expression(
     }
 }
 
+// Distinguish linear combinations of Boolean terms from the broad numeric
+// discovery grammar. This is a syntactic candidate, not an equivalence or
+// operand-type proof. In particular, shifts and arithmetic inside Boolean
+// terms belong to the generic numeric-helper inventory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericShape {
+    Constant,
+    Boolean,
+    Linear,
+    Other,
+}
+
+fn linear_numeric_shape(expression: &Expression<'_>) -> NumericShape {
+    use NumericShape::{Boolean, Constant, Linear, Other};
+    match expression {
+        Expression::NumericLiteral(_) => Constant,
+        Expression::Identifier(_) => Boolean,
+        Expression::ParenthesizedExpression(node) => linear_numeric_shape(&node.expression),
+        Expression::UnaryExpression(node) => {
+            let inner = linear_numeric_shape(&node.argument);
+            match (node.operator.as_str(), inner) {
+                ("+" | "-", Constant) => Constant,
+                ("+" | "-", Boolean | Linear) => Linear,
+                ("~", Constant) => Constant,
+                ("~", Boolean) => Boolean,
+                _ => Other,
+            }
+        }
+        Expression::BinaryExpression(node) => {
+            let left = linear_numeric_shape(&node.left);
+            let right = linear_numeric_shape(&node.right);
+            match (node.operator.as_str(), left, right) {
+                ("+" | "-" | "*", Constant, Constant) => Constant,
+                ("&" | "|" | "^", Constant, Constant) => Constant,
+                ("&" | "|" | "^", Boolean | Constant, Boolean | Constant) => Boolean,
+                ("+" | "-", Boolean | Linear | Constant, Boolean | Linear | Constant) => Linear,
+                ("*", Constant, Boolean | Linear) | ("*", Boolean | Linear, Constant) => Linear,
+                _ => Other,
+            }
+        }
+        _ => Other,
+    }
+}
+
 fn detect_mba_helper(function: &Function<'_>) -> Option<StructuralSignal> {
     let params = simple_function_params(function)?;
     if params.is_empty() || params.len() > 3 {
@@ -1122,12 +1166,16 @@ fn detect_mba_helper(function: &Function<'_>) -> Option<StructuralSignal> {
         return None;
     }
     Some(StructuralSignal {
-        kind: "mba_helper",
+        kind: if linear_numeric_shape(expression) == NumericShape::Linear {
+            "mba_helper"
+        } else {
+            "numeric_helper"
+        },
         weight: 2 + capped_u32(stats.bitwise, 5),
         span: function.span,
         subject: function_subject(function),
         detail: format!(
-            "tiny pure numeric helper with {} operation(s), {} bitwise",
+            "numeric-expression helper with {} operation(s), {} bitwise",
             stats.operations, stats.bitwise
         ),
     })
