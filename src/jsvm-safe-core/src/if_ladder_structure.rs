@@ -27,6 +27,8 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 
+pub mod exception_cases;
+
 #[derive(Debug, Clone)]
 enum Next {
     State(u64),
@@ -1771,7 +1773,24 @@ struct ExceptionStateWrites<'s> {
     unsafe_write: bool,
 }
 
-impl ExceptionStateWrites<'_> {
+impl<'s> ExceptionStateWrites<'s> {
+    const fn new(
+        symbol: SymbolId,
+        state_name: &'s str,
+        scoping: &'s Scoping,
+        source: &'s str,
+    ) -> Self {
+        Self {
+            symbol,
+            state_name,
+            scoping,
+            source,
+            targets: BTreeSet::new(),
+            modeled_writes: BTreeSet::new(),
+            unsafe_write: false,
+        }
+    }
+
     /// Every semantic write to the state binding inside a case/catch must be
     /// represented by a successfully parsed finite numeric assignment.
     /// This includes destructuring, iteration targets and other AST shapes
@@ -1924,35 +1943,10 @@ fn inert_exception_transition(statement: &Statement<'_>, state: &str) -> Option<
 /// Function parameters are excluded: in sloppy JS, `arguments` may alias
 /// parameter bindings even without an explicit lexical reference.
 fn confined_exception_state(symbol: SymbolId, scoping: &Scoping) -> bool {
-    let binding_scope = scoping.symbol_scope_id(symbol);
-    if binding_scope == scoping.root_scope_id()
-        || !scoping
-            .symbol_flags(symbol)
-            .contains(oxc_semantic::SymbolFlags::BlockScopedVariable)
-    {
-        return false;
-    }
-    if scoping.scope_descendants_from_root().any(|scope| {
-        (scope == binding_scope || scoping.scope_is_descendant_of(scope, binding_scope))
-            && (scoping.scope_flags(scope).contains_direct_eval()
-                || scoping.scope_flags(scope).is_with())
-    }) {
-        return false;
-    }
-    scoping.get_resolved_references(symbol).all(|reference| {
-        for scope in scoping.scope_ancestors(reference.scope_id()) {
-            if scope == binding_scope {
-                return true;
-            }
-            let flags = scoping.scope_flags(scope);
-            if flags.is_function() || flags.is_arrow() || flags.is_class_static_block() {
-                // Any nested closure, including a read-only one, can leak
-                // access or call code that mutates a captured state.
-                return false;
-            }
-        }
-        false
-    })
+    scoping
+        .symbol_flags(symbol)
+        .contains(oxc_semantic::SymbolFlags::BlockScopedVariable)
+        && exception_state_is_unaliased(symbol, scoping)
 }
 
 /// Only a direct inert numeric assignment to the original lexical binding
@@ -2020,15 +2014,8 @@ impl SequentialExceptionScan<'_> {
         if self.has_state_write(statement.span()) {
             return false;
         }
-        let mut writes = ExceptionStateWrites {
-            symbol: self.symbol,
-            state_name: self.state,
-            scoping: self.scoping,
-            source: self.source,
-            targets: BTreeSet::new(),
-            modeled_writes: BTreeSet::new(),
-            unsafe_write: false,
-        };
+        let mut writes =
+            ExceptionStateWrites::new(self.symbol, self.state, self.scoping, self.source);
         writes.visit_statement(statement);
         !writes.unsafe_write && writes.targets.is_empty()
     }
@@ -2037,15 +2024,8 @@ impl SequentialExceptionScan<'_> {
         if self.has_state_write(expression.span()) {
             return false;
         }
-        let mut writes = ExceptionStateWrites {
-            symbol: self.symbol,
-            state_name: self.state,
-            scoping: self.scoping,
-            source: self.source,
-            targets: BTreeSet::new(),
-            modeled_writes: BTreeSet::new(),
-            unsafe_write: false,
-        };
+        let mut writes =
+            ExceptionStateWrites::new(self.symbol, self.state, self.scoping, self.source);
         writes.visit_expression(expression);
         !writes.unsafe_write && writes.targets.is_empty()
     }
@@ -4166,6 +4146,12 @@ pub fn exception_state_is_unaliased(symbol: SymbolId, scoping: &Scoping) -> bool
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DeadExceptionWrite {
+    pub span: Span,
+    pub value: Span,
+}
+
 /// Backwards may-liveness over original structured statements. Unsupported
 /// control-flow shapes are conservatively live. A direct primitive assignment
 /// kills the earlier value only after the proof establishes its new value is
@@ -4176,7 +4162,7 @@ fn dead_exception_state_writes(
     live_after: bool,
     symbol: SymbolId,
     scoping: &Scoping,
-    dead: &mut Vec<Span>,
+    dead: &mut Vec<DeadExceptionWrite>,
     case_labels: &BTreeSet<u64>,
 ) -> bool {
     match statement {
@@ -4217,13 +4203,16 @@ fn dead_exception_state_writes(
                     && inert_literal_value(&assignment.right)
                     && number(&assignment.right).is_some()
                 {
-                    // An assignment expression statement has no observable
-                    // completion value in its surrounding function body.
+                    // A dead cell write can still supply an observable
+                    // statement value. Retain the proven inert RHS span.
                     if !live_after
                         && number(&assignment.right)
                             .is_some_and(|value| !case_labels.contains(&value))
                     {
-                        dead.push(expr.span);
+                        dead.push(DeadExceptionWrite {
+                            span: expr.span,
+                            value: assignment.right.span(),
+                        });
                     }
                     return false;
                 }
@@ -4321,7 +4310,7 @@ pub fn dead_intermediate_writes_in_structured_try(
     scoping: &Scoping,
     source: &str,
     catch_scope: CatchScopeEvidence<'_>,
-) -> Vec<Span> {
+) -> Vec<DeadExceptionWrite> {
     if known_bool(&loop_stmt.test) != Some(true) || !exception_state_is_unaliased(symbol, scoping) {
         return Vec::new();
     }
@@ -4380,7 +4369,7 @@ pub fn dead_intermediate_writes_in_structured_try(
     for statement in &protected.block.body {
         dead_exception_state_writes(statement, true, symbol, scoping, &mut dead, &labels.labels);
     }
-    dead.sort_by_key(|span| (span.start, span.end));
+    dead.sort_by_key(|write| (write.span.start, write.span.end));
     dead.dedup();
     dead
 }
@@ -4558,15 +4547,8 @@ fn reachable_exception_states(
                     // A conditional, expression-nested or otherwise
                     // unsequenced write can throw before or after any of its
                     // finite state assignments. Keep all possible values.
-                    let mut state_writes = ExceptionStateWrites {
-                        symbol,
-                        state_name: state,
-                        scoping,
-                        source,
-                        targets: BTreeSet::new(),
-                        modeled_writes: BTreeSet::new(),
-                        unsafe_write: false,
-                    };
+                    let mut state_writes =
+                        ExceptionStateWrites::new(symbol, state, scoping, source);
                     state_writes.visit_statement(body);
                     if !state_writes.accounts_for_writes(body.span(), reference_spans) {
                         return None;
@@ -4639,10 +4621,10 @@ fn rewritten_exception_source(
         }
         if !dead.is_empty() {
             let mut replacement = source.to_owned();
-            dead.sort_by_key(|span| std::cmp::Reverse(span.start));
-            for span in dead {
-                let start = usize::try_from(span.start).ok()?;
-                let end = usize::try_from(span.end).ok()?;
+            dead.sort_by_key(|write| std::cmp::Reverse(write.span.start));
+            for write in dead {
+                let start = usize::try_from(write.span.start).ok()?;
+                let end = usize::try_from(write.span.end).ok()?;
                 let width = end.checked_sub(start)?;
                 if width == 0
                     || !replacement.is_char_boundary(start)
@@ -4952,9 +4934,7 @@ fn render_exception_pruned(context: ExceptionRenderContext<'_, '_>) -> Option<St
     // Unreachable var declarations still create function-scoped bindings.
     // Annex B function declarations have separate binding rules, so keep
     // such a dispatcher unchanged rather than silently discarding them.
-    if hoisted.unsupported || hoisted.function_declaration {
-        return None;
-    }
+    let declarations = hoisted.into_declarations()?;
     if (alternatives.len() == dispatch_case_count
         && retargeted.is_empty()
         && completion_tail.is_empty())
@@ -4975,13 +4955,7 @@ fn render_exception_pruned(context: ExceptionRenderContext<'_, '_>) -> Option<St
     for (_, test, completion) in completion_tail {
         write!(&mut text, "\nif ({test}) {completion}").ok()?;
     }
-    if !hoisted.names.is_empty() {
-        text = format!(
-            "var {};\n{text}",
-            hoisted.names.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    Some(text)
+    Some(declarations + &text)
 }
 
 /// The lexical try/catch, trailing terminal guard and every possible
@@ -5043,15 +5017,7 @@ fn exception_dispatch_setup<'a, 'ast>(
     };
     let handler = protected.handler.as_ref()?;
 
-    let mut writes = ExceptionStateWrites {
-        symbol,
-        state_name: state,
-        scoping,
-        source,
-        targets: BTreeSet::new(),
-        modeled_writes: BTreeSet::new(),
-        unsafe_write: false,
-    };
+    let mut writes = ExceptionStateWrites::new(symbol, state, scoping, source);
     writes.visit_statement(dispatcher);
     if !writes.accounts_for_writes(dispatcher.span(), catch_scope.reference_spans) {
         return None;
@@ -5283,6 +5249,22 @@ pub struct HoistedVars {
     pub function_declaration: bool,
 }
 
+impl HoistedVars {
+    fn into_declarations(self) -> Option<String> {
+        if self.unsupported || self.function_declaration {
+            return None;
+        }
+        Some(if self.names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "var {};\n",
+                self.names.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+    }
+}
+
 /// Destructuring is only syntax for introducing several bindings: retain
 /// all those names even when the initializer itself cannot execute.
 #[derive(Default)]
@@ -5330,17 +5312,7 @@ impl<'a> Visit<'a> for HoistedVars {
 pub fn hoisted_var_declarations(body: &Statement<'_>) -> Option<String> {
     let mut hoisted = HoistedVars::default();
     hoisted.visit_statement(body);
-    if hoisted.unsupported || hoisted.function_declaration {
-        return None;
-    }
-    Some(if hoisted.names.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "var {};\n",
-            hoisted.names.into_iter().collect::<Vec<_>>().join(", ")
-        )
-    })
+    hoisted.into_declarations()
 }
 
 /// Source loop Completion values, retained by the bounded (state, V) proof.

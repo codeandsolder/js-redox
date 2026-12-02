@@ -153,6 +153,14 @@ pub fn seed_undefined(body: &str) -> String {
     format!("{{\nvoid 0;\n{body}\n}}")
 }
 
+/// Restore a proven common normal loop result after an independent
+/// effect/control-flow rewrite. Parenthesize the primitive so a string
+/// cannot become a directive. Abrupt returns/throws bypass this suffix;
+/// the caller's certificate must exclude escaping break/continue.
+pub fn restore_normal_exit(code: &str, value: &str) -> String {
+    format!("{{\n{code}\n;\n({value});\n}}")
+}
+
 /// Selecting a known branch must preserve both `UpdateEmpty` and the statement
 /// grammar around it. Simple value-producing/abrupt statements need no seed;
 /// an explicit terminator prevents new ASI continuations after a removed else.

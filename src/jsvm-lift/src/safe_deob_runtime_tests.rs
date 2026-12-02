@@ -329,10 +329,11 @@ fn assert_exception_state_contract(file: &str, outcome: &SafeDeobOutcome) {
                 "{file}: {:#?}",
                 report.transforms
             );
-            // Two assignments are proven dead; five observable writes
-            // survive catch reads, implicit retry, closure capture,
-            // the normal state guard and mapped-arguments alias.
-            assert_eq!(outcome.source.matches("state = 73;").count(), 5);
+            // The deterministic guard is folded before state liveness.
+            // Four observable writes remain: catch reads, implicit retry,
+            // closure capture and mapped-arguments alias. The safe-core
+            // regression separately asserts the expected write per function.
+            assert_eq!(outcome.source.matches("state = 73;").count(), 4);
         }
         "exception-state-multi-entry-cycle.js" | "exception-state-multi-entry-branching.js" => {
             assert_eq!(count(report, "exception_state_pruned"), 1, "{file}");
