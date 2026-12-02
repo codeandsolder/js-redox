@@ -231,6 +231,27 @@ fn node_confirms_live_exception_pruning() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Node; check exceptional state writes and captured values"]
+fn node_confirms_exception_state_write_liveness() -> Result<(), Box<dyn std::error::Error>> {
+    let source = include_str!(
+        "../../../corpus/generated/reversible-obfuscation/exception-state-write-liveness.js"
+    );
+    let recovered = deobfuscate_with_source_mode(
+        source,
+        16,
+        SafeSourceMode::CommonJs,
+        &WorkBudget::unlimited("exception-state-write-liveness"),
+    )?
+    .ok_or("Valid write-liveness fixture rejected")?;
+    let capture = "const console={log(...values){emit('log',values);}};\n";
+    verify_runtime_cases(&[json!([
+        "exception-state-write-liveness",
+        format!("{capture}{source}"),
+        format!("{capture}{}", recovered.source)
+    ])])
+}
+
 const CERTIFIED_EXCEPTION_CASES: &[(&str, &str)] = &[
     ("negative-zero", "{let state=1;while(true)try{if(state===1)state=2;else if(state===2)state=3;else if(state===3)throw 7;else if(state===99)state=3;}catch(e){-0;break;}}"),
     ("string", "{let state=1;while(true)try{if(state===1)state=2;else if(state===2)state=3;else if(state===3)throw 7;else if(state===99)state=3;}catch(e){'done';break;}}"),

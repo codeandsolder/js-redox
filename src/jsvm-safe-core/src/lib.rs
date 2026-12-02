@@ -6428,12 +6428,28 @@ mod tests {
             unreachable!("valid source");
         };
         assert_eq!(source.matches("state = 73;").count(), 7);
-        assert_eq!(
-            result.source.matches("state = 73;").count(),
-            5,
-            "only the two exception-safe writes may be removed: {}",
-            result.source
-        );
+        // The deterministic liveBranch test can now be resolved before
+        // structural recovery, making its intermediate write dead as well.
+        for (name, expected) in [
+            ("safe", 0),
+            ("catchReads", 1),
+            ("catchReplaces", 0),
+            ("catchImplicitlyRetries", 1),
+            ("capturedState", 1),
+            ("liveBranch", 0),
+            ("mappedArgument", 1),
+        ] {
+            let (_, body) = result
+                .source
+                .split_once(&format!("function {name}("))
+                .unwrap();
+            let body = body.split("\nfunction ").next().unwrap();
+            assert_eq!(
+                body.matches("state = 73;").count(),
+                expected,
+                "{name}: {body}"
+            );
+        }
         assert!(result.transforms.contains_key("exception_state_pruned"));
         assert!(result.source.contains("catch-read:"));
         assert!(result.source.contains("arguments[0]"));
