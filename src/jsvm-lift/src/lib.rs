@@ -66,6 +66,7 @@ pub mod readable_names;
 mod runtime_coverage;
 mod runtime_identity;
 pub mod safe_deob;
+mod source_edits;
 pub mod source_graph;
 pub mod source_materialize;
 pub mod source_tree_aliases;

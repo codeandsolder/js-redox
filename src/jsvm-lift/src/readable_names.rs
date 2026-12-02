@@ -3,12 +3,16 @@
 //!
 //! This is ONLY a presentation transform for `src/_readable/`.
 //! `src/_deobfuscated/` keeps the semantics-preserving original names.
-use jsvm_safe_core::{eval_static_primitive, statically_resolved_symbol};
+use super::source_edits::{apply_owned, SourceEdit};
+use jsvm_safe_core::{
+    eval_static_primitive, exact_computed_property_key, statically_resolved_symbol,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, BindingProperty, CallExpression,
     CatchClause, ExportNamedDeclaration, Expression, IdentifierReference, ImportDeclaration,
-    ImportDeclarationSpecifier, ModuleExportName, ObjectProperty, Program, VariableDeclarator,
+    ImportDeclarationSpecifier, MemberExpression, ModuleExportName, ObjectProperty, Program,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -41,13 +45,22 @@ const fn minified_binding(name: &str) -> bool {
     name.len() <= 3
 }
 
+fn exact_member_key(member: &MemberExpression<'_>) -> Option<String> {
+    match member {
+        MemberExpression::StaticMemberExpression(member) => Some(member.property.name.to_string()),
+        MemberExpression::ComputedMemberExpression(member) => {
+            exact_computed_property_key(&member.expression, eval_static_primitive)
+        }
+        MemberExpression::PrivateFieldExpression(_) => None,
+    }
+}
+
 /// Keep the contiguous, statically named suffix of a property path. A
 /// minified receiver, dynamic index or arbitrary receiver expression does
 /// not invalidate the explicit property names that follow it.
 fn append_member_path(member: &oxc_ast::ast::MemberExpression<'_>, path: &mut Vec<String>) {
     append_expression_path(member.object(), path);
-    if let Some(name) = operations::member_key(member).filter(|name| meaningful_property_name(name))
-    {
+    if let Some(name) = exact_member_key(member).filter(|name| meaningful_property_name(name)) {
         path.push(name);
         return;
     }
@@ -110,7 +123,7 @@ fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
 }
 
 fn assignment_property_name(target: &AssignmentTarget<'_>) -> Option<String> {
-    operations::member_key(target.as_member_expression()?)
+    exact_member_key(target.as_member_expression()?)
 }
 
 fn property_binding_identifier<'a, 'ast>(
@@ -709,7 +722,7 @@ fn rename_in_program(
     };
     let operation_names =
         operations::candidates(&candidates.operations, scoping, &options, &inherited);
-    let mut edits = Vec::<(usize, usize, String)>::new();
+    let mut edits = Vec::<SourceEdit>::new();
     let mut count = 0;
     let mut planned = BTreeMap::<String, NameReservations>::new();
     // Reserve direct source evidence before inherited aliases. A copied
@@ -756,17 +769,7 @@ fn rename_in_program(
     if count == 0 {
         return None;
     }
-    edits.sort_by_key(|item| std::cmp::Reverse(item.0));
-    let mut result = source.to_string();
-    let mut end = source.len();
-    for (start, stop, new_name) in edits {
-        if start > stop || stop > end || source.get(start..stop).is_none() {
-            return None;
-        }
-        result.replace_range(start..stop, &new_name);
-        end = start;
-    }
-    Some((result, count))
+    Some((apply_owned(source, &edits)?, count))
 }
 
 /// Readability-only transformation: original executable deobfuscation output

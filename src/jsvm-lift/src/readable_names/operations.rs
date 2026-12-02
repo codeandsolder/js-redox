@@ -3,11 +3,9 @@
 //! Names describe the source operation, not a proven type, return value,
 //! effect or callee identity. Existing source metadata and outgoing roles
 //! are deliberately stronger evidence.
-use super::{meaningful_property_name, minified_binding};
-use jsvm_safe_core::{
-    eval_static_primitive, exact_computed_property_key, statically_resolved_symbol,
-};
-use oxc_ast::ast::{ChainElement, Expression, MemberExpression};
+use super::{exact_member_key, meaningful_property_name, minified_binding};
+use jsvm_safe_core::statically_resolved_symbol;
+use oxc_ast::ast::{ChainElement, Expression};
 use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::BTreeMap;
@@ -27,16 +25,6 @@ pub(super) struct OperationOrigin {
     kind: OperationKind,
     root: Option<Root>,
     suffix: Vec<String>,
-}
-
-pub(super) fn member_key(member: &MemberExpression<'_>) -> Option<String> {
-    match member {
-        MemberExpression::StaticMemberExpression(member) => Some(member.property.name.to_string()),
-        MemberExpression::ComputedMemberExpression(member) => {
-            exact_computed_property_key(&member.expression, eval_static_primitive)
-        }
-        MemberExpression::PrivateFieldExpression(_) => None,
-    }
 }
 
 /// Follow result-bearing source wrappers without assuming the operation
@@ -83,7 +71,8 @@ impl OperationOrigin {
                 callee.as_member_expression()
             };
             let Some(member) = member else { break None };
-            let Some(key) = member_key(member).filter(|key| meaningful_property_name(key)) else {
+            let Some(key) = exact_member_key(member).filter(|key| meaningful_property_name(key))
+            else {
                 break None;
             };
             suffix.push(key);

@@ -209,7 +209,7 @@ fn exact_member_key(member: &MemberExpression<'_>) -> Option<String> {
     if member.optional() {
         return None;
     }
-    super::operations::member_key(member)
+    super::exact_member_key(member)
 }
 
 /// Identity decorators must return the actual parameter cell, with every

@@ -252,7 +252,7 @@ impl<'a> Visit<'a> for References<'_> {
     }
 }
 
-type SourceEdit = (usize, usize, String);
+use super::source_edits::{apply, apply_owned, SourceEdit};
 
 struct AliasEdits {
     accepted: BTreeMap<u32, Vec<Span>>,
@@ -382,20 +382,12 @@ fn rewrite_declaration(
         for fragment in remaining {
             let fragment_start = fragment.start as usize;
             let fragment_end = fragment.end as usize;
-            let mut part = source.get(fragment_start..fragment_end)?.to_owned();
-            let mut nested_edits: Vec<_> = edits
+            let fragment = source.get(fragment_start..fragment_end)?;
+            let nested_edits = edits
                 .iter()
                 .filter(|(s, e, _)| *s >= fragment_start && *e <= fragment_end)
-                .collect();
-            nested_edits.sort_by_key(|(s, _, _)| std::cmp::Reverse(*s));
-            let mut right = fragment_end;
-            for (s, e, new_text) in nested_edits {
-                if *s > *e || *e > right {
-                    return None;
-                }
-                part.replace_range(s - fragment_start..e - fragment_start, new_text);
-                right = *s;
-            }
+                .map(|(s, e, text)| (s - fragment_start, e - fragment_start, text.as_str()));
+            let part = apply(fragment, nested_edits)?;
             parts.push(part);
         }
         format!("{prefix}{}{suffix}", parts.join(", "))
@@ -420,17 +412,7 @@ impl AliasEdits {
             group_edits.push((group_start, group_end, replacement));
         }
         edits.extend(group_edits);
-        edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-        let mut result = source.to_string();
-        let mut right = source.len();
-        for (start, end, replacement) in edits {
-            if start > end || end > right {
-                return None;
-            }
-            result.replace_range(start..end, &replacement);
-            right = start;
-        }
-        Some(result)
+        apply_owned(source, &edits)
     }
 }
 
