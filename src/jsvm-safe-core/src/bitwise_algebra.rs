@@ -312,7 +312,7 @@ fn root_assignment<'e, 'a>(
 /// On normal completion, mixed Number/BigInt arithmetic either produced a
 /// Number or threw. Addition needs two Number operands because it may
 /// concatenate strings. Unsigned right shift always produces a Number,
-/// and a nonzero effective shift bounds the result by i32::MAX.
+/// and a nonzero effective shift bounds the result by `i32::MAX`.
 fn binary_kind(
     operator: &str,
     left: NumericKind,
@@ -441,7 +441,7 @@ impl Int32Flow<'_> {
         }
     }
 
-    fn facts(&self) -> OperandFacts<'_> {
+    const fn facts(&self) -> OperandFacts<'_> {
         OperandFacts {
             scoping: self.scoping,
             bindings: self.bindings,
