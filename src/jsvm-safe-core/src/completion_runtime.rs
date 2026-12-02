@@ -437,3 +437,26 @@ fn node_confirms_deferred_state_observations() -> Result<(), Box<dyn std::error:
     }
     verify_runtime_cases(&cases)
 }
+
+#[test]
+#[ignore = "requires Node; verify deferred operand writes during bitwise algebra recovery"]
+fn node_confirms_bitwise_deferred_observations() -> Result<(), Box<dyn std::error::Error>> {
+    let inputs = [
+        ("bitwise-instance-write", "function f(x,y){let a,b,c;class C{value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
+        ("bitwise-private-write", "function f(x,y){let a,b,c;class C{#value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
+        ("bitwise-instance-read", "function f(x,y){let a,b,c;class C{value=a;valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
+        ("bitwise-readonly-closure", "function f(x,y){let a,b,c;let read=()=>a;a=x|0;b=(read(),y)|0;c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
+    ];
+    let mut cases = Vec::new();
+    for (label, source) in inputs {
+        let recovered = deobfuscate_with_source_mode(
+            source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("bitwise-deferred-observations"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        cases.push(json!([label, source, recovered.source]));
+    }
+    verify_runtime_cases(&cases)
+}

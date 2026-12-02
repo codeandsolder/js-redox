@@ -623,7 +623,12 @@ impl Collector<'_, '_> {
         {
             // Dynamic eval, mapped arguments, and dynamic with-environments
             // may alter bindings outside the visible statement list.
-            for (span, expression) in bitwise_algebra::scan(statements, self.source, self.scoping) {
+            for (span, expression) in bitwise_algebra::scan(
+                statements,
+                self.source,
+                self.scoping,
+                &self.constants.initialization,
+            ) {
                 self.push(span, expression, "bitwise_algebra");
             }
         }
