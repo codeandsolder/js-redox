@@ -709,14 +709,14 @@ impl Collector<'_, '_> {
                         }
                     }
                 }
-                if while_allowed && !live {
+                if while_allowed && matches!(&loop_stmt.body, Statement::TryStatement(_)) {
                     let unsigned = reaching
                         .iter()
                         .filter_map(|(&symbol, &(value, span))| {
                             Some((symbol, (exact_u64(value)?, span)))
                         })
                         .collect();
-                    self.reconstruct_exception_reaching_while(loop_stmt, &unsigned);
+                    self.reconstruct_exception_reaching_while(loop_stmt, &unsigned, live);
                 }
             }
             if let Statement::ForStatement(loop_stmt) = stmt {
@@ -765,6 +765,7 @@ impl Collector<'_, '_> {
         &mut self,
         loop_stmt: &oxc_ast::ast::WhileStatement<'_>,
         reaching: &HashMap<SymbolId, (u64, Span)>,
+        completion_live: bool,
     ) {
         if let Statement::TryStatement(protected) = &loop_stmt.body {
             let mut rewritten = false;
@@ -774,24 +775,45 @@ impl Collector<'_, '_> {
                 {
                     continue;
                 }
-                let state = self.scoping.symbol_name(symbol);
-                if let Some(code) = if_ladder_structure::prune_exception_dispatcher(
-                    loop_stmt,
-                    state,
-                    initial,
-                    symbol,
-                    self.scoping,
-                    self.source,
-                    if_ladder_structure::CatchScopeEvidence {
-                        reaching,
-                        reference_spans: self.reference_spans,
-                    },
-                ) {
-                    if let Some(dispatcher) = protected.block.body.first() {
-                        self.push(dispatcher.span(), code, "exception_state_pruned");
-                        rewritten = true;
-                        break;
-                    }
+                let replacement = if completion_live {
+                    if_ladder_structure::live_exception::prune(
+                        loop_stmt,
+                        symbol,
+                        initial,
+                        if_ladder_structure::live_exception::Context {
+                            scoping: self.scoping,
+                            source: self.source,
+                            bindings: &self.constants.initialization,
+                            reference_spans: self.reference_spans,
+                            budget: self.budget,
+                        },
+                    )
+                    .map(|(span, code)| (span, code, "live_exception_case_pruned"))
+                } else {
+                    if_ladder_structure::prune_exception_dispatcher(
+                        loop_stmt,
+                        self.scoping.symbol_name(symbol),
+                        initial,
+                        symbol,
+                        self.scoping,
+                        self.source,
+                        if_ladder_structure::CatchScopeEvidence {
+                            reaching,
+                            reference_spans: self.reference_spans,
+                        },
+                    )
+                    .and_then(|code| {
+                        Some((
+                            protected.block.body.first()?.span(),
+                            code,
+                            "exception_state_pruned",
+                        ))
+                    })
+                };
+                if let Some((span, code, kind)) = replacement {
+                    self.push(span, code, kind);
+                    rewritten = true;
+                    break;
                 }
             }
             // On subsequent fixed-point passes a recovered multi-entry
@@ -799,7 +821,7 @@ impl Collector<'_, '_> {
             // recognizer no longer matches its case shape. Reuse the
             // same exceptional liveness proof on that structured AST.
             // Never emit overlapping rewrites with a CFG reduction.
-            if !rewritten {
+            if !rewritten && !completion_live {
                 for (&symbol, &(_, init_span)) in reaching {
                     if !self.safe_numeric_state_binding(symbol)
                         || !self.reaching_state_is_stable(symbol, init_span, loop_stmt.span)

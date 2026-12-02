@@ -27,6 +27,8 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 
+pub(super) mod live_exception;
+
 #[derive(Debug, Clone)]
 enum Next {
     State(u64),
@@ -4952,9 +4954,7 @@ fn render_exception_pruned(context: ExceptionRenderContext<'_, '_>) -> Option<St
     // Unreachable var declarations still create function-scoped bindings.
     // Annex B function declarations have separate binding rules, so keep
     // such a dispatcher unchanged rather than silently discarding them.
-    if hoisted.unsupported || hoisted.function_declaration {
-        return None;
-    }
+    let declarations = hoisted.into_declarations()?;
     if (alternatives.len() == dispatch_case_count
         && retargeted.is_empty()
         && completion_tail.is_empty())
@@ -4975,13 +4975,7 @@ fn render_exception_pruned(context: ExceptionRenderContext<'_, '_>) -> Option<St
     for (_, test, completion) in completion_tail {
         write!(&mut text, "\nif ({test}) {completion}").ok()?;
     }
-    if !hoisted.names.is_empty() {
-        text = format!(
-            "var {};\n{text}",
-            hoisted.names.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    Some(text)
+    Some(declarations + &text)
 }
 
 /// The lexical try/catch, trailing terminal guard and every possible
@@ -5283,6 +5277,22 @@ pub struct HoistedVars {
     pub function_declaration: bool,
 }
 
+impl HoistedVars {
+    fn into_declarations(self) -> Option<String> {
+        if self.unsupported || self.function_declaration {
+            return None;
+        }
+        Some(if self.names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "var {};\n",
+                self.names.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+    }
+}
+
 /// Destructuring is only syntax for introducing several bindings: retain
 /// all those names even when the initializer itself cannot execute.
 #[derive(Default)]
@@ -5330,17 +5340,7 @@ impl<'a> Visit<'a> for HoistedVars {
 pub fn hoisted_var_declarations(body: &Statement<'_>) -> Option<String> {
     let mut hoisted = HoistedVars::default();
     hoisted.visit_statement(body);
-    if hoisted.unsupported || hoisted.function_declaration {
-        return None;
-    }
-    Some(if hoisted.names.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "var {};\n",
-            hoisted.names.into_iter().collect::<Vec<_>>().join(", ")
-        )
-    })
+    hoisted.into_declarations()
 }
 
 /// Source loop Completion values, retained by the bounded (state, V) proof.

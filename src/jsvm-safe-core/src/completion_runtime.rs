@@ -87,6 +87,25 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
             cases.push(json!([family, source, result.source]));
         }
     }
+    verify_runtime_cases(&cases)?;
+    let absent = covered
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(family, _)| *family)
+        .collect::<Vec<_>>();
+    assert!(
+        absent.is_empty(),
+        "Expected transform families not exercised: {absent:?}; {covered:?}"
+    );
+    println!(
+        "{} cases, {} comparisons, actual transform coverage: {covered:?}",
+        cases.len(),
+        cases.len() * 4
+    );
+    Ok(())
+}
+
+fn verify_runtime_cases(cases: &[Value]) -> Result<(), Box<dyn std::error::Error>> {
     let mut child = Command::new("node")
         .arg("-e")
         .arg(include_str!("completion_runtime.cjs"))
@@ -98,7 +117,7 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
         .stdin
         .take()
         .ok_or_else(|| std::io::Error::other("missing oracle stdin"))?;
-    serde_json::to_writer(stdin, &cases)?;
+    serde_json::to_writer(stdin, cases)?;
     let output = child.wait_with_output()?;
     assert!(
         output.status.success(),
@@ -113,17 +132,75 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
         "{}",
         serde_json::to_string_pretty(&report)?
     );
-    let absent = covered
-        .iter()
-        .filter(|(_, count)| **count == 0)
-        .map(|(family, _)| *family)
-        .collect::<Vec<_>>();
-    assert!(
-        absent.is_empty(),
-        "Expected transform families not exercised: {absent:?}; {covered:?}"
-    );
+    Ok(())
+}
+
+const LIVE_EXCEPTION_CASES: &[(&str, bool, &str)] = &[
+    ("empty-inheritance", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',3);state=2;}else if(state===2){emit('last',-0);let q=(state=9);}else if(state===99){emit('unreachable',5);state=9;}}catch(e){state=9;}}"),
+    ("loop-control", true, "{let state=1;while(true)try{if(state===1){if(choice){emit('branch',false);break;}state=2;continue;}else if(state===2){emit('last',-0);break;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("exception-retry", true, "{let state=1;while(true)try{if(state===1){state=2;if(choice)throw -0;state=3;continue;}else if(state===2){emit('retry',-0);break;}else if(state===3){emit('normal',false);break;}else if(state===99){emit('unreachable',5);break;}}catch(e){emit('caught',e);}}"),
+    ("finally-transition", true, "{let state=1;while(state!==9)try{if(state===1){emit('first',3);state=2;}else if(state===2){emit('normal',-0);state=9;}else if(state===3){emit('finally-route',false);state=9;}else if(state===99){emit('unreachable',5);state=9;}}finally{if(state===2&&choice)state=3;}}"),
+    ("duplicate-and-fallback", true, "{let state=1;while(state!==9)try{if(state==1){emit('first',3);state=2;}else if(state===1){emit('unreachable',1);state=unknown;}else if(state===99){emit('unreachable',5);state=9;}else{emit('fallback',-0);let q=(state=9);}}catch(e){state=9;}}"),
+    ("opaque-fallback-test", true, "{let state=1;while(state!==9)try{if(state===1){state=2;}else if(state===99){emit('unreachable',5);state=9;}else if(emit('test',choice)){emit('yes',3);state=9;}else{emit('no',4);state=9;}}catch(e){state=9;}}"),
+    ("all-absent", true, "{let state=1;while(state!==9)try{if(state===99){emit('unreachable',5);}}finally{state=9;}}"),
+    ("fallback-only", true, "{let state=1;while(state!==9)try{if(state===99){emit('unreachable',5);state=9;}else{emit('fallback',-0);let q=(state=9);}}catch(e){state=9;}}"),
+    ("hoisted-binding", true, "{let state=1;while(true)try{if(state===1){emit('type',typeof hidden);break;}else if(state===99){var hidden=emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("test-writes", true, "{let state=1;while((state=choice?2:1,true))try{if(state===1){emit('one',-0);break;}else if(state===2){emit('two',false);break;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("surrounding-statements", true, "{let state=1;while(state!==9)try{if(choice)state=2; if(state===1){emit('one',-0);}else if(state===2){emit('two',false);}else if(state===99){emit('unreachable',5);} let q=(state=9);}catch(e){state=9;}}"),
+    ("external-label", true, "OUT:{let state=1;while(true)try{if(state===1){emit('jump',-0);break OUT;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("asi-arm", true, "{let state=1;while(state!==9)try{if(state===1) state=2\nelse if(state===99) emit('unreachable',5)\nelse if(state===2) state=9\n}catch(e){state=9;}}"),
+    ("effectful-loop-test", true, "{let state=1;while(emit('test',state!==9))try{if(state===1){state=2;}else if(state===2){state=9;}else if(state===99){emit('unreachable',5);state=9;}}catch(e){state=9;}}"),
+    ("unknown-write", false, "{let state=1;while(true)try{if(state===1){state=emit('opaque',choice?2:99);continue;}else if(state===2){emit('two',-0);break;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("captured-binding", false, "{let state=1;while(true)try{if(state===1){let set=()=>{state=99;};set();continue;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("annex-b", false, "{let state=1;while(true)try{if(state===1){emit('type',typeof hidden);break;}else if(state===99){function hidden(){}emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("catch-root", false, "{let state=1;while(true)try{if(state===1){throw -0;}else if(state===99){emit('unreachable',5);break;}}catch(e){state=99;}}"),
+    ("direct-eval", false, "{let state=1;while(true)try{if(state===1){eval('state=99');continue;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
+];
+
+fn live_exception_cases() -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    for &(label, should_prune, source) in LIVE_EXCEPTION_CASES {
+        let recovered = deobfuscate_with_source_mode(
+            source,
+            32,
+            SafeSourceMode::CommonJs,
+            &WorkBudget::unlimited("live-exception-pruning"),
+        )?
+        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        assert_eq!(
+            recovered
+                .transforms
+                .contains_key("live_exception_case_pruned"),
+            should_prune,
+            "{label}: {:?} -> {}",
+            recovered.transforms,
+            recovered.source,
+        );
+        if should_prune {
+            assert!(
+                !recovered.source.contains("unreachable"),
+                "{label}: {}",
+                recovered.source
+            );
+        }
+        cases.push(json!([label, source, recovered.source]));
+    }
+    Ok(cases)
+}
+
+#[test]
+fn live_exception_pruning_respects_domain_and_completion_boundaries(
+) -> Result<(), Box<dyn std::error::Error>> {
+    live_exception_cases().map(|_| ())
+}
+
+#[test]
+#[ignore = "requires Node; check original and pruned live exception completion"]
+fn node_confirms_live_exception_pruning() -> Result<(), Box<dyn std::error::Error>> {
+    let cases = live_exception_cases()?;
+    verify_runtime_cases(&cases)?;
     println!(
-        "{} cases, {} comparisons, actual transform coverage: {covered:?}",
+        "{} cases, {} script/eval comparisons",
         cases.len(),
         cases.len() * 4
     );
