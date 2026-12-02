@@ -461,20 +461,21 @@ fn node_confirms_bitwise_deferred_observations() -> Result<(), Box<dyn std::erro
     verify_runtime_cases(&cases)
 }
 
+pub(super) const BITWISE_WRITE_CASES: &[(&str, bool, &str)] = &[
+        ("static-for-of", false, "function f(x){let a,b,c;a=x|0;b=class{static{for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("static-for-in", false, "function f(x){let a,b,c;a=x|0;b=class{static{for(a in {'10':1}){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("static-destructure", false, "function f(x){let a,b,c;a=x|0;b=class{static{for([a] of [['10']]){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("static-shadow", true, "function f(x){let a,b,c;a=x|0;b=class{static{let a;for(a of ['10']){emit('local',a);}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
+        ("disjoint-write", true, "function f(x,y){let a,b,c,other;a=x|0;b=(other=emit('other','10'),y)|0;c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
+        ("primitive-copy", true, "function f(x,y){let a,b,c,d;a=x|0;b=y|0;d=a;c=(d+b)-(d&b);return c;}emit('result',f(3,5));"),
+        ("immutable-name", false, "const fn=function name(x,y){let b,c;name=x|0;b=y|0;c=(name+b)-(name&b);return c;};emit('result',fn(3,5));"),
+ ];
+
 #[test]
 #[ignore = "requires Node; verify semantic iteration targets and writable bitwise cells"]
 fn node_confirms_bitwise_exact_writes() -> Result<(), Box<dyn std::error::Error>> {
-    let inputs = [
-        ("static-for-of", "function f(x){let a,b,c;a=x|0;b=class{static{for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
-        ("static-for-in", "function f(x){let a,b,c;a=x|0;b=class{static{for(a in {'10':1}){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
-        ("static-destructure", "function f(x){let a,b,c;a=x|0;b=class{static{for([a] of [['10']]){}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
-        ("static-shadow", "function f(x){let a,b,c;a=x|0;b=class{static{let a;for(a of ['10']){emit('local',a);}}}|0;c=(a+b)-(a&b);return c;}emit('result',f(3));"),
-        ("disjoint-write", "function f(x,y){let a,b,c,other;a=x|0;b=(other=emit('other','10'),y)|0;c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
-        ("primitive-copy", "function f(x,y){let a,b,c,d;a=x|0;b=y|0;d=a;c=(d+b)-(d&b);return c;}emit('result',f(3,5));"),
-        ("immutable-name", "const fn=function name(x,y){let b,c;name=x|0;b=y|0;c=(name+b)-(name&b);return c;};emit('result',fn(3,5));"),
-    ];
     let mut cases = Vec::new();
-    for (label, source) in inputs {
+    for &(label, _, source) in BITWISE_WRITE_CASES.iter().chain(BITWISE_INITIALIZER_CASES) {
         let recovered = deobfuscate_with_source_mode(
             source,
             32,
@@ -486,3 +487,20 @@ fn node_confirms_bitwise_exact_writes() -> Result<(), Box<dyn std::error::Error>
     }
     verify_runtime_cases(&cases)
 }
+
+pub(super) const BITWISE_INITIALIZER_CASES: &[(&str, bool, &str)] = &[
+    ("const-sequence", true, "function f(x,y){const a=x|0,b=y|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("let-sequence", true, "function f(x,y){let a=x|0,b=y|0,c=(a+b)-(a&b);return c;}emit('result',f(3,5));"),
+    ("var-with-bare-redeclaration", true, "function f(x,y){var a=x|0;var b=y|0;var a;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("typed-copy", true, "function f(x,y){const a=x|0,b=y|0,c=a;return (c+b)-(c&b);}emit('result',f(3,5));"),
+    ("unrelated-destructure", true, "function f(x,y,obj){let a=x|0,b=y|0;const {value:v}=obj;return (a+b)-(a&b);}emit('result',f(3,5,{value:7}));"),
+    ("mutating-destructure-key", false, "function f(x,y,obj){let a=x|0,b=y|0;const {[a=emit('key','10')]:v}=obj;return (a+b)-(a&b);}emit('result',f(3,5,{10:7}));"),
+    ("mutating-default", false, "function f(x,y,obj){let a=x|0,b=y|0;const {value:v=(a=emit('default','10'))}=obj;return (a+b)-(a&b);}emit('result',f(3,5,{}));"),
+    ("same-declaration-write", false, "function f(x,y){let a=x|0,b=(a=emit('changed','10'),y)|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
+    ("negative-zero", false, "function f(x){const a=-0,b=x|0;return (a+b)-b;}emit('result',f(0));"),
+    ("unsigned-not-int32", false, "function f(x,y){const a=x>>>0,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,0));"),
+    ("bigint-not-number", false, "function f(x,y){const a=x|y,b=y|x;return (a+b)-(a&b);}emit('result',f(3n,5n));"),
+    ("catch-var-target", false, "function f(x,y){var a;try{throw '10';}catch(a){var a=x|0;const b=y|0;return (a+b)-(a&b);}}emit('result',f(3,5));"),
+    ("catch-assignment", true, "function f(x,y){try{throw '10';}catch(a){a=x|0;const b=y|0;return (a+b)-(a&b);}}emit('result',f(3,5));"),
+    ("throw-value", true, "function f(x,y){const a=x|0,b=y|0;throw (a+b)-(a&b);}try{f(3,5);}catch(e){emit('result',e);}"),
+];

@@ -8,11 +8,12 @@
 //! exact, and all identifier reads must be primitive and free of effects.
 use crate::{
     bitwise_ast::{integer_literal, unparen},
-    fragment,
-    numeric::exact_i64,
-    statically_resolved_symbol, BindingFacts,
+    fragment, statically_resolved_symbol, BindingFacts,
 };
-use oxc_ast::ast::{AssignmentTarget, Expression, Statement};
+use oxc_ast::ast::{
+    AssignmentTarget, BindingPattern, Expression, Statement, VariableDeclaration,
+    VariableDeclarationKind, VariableDeclarator,
+};
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -400,20 +401,18 @@ fn is_int32(expr: &Expression<'_>, scoping: &Scoping, numeric: &BTreeSet<SymbolI
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "~" => {
             proven_number(&unary.argument, scoping, numeric)
         }
-        Expression::NumericLiteral(number) => {
-            exact_i64(number.value).is_some_and(|i| i32::try_from(i).is_ok())
-        }
-        _ => false,
+        literal => integer_literal(literal).is_some_and(|value| {
+            i32::try_from(value).is_ok() && cannot_be_negative_zero(literal, numeric, scoping)
+        }),
     }
 }
 
-/// Successful assignment establishes a type only for an ordinary writable
-/// private cell. Sloppy assignment to a named function expression's
-/// immutable self-binding can complete normally without changing its value.
-fn writable_int32_cell(scoping: &Scoping, bindings: &BindingFacts, symbol: SymbolId) -> bool {
+/// Establish a type only for an ordinary private declarative cell. Sloppy
+/// assignment to a named function expression's immutable self-binding can
+/// complete normally without changing its value.
+fn private_int32_cell(scoping: &Scoping, bindings: &BindingFacts, symbol: SymbolId) -> bool {
     let flags = scoping.symbol_flags(symbol);
-    flags.is_variable()
-        && !flags.is_const_variable()
+    (flags.is_variable() || flags.is_catch_variable())
         && !flags.contains(oxc_semantic::SymbolFlags::FunctionExpression)
         && bindings.is_private(scoping, symbol)
         && !bindings.is_mapped_arguments_exposed(scoping, symbol)
@@ -442,53 +441,160 @@ impl<'a> Visit<'a> for InvalidateWrites<'_> {
     }
 }
 
-/// Visit a straight-line statement list. Facts are invalidated at every
-/// control-flow or unmodelled statement boundary. This deliberately does not
-/// infer branch convergence, loop invariants, aliasing, or interprocedural state.
+/// Type facts belong to the normal-completion path of one statement list.
+/// The write inventory is exact even when the initializer uses a class
+/// static block, destructuring or a coercion that executes arbitrary code.
+struct Int32Flow<'s> {
+    source: &'s str,
+    scoping: &'s Scoping,
+    bindings: &'s BindingFacts,
+    numeric: BTreeSet<SymbolId>,
+    eligible_cells: BTreeMap<SymbolId, bool>,
+    replacements: Vec<(Span, String)>,
+}
+
+impl Int32Flow<'_> {
+    fn invalidate(&mut self, visit: impl FnOnce(&mut InvalidateWrites<'_>)) {
+        if !self.numeric.is_empty() {
+            visit(&mut InvalidateWrites {
+                scoping: self.scoping,
+                numeric: &mut self.numeric,
+            });
+        }
+    }
+
+    fn rewrite(&mut self, expression: &Expression<'_>) {
+        if let Some(text) = simplify(expression, self.source, self.scoping, &self.numeric) {
+            self.replacements.push((expression.span(), text));
+        }
+    }
+
+    fn evaluate(&mut self, expression: &Expression<'_>) -> bool {
+        self.invalidate(|writes| writes.visit_expression(expression));
+        self.rewrite(expression);
+        is_int32(expression, self.scoping, &self.numeric)
+    }
+
+    fn commit(&mut self, symbol: SymbolId, int32: bool) {
+        self.numeric.remove(&symbol);
+        if int32
+            && *self
+                .eligible_cells
+                .entry(symbol)
+                .or_insert_with(|| private_int32_cell(self.scoping, self.bindings, symbol))
+        {
+            self.numeric.insert(symbol);
+        }
+    }
+
+    fn declaration_targets(
+        &self,
+        kind: VariableDeclarationKind,
+        declarator: &VariableDeclarator<'_>,
+    ) -> Option<Vec<SymbolId>> {
+        declarator
+            .id
+            .get_binding_identifiers()
+            .into_iter()
+            .map(|id| {
+                if kind == VariableDeclarationKind::Var {
+                    self.bindings
+                        .var_initializer_binding_target(self.scoping, declarator, id)
+                } else {
+                    id.symbol_id.get()
+                }
+            })
+            .collect()
+    }
+
+    fn declaration(&mut self, declaration: &VariableDeclaration<'_>) {
+        if !matches!(
+            declaration.kind,
+            VariableDeclarationKind::Var
+                | VariableDeclarationKind::Let
+                | VariableDeclarationKind::Const
+        ) {
+            self.numeric.clear();
+            return;
+        }
+        for declarator in &declaration.declarations {
+            let init = declarator.init.as_ref();
+            // A bare var declaration has no runtime assignment. In contrast
+            // let without an initializer initializes its cell to undefined.
+            if declaration.kind == VariableDeclarationKind::Var && init.is_none() {
+                continue;
+            }
+            let Some(targets) = self.declaration_targets(declaration.kind, declarator) else {
+                self.numeric.clear();
+                continue;
+            };
+            let int32 = init.is_some_and(|expression| self.evaluate(expression));
+            self.invalidate(|writes| writes.visit_binding_pattern(&declarator.id));
+            // Destructuring's extracted values are not the initializer's
+            // value. Its computed keys/defaults can also write other cells.
+            let simple = matches!(&declarator.id, BindingPattern::BindingIdentifier(_));
+            for target in targets {
+                self.commit(target, simple && int32);
+            }
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>) {
+        match statement {
+            Statement::VariableDeclaration(declaration) => self.declaration(declaration),
+            Statement::ExpressionStatement(expr_stmt) => {
+                if let Some((target, rhs)) =
+                    root_assignment(&expr_stmt.expression, self.scoping, self.bindings)
+                {
+                    let int32 = self.evaluate(rhs);
+                    self.commit(
+                        target,
+                        int32 && !self.scoping.symbol_flags(target).is_const_variable(),
+                    );
+                } else {
+                    self.numeric.clear();
+                }
+            }
+            Statement::IfStatement(branch) => {
+                self.rewrite(&branch.test);
+                self.numeric.clear();
+            }
+            Statement::ReturnStatement(ret) => {
+                if let Some(argument) = &ret.argument {
+                    self.rewrite(argument);
+                }
+                self.numeric.clear();
+            }
+            Statement::ThrowStatement(throw) => {
+                self.rewrite(&throw.argument);
+                self.numeric.clear();
+            }
+            _ => self.numeric.clear(),
+        }
+    }
+}
+
+/// Visit a straight-line statement list. Facts cross ordinary declaration
+/// initializers in evaluation order and are consumed by pure expressions.
+/// Control-flow and unmodeled statement boundaries reset the type domain.
 pub fn scan(
     statements: &[Statement<'_>],
     source: &str,
     scoping: &Scoping,
     bindings: &BindingFacts,
 ) -> Vec<(Span, String)> {
-    let mut numeric = BTreeSet::<SymbolId>::new();
-    let mut replacements = Vec::new();
-    for stmt in statements {
-        if let Statement::IfStatement(if_stmt) = stmt {
-            // The condition executes before either arm. Prior sequential
-            // Number facts are valid at this point, even though the arms
-            // themselves require a full control-flow merge analysis.
-            if let Some(rewrite) = simplify(&if_stmt.test, source, scoping, &numeric) {
-                replacements.push((if_stmt.test.span(), rewrite));
-            }
-            numeric.clear();
-            continue;
-        }
-        let Statement::ExpressionStatement(expr_stmt) = stmt else {
-            numeric.clear();
-            continue;
-        };
-        let Some((target, rhs)) = root_assignment(&expr_stmt.expression, scoping, bindings) else {
-            numeric.clear();
-            continue;
-        };
-        if !numeric.is_empty() {
-            InvalidateWrites {
-                scoping,
-                numeric: &mut numeric,
-            }
-            .visit_expression(rhs);
-        }
-        if let Some(rewrite) = simplify(rhs, source, scoping, &numeric) {
-            replacements.push((rhs.span(), rewrite));
-        }
-        let proven_int32 = is_int32(rhs, scoping, &numeric);
-        numeric.remove(&target);
-        if proven_int32 && writable_int32_cell(scoping, bindings, target) {
-            numeric.insert(target);
-        }
+    let mut flow = Int32Flow {
+        source,
+        scoping,
+        bindings,
+        numeric: BTreeSet::new(),
+        eligible_cells: BTreeMap::new(),
+        replacements: Vec::new(),
+    };
+    for statement in statements {
+        flow.statement(statement);
     }
-    replacements
+    flow.replacements
 }
 
 #[cfg(test)]
@@ -570,17 +676,19 @@ mod tests {
 
     #[test]
     fn exact_write_inventory_and_successful_cell_assignment() -> Result<(), BudgetExceeded> {
-        for (source, should_rewrite) in [
-            ("function f(x){let a,b,c;a=x|0;b=class{static{for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}", false),
-            ("function f(x){let a,b,c;a=x|0;b=class{static{for(a in {'10':1}){}}}|0;c=(a+b)-(a&b);return c;}", false),
-            ("function f(x){let a,b,c;a=x|0;b=class{static{for([a] of [['10']]){}}}|0;c=(a+b)-(a&b);return c;}", false),
-            ("function f(x,y){let a,b,c;a=x|0;b=class{static{let a;for(a of ['10']){}}}|0;c=(a+b)-(a&b);return c;}", true),
-            ("function f(x,y){let a,b,c,other;a=x|0;b=(other=get(),y)|0;c=(a+b)-(a&b);return c;}", true),
-            ("function f(x,y){let a,b,c,d;a=x|0;b=y|0;d=a;c=(d+b)-(d&b);return c;}", true),
-            ("const fn=function name(x,y){let b,c;name=x|0;b=y|0;c=(name+b)-(name&b);return c;};", false),
-        ] {
+        for &(label, should_rewrite, source) in crate::completion_runtime::BITWISE_WRITE_CASES {
             let (output, count) = recover(source)?;
-            assert_eq!(count != 0, should_rewrite, "{output}");
+            assert_eq!(count != 0, should_rewrite, "{label}: {output}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn propagates_initializer_types_in_execution_order() -> Result<(), BudgetExceeded> {
+        for &(label, should_rewrite, source) in crate::completion_runtime::BITWISE_INITIALIZER_CASES
+        {
+            let (output, count) = recover(source)?;
+            assert_eq!(count != 0, should_rewrite, "{label}: {output}");
         }
         Ok(())
     }
