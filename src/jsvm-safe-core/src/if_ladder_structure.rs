@@ -4972,6 +4972,15 @@ fn exception_dispatch_setup<'a, 'ast>(
     {
         return None;
     }
+    // A deferred writer can be invoked in a different case than the one
+    // containing its source. The legacy per-case graph cannot account for
+    // these transitions; the joint finite-domain proof can.
+    if catch_scope
+        .bindings
+        .binding_has_deferred_write(scoping, symbol)
+    {
+        return None;
+    }
     let effects = ExceptionLoopEffectContext { scoping };
     if loop_stmt.test.may_have_side_effects(&effects) {
         return None;
@@ -5085,12 +5094,6 @@ pub fn prune_exception_dispatcher(
     source: &str,
     catch_scope: CatchScopeEvidence<'_>,
 ) -> Option<String> {
-    if catch_scope
-        .bindings
-        .binding_has_deferred_write(scoping, symbol)
-    {
-        return None;
-    }
     let ExceptionDispatchSetup {
         dispatcher,
         handler,
