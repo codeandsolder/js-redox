@@ -639,6 +639,8 @@ mod tests {
         }
         assert!(accepted >= 512);
         assert!(rejected > 0);
-        println!("{} coefficient proofs ({} accepted, {} rejected), {} independent whole-word checks; scalar {:?}, parallel {:?}",accepted+rejected,accepted,rejected,accepted*8,scalar,parallel);
+        let total = accepted + rejected;
+        let checks = accepted * 8;
+        println!("{total} coefficient proofs ({accepted} accepted, {rejected} rejected), {checks} independent whole-word checks; scalar {scalar:?}, parallel {parallel:?}");
     }
 }
