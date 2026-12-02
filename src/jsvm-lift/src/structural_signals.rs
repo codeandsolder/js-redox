@@ -1113,35 +1113,82 @@ enum NumericShape {
     Other,
 }
 
-fn linear_numeric_shape(expression: &Expression<'_>) -> NumericShape {
+struct NumericShapeEvidence {
+    shape: NumericShape,
+    operations: usize,
+    bitwise: usize,
+    linear_candidate: bool,
+}
+
+impl NumericShapeEvidence {
+    const fn leaf(shape: NumericShape) -> Self {
+        Self {
+            shape,
+            operations: 0,
+            bitwise: 0,
+            linear_candidate: false,
+        }
+    }
+
+    fn operation(shape: NumericShape, bitwise: bool, operands: &[Self]) -> Self {
+        let operations = 1 + operands
+            .iter()
+            .map(|operand| operand.operations)
+            .sum::<usize>();
+        let bitwise = usize::from(bitwise)
+            + operands
+                .iter()
+                .map(|operand| operand.bitwise)
+                .sum::<usize>();
+        Self {
+            shape,
+            operations,
+            bitwise,
+            linear_candidate: (shape == NumericShape::Linear && operations >= 12 && bitwise >= 4)
+                || operands.iter().any(|operand| operand.linear_candidate),
+        }
+    }
+}
+
+fn linear_numeric_shape(expression: &Expression<'_>) -> NumericShapeEvidence {
     use NumericShape::{Boolean, Constant, Linear, Other};
     match expression {
-        Expression::NumericLiteral(_) => Constant,
-        Expression::Identifier(_) => Boolean,
+        Expression::NumericLiteral(_) => NumericShapeEvidence::leaf(Constant),
+        Expression::Identifier(_) => NumericShapeEvidence::leaf(Boolean),
         Expression::ParenthesizedExpression(node) => linear_numeric_shape(&node.expression),
         Expression::UnaryExpression(node) => {
             let inner = linear_numeric_shape(&node.argument);
-            match (node.operator.as_str(), inner) {
-                ("+" | "-", Constant) => Constant,
+            let operator = node.operator.as_str();
+            let shape = match (operator, inner.shape) {
+                ("+" | "-" | "~", Constant) => Constant,
                 ("+" | "-", Boolean | Linear) => Linear,
-                ("~", Constant) => Constant,
                 ("~", Boolean) => Boolean,
                 _ => Other,
-            }
+            };
+            NumericShapeEvidence::operation(
+                shape,
+                operator == "~" && inner.shape == Boolean,
+                &[inner],
+            )
         }
         Expression::BinaryExpression(node) => {
             let left = linear_numeric_shape(&node.left);
             let right = linear_numeric_shape(&node.right);
-            match (node.operator.as_str(), left, right) {
-                ("+" | "-" | "*", Constant, Constant) => Constant,
-                ("&" | "|" | "^", Constant, Constant) => Constant,
+            let operator = node.operator.as_str();
+            let shape = match (operator, left.shape, right.shape) {
+                ("+" | "-" | "*" | "&" | "|" | "^", Constant, Constant) => Constant,
                 ("&" | "|" | "^", Boolean | Constant, Boolean | Constant) => Boolean,
                 ("+" | "-", Boolean | Linear | Constant, Boolean | Linear | Constant) => Linear,
                 ("*", Constant, Boolean | Linear) | ("*", Boolean | Linear, Constant) => Linear,
                 _ => Other,
-            }
+            };
+            NumericShapeEvidence::operation(
+                shape,
+                matches!(operator, "&" | "|" | "^") && shape == Boolean,
+                &[left, right],
+            )
         }
-        _ => Other,
+        _ => NumericShapeEvidence::leaf(Other),
     }
 }
 
@@ -1166,7 +1213,7 @@ fn detect_mba_helper(function: &Function<'_>) -> Option<StructuralSignal> {
         return None;
     }
     Some(StructuralSignal {
-        kind: if linear_numeric_shape(expression) == NumericShape::Linear {
+        kind: if linear_numeric_shape(expression).linear_candidate {
             "mba_helper"
         } else {
             "numeric_helper"
