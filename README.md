@@ -131,13 +131,22 @@ than silently burning the iteration limit. Cycle reports include the first
 and repeated iteration, period and source digest; they are distinct from an
 ordinary unchanged fixed point. Static decoder recovery uses the same guard.
 A bounded bitwise algebra pass recovers simpler 32-bit formulas from
-symbol-resolved, locally established primitive Int32 assignments. It compares
-linear combinations of bitwise Boolean expressions against shorter formulas
-using an exhaustive per-bit identity check (not random sampling), while
-rejecting possible BigInt/object coercions, direct eval, captured bindings,
-intervening writes, potentially observable negative zero, and arithmetic
-outside the exact JS Number range. This can turn obfuscated byte composition
-into ordinary `low | high` without special-casing any provider or function.
+symbol-resolved, locally established primitive Int32 facts. It derives
+Boolean truth tables for each output bit of an exact linear combination of
+bitwise expressions, using the signed weight of the sign bit. Up to four
+input symbols are supported: all Boolean assignments are evaluated in
+parallel as 16-bit selector masks. Relative to the all-zero input, each
+input-bit contribution must preserve or toggle only its corresponding
+output bit; carries, borrows and non-Int32 results outside that certificate
+are rejected. Equal truth tables are grouped into arbitrary word masks.
+Memoized Boolean decomposition and mask composition choose the shortest
+of the generated formulas, emitting it only if shorter than the input.
+This is exhaustive equivalence within the admitted arithmetic domain,
+not a proof of globally minimal expression size. Possible BigInt/object
+coercions, direct eval, deferred writes, potentially observable negative
+zero and arithmetic outside the exact JS Number range remain excluded.
+This can turn obfuscated byte composition into ordinary `low | high`
+without special-casing any provider or function.
 A complementary effect-preserving algebra pass rewrites bounded affine
 combinations involving complemented bitwise XOR, retaining the original
 number and evaluation order of JavaScript coercions even when operand values
@@ -912,9 +921,18 @@ does not infer outgoing edges from arms with ambiguous spellings;
 such an arm may still be the final member of a proven chain.
 
 The same execution-boundary facts protect straight-line bitwise
-integer algebra: deferred writes can invalidate an operand's Int32
+integer algebra. Deferred writes can invalidate an operand's Int32
 type before a later coercion or call, whereas read-only captures
-cannot change that type.
+cannot change that type. Semantic write references (including
+destructuring and iteration targets inside immediate class execution)
+invalidate only the affected cells. A successful assignment establishes
+a type only for an ordinary writable private binding, not the immutable
+self-name of a sloppy function expression. Declaration initializers
+establish types in evaluation order using exact binding targets;
+unrelated destructuring preserves facts but its computed keys and
+defaults can invalidate them. The algebra proof consumes these facts
+in assignment/initializer expressions, pure guards and return/throw
+values, preserving signed-zero and Number/BigInt distinctions.
 
 Numeric-state control-flow recovery also structures single-entry reducible
 cycles with early exits from the middle of their bodies. The original
