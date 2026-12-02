@@ -1178,8 +1178,9 @@ fn linear_numeric_shape(expression: &Expression<'_>) -> NumericShapeEvidence {
             let shape = match (operator, left.shape, right.shape) {
                 ("+" | "-" | "*" | "&" | "|" | "^", Constant, Constant) => Constant,
                 ("&" | "|" | "^", Boolean | Constant, Boolean | Constant) => Boolean,
-                ("+" | "-", Boolean | Linear | Constant, Boolean | Linear | Constant) => Linear,
-                ("*", Constant, Boolean | Linear) | ("*", Boolean | Linear, Constant) => Linear,
+                ("+" | "-", Boolean | Linear | Constant, Boolean | Linear | Constant)
+                | ("*", Constant, Boolean | Linear)
+                | ("*", Boolean | Linear, Constant) => Linear,
                 _ => Other,
             };
             NumericShapeEvidence::operation(
