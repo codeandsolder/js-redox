@@ -3,6 +3,7 @@
 //! This assumes standard builtins retain their native data properties throughout
 //! the program. Never use this presentation transform for proof-gated executable
 //! output.
+use super::source_edits::{apply, apply_owned, SourceEdit};
 use jsvm_safe_core::statically_unresolved_global_reference;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -251,8 +252,6 @@ impl<'a> Visit<'a> for References<'_> {
         walk::walk_with_statement(self, w);
     }
 }
-
-use super::source_edits::{apply, apply_owned, SourceEdit};
 
 struct AliasEdits {
     accepted: BTreeMap<u32, Vec<Span>>,

@@ -4,8 +4,11 @@
 //! effect or callee identity. Existing source metadata and outgoing roles
 //! are deliberately stronger evidence.
 use super::{exact_member_key, meaningful_property_name, minified_binding};
-use jsvm_safe_core::statically_resolved_symbol;
-use oxc_ast::ast::{ChainElement, Expression};
+use jsvm_safe_core::{
+    eval_static_primitive, statically_resolved_symbol, statically_unresolved_global_reference,
+    StaticPrimitiveValue,
+};
+use oxc_ast::ast::{Argument, ChainElement, Expression};
 use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::BTreeMap;
@@ -19,46 +22,73 @@ enum OperationKind {
 struct Root {
     spelling: String,
     symbol: Option<SymbolId>,
+    global: bool,
 }
 
 pub(super) struct OperationOrigin {
     kind: OperationKind,
     root: Option<Root>,
     suffix: Vec<String>,
+    builtin_role: Option<String>,
 }
 
-/// Follow result-bearing source wrappers without assuming the operation
-/// actually executes. In particular a sequence's result is its last operand.
-fn operation<'e, 'a>(
-    expression: &'e Expression<'a>,
-) -> Option<(OperationKind, &'e Expression<'a>)> {
-    let mut expression = expression;
-    loop {
-        match expression.without_parentheses() {
-            Expression::AwaitExpression(awaited) => expression = &awaited.argument,
-            Expression::SequenceExpression(sequence) => expression = sequence.expressions.last()?,
-            Expression::CallExpression(call) => return Some((OperationKind::Call, &call.callee)),
-            Expression::NewExpression(new) => return Some((OperationKind::Construct, &new.callee)),
-            Expression::ChainExpression(chain) => {
-                let ChainElement::CallExpression(call) = &chain.expression else {
-                    return None;
-                };
-                return Some((OperationKind::Call, &call.callee));
+struct Operation<'e, 'a> {
+    kind: OperationKind,
+    callee: &'e Expression<'a>,
+    arguments: &'e [Argument<'a>],
+}
+
+impl<'e, 'a> Operation<'e, 'a> {
+    fn call(call: &'e oxc_ast::ast::CallExpression<'a>) -> Self {
+        Self {
+            kind: OperationKind::Call,
+            callee: &call.callee,
+            arguments: &call.arguments,
+        }
+    }
+
+    /// Follow result-bearing source wrappers without assuming the
+    /// operation actually executes or a call result has a particular type.
+    fn from_expression(mut expression: &'e Expression<'a>) -> Option<Self> {
+        loop {
+            match expression.without_parentheses() {
+                Expression::AwaitExpression(awaited) => expression = &awaited.argument,
+                Expression::SequenceExpression(sequence) => {
+                    expression = sequence.expressions.last()?
+                }
+                Expression::CallExpression(call) => return Some(Self::call(call)),
+                Expression::NewExpression(new) => {
+                    return Some(Self {
+                        kind: OperationKind::Construct,
+                        callee: &new.callee,
+                        arguments: &new.arguments,
+                    })
+                }
+                Expression::ChainExpression(chain) => {
+                    let ChainElement::CallExpression(call) = &chain.expression else {
+                        return None;
+                    };
+                    return Some(Self::call(call));
+                }
+                _ => return None,
             }
-            _ => return None,
         }
     }
 }
 
 impl OperationOrigin {
     pub(super) fn from_initializer(expression: &Expression<'_>, scoping: &Scoping) -> Option<Self> {
-        let (kind, mut callee) = operation(expression)?;
+        let operation = Operation::from_expression(expression)?;
+        let mut callee = operation.callee;
         let mut suffix = Vec::new();
         let root = loop {
             callee = callee.without_parentheses();
             if let Expression::Identifier(identifier) = callee {
                 break Some(Root {
                     spelling: identifier.name.to_string(),
+                    global: identifier.reference_id.get().is_some_and(|reference| {
+                        statically_unresolved_global_reference(scoping, reference)
+                    }),
                     symbol: identifier
                         .reference_id
                         .get()
@@ -82,7 +112,17 @@ impl OperationOrigin {
             return None;
         }
         suffix.reverse();
-        Some(Self { kind, root, suffix })
+        let builtin_role = root.as_ref().and_then(|root| {
+            (root.global && matches!(operation.kind, OperationKind::Call))
+                .then(|| intrinsic_role(&root.spelling, &suffix, operation.arguments))
+                .flatten()
+        });
+        Some(Self {
+            kind: operation.kind,
+            root,
+            suffix,
+            builtin_role,
+        })
     }
 
     fn names(&self, direct: &BTreeMap<SymbolId, Vec<String>>) -> Vec<String> {
@@ -99,12 +139,16 @@ impl OperationOrigin {
             .into_iter()
             .chain(self.suffix.iter().map(String::as_str))
             .collect();
+        let mut names = Vec::new();
+        if let Some(role) = &self.builtin_role {
+            names.push(role.clone());
+        }
         let Some(&terminal) = parts.last() else {
-            return Vec::new();
+            return names;
         };
         match self.kind {
-            OperationKind::Call if !informative_call(&parts) => return Vec::new(),
-            OperationKind::Construct if !useful_constructor(terminal) => return Vec::new(),
+            OperationKind::Call if !informative_call(&parts) => return names,
+            OperationKind::Construct if !useful_constructor(terminal) => return names,
             OperationKind::Call | OperationKind::Construct => {}
         }
         let suffix = match self.kind {
@@ -113,7 +157,9 @@ impl OperationOrigin {
         };
         // A distinctive terminal operation is often clearer than a long
         // repeated receiver path; the full path remains a collision fallback.
-        let mut names = Vec::new();
+        if matches!(self.kind, OperationKind::Construct) {
+            push_name(&mut names, &[terminal], "");
+        }
         if compound(terminal) || matches!(self.kind, OperationKind::Construct) {
             push_name(&mut names, &[terminal], suffix);
         }
@@ -123,6 +169,83 @@ impl OperationOrigin {
         push_name(&mut names, &parts, suffix);
         names
     }
+}
+
+/// Conventional result roles for explicitly referenced global APIs. These
+/// are presentation names conditional on ordinary intrinsic/DOM meanings,
+/// not a proof of method identity or the returned type. A shadowing lexical
+/// binding never receives a built-in-specific label.
+fn intrinsic_role(root: &str, path: &[String], arguments: &[Argument<'_>]) -> Option<String> {
+    let member = match path {
+        [] => "",
+        [member] => member.as_str(),
+        _ => return None,
+    };
+    let name = match (root, member) {
+        ("parseInt", "") | ("Number", "parseInt") => "parsedInteger",
+        ("parseFloat", "") | ("Number", "parseFloat") => "parsedNumber",
+        ("Math", "floor") => "floorValue",
+        ("Math", "ceil") => "ceilValue",
+        ("Math", "round") => "roundedValue",
+        ("Math", "trunc") => "truncatedValue",
+        ("Math", "min") => "minimumValue",
+        ("Math", "max") => "maximumValue",
+        ("Object", "keys") => "objectKeys",
+        ("Object", "values") => "objectValues",
+        ("Object", "entries") => "objectEntries",
+        ("Object", "getOwnPropertyNames") => "ownPropertyNames",
+        ("Object", "getOwnPropertySymbols") => "ownPropertySymbols",
+        ("Object", "getPrototypeOf") => "prototype",
+        ("Object", "getOwnPropertyDescriptor") => "propertyDescriptor",
+        ("Object", "getOwnPropertyDescriptors") => "propertyDescriptors",
+        ("Object", "create") => "createdObject",
+        ("Array", "from" | "of") => "createdArray",
+        ("JSON", "parse") => "parsedJson",
+        ("JSON", "stringify") => "jsonText",
+        ("String", "fromCharCode" | "fromCodePoint") => "decodedString",
+        ("encodeURI" | "encodeURIComponent", "") => "encodedUri",
+        ("decodeURI" | "decodeURIComponent", "") => "decodedUri",
+        ("atob", "") => "decodedBase64",
+        ("btoa", "") => "encodedBase64",
+        ("setTimeout" | "setInterval", "") => "timerHandle",
+        ("document", "getElementById" | "querySelector") => "selectedElement",
+        ("document", "querySelectorAll" | "getElementsByClassName") => "selectedElements",
+        ("document", "createElement" | "getElementsByTagName") => {
+            return Some(tag_role(arguments, member == "getElementsByTagName"));
+        }
+        _ => return None,
+    };
+    Some(name.to_owned())
+}
+
+/// Use an exact identifier-shaped tag name (never an arbitrary selector,
+/// URL or user data string) as a compact source-level qualifier.
+fn tag_role(arguments: &[Argument<'_>], plural: bool) -> String {
+    let tag = arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .and_then(|expression| {
+            let StaticPrimitiveValue::String(tag) = eval_static_primitive(expression)? else {
+                return None;
+            };
+            (!tag.is_empty()
+                && tag.len() <= 24
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && tag.as_bytes()[0].is_ascii_alphabetic())
+            .then_some(tag)
+        });
+    let suffix = if plural { "Elements" } else { "Element" };
+    let Some(tag) = tag else {
+        return suffix.to_ascii_lowercase();
+    };
+    let mut name = String::new();
+    for (index, part) in tag.split('-').filter(|part| !part.is_empty()).enumerate() {
+        append_name_part(&mut name, &part.to_ascii_lowercase(), index == 0);
+    }
+    name.push_str(suffix);
+    name
 }
 
 fn useful_root(name: &str, kind: OperationKind) -> Option<&str> {
@@ -176,29 +299,44 @@ fn informative_call(parts: &[&str]) -> bool {
     compound(terminal) || (parts.len() > 1 && !minified_binding(terminal))
 }
 
-fn camel_part(name: &str, first: bool) -> String {
-    if first && name.chars().all(|ch| ch.is_ascii_uppercase()) {
-        return name.to_ascii_lowercase();
+/// Lower-camel source spellings while preserving acronym word boundaries:
+/// XMLHttpRequest -> xmlHttpRequest, URLSearchParams -> urlSearchParams.
+pub(super) fn append_name_part(output: &mut String, part: &str, first: bool) {
+    if !first {
+        let mut chars = part.chars();
+        if let Some(initial) = chars.next() {
+            output.push(initial.to_ascii_uppercase());
+            output.extend(chars);
+        }
+        return;
     }
-    let mut chars = name.chars();
-    let Some(initial) = chars.next() else {
-        return String::new();
-    };
-    let initial = if first {
-        initial.to_ascii_lowercase()
+    let prefix = part.bytes().take_while(u8::is_ascii_uppercase).count();
+    let boundary = if prefix > 1
+        && part
+            .as_bytes()
+            .get(prefix)
+            .is_some_and(u8::is_ascii_lowercase)
+    {
+        prefix - 1
     } else {
-        initial.to_ascii_uppercase()
+        prefix
     };
-    let mut result = String::new();
-    result.push(initial);
-    result.extend(chars);
-    result
+    if boundary != 0 {
+        output.extend(part[..boundary].chars().map(|ch| ch.to_ascii_lowercase()));
+        output.push_str(&part[boundary..]);
+    } else {
+        let mut chars = part.chars();
+        if let Some(initial) = chars.next() {
+            output.push(initial.to_ascii_lowercase());
+            output.extend(chars);
+        }
+    }
 }
 
 fn push_name(names: &mut Vec<String>, parts: &[&str], suffix: &str) {
     let mut name = String::new();
     for (index, part) in parts.iter().enumerate() {
-        name.push_str(&camel_part(part, index == 0));
+        append_name_part(&mut name, part, index == 0);
     }
     // Preserve the actual named operation in a result label; do not infer
     // a noun by stripping verbs (readFile need not return a File).

@@ -96,20 +96,14 @@ fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
     let mut path = Vec::new();
     append_member_path(member, &mut path);
     let (root, properties) = path.split_first()?;
-    let mut name = if properties.is_empty() {
-        root.clone()
-    } else if root.chars().all(|ch| ch.is_ascii_uppercase()) {
-        root.to_ascii_lowercase()
+    let mut name = String::new();
+    if properties.is_empty() {
+        name.push_str(root);
     } else {
-        let mut chars = root.chars();
-        let first = chars.next()?;
-        format!("{}{}", first.to_ascii_lowercase(), chars.as_str())
-    };
-    for property in properties {
-        let mut letters = property.chars();
-        let first = letters.next()?;
-        name.push(first.to_ascii_uppercase());
-        name.extend(letters);
+        operations::append_name_part(&mut name, root, true);
+        for property in properties {
+            operations::append_name_part(&mut name, property, false);
+        }
     }
     (name.len() <= 80 && meaningful_property_name(&name)).then_some(name)
 }
@@ -890,12 +884,12 @@ consume(a,b,c,d,e,g,h);
         let output = named(source);
         for expected in [
             "const readResponseResult = readResponse()",
-            "jsonParseResult = JSON.parse(text)",
-            "urlInstance = new URL(path)",
+            "parsedJson = JSON.parse(text)",
+            "url = new URL(path)",
             r#"getProfileResult = service["get" + "Profile"]()"#,
             "obj?.readResponse?.()",
             "createClientResult = (prepare(), service.createClient())",
-            "requestRouterInstance = new lib.RequestRouter()",
+            "requestRouter = new lib.RequestRouter()",
             "const fetchRecordResult = await api.fetchRecord()",
         ] {
             assert!(output.contains(expected), "{expected}: {output}");
@@ -904,6 +898,31 @@ consume(a,b,c,d,e,g,h);
             output.contains("readResponseResult2 = obj?.readResponse?.()"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn conventional_result_roles_are_lexical_and_use_exact_tag_qualifiers() {
+        let source = r#"
+const a = new XMLHttpRequest(), b = new URLSearchParams(text);
+const c = document.createElement("script"), d = document.getElementsByTagName("custom-widget");
+const e = parseInt(text), f = Math.floor(size), g = Object.keys(input);
+function inner(document, parseInt) { const h = document.createElement("script"), i = parseInt(text); return [h,i]; }
+consume(a,b,c,d,e,f,g);
+"#;
+        let output = named(source);
+        for expected in [
+            "xmlHttpRequest = new XMLHttpRequest()",
+            "urlSearchParams = new URLSearchParams(text)",
+            r#"scriptElement = document.createElement("script")"#,
+            r#"customWidgetElements = document.getElementsByTagName("custom-widget")"#,
+            "parsedInteger = parseInt(text)",
+            "floorValue = Math.floor(size)",
+            "objectKeys = Object.keys(input)",
+            r#"createElementResult = document.createElement("script")"#,
+            "parseIntResult = parseInt(text)",
+        ] {
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
     }
 
     #[test]
