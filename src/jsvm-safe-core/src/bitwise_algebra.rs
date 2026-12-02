@@ -39,6 +39,7 @@ enum Bits {
 }
 
 impl Bits {
+    #[cfg(test)]
     fn evaluate(&self, values: &BTreeMap<SymbolId, i32>) -> Option<i32> {
         match self {
             Self::Variable(symbol) => values.get(symbol).copied(),
@@ -108,6 +109,7 @@ impl Form {
                 < i128::from(MAX_ABS_VALUE)
     }
 
+    #[cfg(test)]
     fn evaluate(&self, values: &BTreeMap<SymbolId, i32>) -> Option<i64> {
         let mut value = self.constant;
         for (coefficient, bits) in &self.terms {

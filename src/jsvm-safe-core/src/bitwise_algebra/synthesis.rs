@@ -15,9 +15,111 @@ fn signed_mask(mask: u32) -> i32 {
     i32::from_ne_bytes(mask.to_ne_bytes())
 }
 
+fn selector_tables(count: usize) -> Option<(u16, Vec<u16>)> {
+    if count == 0 || count > MAX_VARIABLES {
+        return None;
+    }
+    let selectors = 1usize << count;
+    let full = u16::try_from((1u32 << selectors) - 1).ok()?;
+    let tables = (0..count)
+        .map(|index| {
+            (0..selectors).fold(0u16, |table, selector| {
+                table | (u16::from(selector & (1 << index) != 0) << selector)
+            })
+        })
+        .collect();
+    Some((full, tables))
+}
+
+/// Evaluate each bitwise subexpression over all Boolean assignments in
+/// parallel. Each table bit is one selector, not one JavaScript word bit.
+fn bit_table(
+    bits: &super::Bits,
+    mask: i32,
+    full: u16,
+    variables: &BTreeMap<SymbolId, u16>,
+) -> Option<u16> {
+    use super::Bits::{And, Constant, Not, Or, Variable, Xor};
+    Some(match bits {
+        Variable(symbol) => *variables.get(symbol)?,
+        Constant(value) => {
+            if value & mask != 0 {
+                full
+            } else {
+                0
+            }
+        }
+        Not(inner) => full ^ bit_table(inner, mask, full, variables)?,
+        And(a, b) => bit_table(a, mask, full, variables)? & bit_table(b, mask, full, variables)?,
+        Or(a, b) => bit_table(a, mask, full, variables)? | bit_table(b, mask, full, variables)?,
+        Xor(a, b) => bit_table(a, mask, full, variables)? ^ bit_table(b, mask, full, variables)?,
+    })
+}
+
+fn bit_coefficients(
+    form: &Form,
+    mask: i32,
+    full: u16,
+    variables: &BTreeMap<SymbolId, u16>,
+) -> Option<[i64; 16]> {
+    let mut coefficients = [0i64; 16];
+    for (coefficient, bits) in &form.terms {
+        let mut table = bit_table(bits, mask, full, variables)?;
+        while table != 0 {
+            let selector = usize::try_from(table.trailing_zeros()).ok()?;
+            coefficients[selector] = coefficients[selector].checked_add(*coefficient)?;
+            table &= table - 1;
+        }
+    }
+    Some(coefficients)
+}
+
+/// The constant offset is included in the zero-input evaluation. The
+/// coefficient of a signed bit weight can change by exactly zero or by the
+/// one unit that toggles the corresponding baseline output bit. Checking
+/// coefficients directly avoids repeating whole-word evaluations per selector.
+fn truth_tables(form: &Form, variables: &[SymbolId]) -> Option<BTreeMap<u16, u32>> {
+    let (full, tables) = selector_tables(variables.len())?;
+    let bindings = variables
+        .iter()
+        .copied()
+        .zip(tables)
+        .collect::<BTreeMap<_, _>>();
+    let mut coefficients = Vec::with_capacity(32);
+    let mut base = form.constant;
+    for bit in 0..32 {
+        let signed = signed_mask(1u32 << bit);
+        let values = bit_coefficients(form, signed, full, &bindings)?;
+        base = base.checked_add(i64::from(signed).checked_mul(values[0])?)?;
+        coefficients.push(values);
+    }
+    let base = i32::try_from(base).ok()?;
+    let mut groups = BTreeMap::<u16, u32>::new();
+    for (bit, values) in coefficients.iter().enumerate() {
+        let mask = 1u32 << bit;
+        let baseline = base & signed_mask(mask) != 0;
+        let toggle = if baseline { -1 } else { 1 };
+        let mut table = 0u16;
+        for (selector, &coefficient) in values[..(1usize << variables.len())].iter().enumerate() {
+            let delta = coefficient.checked_sub(values[0])?;
+            let output = if delta == 0 {
+                baseline
+            } else if delta == toggle {
+                !baseline
+            } else {
+                return None;
+            };
+            table |= u16::from(output) << selector;
+        }
+        *groups.entry(table).or_default() |= mask;
+    }
+    Some(groups)
+}
+
 /// The constant offset is included in the zero-input evaluation. Independent
 /// single-bit deltas uniquely determine the result for simultaneous inputs.
-fn truth_tables(form: &Form, variables: &[SymbolId]) -> Option<BTreeMap<u16, u32>> {
+#[cfg(test)]
+fn scalar_truth_tables(form: &Form, variables: &[SymbolId]) -> Option<BTreeMap<u16, u32>> {
     if variables.is_empty() || variables.len() > MAX_VARIABLES {
         return None;
     }
@@ -146,18 +248,7 @@ struct BooleanSynthesis<'a> {
 
 impl<'a> BooleanSynthesis<'a> {
     fn new(names: &'a [&'a str]) -> Option<Self> {
-        if names.is_empty() || names.len() > MAX_VARIABLES {
-            return None;
-        }
-        let selectors = 1usize << names.len();
-        let full = u16::try_from((1u32 << selectors) - 1).ok()?;
-        let variables = (0..names.len())
-            .map(|index| {
-                (0..selectors).fold(0u16, |table, selector| {
-                    table | (u16::from(selector & (1 << index) != 0) << selector)
-                })
-            })
-            .collect();
+        let (full, variables) = selector_tables(names.len())?;
         Some(Self {
             names,
             full,
@@ -416,32 +507,138 @@ mod tests {
             };
             for _ in 0..8 {
                 let values = std::array::from_fn::<_, 4, _>(|_| signed_mask(next_word(&mut state)));
-                let mut expected = 0u32;
-                for (&table, &mask) in &groups {
-                    for bit in 0..32 {
-                        let bit_mask = 1u32 << bit;
-                        if mask & bit_mask == 0 {
-                            continue;
-                        }
-                        let selector =
-                            values
-                                .iter()
-                                .enumerate()
-                                .fold(0usize, |selector, (index, &value)| {
-                                    selector
-                                        | (usize::from(value & signed_mask(bit_mask) != 0) << index)
-                                });
-                        if table & (1 << selector) != 0 {
-                            expected |= bit_mask;
-                        }
-                    }
-                }
                 assert_eq!(
                     evaluate_rendered(&expression.expression, &names, &values),
-                    Some(signed_mask(expected)),
+                    Some(word_from_tables(&groups, &values)),
                     "{groups:?}: {source}"
                 );
             }
         }
+    }
+    fn word_from_tables(groups: &BTreeMap<u16, u32>, values: &[i32]) -> i32 {
+        let mut expected = 0u32;
+        for (&table, &mask) in groups {
+            for bit in 0..32 {
+                let bit_mask = 1u32 << bit;
+                if mask & bit_mask == 0 {
+                    continue;
+                }
+                let selector =
+                    values
+                        .iter()
+                        .enumerate()
+                        .fold(0usize, |selector, (index, &value)| {
+                            selector | (usize::from(value & signed_mask(bit_mask) != 0) << index)
+                        });
+                if table & (1 << selector) != 0 {
+                    expected |= bit_mask;
+                }
+            }
+        }
+        signed_mask(expected)
+    }
+
+    fn random_bits(state: &mut u64, variables: &[SymbolId], depth: usize) -> super::super::Bits {
+        use super::super::Bits;
+        if depth == 0 || next_word(state) & 3 == 0 {
+            return if next_word(state) & 1 == 0 {
+                Bits::Constant(signed_mask(next_word(state)))
+            } else {
+                let index = usize::try_from(next_word(state)).unwrap_or_default() % variables.len();
+                Bits::Variable(variables[index])
+            };
+        }
+        let left = Box::new(random_bits(state, variables, depth - 1));
+        match next_word(state) & 3 {
+            0 => Bits::Not(left),
+            1 => Bits::And(left, Box::new(random_bits(state, variables, depth - 1))),
+            2 => Bits::Or(left, Box::new(random_bits(state, variables, depth - 1))),
+            _ => Bits::Xor(left, Box::new(random_bits(state, variables, depth - 1))),
+        }
+    }
+
+    fn arbitrary_form(state: &mut u64, variables: &[SymbolId]) -> Form {
+        let count = usize::try_from(next_word(state) & 3).unwrap_or_default() + 1;
+        Form {
+            constant: i64::from(next_word(state) & 7) - 3,
+            terms: (0..count)
+                .map(|_| {
+                    (
+                        i64::from(next_word(state) & 7) - 3,
+                        random_bits(state, variables, 3),
+                    )
+                })
+                .collect(),
+            variables: variables.iter().copied().collect(),
+        }
+    }
+
+    fn disjoint_mask_form(state: &mut u64, variables: &[SymbolId]) -> Form {
+        use super::super::Bits;
+        let mask = signed_mask(next_word(state));
+        let term = |value, mask| {
+            (
+                1,
+                Bits::And(Box::new(value), Box::new(Bits::Constant(mask))),
+            )
+        };
+        Form {
+            constant: 0,
+            terms: vec![
+                term(random_bits(state, variables, 3), mask),
+                term(random_bits(state, variables, 3), !mask),
+            ],
+            variables: variables.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn parallel_coefficient_proof_matches_independent_scalar_oracle() {
+        let mut state = 0xfedc_ba98_7654_3210;
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        let mut scalar = std::time::Duration::ZERO;
+        let mut parallel = std::time::Duration::ZERO;
+        for count in 1..=4 {
+            let variables = (0..count).map(SymbolId::new).collect::<Vec<_>>();
+            for _ in 0..128 {
+                for form in [
+                    arbitrary_form(&mut state, &variables),
+                    disjoint_mask_form(&mut state, &variables),
+                ] {
+                    assert!(form.bounded());
+                    let start = std::time::Instant::now();
+                    let expected = scalar_truth_tables(&form, &variables);
+                    scalar += start.elapsed();
+                    let start = std::time::Instant::now();
+                    let actual = truth_tables(&form, &variables);
+                    parallel += start.elapsed();
+                    assert_eq!(actual, expected);
+                    if let Some(groups) = actual {
+                        accepted += 1;
+                        for _ in 0..8 {
+                            let values = variables
+                                .iter()
+                                .map(|_| signed_mask(next_word(&mut state)))
+                                .collect::<Vec<_>>();
+                            let bindings = variables
+                                .iter()
+                                .copied()
+                                .zip(values.iter().copied())
+                                .collect();
+                            assert_eq!(
+                                form.evaluate(&bindings),
+                                Some(i64::from(word_from_tables(&groups, &values)))
+                            );
+                        }
+                    } else {
+                        rejected += 1;
+                    }
+                }
+            }
+        }
+        assert!(accepted >= 512);
+        assert!(rejected > 0);
+        println!("{} coefficient proofs ({} accepted, {} rejected), {} independent whole-word checks; scalar {:?}, parallel {:?}",accepted+rejected,accepted,rejected,accepted*8,scalar,parallel);
     }
 }

@@ -497,7 +497,7 @@ pub const BITWISE_INITIALIZER_CASES: &[(&str, bool, &str)] = &[
     ("mutating-destructure-key", false, "function f(x,y,obj){let a=x|0,b=y|0;const {[a=emit('key','10')]:v}=obj;return (a+b)-(a&b);}emit('result',f(3,5,{10:7}));"),
     ("mutating-default", false, "function f(x,y,obj){let a=x|0,b=y|0;const {value:v=(a=emit('default','10'))}=obj;return (a+b)-(a&b);}emit('result',f(3,5,{}));"),
     ("same-declaration-write", false, "function f(x,y){let a=x|0,b=(a=emit('changed','10'),y)|0;return (a+b)-(a&b);}emit('result',f(3,5));"),
-    ("negative-zero", false, "function f(x){const a=-0,b=x|0;return (a+b)-b;}emit('result',f(0));"),
+    ("negative-zero", false, "function f(x){const a=-0,b=x|0;return a-(b&0);}emit('result',f(0));"),
     ("unsigned-not-int32", false, "function f(x,y){const a=x>>>0,b=y|0;return (a+b)-(a&b);}emit('result',f(-1,0));"),
     ("bigint-not-number", false, "function f(x,y){const a=x|y,b=y|x;return (a+b)-(a&b);}emit('result',f(3n,5n));"),
     ("catch-var-target", true, "function f(x,y){var a='10';const outer=()=>a;try{throw 0;}catch(a){var a=x|0;const b=y|0,c=(a+b)-(a&b);emit('outer',outer());return c;}}emit('result',f(3,5));"),
