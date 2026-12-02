@@ -188,13 +188,6 @@ fn bits(
         used.insert(symbol);
         return Some(Bits::Variable(symbol));
     }
-    if coerced {
-        if let Some(value) = crate::value_eval::eval(expr) {
-            return Some(Bits::Constant(crate::value_eval::js_to_int32(
-                value.number(),
-            )));
-        }
-    }
     match expr {
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "~" => Some(Bits::Not(
             Box::new(bits(&unary.argument, facts, used, true)?),
@@ -211,6 +204,8 @@ fn bits(
                 _ => None,
             }
         }
+        _ if coerced => crate::value_eval::eval(expr)
+            .map(|value| Bits::Constant(crate::value_eval::js_to_int32(value.number()))),
         _ => None,
     }
 }
@@ -569,7 +564,8 @@ impl Int32Flow<'_> {
                     // Unknown calls cannot mutate an unexposed declarative
                     // cell. Explicit semantic writes in any expression
                     // still invalidate their exact target identities.
-                    self.evaluate(&expr_stmt.expression);
+                    self.invalidate(|writes| writes.visit_expression(&expr_stmt.expression));
+                    self.rewrite(&expr_stmt.expression);
                 }
             }
             Statement::IfStatement(branch) => {
