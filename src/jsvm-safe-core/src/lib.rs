@@ -63,6 +63,10 @@ use proxy::{
 use pure_function::{collect_pure_functions, PureFunction};
 use rewrite::{apply, Counts, Replacement};
 use rolldown_redox::ecmascript::parse_program;
+pub use selector::{
+    arrow_selector_structure, function_selector_structure, selector_formal_bindings,
+    selector_literal_comparison, SelectorStructure,
+};
 use selector::{collect_selector_dispatchers, SelectorDispatcher};
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub use string_exposure::{

@@ -4,7 +4,10 @@
 use crate::{
     binding_facts::BindingFacts, expression_integer, known_bool, pure_function::PureFunction,
 };
-use oxc_ast::ast::{BindingPattern, Expression, Function, FunctionType, Statement};
+use oxc_ast::ast::{
+    BinaryExpression, BindingPattern, Expression, FormalParameters, Function, FunctionType,
+    IdentifierReference, Statement,
+};
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::Scoping;
 use oxc_syntax::{
@@ -163,31 +166,159 @@ struct LiteralCollector<'c> {
     values: HashMap<SymbolId, HashSet<i64>>,
 }
 
-impl LiteralCollector<'_> {
-    fn record_comparison(&mut self, parameter: &Expression<'_>, literal: &Expression<'_>) {
-        let Some(symbol) = resolved_symbol(self.scoping, self.facts, parameter) else {
-            return;
-        };
-        if self.parameters.contains_key(&symbol) {
-            if let Some(value) = expression_integer(literal) {
-                self.values.entry(symbol).or_default().insert(value);
+/// Syntactic necessary condition for a numeric selector comparison. The
+/// caller must still resolve the identifier to the actual formal cell.
+#[must_use = "Use the comparison only when both the formal and constant are established"]
+pub fn selector_literal_comparison<T>(
+    binary: &BinaryExpression<'_>,
+    mut formal: impl FnMut(&IdentifierReference<'_>) -> Option<T>,
+) -> Option<(T, i64)> {
+    if !binary.operator.is_equality() {
+        return None;
+    }
+    for (candidate, literal) in [(&binary.left, &binary.right), (&binary.right, &binary.left)] {
+        if let Expression::Identifier(identifier) = candidate.without_parentheses() {
+            if let Some(cell) = formal(identifier) {
+                if let Some(value) = expression_integer(literal) {
+                    return Some((cell, value));
+                }
             }
         }
     }
+    None
 }
 
 impl<'a> Visit<'a> for LiteralCollector<'_> {
     fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
     fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {}
+    fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {}
 
-    fn visit_binary_expression(&mut self, binary: &oxc_ast::ast::BinaryExpression<'a>) {
-        if matches!(binary.operator.as_str(), "==" | "===" | "!=" | "!==") {
-            self.record_comparison(&binary.left, &binary.right);
-            self.record_comparison(&binary.right, &binary.left);
+    fn visit_binary_expression(&mut self, binary: &BinaryExpression<'a>) {
+        if let Some((symbol, value)) = selector_literal_comparison(binary, |identifier| {
+            let symbol = identifier
+                .reference_id
+                .get()
+                .and_then(|reference| self.facts.resolved_symbol(self.scoping, reference))?;
+            self.parameters.contains_key(&symbol).then_some(symbol)
+        }) {
+            self.values.entry(symbol).or_default().insert(value);
         }
         walk::walk_binary_expression(self, binary);
     }
 }
+
+#[derive(Clone, Copy)]
+enum SelectorBody<'a, 'ast> {
+    Statements(&'a [Statement<'ast>]),
+    Expression(&'a Expression<'ast>),
+}
+
+impl<'a, 'ast> SelectorBody<'a, 'ast> {
+    fn collect(self, collector: &mut LiteralCollector<'_>) {
+        match self {
+            Self::Statements(statements) => {
+                for statement in statements {
+                    collector.visit_statement(statement);
+                }
+            }
+            Self::Expression(expression) => collector.visit_expression(expression),
+        }
+    }
+
+    fn selected(self, proof: &SelectorProof<'_>, value: i64) -> Option<&'a Expression<'ast>> {
+        match self {
+            Self::Statements(statements) => {
+                let Flow::Return(expression) = proof.statements(statements, value)? else {
+                    return None;
+                };
+                Some(expression)
+            }
+            Self::Expression(expression) => proof.returned(expression, value),
+        }
+    }
+}
+
+fn entry_formal(params: &FormalParameters<'_>, scoping: &Scoping, symbol: SymbolId) -> bool {
+    // A body declaration may overwrite a formal before any statement.
+    scoping
+        .symbol_redeclarations(symbol)
+        .iter()
+        .all(|decl| params.span.start <= decl.span.start && decl.span.end <= params.span.end)
+}
+
+fn formal_cells(
+    params: &FormalParameters<'_>,
+    scoping: &Scoping,
+) -> Option<HashMap<SymbolId, usize>> {
+    if params.rest.is_some() {
+        return None;
+    }
+    let mut cells = HashMap::new();
+    for (index, parameter) in params.items.iter().enumerate() {
+        if parameter.initializer.is_some() {
+            return None;
+        }
+        let BindingPattern::BindingIdentifier(id) = &parameter.pattern else {
+            return None;
+        };
+        let symbol = id.symbol_id.get()?;
+        if !entry_formal(params, scoping, symbol) {
+            return None;
+        }
+        // Sloppy duplicate formals use the final argument initializer.
+        cells.insert(symbol, index);
+    }
+    Some(cells)
+}
+
+/// Return lexical binding identifiers paired with their formal position.
+/// Several destructured cells may share a formal position, but not identity.
+#[must_use = "Use the identifiers as candidates for lexical formal binding analysis"]
+pub fn selector_formal_bindings<'a, 'ast>(
+    params: &'a FormalParameters<'ast>,
+) -> Vec<(usize, &'a oxc_ast::ast::BindingIdentifier<'ast>)> {
+    let mut bindings = params
+        .items
+        .iter()
+        .enumerate()
+        .flat_map(|(index, param)| {
+            param
+                .pattern
+                .get_binding_identifiers()
+                .into_iter()
+                .map(move |id| (index, id))
+        })
+        .collect::<Vec<_>>();
+    if let Some(rest) = &params.rest {
+        bindings.extend(
+            rest.rest
+                .argument
+                .get_binding_identifiers()
+                .into_iter()
+                .map(|id| (params.items.len(), id)),
+        );
+    }
+    bindings
+}
+
+fn literal_domains(
+    body: SelectorBody<'_, '_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+    parameters: &HashMap<SymbolId, usize>,
+) -> HashMap<SymbolId, HashSet<i64>> {
+    let mut literals = LiteralCollector {
+        scoping,
+        facts,
+        parameters,
+        values: HashMap::new(),
+    };
+    body.collect(&mut literals);
+    literals.values
+}
+
+mod structure;
+pub use structure::{arrow_selector_structure, function_selector_structure, SelectorStructure};
 
 #[derive(Debug)]
 pub struct SelectorDomain {
@@ -225,49 +356,10 @@ impl DispatcherCollector<'_> {
         {
             return None;
         }
-        let params = function
-            .params
-            .items
-            .iter()
-            .map(|parameter| {
-                if parameter.initializer.is_some() {
-                    return None;
-                }
-                let BindingPattern::BindingIdentifier(id) = &parameter.pattern else {
-                    return None;
-                };
-                let symbol = id.symbol_id.get()?;
-                // Duplicate formal declarations have ordinary parameter
-                // initialization semantics, but a body declaration can install
-                // a different value even before its textual statement executes.
-                self.scoping
-                    .symbol_redeclarations(symbol)
-                    .iter()
-                    .all(|decl| {
-                        function.params.span.start <= decl.span.start
-                            && decl.span.end <= function.params.span.end
-                    })
-                    .then_some(symbol)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let body = function.body.as_ref()?;
-        // A duplicate sloppy formal is initialized by its last argument.
-        let parameters = params
-            .into_iter()
-            .enumerate()
-            .map(|(index, symbol)| (symbol, index))
-            .collect::<HashMap<_, _>>();
-        let mut literals = LiteralCollector {
-            scoping: self.scoping,
-            facts: self.facts,
-            parameters: &parameters,
-            values: HashMap::new(),
-        };
-        for statement in &body.statements {
-            literals.visit_statement(statement);
-        }
+        let body = SelectorBody::Statements(&function.body.as_ref()?.statements);
+        let parameters = formal_cells(&function.params, self.scoping)?;
+        let literals = literal_domains(body, self.scoping, self.facts, &parameters);
         let mut domains = literals
-            .values
             .into_iter()
             .filter_map(|(selector, values)| {
                 let proof = SelectorProof {
@@ -279,10 +371,7 @@ impl DispatcherCollector<'_> {
                 let returns = values
                     .into_iter()
                     .filter_map(|value| {
-                        let Flow::Return(expression) = proof.statements(&body.statements, value)?
-                        else {
-                            return None;
-                        };
+                        let expression = body.selected(&proof, value)?;
                         let projection =
                             PureFunction::return_projection(function, expression, self.scoping)?;
                         Some((value, projection))
