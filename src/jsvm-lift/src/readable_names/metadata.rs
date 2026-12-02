@@ -1,7 +1,7 @@
 //! Descriptive source metadata; only the presentation copy uses these names.
 use jsvm_safe_core::{
-    eval_static_primitive, exact_computed_property_key, exact_property_key, is_prototype_setter,
-    statically_resolved_symbol, statically_unresolved_global_reference, StaticPrimitiveValue,
+    eval_static_primitive, exact_property_key, is_prototype_setter, statically_resolved_symbol,
+    statically_unresolved_global_reference, StaticPrimitiveValue,
 };
 use oxc_ast::ast::{
     BindingPattern, CallExpression, Expression, MemberExpression, ObjectExpression,
@@ -209,13 +209,7 @@ fn exact_member_key(member: &MemberExpression<'_>) -> Option<String> {
     if member.optional() {
         return None;
     }
-    match member {
-        MemberExpression::StaticMemberExpression(member) => Some(member.property.name.to_string()),
-        MemberExpression::ComputedMemberExpression(member) => {
-            exact_computed_property_key(&member.expression, eval_static_primitive)
-        }
-        MemberExpression::PrivateFieldExpression(_) => None,
-    }
+    super::operations::member_key(member)
 }
 
 /// Identity decorators must return the actual parameter cell, with every

@@ -258,7 +258,7 @@ The directory contract is intentionally simple:
   and nested bindings) and static property-reference aliases
   (`var x = Object.create` → `var objectCreate = Object.create`). These work
   with ordinary source objects and member paths, not a framework or built-in
-  whitelist. Renaming follows Oxc lexical identities and preserves shorthand
+  whitelist. Lower-priority operation-result labels preserve explicit named call or construction origins (including recovered local/import aliases, exact computed keys, await and sequence-result wrappers) without claiming a proven type or value. Existing metadata, export/property roles and stable copies take precedence. Renaming follows Oxc lexical identities and preserves shorthand
   object keys and public export names through explicit aliases. Existing
   meaningful identifiers, name collisions, reserved words and dynamic scopes
   are respected. The presentation layer also eliminates redundant aliases of

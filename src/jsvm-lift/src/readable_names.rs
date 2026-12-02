@@ -18,6 +18,7 @@ use rolldown_redox::ecmascript::parse_program;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod metadata;
+mod operations;
 use metadata::name_from_initializer;
 
 fn meaningful_property_name(name: &str) -> bool {
@@ -45,14 +46,10 @@ const fn minified_binding(name: &str) -> bool {
 /// not invalidate the explicit property names that follow it.
 fn append_member_path(member: &oxc_ast::ast::MemberExpression<'_>, path: &mut Vec<String>) {
     append_expression_path(member.object(), path);
-    if let Some(property) = member.static_property_name() {
-        if let Some(name) = property
-            .as_str()
-            .filter(|name| meaningful_property_name(name))
-        {
-            path.push(name.to_owned());
-            return;
-        }
+    if let Some(name) = operations::member_key(member).filter(|name| meaningful_property_name(name))
+    {
+        path.push(name);
+        return;
     }
     path.clear();
 }
@@ -112,14 +109,8 @@ fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
     }
 }
 
-fn assignment_property_name<'a>(target: &'a AssignmentTarget<'_>) -> Option<&'a str> {
-    match target {
-        AssignmentTarget::StaticMemberExpression(member) => Some(member.property.name.as_str()),
-        AssignmentTarget::ComputedMemberExpression(member) => {
-            member.static_property_name()?.as_str()
-        }
-        _ => None,
-    }
+fn assignment_property_name(target: &AssignmentTarget<'_>) -> Option<String> {
+    operations::member_key(target.as_member_expression()?)
 }
 
 fn property_binding_identifier<'a, 'ast>(
@@ -142,6 +133,7 @@ struct NameCandidates<'s> {
     scoping: &'s Scoping,
     by_symbol: BTreeMap<SymbolId, String>,
     has_lexical_copies: bool,
+    operations: BTreeMap<SymbolId, operations::OperationOrigin>,
 }
 
 impl<'a> Visit<'a> for NameCandidates<'_> {
@@ -175,6 +167,13 @@ impl<'a> Visit<'a> for NameCandidates<'_> {
                     .filter(|name| name.chars().count() > binding.name.chars().count());
                 if let Some(name) = metadata.or(member) {
                     self.by_symbol.insert(symbol, name);
+                } else if minified_binding(&binding.name) && !self.scoping.symbol_is_mutated(symbol)
+                {
+                    if let Some(origin) =
+                        operations::OperationOrigin::from_initializer(initializer, self.scoping)
+                    {
+                        self.operations.insert(symbol, origin);
+                    }
                 }
             }
         }
@@ -516,7 +515,7 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
         if assignment.operator == oxc_syntax::operator::AssignmentOperator::Assign {
             if let Expression::Identifier(id) = assignment.right.without_parentheses() {
                 if let Some(name) = assignment_property_name(&assignment.left) {
-                    self.record_named_role(id, name, RoleKind::Property);
+                    self.record_named_role(id, &name, RoleKind::Property);
                 }
             }
         }
@@ -674,6 +673,7 @@ fn rename_in_program(
         scoping,
         by_symbol: BTreeMap::new(),
         has_lexical_copies: false,
+        operations: BTreeMap::new(),
     };
     candidates.visit_program(program);
     if let Some(imports) = imports {
@@ -707,12 +707,14 @@ fn rename_in_program(
     } else {
         BTreeMap::new()
     };
+    let operation_names =
+        operations::candidates(&candidates.operations, scoping, &options, &inherited);
     let mut edits = Vec::<(usize, usize, String)>::new();
     let mut count = 0;
     let mut planned = BTreeMap::<String, NameReservations>::new();
     // Reserve direct source evidence before inherited aliases. A copied
     // value must never steal a more direct candidate's descriptive name.
-    for (symbol, names) in options.into_iter().chain(inherited) {
+    for (symbol, names) in options.into_iter().chain(inherited).chain(operation_names) {
         if usages.direct_exports.contains(&symbol)
             || !scoping.symbol_redeclarations(symbol).is_empty()
             || scoping.symbol_is_mutated(symbol)
@@ -870,6 +872,84 @@ console.log(R, z, a, b, c);
         ] {
             assert!(out.contains(part), "expected {part} in {out}");
         }
+    }
+
+    #[test]
+    fn names_results_from_explicit_call_and_constructor_origins() {
+        let source = r#"
+import {readResponse as f} from "./api.js";
+const a = f(), b = JSON.parse(text), c = new URL(path);
+const d = service["get" + "Profile"](), e = obj?.readResponse?.();
+const g = (prepare(), service.createClient()), h = new lib.RequestRouter();
+async function loadData(){const i = await api.fetchRecord(); return i;}
+consume(a,b,c,d,e,g,h);
+"#;
+        let output = named(source);
+        for expected in [
+            "const readResponseResult = readResponse()",
+            "jsonParseResult = JSON.parse(text)",
+            "urlInstance = new URL(path)",
+            r#"getProfileResult = service["get" + "Profile"]()"#,
+            "obj?.readResponse?.()",
+            "createClientResult = (prepare(), service.createClient())",
+            "requestRouterInstance = new lib.RequestRouter()",
+            "const fetchRecordResult = await api.fetchRecord()",
+        ] {
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
+        assert!(
+            output.contains("readResponseResult2 = obj?.readResponse?.()"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn operation_names_do_not_replace_stronger_names_or_capture_references() {
+        let source = r"
+const a = api.readResponse(), b = api.readResponse(), c = api.readResponse();
+const d = api.readResponse(), e = a;
+const result = {responseCode:d};
+function f(readResponseResult){const t = api.readResponse();return t + readResponseResult;}
+consume(a,b,c,d,e);
+";
+        let output = named(source);
+        for expected in [
+            "readResponseResult = api.readResponse()",
+            "apiReadResponseResult = api.readResponse()",
+            "readResponseResult3 = api.readResponse()",
+            "responseCode = api.readResponse()",
+            "apiReadResponseResult = api.readResponse();return apiReadResponseResult + readResponseResult",
+        ] {
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
+        // Unnamed/dynamically keyed operations and mutable targets do not
+        // gain a label. Direct exports keep their original binding names.
+        for source in [
+            "const a = f(); consume(a);",
+            "const a = obj[key](); consume(a);",
+            "const a = new f(); consume(a);",
+            "const a = obj.map(fn); consume(a);",
+            "let a = api.readResponse(); a = 1; consume(a);",
+            "export const a = api.readResponse();",
+            "const a = api.readResponse(); eval('a');",
+        ] {
+            assert_eq!(named(source), source, "{source}");
+        }
+    }
+
+    #[test]
+    fn exact_computed_keys_supply_member_and_outgoing_roles() {
+        let source = r#"
+const a = api["response" + "Code"];
+function f(b){obj["content" + "Type"] = b;return b;}
+consume(a);
+"#;
+        let output = named(source);
+        assert!(
+            output.contains(r#"responseCode = api["response" + "Code"]"#),
+            "{output}"
+        );
+        assert!(output.contains("function f(contentType)"), "{output}");
     }
 
     #[test]
