@@ -34,7 +34,7 @@ const BASES: &[(&str, &str)] = &[
     ("effect_statement_lowering", "choice?(emit('yes',2),-0):(emit('no',3),void 0);"),
     ("if_test_sequence_lowering", "if((emit('test',0),choice)){emit('body',2);}"),
     ("if_guard_binary_left_sequence_lowering", "if((emit('left',0),choice)===true){emit('body',2);}"),
-    ("if_guard_member_prefix_lowering", "if((emit('object',0),{value:choice}).value){emit('body',2);}"),
+    ("if_guard_member_prefix_lowering", "if((emit('object',0),{ value: choice }).value){emit('body',2);}"),
     ("if_binary_rhs_effect_lifting", "if(choice===(emit('right',0),true)){emit('body',2);}"),
     ("assignment_conditional_lowering", "{let q=0;q=choice?(emit('yes',2),4):(emit('no',3),5);}"),
     ("member_object_sequence_lowering", "{let obj={};(emit('object',0),obj).value=emit('assigned',7);}"),

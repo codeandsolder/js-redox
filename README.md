@@ -260,8 +260,11 @@ The directory contract is intentionally simple:
   with ordinary source objects and member paths, not a framework or built-in
   whitelist. Lower-priority operation-result labels preserve explicit call or
   construction origins, including recovered local/import aliases, exact
-  computed keys, await and sequence-result wrappers. Ordinary unshadowed
-  intrinsic names can receive compact conventional labels; none of these
+  computed keys, await and sequence-result wrappers, and detached call
+  receivers. Conditional and fallback results inherit a descriptive role
+  only when their non-default alternatives agree; unresolved or conflicting
+  alternatives remain unnamed. Ordinary unshadowed intrinsic names can
+  receive compact conventional labels; none of these
   labels is a proven type or value. Metadata, export/property roles and
   stable copies take precedence. Renaming follows Oxc lexical identities
   and preserves shorthand
