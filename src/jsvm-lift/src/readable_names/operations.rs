@@ -97,12 +97,24 @@ pub(super) struct ResultOrigins(Vec<ResultLeaf>);
 
 impl ResultOrigins {
     pub(super) fn from_initializer(expression: &Expression<'_>, scoping: &Scoping) -> Option<Self> {
-        let mut pending = vec![expression];
-        let mut leaves = Vec::new();
+        let expression = expression.without_parentheses();
+        if let Some(operation) = OperationOrigin::from_initializer(expression, scoping) {
+            return Some(Self(vec![ResultLeaf::Operation(operation)]));
+        }
         // Bare lexical copies use the separate initialized-cell proof.
-        if matches!(expression.without_parentheses(), Expression::Identifier(_)) {
+        // Ordinary unnamed initializers need no result tree or evaluation.
+        if !matches!(
+            expression,
+            Expression::AwaitExpression(_)
+                | Expression::SequenceExpression(_)
+                | Expression::AssignmentExpression(_)
+                | Expression::ConditionalExpression(_)
+                | Expression::LogicalExpression(_)
+        ) {
             return None;
         }
+        let mut pending = vec![expression];
+        let mut leaves = Vec::new();
         while let Some(expression) = pending.pop() {
             let expression = expression.without_parentheses();
             match expression {
@@ -133,6 +145,13 @@ impl ResultOrigins {
                         leaves.push(ResultLeaf::Named(root));
                     }
                 }
+                // Literal defaults do not require materializing their
+                // values (in particular, a potentially large string).
+                Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::BigIntLiteral(_) => {}
                 _ => {
                     if let Some(operation) = OperationOrigin::from_initializer(expression, scoping)
                     {
