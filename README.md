@@ -901,10 +901,11 @@ State confinement distinguishes lexical containment from execution
 ownership. Nonstatic class field initializers can read or mutate outer
 cells later, just like nested callables; their computed names and static
 initializers execute immediately. Shared binding facts track the deferred
-initializer region and its exact referenced symbol. Deferred writes
-invalidate the case-local transition/exception-root proof, while
-deferred reads retain intermediate state writes that a constructor
-could observe.
+initializer region and its exact referenced symbol. Deferred writes invalidate the case-local transition/exception-root
+proof, while deferred reads retain intermediate writes that a
+constructor could observe. The joint finite-domain proof can still
+prune unreachable cases when every reachable deferred writer has a
+modeled numeric target; those writes are part of the same domain.
 
 Numeric-state control-flow recovery also structures single-entry reducible
 cycles with early exits from the middle of their bodies. The original

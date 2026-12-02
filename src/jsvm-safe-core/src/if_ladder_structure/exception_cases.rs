@@ -6,7 +6,7 @@
 //! No assumption about a reachable body's completion value is necessary:
 //! the same body executes under the same `IfStatement` `UpdateEmpty` boundary.
 use super::{
-    confined_exception_state, fragment, state_test, unparen, ExceptionStateWrites, HoistedVars,
+    fragment, private_exception_state, state_test, unparen, ExceptionStateWrites, HoistedVars,
 };
 use crate::{
     numeric::js_number_from_u64,
@@ -248,11 +248,13 @@ pub fn prune(
     if let Some(finalizer) = &protected.finalizer {
         collect_ladders(&finalizer.body, &state, &mut opaque, &mut ladders);
     }
-    if ladders.is_empty() || !confined_exception_state(symbol, context.scoping, context.bindings) {
+    if ladders.is_empty() || !private_exception_state(symbol, context.scoping) {
         return None;
     }
     // One finite domain covers all protected regions, including writes
-    // before/after a ladder and while binding the caught exception.
+    // before/after a ladder, catch binding and code deferred by any reachable
+    // case. Such code may be invoked from another case, but every possible
+    // write must still be a finite numeric value accounted for by the domain.
     let mut entry = state.writes(loop_stmt.test.span(), |writes| {
         writes.visit_expression(&loop_stmt.test);
     })?;

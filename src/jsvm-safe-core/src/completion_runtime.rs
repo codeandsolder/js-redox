@@ -155,6 +155,10 @@ const LIVE_EXCEPTION_CASES: &[(&str, bool, &str)] = &[
     ("asi-removed-final-arm", true, "{let state=1;while(state!==9)try{if(state===1) emit('kept',5)\nelse if(state===99){emit('unreachable',5);}(emit('next',-0));let q=(state=9,0);}catch(e){emit('caught',e.name);state=9;}}"),
     ("unknown-catch-parameter-write", false, "{let state=1;while(state!==9)try{if(state===1){throw {};}else if(state===99){emit('unreachable',5);state=9;}}catch({[state=emit('key',9)]: value}){;}}"),
     ("unknown-write", false, "{let state=1;while(true)try{if(state===1){state=emit('opaque',choice?2:99);continue;}else if(state===2){emit('two',-0);break;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
+    ("deferred-field-reader", true, "{let state=1;class Snapshot{value=state;}while(state!==9)try{if(state===1){state=73;emit('value',new Snapshot().value);let q=(state=9,0);}else if(state===99){state=unknown;emit('unreachable',5);}}catch(e){state=9;}}"),
+    ("finite-deferred-field-writer", true, "{let state=1,C;while(state!==9)try{if(state===1){C=class{value=(state=3);};state=2;}else if(state===2){new C();throw 0;}else if(state===3){emit('landed',state);let q=(state=9,0);}else if(state===99){state=unknown;}}catch(e){emit('caught',e);}}"),
+    ("finite-deferred-closure-writer", true, "{let state=1,change;while(state!==9)try{if(state===1){change=()=>{state=3;};state=2;}else if(state===2){change();throw 0;}else if(state===3){emit('landed',state);let q=(state=9,0);}else if(state===99){state=unknown;}}catch(e){emit('caught',e);}}"),
+    ("unknown-deferred-writer", false, "{let state=1,C;while(state!==9)try{if(state===1){C=class{value=(state=emit('state',99));};state=2;}else if(state===2){new C();throw 0;}else if(state===99){emit('landed',state);state=9;}}catch(e){emit('caught',e);}}"),
     ("captured-binding", false, "{let state=1;while(true)try{if(state===1){let set=()=>{state=99;};set();continue;}else if(state===99){emit('unreachable',5);break;}}catch(e){throw e;}}"),
     ("annex-b", false, "{let state=1;while(true)try{if(state===1){emit('type',typeof hidden);break;}else if(state===99){function hidden(){}emit('unreachable',5);break;}}catch(e){throw e;}}"),
     ("catch-root", false, "{let state=1;while(true)try{if(state===1){throw -0;}else if(state===99){emit('unreachable',5);break;}}catch(e){state=99;}}"),
@@ -377,6 +381,7 @@ const DEFERRED_STATE_CASES: &[(&str, &str)] = &[
     ("nested-field-read", "function f(){let state=1;class Outer{inner=class{value=state;};}while(true)try{if(state===1){state=73;let ctor=new Outer().inner;emit('snapshot',new ctor().value);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
     ("computed-key-immediate", "function f(){let state=1;class Snapshot{[emit('key',state)]=3;}while(true)try{if(state===1){state=73;emit('snapshot',new Snapshot()[1]);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
     ("static-initializer-immediate", "function f(){let state=1;class Snapshot{static value=state;}while(true)try{if(state===1){state=73;emit('snapshot',Snapshot.value);state=2;}else if(state===2)return 'done';else if(state===99)return 'dead';}catch(e){state=2;}}f();"),
+    ("deferred-selector-mutation-in-catch", "function f(){let state=1,selector=46,C,attempts=0;while(true)try{if(state===1){C=class{x=(selector=92);};state=2;}else if(state===2){attempts++;throw 0;}else if(state===3)return attempts;}catch(e){if(selector===92)state=3;new C();if(selector===46)state=3;}}f();"),
     ("deferred-class-write", "function f(){let state=1,C;while(true)try{if(state===1){C=class{x=(state=3);};state=2;}else if(state===2){new C();throw 0;}else if(state===3)return 'done';else if(state===99)return 'dead';}catch(e){}}f();"),
     ("deferred-closure-write", "function f(){let state=1,change;while(true)try{if(state===1){change=()=>{state=3;};state=2;}else if(state===2){change();throw 0;}else if(state===3)return 'done';else if(state===99)return 'dead';}catch(e){}}f();"),
 ];
@@ -393,7 +398,33 @@ fn node_confirms_deferred_state_observations() -> Result<(), Box<dyn std::error:
             &WorkBudget::unlimited("deferred-state-observations"),
         )?
         .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
-        println!("{label}: {:?}\n{}", recovered.transforms, recovered.source);
+        let compact = recovered
+            .source
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        match label {
+            "class-field-read" | "private-field-read" | "nested-field-read" => {
+                assert!(
+                    compact.contains("state=73;"),
+                    "{label}: {}",
+                    recovered.source
+                );
+                assert!(
+                    !compact.contains("state===99") && !compact.contains("state==99"),
+                    "{label}: {}",
+                    recovered.source
+                );
+            }
+            "computed-key-immediate" | "static-initializer-immediate" => {
+                assert!(
+                    !compact.contains("state=73;"),
+                    "{label}: {}",
+                    recovered.source
+                );
+            }
+            _ => {}
+        }
         cases.push(json!([label, source, recovered.source]));
     }
     verify_runtime_cases(&cases)

@@ -1940,16 +1940,15 @@ fn inert_exception_transition(statement: &Statement<'_>, state: &str) -> Option<
     exact_u64(value)
 }
 
-/// A call/getter outside the dispatcher can change a captured state
-/// binding before throwing. Only use statement-order exceptional analysis for
-/// a lexical local that cannot escape through closures or direct eval.
-/// Function parameters are excluded: in sloppy JS, `arguments` may alias
-/// parameter bindings even without an explicit lexical reference.
-fn confined_exception_state(symbol: SymbolId, scoping: &Scoping, bindings: &BindingFacts) -> bool {
+/// A private initialized lexical cell may be used by deferred code, but
+/// cannot be exposed through object-backed globals, mapped parameters or
+/// dynamic name resolution. The caller also proves the entry value and
+/// that every write lies in the initializer or this loop.
+fn private_exception_state(symbol: SymbolId, scoping: &Scoping) -> bool {
     scoping
         .symbol_flags(symbol)
         .contains(oxc_semantic::SymbolFlags::BlockScopedVariable)
-        && exception_state_is_unaliased(symbol, scoping, bindings)
+        && exception_state_has_local_storage(symbol, scoping)
 }
 
 /// Only a direct inert numeric assignment to the original lexical binding
@@ -3949,36 +3948,13 @@ struct CatchSelectorFiniteWrites<'s> {
     values: BTreeSet<u64>,
     modeled: BTreeSet<ReferenceId>,
     valid: bool,
-    nested_function_depth: usize,
 }
 
 impl<'a> Visit<'a> for CatchSelectorFiniteWrites<'_> {
-    fn visit_function(
-        &mut self,
-        function: &oxc_ast::ast::Function<'a>,
-        flags: oxc_syntax::scope::ScopeFlags,
-    ) {
-        self.nested_function_depth += 1;
-        walk::walk_function(self, function, flags);
-        self.nested_function_depth -= 1;
-    }
-
-    fn visit_arrow_function_expression(
-        &mut self,
-        function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
-        self.nested_function_depth += 1;
-        walk::walk_arrow_function_expression(self, function);
-        self.nested_function_depth -= 1;
-    }
-
     fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
         if let AssignmentTarget::AssignmentTargetIdentifier(id) = &expr.left {
             if let Some(reference) = id.reference_id.get() {
                 if self.scoping.get_reference(reference).symbol_id() == Some(self.symbol) {
-                    if self.nested_function_depth != 0 {
-                        self.valid = false;
-                    }
                     if expr.operator.as_str() == "=" {
                         if let Some(route) =
                             parse_target(&expr.right, id.name.as_str(), self.source)
@@ -4025,7 +4001,6 @@ fn finite_catch_selector_domain(
         values: BTreeSet::from([seed.initial]),
         modeled: BTreeSet::new(),
         valid: true,
-        nested_function_depth: 0,
     };
     finder.visit_while_statement(loop_stmt);
     if !finder.valid {
@@ -4128,29 +4103,30 @@ fn state_binding_read(
     reads.found
 }
 
-/// A local/parameter binding must not be captured by a deferred activation,
-/// including instance initialization, or visible through direct eval/with. The caller has already excluded mapped
-/// arguments and function-local dynamic-eval aliases before CFG recovery.
+fn exception_state_has_local_storage(symbol: SymbolId, scoping: &Scoping) -> bool {
+    let owner = scoping.symbol_scope_id(symbol);
+    if owner == scoping.root_scope_id() {
+        return false;
+    }
+    !scoping.scope_descendants_from_root().any(|scope| {
+        (scope == owner || scoping.scope_is_descendant_of(scope, owner))
+            && (scoping.scope_flags(scope).contains_direct_eval()
+                || scoping.scope_flags(scope).is_with())
+    })
+}
+
+/// Removing a state write requires more than finite reachability: an
+/// escaped callable or deferred instance initializer may read that cell.
 pub fn exception_state_is_unaliased(
     symbol: SymbolId,
     scoping: &Scoping,
     bindings: &BindingFacts,
 ) -> bool {
-    let owner = scoping.symbol_scope_id(symbol);
-    if owner == scoping.root_scope_id() {
-        return false;
-    }
-    if scoping.scope_descendants_from_root().any(|scope| {
-        (scope == owner || scoping.scope_is_descendant_of(scope, owner))
-            && (scoping.scope_flags(scope).contains_direct_eval()
-                || scoping.scope_flags(scope).is_with())
-    }) {
-        return false;
-    }
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|&reference| bindings.reference_is_execution_local(scoping, symbol, reference))
+    exception_state_has_local_storage(symbol, scoping)
+        && scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .all(|&reference| bindings.reference_is_execution_local(scoping, symbol, reference))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5136,8 +5112,7 @@ pub fn prune_exception_dispatcher(
         source,
         catch_scope,
     );
-    let confined_state =
-        catch_retries_unchanged && confined_exception_state(symbol, scoping, catch_scope.bindings);
+    let confined_state = catch_retries_unchanged && private_exception_state(symbol, scoping);
     let source_cases = exception_source_case_bodies(dispatcher, state, trailing_exit)?;
 
     let mut roots = catch_roots;
