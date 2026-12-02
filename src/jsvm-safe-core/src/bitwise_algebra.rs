@@ -10,13 +10,13 @@ use crate::{
     bitwise_ast::{integer_literal, unparen},
     fragment,
     numeric::exact_i64,
-    statically_resolved_symbol,
+    statically_resolved_symbol, BindingFacts,
 };
 use oxc_ast::ast::{AssignmentTarget, Expression, Statement};
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
+use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_VARIABLES: usize = 4;
@@ -338,29 +338,6 @@ fn simplify(
     })
 }
 
-fn symbol_safe(scoping: &Scoping, symbol: SymbolId) -> bool {
-    let binding_scope = scoping.symbol_scope_id(symbol);
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|reference_id| {
-            let reference = scoping.get_reference(*reference_id);
-            let mut scope: ScopeId = reference.scope_id();
-            loop {
-                if scope == binding_scope {
-                    return true;
-                }
-                if scoping.scope_flags(scope).is_function() {
-                    return false;
-                }
-                let Some(parent) = scoping.scope_parent_id(scope) else {
-                    return false;
-                };
-                scope = parent;
-            }
-        })
-}
-
 fn root_assignment<'e, 'a>(
     expr: &'e Expression<'a>,
     scoping: &Scoping,
@@ -447,7 +424,12 @@ fn has_nested_writes(expr: &Expression<'_>) -> bool {
 /// Visit a straight-line statement list. Facts are invalidated at every
 /// control-flow or unmodelled statement boundary. This deliberately does not
 /// infer branch convergence, loop invariants, aliasing, or interprocedural state.
-pub fn scan(statements: &[Statement<'_>], source: &str, scoping: &Scoping) -> Vec<(Span, String)> {
+pub fn scan(
+    statements: &[Statement<'_>],
+    source: &str,
+    scoping: &Scoping,
+    bindings: &BindingFacts,
+) -> Vec<(Span, String)> {
     let mut numeric = BTreeSet::<SymbolId>::new();
     let mut replacements = Vec::new();
     for stmt in statements {
@@ -469,7 +451,10 @@ pub fn scan(statements: &[Statement<'_>], source: &str, scoping: &Scoping) -> Ve
             numeric.clear();
             continue;
         };
-        if !symbol_safe(scoping, target) {
+        // A later operand evaluation may invoke a captured writer, including
+        // a class instance initializer without an Oxc function scope.
+        // Read-only captures do not invalidate primitive type facts.
+        if bindings.binding_has_deferred_write(scoping, target) {
             numeric.clear();
             continue;
         }
@@ -551,6 +536,20 @@ mod tests {
         let untyped = "function f(U){if(129+(U&-129)+(~U^128)){work();}}";
         let (output, _) = recover(untyped)?;
         assert!(!output.contains("U & 128"), "{output}");
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_deferred_writes_from_read_only_observations() -> Result<(), BudgetExceeded> {
+        for (source, should_rewrite) in [
+            ("function f(x,y){let a,b,c;class C{value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}", false),
+            ("function f(x,y){let a,b,c;class C{#value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}", false),
+            ("function f(x,y){let a,b,c;class C{value=a;valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}", true),
+            ("function f(x,y){let a,b,c;let read=()=>a;a=x|0;b=(read(),y)|0;c=(a+b)-(a&b);return c;}", true),
+        ] {
+            let (output, count) = recover(source)?;
+            assert_eq!(count != 0, should_rewrite, "{output}");
+        }
         Ok(())
     }
 

@@ -1764,8 +1764,10 @@ pub fn reconstruct_while_with_known_state(
 
 /// Track every write to the dispatcher's original lexical state symbol,
 /// including nested expressions and catch handlers. A nonnumeric assignment,
-/// update, dynamic evaluation, or nested shadowing invalidates a closed
-/// reachable-state proof; none of those may introduce unknown dispatch cases.
+/// update or dynamic evaluation invalidates a closed reachable-state proof.
+/// Track spelling conflicts separately: the source-preserving proof only
+/// needs exact symbol writes, whereas the legacy route parser also requires
+/// that matching identifier spellings refer to the same binding.
 struct ExceptionStateWrites<'s> {
     symbol: SymbolId,
     state_name: &'s str,
@@ -1774,6 +1776,7 @@ struct ExceptionStateWrites<'s> {
     targets: BTreeSet<u64>,
     modeled_writes: BTreeSet<ReferenceId>,
     unsafe_write: bool,
+    name_conflict: bool,
 }
 
 impl<'s> ExceptionStateWrites<'s> {
@@ -1791,14 +1794,29 @@ impl<'s> ExceptionStateWrites<'s> {
             targets: BTreeSet::new(),
             modeled_writes: BTreeSet::new(),
             unsafe_write: false,
+            name_conflict: false,
         }
+    }
+
+    fn state_reference(&self, id: &IdentifierReference<'_>) -> Option<ReferenceId> {
+        id.reference_id.get().filter(|&reference| {
+            self.scoping.get_reference(reference).symbol_id() == Some(self.symbol)
+        })
+    }
+
+    fn accounts_for_writes(
+        &self,
+        span: Span,
+        reference_spans: &HashMap<ReferenceId, Span>,
+    ) -> bool {
+        !self.name_conflict && self.accounts_for_symbol_writes(span, reference_spans)
     }
 
     /// Every semantic write to the state binding inside a case/catch must be
     /// represented by a successfully parsed finite numeric assignment.
     /// This includes destructuring, iteration targets and other AST shapes
     /// that a direct-assignment visitor would otherwise silently miss.
-    fn accounts_for_writes(
+    fn accounts_for_symbol_writes(
         &self,
         span: Span,
         reference_spans: &HashMap<ReferenceId, Span>,
@@ -1824,33 +1842,20 @@ impl<'s> ExceptionStateWrites<'s> {
 
 impl<'a> Visit<'a> for ExceptionStateWrites<'_> {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        if id.name == self.state_name
-            && id
-                .reference_id
-                .get()
-                .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-                != Some(self.symbol)
-        {
-            self.unsafe_write = true;
+        if id.name == self.state_name && self.state_reference(id).is_none() {
+            self.name_conflict = true;
         }
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assignment.left {
-            if id.name == self.state_name {
+            if let Some(reference) = self.state_reference(id) {
                 if assignment.operator.as_str() != "=" {
                     self.unsafe_write = true;
                 } else if let Some(route) =
                     parse_target(&assignment.right, self.state_name, self.source)
                 {
-                    let reference = id.reference_id.get();
-                    if reference.is_none_or(|reference| {
-                        self.scoping.get_reference(reference).symbol_id() != Some(self.symbol)
-                    }) {
-                        self.unsafe_write = true;
-                    } else if let Some(reference) = reference {
-                        self.modeled_writes.insert(reference);
-                    }
+                    self.modeled_writes.insert(reference);
                     let mut targets = Vec::new();
                     route.targets(&mut targets);
                     self.targets.extend(targets);
@@ -1863,8 +1868,12 @@ impl<'a> Visit<'a> for ExceptionStateWrites<'_> {
     }
 
     fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
-        if update.argument.get_identifier_name() == Some(self.state_name) {
-            self.unsafe_write = true;
+        if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) =
+            &update.argument
+        {
+            if self.state_reference(id).is_some() {
+                self.unsafe_write = true;
+            }
         }
         walk::walk_update_expression(self, update);
     }
@@ -2019,7 +2028,7 @@ impl SequentialExceptionScan<'_> {
         let mut writes =
             ExceptionStateWrites::new(self.symbol, self.state, self.scoping, self.source);
         writes.visit_statement(statement);
-        !writes.unsafe_write && writes.targets.is_empty()
+        !writes.unsafe_write && !writes.name_conflict && writes.targets.is_empty()
     }
 
     fn expression_is_write_free(&self, expression: &Expression<'_>) -> bool {
@@ -2029,7 +2038,7 @@ impl SequentialExceptionScan<'_> {
         let mut writes =
             ExceptionStateWrites::new(self.symbol, self.state, self.scoping, self.source);
         writes.visit_expression(expression);
-        !writes.unsafe_write && writes.targets.is_empty()
+        !writes.unsafe_write && !writes.name_conflict && writes.targets.is_empty()
     }
 
     /// Evaluate the receiver (or constructor) and arguments in ECMAScript

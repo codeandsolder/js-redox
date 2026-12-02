@@ -42,6 +42,11 @@ struct StateDomain<'a> {
     budget: &'a WorkBudget,
 }
 
+struct SymbolWrites {
+    targets: BTreeSet<u64>,
+    name_conflict: bool,
+}
+
 impl StateDomain<'_> {
     /// Every possible assignment must be a modeled finite numeric write.
     /// Include intermediate writes: abrupt completion can expose a state
@@ -50,17 +55,20 @@ impl StateDomain<'_> {
         &self,
         span: Span,
         visit: impl FnOnce(&mut ExceptionStateWrites<'_>),
-    ) -> Option<BTreeSet<u64>> {
+    ) -> Option<SymbolWrites> {
         self.budget.consume(1).ok()?;
         let mut writes =
             ExceptionStateWrites::new(self.symbol, self.name, self.scoping, self.source);
         visit(&mut writes);
         writes
-            .accounts_for_writes(span, self.reference_spans)
-            .then_some(writes.targets)
+            .accounts_for_symbol_writes(span, self.reference_spans)
+            .then_some(SymbolWrites {
+                targets: writes.targets,
+                name_conflict: writes.name_conflict,
+            })
     }
 
-    fn statement_writes(&self, statement: &Statement<'_>) -> Option<BTreeSet<u64>> {
+    fn statement_writes(&self, statement: &Statement<'_>) -> Option<SymbolWrites> {
         self.writes(statement.span(), |writes| writes.visit_statement(statement))
     }
 
@@ -100,6 +108,7 @@ struct Ladder<'node, 'ast> {
     first: BTreeMap<u64, usize>,
     fallback: Option<&'node Statement<'ast>>,
     reachable: BTreeSet<usize>,
+    name_conflicts: BTreeSet<usize>,
 }
 
 impl<'node, 'ast> Ladder<'node, 'ast> {
@@ -110,6 +119,7 @@ impl<'node, 'ast> Ladder<'node, 'ast> {
             first: BTreeMap::new(),
             fallback: None,
             reachable: BTreeSet::new(),
+            name_conflicts: BTreeSet::new(),
         };
         let mut cursor = statement;
         while let Statement::IfStatement(branch) = cursor {
@@ -146,10 +156,14 @@ impl<'node, 'ast> Ladder<'node, 'ast> {
             .get(index)
             .map(|branch| &branch.consequent)
             .or(self.fallback);
-        body.map_or_else(
-            || Some(BTreeSet::new()),
-            |body| state.statement_writes(body),
-        )
+        let Some(body) = body else {
+            return Some(BTreeSet::new());
+        };
+        let writes = state.statement_writes(body)?;
+        if writes.name_conflict {
+            self.name_conflicts.insert(index);
+        }
+        Some(writes.targets)
     }
 
     fn render(&self, source: &str) -> Option<String> {
@@ -255,21 +269,27 @@ pub fn prune(
     // before/after a ladder, catch binding and code deferred by any reachable
     // case. Such code may be invoked from another case, but every possible
     // write must still be a finite numeric value accounted for by the domain.
-    let mut entry = state.writes(loop_stmt.test.span(), |writes| {
-        writes.visit_expression(&loop_stmt.test);
-    })?;
+    let mut entry = state
+        .writes(loop_stmt.test.span(), |writes| {
+            writes.visit_expression(&loop_stmt.test);
+        })?
+        .targets;
     entry.insert(initial);
     if let Some(parameter) = protected
         .handler
         .as_ref()
         .and_then(|handler| handler.param.as_ref())
     {
-        entry.extend(state.writes(parameter.span, |writes| {
-            writes.visit_catch_parameter(parameter);
-        })?);
+        entry.extend(
+            state
+                .writes(parameter.span, |writes| {
+                    writes.visit_catch_parameter(parameter);
+                })?
+                .targets,
+        );
     }
     for statement in opaque {
-        entry.extend(state.statement_writes(statement)?);
+        entry.extend(state.statement_writes(statement)?.targets);
     }
     let mut seen = entry;
     let mut queue = VecDeque::from_iter(seen.iter().copied());
