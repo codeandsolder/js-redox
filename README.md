@@ -131,7 +131,7 @@ than silently burning the iteration limit. Cycle reports include the first
 and repeated iteration, period and source digest; they are distinct from an
 ordinary unchanged fixed point. Static decoder recovery uses the same guard.
 A bounded bitwise algebra pass recovers simpler 32-bit formulas from
-symbol-resolved, locally established primitive Int32 facts. It derives
+symbol-resolved, locally established primitive Number and Int32 facts. It derives
 Boolean truth tables for each output bit of an exact linear combination of
 bitwise expressions, using the signed weight of the sign bit. Up to four
 input symbols are supported: all Boolean assignments are evaluated in
@@ -921,18 +921,25 @@ does not infer outgoing edges from arms with ambiguous spellings;
 such an arm may still be the final member of a proven chain.
 
 The same execution-boundary facts protect straight-line bitwise
-integer algebra. Deferred writes can invalidate an operand's Int32
-type before a later coercion or call, whereas read-only captures
-cannot change that type. Semantic write references (including
-destructuring and iteration targets inside immediate class execution)
-invalidate only the affected cells. A successful assignment establishes
-a type only for an ordinary writable private binding, not the immutable
-self-name of a sloppy function expression. Declaration initializers
-establish types in evaluation order using exact binding targets;
-unrelated destructuring preserves facts but its computed keys and
-defaults can invalidate them. The algebra proof consumes these facts
-in assignment/initializer expressions, pure guards and return/throw
-values, preserving signed-zero and Number/BigInt distinctions.
+numeric algebra. Exact lexical lookup and private declarative storage
+prove each cell independently: unrelated eval sites and arguments
+references do not exclude an entire function, while eval-exposed cells,
+mapped parameters, exported cells and ambient script globals remain
+ineligible. Deferred writes can invalidate an operand's type before a
+later coercion or call; read-only captures cannot change that type.
+Semantic write references (including destructuring and iteration targets
+inside immediate class execution) invalidate only affected cells.
+Unrelated expression effects preserve private-cell facts. Successful
+assignments and declaration initializers establish types in evaluation
+order, including compound assignments' left-value snapshot, using exact
+binding targets. Conditional, logical and sequence results preserve the
+common normal-completion Number/Int32 guarantees. Arithmetic operands
+require signed Int32; pure Number operands may enter the Boolean proof
+only through an original bitwise conversion. A synthesized standalone
+Number operand retains an explicit `| 0` conversion. Unknown object or
+BigInt coercions, fractional/unsigned raw arithmetic, and observable
+negative zero are not erased. These proofs also apply to private module
+and script-block cells.
 
 Numeric-state control-flow recovery also structures single-entry reducible
 cycles with early exits from the middle of their bodies. The original
