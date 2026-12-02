@@ -3,13 +3,12 @@
 //!
 //! This is ONLY a presentation transform for `src/_readable/`.
 //! `src/_deobfuscated/` keeps the semantics-preserving original names.
-use jsvm_safe_core::{eval_static_primitive, statically_resolved_symbol, StaticPrimitiveValue};
+use jsvm_safe_core::{eval_static_primitive, statically_resolved_symbol};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, BindingProperty, CallExpression,
     CatchClause, ExportNamedDeclaration, Expression, IdentifierReference, ImportDeclaration,
-    ImportDeclarationSpecifier, ModuleExportName, ObjectProperty, ObjectPropertyKind, Program,
-    VariableDeclarator,
+    ImportDeclarationSpecifier, ModuleExportName, ObjectProperty, Program, VariableDeclarator,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -18,230 +17,8 @@ use oxc_syntax::{identifier, keyword, scope::ScopeId, symbol::SymbolId};
 use rolldown_redox::ecmascript::parse_program;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn source_metadata_name(object: &oxc_ast::ast::ObjectExpression<'_>) -> Option<String> {
-    for wanted in ["__name", "displayName", "name"] {
-        for item in &object.properties {
-            let Some(key) = item.key() else {
-                continue;
-            };
-            if !key.is_specific_literal_name(wanted) {
-                continue;
-            }
-            let ObjectPropertyKind::ObjectProperty(property) = item else {
-                return None;
-            };
-            let StaticPrimitiveValue::String(name) = eval_static_primitive(&property.value)? else {
-                continue;
-            };
-            // PascalCase metadata is usually an actual component/class name;
-            // arbitrary human-readable strings are not JavaScript identifiers.
-            if name.len() >= 3
-                && name.as_bytes()[0].is_ascii_uppercase()
-                && identifier::is_identifier_name(&name)
-            {
-                return Some(name);
-            }
-        }
-    }
-    None
-}
-
-/// Only associate function-name metadata with an expression known to
-/// construct a function or a class. A plain object with a `name` property
-/// is data, not evidence of the variable's intended identifier.
-fn is_function_or_class(expression: &Expression<'_>) -> bool {
-    match expression {
-        Expression::FunctionExpression(_)
-        | Expression::ArrowFunctionExpression(_)
-        | Expression::ClassExpression(_) => true,
-        Expression::ParenthesizedExpression(paren) => is_function_or_class(&paren.expression),
-        _ => false,
-    }
-}
-
-/// Function names explicitly retained by bundlers or assigned through the
-/// standard descriptor API. This is source metadata, not a guess based on a
-/// minified symbol's usage. Only the presentation copy receives the rename.
-fn explicit_function_name(call: &CallExpression<'_>) -> Option<String> {
-    if call.optional || !is_function_or_class(call.arguments.first()?.as_expression()?) {
-        return None;
-    }
-    let value = if matches!(&call.callee, Expression::Identifier(id) if id.name == "__name") {
-        // esbuild's __name(target, "originalName") preserves the source
-        // name of function/class expressions after minification.
-        call.arguments.get(1)?.as_expression()?
-    } else {
-        let Expression::StaticMemberExpression(member) = &call.callee else {
-            return None;
-        };
-        if member.optional
-            || !matches!(&member.object, Expression::Identifier(id) if id.name == "Object")
-        {
-            return None;
-        }
-        if member.property.name == "assign" && call.arguments.len() == 2 {
-            // React and other frameworks frequently attach explicit
-            // displayName metadata when returning a function component.
-            // Reject computed keys/spreads, which could replace that name
-            // without appearing as an explicit static property.
-            let Expression::ObjectExpression(metadata) = call.arguments.get(1)?.as_expression()?
-            else {
-                return None;
-            };
-            let mut name = None;
-            for entry in &metadata.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = entry else {
-                    return None;
-                };
-                if property.key.is_computed() {
-                    return None;
-                }
-                if property.key.is_specific_static_name("displayName") {
-                    if name.is_some() {
-                        return None;
-                    }
-                    let StaticPrimitiveValue::String(candidate) =
-                        eval_static_primitive(&property.value)?
-                    else {
-                        return None;
-                    };
-                    name = Some(candidate);
-                }
-            }
-            let candidate = name?;
-            return (candidate.len() >= 3
-                && candidate.len() <= 80
-                && candidate.as_bytes()[0].is_ascii_uppercase()
-                && identifier::is_identifier_name(&candidate))
-            .then_some(candidate);
-        }
-        if member.property.name != "defineProperty" {
-            return None;
-        }
-        // Object.defineProperty(target, "name", { value: "originalName" })
-        // also conveys the actual name of the returned target.
-        let name_key = call.arguments.get(1)?.as_expression()?;
-        if !matches!(eval_static_primitive(name_key), Some(StaticPrimitiveValue::String(s)) if s == "name")
-        {
-            return None;
-        }
-        let Expression::ObjectExpression(descriptor) = call.arguments.get(2)?.as_expression()?
-        else {
-            return None;
-        };
-        descriptor.properties.iter().find_map(|entry| {
-            let ObjectPropertyKind::ObjectProperty(property) = entry else {
-                return None;
-            };
-            (!property.key.is_computed() && property.key.is_specific_static_name("value"))
-                .then_some(&property.value)
-        })?
-    };
-    let StaticPrimitiveValue::String(name) = eval_static_primitive(value)? else {
-        return None;
-    };
-    (name.len() >= 3
-        && name.len() <= 80
-        && name.chars().any(char::is_alphabetic)
-        && name != "eval"
-        && name != "arguments"
-        && !keyword::is_reserved_keyword(&name)
-        && identifier::is_identifier_name(&name))
-    .then_some(name)
-}
-
-/// Recognize an immediately invoked identity decorator that annotates a
-/// function with a statically recorded displayName, then returns that same
-/// argument: (component => (component.displayName = "Transition", component)).
-fn identity_display_name(call: &CallExpression<'_>) -> Option<String> {
-    if call.optional || call.arguments.len() != 1 {
-        return None;
-    }
-    let Expression::ArrowFunctionExpression(decorator) = unwrap_parens(&call.callee) else {
-        return None;
-    };
-    if decorator.r#async || decorator.params.items.len() != 1 || decorator.params.rest.is_some() {
-        return None;
-    }
-    let param = decorator.params.items.first()?;
-    if param.initializer.is_some() {
-        return None;
-    }
-    let BindingPattern::BindingIdentifier(binding) = &param.pattern else {
-        return None;
-    };
-    let Expression::SequenceExpression(sequence) = unwrap_parens(decorator.body.as_expression()?)
-    else {
-        return None;
-    };
-    let (last, prefix) = sequence.expressions.split_last()?;
-    if !matches!(unwrap_parens(last), Expression::Identifier(id) if id.name == binding.name) {
-        return None;
-    }
-    if !is_function_or_class(call.arguments.first()?.as_expression()?) {
-        return None;
-    }
-    let mut name = None;
-    for expression in prefix {
-        let Expression::AssignmentExpression(assignment) = unwrap_parens(expression) else {
-            return None;
-        };
-        let oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) = &assignment.left
-        else {
-            return None;
-        };
-        if assignment.operator.as_str() != "="
-            || member.optional
-            || !matches!(unwrap_parens(&member.object), Expression::Identifier(id) if id.name == binding.name)
-        {
-            return None;
-        }
-        if member.property.name == "displayName" {
-            if name.is_some() {
-                return None;
-            }
-            let StaticPrimitiveValue::String(candidate) = eval_static_primitive(&assignment.right)?
-            else {
-                return None;
-            };
-            name = Some(candidate);
-        }
-    }
-    let name = name?;
-    (name.len() >= 3
-        && name.len() <= 80
-        && name.as_bytes()[0].is_ascii_uppercase()
-        && identifier::is_identifier_name(&name))
-    .then_some(name)
-}
-
-fn unwrap_parens<'a, 'e>(expression: &'e Expression<'a>) -> &'e Expression<'a> {
-    if let Expression::ParenthesizedExpression(paren) = expression {
-        unwrap_parens(&paren.expression)
-    } else {
-        expression
-    }
-}
-
-fn name_from_initializer(expression: &Expression<'_>, remaining_calls: usize) -> Option<String> {
-    match expression {
-        Expression::ObjectExpression(object) => source_metadata_name(object),
-        Expression::ParenthesizedExpression(parenthesized) => {
-            name_from_initializer(&parenthesized.expression, remaining_calls)
-        }
-        Expression::CallExpression(call) if remaining_calls > 0 && !call.optional => {
-            identity_display_name(call)
-                .or_else(|| explicit_function_name(call))
-                .or_else(|| {
-                    name_from_initializer(
-                        call.arguments.first()?.as_expression()?,
-                        remaining_calls - 1,
-                    )
-                })
-        }
-        _ => None,
-    }
-}
+mod metadata;
+use metadata::name_from_initializer;
 
 fn meaningful_property_name(name: &str) -> bool {
     // Even short public keys such as `id` and `url` are useful knowledge.
@@ -1295,6 +1072,80 @@ console.log(Qo.displayName, Qo.props);
     }
 
     #[test]
+    fn metadata_uses_final_proven_own_data_fields() {
+        for (source, expected) in [
+            (
+                r#"var a = make({__name: "EarlierName", __name: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = make({__name: "EarlierName", ["__" + "name"]: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = make({...unknown, __name: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = make({[unknown]: 1, displayName: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = make({get __name(){return "EarlierName"}, __name: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = make({__name: getName(), displayName: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = Object.assign(function(){}, {displayName: "EarlierName", ["displayName"]: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = Object.assign(function(){}, {get x(){return 1}, x: 2, displayName: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = Object.defineProperty(function(){}, "name", {value: "EarlierName", ["value"]: "FinalName"});"#,
+                "FinalName",
+            ),
+            (
+                r#"var a = Object.defineProperty(function(){}, "name", {__proto__: null, value: "FinalName"});"#,
+                "FinalName",
+            ),
+        ] {
+            let output = named(source);
+            assert!(
+                output.starts_with(&format!("var {expected} =")),
+                "{source}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_rejects_later_unknowns_and_incompatible_descriptors() {
+        for source in [
+            r#"var a = make({__name: "EarlierName", ...unknown});"#,
+            r#"var a = make({__name: "EarlierName", [unknown]: 7});"#,
+            r#"var a = make({__name: "EarlierName", __name: getName()});"#,
+            r#"var a = make({__name: "EarlierName", __name: 42});"#,
+            r#"var a = make({__name: "EarlierName", get __name(){return "FinalName"}});"#,
+            r#"var a = Object.assign(function(){}, {displayName: "EarlierName", get x(){delete this.displayName;return 0}});"#,
+            r#"var a = Object.assign(function(){}, {["__proto__"]: unknown, displayName: "EarlierName"});"#,
+            r#"var a = Object.defineProperty(function(){}, "name", {value: "EarlierName", value: getName()});"#,
+            r#"var a = Object.defineProperty(function(){}, "name", {value: "EarlierName", ...unknown});"#,
+            r#"var a = Object.defineProperty(function(){}, "name", {[unknown]: 1, value: "EarlierName"});"#,
+            r#"var a = Object.defineProperty(function(){}, "name", {value: "EarlierName", get: undefined});"#,
+            r#"var a = Object.defineProperty(function(){}, "name", {value: "EarlierName", ["set"]: undefined});"#,
+            r#"var a = Object.defineProperty(function(){}, "name", {__proto__: unknown, value: "EarlierName"});"#,
+            r#"var a = Object.defineProperty(function(){}, "name", {value: "EarlierName", get value(){return "FinalName"}});"#,
+        ] {
+            assert_eq!(named(source), source, "{source}");
+        }
+    }
+
+    #[test]
     fn follows_explicit_name_metadata_through_nested_factory_calls() {
         let source = r#"
 const q = decorate(__name(function() {}, "resolveModule"), "static");
@@ -1324,7 +1175,6 @@ export {q, r};
             r#"var a = Object.defineProperty(function(){}, "other", {value: "NotTheName"});"#,
             r#"var a = Object.assign({}, {displayName: "NotFunction"});"#,
             r"var a = Object.assign(function(){}, {displayName: getName()});",
-            r#"var a = Object.assign(function(){}, {displayName: "One", displayName: "Two"});"#,
             r#"var a = Object.assign(function(){}, {[key]: 1, displayName: "Uncertain"});"#,
             r#"var a = Object.assign(function(){}, {displayName: "Uncertain"}, more);"#,
             r#"var a = Object.assign(function(){}, {displayName: "lowercase"});"#,
@@ -1459,10 +1309,9 @@ console.log(Page, b, x);
     }
 
     #[test]
-    fn rejects_computed_or_dynamic_metadata_and_dynamic_scope() {
+    fn rejects_dynamic_metadata_and_dynamic_scope() {
         for source in [
             "var v = make({__name: getName()});",
-            "var v = make({['__name']: 'Footer'});",
             "var v = make({__name: 'not an identifier'});",
             "var v = make({__name: 'footer'});",
             "var v = make({__name:'Footer'}); eval('v');",
