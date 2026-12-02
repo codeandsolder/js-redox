@@ -228,40 +228,41 @@ struct CallInventory<'a> {
     unsupported_effect: Option<&'static str>,
 }
 
+type CallCosts = HashMap<[u32; 2], (Option<CostRange>, bool)>;
+
+fn call_costs(partition: &CallPartition) -> Result<CallCosts> {
+    let mut costs = HashMap::new();
+    let readers = partition.readers.iter().map(|call| -> Result<_> {
+        Ok((
+            call.span,
+            (Some(CostRange::fixed(u64::try_from(call.width)?)), true),
+        ))
+    });
+    let effects = partition
+        .effects
+        .iter()
+        .map(|call| Ok((call.span, (call.forward_cost, false))));
+    let callbacks = partition
+        .callbacks
+        .iter()
+        .map(|call| Ok((call.span, (Some(call.cost), false))));
+    for entry in readers.chain(effects).chain(callbacks) {
+        let (span, cost) = entry?;
+        ensure!(
+            costs.insert(span, cost).is_none(),
+            "duplicate call coordinates"
+        );
+    }
+    Ok(costs)
+}
+
 fn collect_call_inventory<'a>(
     semantic: &Semantic<'a>,
     function: &Function<'_>,
     partition: &CallPartition,
     budget: &WorkBudget,
 ) -> Result<CallInventory<'a>> {
-    let mut pending = HashMap::new();
-    for call in &partition.readers {
-        ensure!(
-            pending
-                .insert(
-                    call.span,
-                    (Some(CostRange::fixed(u64::try_from(call.width)?)), true)
-                )
-                .is_none(),
-            "duplicate reader call coordinates"
-        );
-    }
-    for call in &partition.effects {
-        ensure!(
-            pending
-                .insert(call.span, (call.forward_cost, false))
-                .is_none(),
-            "duplicate effect call coordinates"
-        );
-    }
-    for call in &partition.callbacks {
-        ensure!(
-            pending
-                .insert(call.span, (Some(call.cost), false))
-                .is_none(),
-            "duplicate callback call coordinates"
-        );
-    }
+    let mut pending = call_costs(partition)?;
     let context_spans = partition
         .unclassified
         .iter()

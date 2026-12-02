@@ -1073,34 +1073,26 @@ mod effect_tests {
             push["paths"][0]["integer_expressions"][0]["operator"],
             "add"
         );
-        let get = effect(CASES[8].0)?;
-        assert_eq!(get["paths"][0]["events"][6]["kind"], "read_property");
-        assert_eq!(
-            get["paths"][0]["events"][6]["receiver"],
-            json!({"kind":"auxiliary_read","event":4})
-        );
-        assert_eq!(
-            get["paths"][0]["events"][6]["key"],
-            json!({"kind":"computed","value":{"kind":"auxiliary_read","event":2}})
-        );
-        assert_eq!(
-            get["paths"][0]["events"][7]["value"],
-            json!({"kind":"property_read","event":6})
-        );
-        let set = effect(CASES[9].0)?;
-        assert_eq!(set["paths"][0]["events"][8]["kind"], "write_property");
-        assert_eq!(
-            set["paths"][0]["events"][8]["receiver"],
-            json!({"kind":"auxiliary_read","event":5})
-        );
-        assert_eq!(
-            set["paths"][0]["events"][8]["key"],
-            json!({"kind":"computed","value":{"kind":"auxiliary_read","event":2}})
-        );
-        assert_eq!(
-            set["paths"][0]["events"][8]["value"],
-            json!({"kind":"auxiliary_read","event":7})
-        );
+        for (case, event, kind, receiver, stored, value_kind, value_event) in [
+            (8, 6, "read_property", 4, 7, "property_read", 6),
+            (9, 8, "write_property", 5, 8, "auxiliary_read", 7),
+        ] {
+            let evidence = effect(CASES[case].0)?;
+            let events = &evidence["paths"][0]["events"];
+            assert_eq!(events[event]["kind"], kind);
+            assert_eq!(
+                events[event]["receiver"],
+                json!({"kind":"auxiliary_read","event":receiver})
+            );
+            assert_eq!(
+                events[event]["key"],
+                json!({"kind":"computed","value":{"kind":"auxiliary_read","event":2}})
+            );
+            assert_eq!(
+                events[stored]["value"],
+                json!({"kind":value_kind,"event":value_event})
+            );
+        }
         Ok(())
     }
 
