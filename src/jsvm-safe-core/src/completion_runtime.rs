@@ -633,9 +633,9 @@ fn node_confirms_numeric_kind_matrix() -> Result<(), Box<dyn std::error::Error>>
         ("coerced-union", "(a&b)+(a&~b)+(~a&b)", false),
         ("coerced-zero", "a^a", false),
     ];
-    let inputs = r#"let calls=0;
+    let inputs = r"let calls=0;
 const inputs=[NaN,Infinity,-Infinity,-0,0,1,-1,2147483647,-2147483648,4294967295,4294967296,3.75,-3.75,9007199254740992,5n,{valueOf(){return emit('coerce',++calls);}}];
-for(const x of inputs){try{emit('value',probe(x,5));}catch(error){emit('error',error.name);}}"#;
+for(const x of inputs){try{emit('value',probe(x,5));}catch(error){emit('error',error.name);}}";
     let mut cases = Vec::new();
     let mut recovered_count = 0;
     for (producer_label, producer, int32, number) in producers {
