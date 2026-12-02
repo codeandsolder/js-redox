@@ -9,12 +9,12 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
-pub(super) enum ResolvedOrigin<'a> {
+pub enum ResolvedOrigin<'a> {
     Expression(&'a Expression<'a>),
     Hoisted(&'a Function<'a>),
 }
 
-pub(super) struct StableOrigins<'s, 'a> {
+pub struct StableOrigins<'s, 'a> {
     scoping: &'s Scoping,
     facts: &'s BindingFacts,
     initializers: HashMap<SymbolId, &'a Expression<'a>>,
