@@ -201,5 +201,6 @@ pub fn recover(
         result.push_str("\nelse ");
         result.push_str(fragment(state.source, fallback.span()));
     }
+    result.push_str("\n;");
     Some(result)
 }

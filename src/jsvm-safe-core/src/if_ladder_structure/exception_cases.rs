@@ -206,6 +206,9 @@ impl<'node, 'ast> Ladder<'node, 'ast> {
                 text.push_str(fragment(source, fallback.span()));
             }
         }
+        // A removed final arm can expose a following statement that
+        // originally could not continue the retained ASI expression.
+        text.push_str("\n;");
         Some(text)
     }
 }

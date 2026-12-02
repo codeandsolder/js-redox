@@ -4947,7 +4947,7 @@ fn render_exception_pruned(context: ExceptionRenderContext<'_, '_>) -> Option<St
     } else {
         let mut text = alternatives.remove(0);
         for branch in alternatives {
-            text.push_str(" else ");
+            text.push_str("\nelse ");
             text.push_str(&branch);
         }
         text
@@ -4955,6 +4955,7 @@ fn render_exception_pruned(context: ExceptionRenderContext<'_, '_>) -> Option<St
     for (_, test, completion) in completion_tail {
         write!(&mut text, "\nif ({test}) {completion}").ok()?;
     }
+    text.push_str("\n;");
     Some(declarations + &text)
 }
 
