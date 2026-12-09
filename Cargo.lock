@@ -941,7 +941,7 @@ dependencies = [
  "tokio",
  "url",
  "wasm-redox",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
  "work-budget",
  "wreq",
 ]
@@ -2275,7 +2275,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "waffle",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
  "wasmprinter",
  "wat",
  "work-budget",
@@ -2288,10 +2288,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f5fa0a054ae153606df820eb0a84213e28cda41bbe04ba2628e71b6ba100fcb"
 dependencies = [
  "bitflags",
- "hashbrown",
  "indexmap",
- "semver",
- "serde",
 ]
 
 [[package]]
@@ -2301,19 +2298,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
 dependencies = [
  "bitflags",
+ "hashbrown",
  "indexmap",
  "semver",
+ "serde",
 ]
 
 [[package]]
 name = "wasmprinter"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b40c3aedc383a68866a7bae302578765c3f05c9e11ea6d242e5cc450f8300a26"
+checksum = "919b0b7c9ec22fd71b2691218d445b736c2d3a583ed7cb388403768c0159f7bd"
 dependencies = [
  "anyhow",
  "termcolor",
- "wasmparser 0.263.0",
+ "wasmparser 0.264.0",
 ]
 
 [[package]]
