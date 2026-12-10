@@ -11,7 +11,7 @@ use crate::{
     trivial_loops::inherently_value,
     value_eval::{eval, inert_literal_value},
 };
-use oxc_ast::ast::{ChainElement, Comment, Expression, SequenceExpression};
+use oxc_ast::ast::{ChainElement, Comment, CommentPosition, Expression, SequenceExpression};
 use oxc_span::{GetSpan, Span};
 use std::fmt::Write as _;
 
@@ -290,7 +290,16 @@ impl Plan {
                     fragments.next();
                 }
                 fragments.peek().is_some_and(|part| {
-                    part.start <= comment.span.start && part.end >= comment.span.end
+                    part.start <= comment.span.start
+                        && part.end >= comment.span.end
+                        && match comment.position {
+                            CommentPosition::Leading => {
+                                part.start <= comment.attached_to && comment.attached_to < part.end
+                            }
+                            CommentPosition::Trailing => {
+                                part.start < comment.attached_to && comment.attached_to <= part.end
+                            }
+                        }
                 })
             })
     }
@@ -402,6 +411,7 @@ mod tests {
             ("throw /* keyword */ (emit('prefix',0),7);", false),
             ("throw (/* wrapper */ emit('prefix',0),7);", false),
             ("throw (emit(/* inside */ 'prefix',0),7);", true),
+            ("throw ((emit('prefix',0),obj/* attachment */).x=2);", false),
             ("throw (emit('https://example.test',0),7);", true),
             ("throw (0,callee)();", false),
             ("throw choice?1:2;", false),
