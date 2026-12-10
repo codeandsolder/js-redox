@@ -453,8 +453,10 @@ fn remove_obsolete_pages(output: &Path, hits: Option<&[Value]>) -> Result<()> {
         // A canonical filename alone is not proof that a file was generated.
         // Read only the heading-sized prefix, not arbitrary user content.
         let mut prefix = vec![0; heading.len()];
-        match fs::File::open(entry.path())?.read_exact(&mut prefix) {
-            Ok(()) if prefix == heading.as_bytes() => fs::remove_file(entry.path())?,
+        let path = entry.path();
+        let read = fs::File::open(&path)?.read_exact(&mut prefix);
+        match read {
+            Ok(()) if prefix == heading.as_bytes() => fs::remove_file(&path)?,
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
             Err(error) => return Err(error.into()),

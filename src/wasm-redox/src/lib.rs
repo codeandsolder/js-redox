@@ -362,7 +362,8 @@ pub fn deep_analyze(
         let Some(export) = function.exports.first() else {
             continue;
         };
-        match state_machine::analyze_export_semantics(bytes, export, budget) {
+        let outcome = state_machine::analyze_export_semantics(bytes, export, budget);
+        match outcome {
             Ok(analysis) => exports.push(DeepExportAnalysis {
                 export: export.clone(),
                 function_index: function.index,

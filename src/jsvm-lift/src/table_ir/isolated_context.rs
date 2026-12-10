@@ -139,7 +139,7 @@ pub fn analyze_isolated_context(
     source: &str,
     index: u32,
     budget: &WorkBudget,
-) -> Result<impl Serialize> {
+) -> Result<impl Serialize + use<>> {
     Ok(ContextReport {
         schema: "js-handler-context/v2",
         source_sha256: crate::sha256_hex(source.as_bytes()),

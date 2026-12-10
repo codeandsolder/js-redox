@@ -177,12 +177,14 @@ pub fn selector_literal_comparison<T>(
         return None;
     }
     for (candidate, literal) in [(&binary.left, &binary.right), (&binary.right, &binary.left)] {
-        if let Expression::Identifier(identifier) = candidate.without_parentheses() {
-            if let Some(cell) = formal(identifier) {
-                if let Some(value) = expression_integer(literal) {
-                    return Some((cell, value));
-                }
-            }
+        let Expression::Identifier(identifier) = candidate.without_parentheses() else {
+            continue;
+        };
+        let Some(cell) = formal(identifier) else {
+            continue;
+        };
+        if let Some(value) = expression_integer(literal) {
+            return Some((cell, value));
         }
     }
     None

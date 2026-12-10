@@ -105,7 +105,8 @@ impl<D: ReturnDomain> ExitCollector for Option<ReturnSummary<D>> {
         entry: usize,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        *self = Some(if let Some(previous) = self.take() {
+        let prior = self.take();
+        *self = Some(if let Some(previous) = prior {
             let mut environment = previous.environment;
             environment.join_activation_exits(
                 &exit.environment,
@@ -922,7 +923,8 @@ impl<'ast> Analyzer<'_, 'ast> {
             if !alternative.reachable() {
                 continue;
             }
-            if let Some(previous) = result.take() {
+            let prior = result.take();
+            if let Some(previous) = prior {
                 if !self.join_heap(environment, &alternative, first_new) {
                     self.invalidate(environment);
                     return D::default();
