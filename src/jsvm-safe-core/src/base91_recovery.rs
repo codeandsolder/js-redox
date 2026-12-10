@@ -47,6 +47,7 @@ pub struct Base91DecoderProof {
     pub final_emission_evidence: Base91EvidenceStrength,
     pub input_evidence: Base91InputEvidence,
     pub source_origin_evidence: Base91EvidenceStrength,
+    pub transform_argument_evidence: Base91IndexEvidence,
     pub initialization_evidence: Base91EvidenceStrength,
 }
 
@@ -414,6 +415,7 @@ struct DecoderCandidate {
     final_emission_evidence: kernel::EvidenceStrength,
     input_evidence: kernel::InputEvidence,
     source_origin_evidence: kernel::EvidenceStrength,
+    transform_argument_evidence: kernel::IndexEvidence,
     initialization_evidence: kernel::EvidenceStrength,
 }
 
@@ -522,6 +524,7 @@ fn discover_decoder_candidate(
         final_emission_evidence: evidence.final_emission,
         input_evidence: evidence.input,
         source_origin_evidence: evidence.source_origin,
+        transform_argument_evidence: evidence.transform_argument,
         initialization_evidence: evidence.initialization,
     })
 }
@@ -753,6 +756,7 @@ impl Base91IterationPlan {
                     final_emission_evidence: decoder.final_emission_evidence,
                     input_evidence: decoder.input_evidence,
                     source_origin_evidence: decoder.source_origin_evidence,
+                    transform_argument_evidence: decoder.transform_argument_evidence,
                     initialization_evidence: decoder.initialization_evidence,
                 })
             })
@@ -800,8 +804,6 @@ fn base91_collect_iteration_proofs(
     budget.checkpoint()?;
     let arrays = conditional_constant_tables(program, scoping, &facts);
     let recognition_budget = kernel::RecognitionBudget::new(budget);
-    let recognition = kernel::recognize(program, scoping, &arrays, &facts, &recognition_budget);
-    recognition_budget.finish()?;
     let array_uses = ArrayUseInventory::collect(program);
     let rest_symbols = function_collector
         .functions
@@ -818,6 +820,15 @@ fn base91_collect_iteration_proofs(
         &arrays,
         &array_uses,
         &rest_symbols,
+        &recognition_budget,
+    );
+    recognition_budget.finish()?;
+    let recognition = kernel::recognize(
+        program,
+        scoping,
+        &arrays,
+        &facts,
+        &origins,
         &recognition_budget,
     );
     recognition_budget.finish()?;
@@ -1788,6 +1799,60 @@ mod tests {
             assert!(
                 !recovered.transforms.contains_key("base91_decoder_call"),
                 "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transform_rest_slot_must_preserve_the_supplied_input() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace("function transform(s)", "function transform(...args)")
+        .replace("for (const ch of s)", "PREFIX for (const ch of args[0])");
+        for prefix in [
+            "",
+            "args.length=1;",
+            "args[1]=7; args[1]++;",
+            "args[-1]=7; args.scratch=8; delete args[1];",
+            "[args[1]]=[7];",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{prefix}: {}",
+                recovered.source
+            );
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.transform_argument_evidence
+                        == Base91IndexEvidence::ConfinedRestSlot)
+            );
+        }
+        for prefix in [
+            "args[0]='AA';",
+            "args['0']='AA';",
+            "args.length=0;",
+            "args.length--;",
+            "delete args[0];",
+            "args[0]++;",
+            "[args[0]]=['AA'];",
+            "args[k]='AA';",
+            "sink(args);",
+            "args.reverse();",
+            "args.__proto__=other;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{prefix}: {}",
                 recovered.source
             );
         }
