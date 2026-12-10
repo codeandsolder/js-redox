@@ -12,8 +12,8 @@ use crate::value_eval::{Value, canonical_array_index, eval_with_resolver};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BinaryExpression,
     CallExpression, ComputedMemberExpression, ConditionalExpression, DoWhileStatement, Expression,
-    ForOfStatement, ForStatement, Function, IdentifierReference, ReturnStatement, Statement,
-    StaticMemberExpression, UnaryExpression, WhileStatement,
+    ForOfStatement, ForStatement, Function, IdentifierReference, IfStatement, ReturnStatement,
+    Statement, StaticMemberExpression, UnaryExpression, WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -69,6 +69,7 @@ struct StatePlace {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum StateRole {
+    Digit,
     Pending,
     Accumulator,
     BitCount,
@@ -351,6 +352,66 @@ fn width_witness(
     ])
 }
 
+fn single_statement<'a, 's>(mut statement: &'s Statement<'a>) -> Option<&'s Statement<'a>> {
+    while let Statement::BlockStatement(block) = statement {
+        let [inner] = block.body.as_slice() else {
+            return None;
+        };
+        statement = inner;
+    }
+    Some(statement)
+}
+
+fn invalid_digit_guard(
+    constants: &mut Constants<'_>,
+    statement: &IfStatement<'_>,
+) -> Option<Vec<Witness>> {
+    if statement.alternate.is_some()
+        || !matches!(single_statement(&statement.consequent)?, Statement::ContinueStatement(continuation) if continuation.label.is_none())
+    {
+        return None;
+    }
+    let test = statement.test.without_parentheses();
+    let Expression::BinaryExpression(test) = test else {
+        return None;
+    };
+    let expected = match test.operator.as_str() {
+        "<" => 0,
+        "===" | "==" => -1,
+        _ => return None,
+    };
+    if !constants.require(&test.right, expected) {
+        return None;
+    }
+    Some(vec![(StateRole::Digit, constants.place(&test.left)?)])
+}
+
+fn first_digit_witness(
+    constants: &mut Constants<'_>,
+    statement: &IfStatement<'_>,
+) -> Option<Vec<Witness>> {
+    statement.alternate.as_ref()?;
+    let test = binary(&statement.test, "<")?;
+    if !constants.require(&test.right, 0) {
+        return None;
+    }
+    let Statement::ExpressionStatement(first) = single_statement(&statement.consequent)? else {
+        return None;
+    };
+    let Expression::AssignmentExpression(assignment) = first.expression.without_parentheses()
+    else {
+        return None;
+    };
+    if assignment.operator.as_str() != "=" {
+        return None;
+    }
+    Some(vec![
+        (StateRole::Pending, constants.place(&test.left)?),
+        (StateRole::Pending, constants.target(&assignment.left)?),
+        (StateRole::Digit, constants.place(&assignment.right)?),
+    ])
+}
+
 fn target_witness(
     constants: &mut Constants<'_>,
     assignment: &AssignmentExpression<'_>,
@@ -366,6 +427,8 @@ fn target_witness(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Operation {
     Lookup,
+    InvalidDigitGuard,
+    FirstDigit,
     Pair,
     Pack,
     Width,
@@ -423,9 +486,9 @@ impl Kernel<'_> {
                 return false;
             }
         }
-        // The three independent state cells cannot share a property or
-        // variable, even if the operations themselves look plausible.
-        roles.len() == 3 && roles.values().collect::<HashSet<_>>().len() == roles.len()
+        // The digit and three independent state cells cannot share a
+        // property or variable, even if the operations look plausible.
+        roles.len() == 4 && roles.values().collect::<HashSet<_>>().len() == roles.len()
     }
 
     fn recognized(&self) -> bool {
@@ -433,6 +496,8 @@ impl Kernel<'_> {
             && self.consistent_state()
             && [
                 Operation::Lookup,
+                Operation::InvalidDigitGuard,
+                Operation::FirstDigit,
                 Operation::Pair,
                 Operation::Pack,
                 Operation::Width,
@@ -479,10 +544,10 @@ impl<'a> Visit<'a> for Kernel<'_> {
                         if !constants.require(&product.right, 91) {
                             return None;
                         }
-                        Some(vec![(
-                            StateRole::Pending,
-                            constants.target(&assignment.left)?,
-                        )])
+                        Some(vec![
+                            (StateRole::Pending, constants.target(&assignment.left)?),
+                            (StateRole::Digit, constants.place(&product.left)?),
+                        ])
                     });
                 }
                 if let Expression::ConditionalExpression(conditional) =
@@ -516,6 +581,16 @@ impl<'a> Visit<'a> for Kernel<'_> {
             _ => {}
         }
         walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_if_statement(&mut self, statement: &IfStatement<'a>) {
+        self.observe(Operation::InvalidDigitGuard, |constants| {
+            invalid_digit_guard(constants, statement)
+        });
+        self.observe(Operation::FirstDigit, |constants| {
+            first_digit_witness(constants, statement)
+        });
+        walk::walk_if_statement(self, statement);
     }
 
     fn visit_while_statement(&mut self, statement: &WhileStatement<'a>) {

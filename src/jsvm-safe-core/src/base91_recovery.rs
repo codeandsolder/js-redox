@@ -1454,6 +1454,35 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_kernel_connects_digit_guard_and_pair_inputs() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("if (c<0) continue;", "if (v<0) continue;"),
+            original.replace("if (c<0) continue;", "if (c<0) effect();"),
+            original.replace("if (v<0) v=c;", "if (v<0) v=b;"),
+            original.replace("if (v<0) v=c;", "if (b<0) v=c;"),
+            original.replace("if (v<0) v=c;", "if (v<0) b=c;"),
+            original.replace("v+=c*91", "v+=b*91"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let equivalent = original
+            .replace("if (c<0) continue;", "if(c===-1){continue;}")
+            .replace("if (v<0) v=c;", "if(v<0){v=c;}");
+        for source in [original, equivalent] {
+            let recovered = recover_fixture(&source)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn arithmetic_kernel_requires_consistent_distinct_state_cells() -> Result<(), BudgetExceeded> {
         let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
         let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
