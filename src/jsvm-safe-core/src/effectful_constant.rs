@@ -7,11 +7,11 @@ use crate::{
     rewrite::comments::preserves_comments,
     value_eval::{
         ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
-        identical_primitive_value, inert_literal_facts, logical_evaluates_right,
-        strict_primitive_equal, template_element_value,
+        first_optional_operand, identical_primitive_value, inert_literal_facts,
+        logical_evaluates_right, strict_primitive_equal, template_element_value,
     },
 };
-use oxc_ast::ast::{Comment, Expression};
+use oxc_ast::ast::{ChainExpression, Comment, Expression};
 use oxc_span::{GetSpan, Span};
 
 enum ResultValue {
@@ -231,12 +231,24 @@ fn evaluate_conditional(
     Evaluation::opaque(expr, consequent.facts().join(alternate.facts()))
 }
 
+/// A nullish first optional operand skips the rest of the contiguous chain.
+/// Only that operand is evaluated, including all its effects and throws.
+fn short_circuited_operand(chain: &ChainExpression<'_>) -> Option<Evaluation> {
+    let operand = evaluate(first_optional_operand(chain)?);
+    (operand.facts().nullish() == Some(true)).then_some(operand)
+}
+
 fn evaluate_unary(expr: &Expression<'_>, unary: &oxc_ast::ast::UnaryExpression<'_>) -> Evaluation {
     let op = unary.operator.as_str();
     if op == "delete" {
         // A Reference may trigger DeleteBinding, a proxy trap or a property
         // deletion. A value operand performs its original evaluation, then
         // delete returns true; preserve every effect and abrupt completion.
+        if let Expression::ChainExpression(chain) = unary.argument.without_parentheses()
+            && let Some(operand) = short_circuited_operand(chain)
+        {
+            return Evaluation::exact(Value::Bool(true), operand.discarded());
+        }
         if crate::trivial_loops::inherently_value(&unary.argument) {
             return Evaluation::exact(Value::Bool(true), evaluate(&unary.argument).discarded());
         }
@@ -321,6 +333,10 @@ pub fn evaluate(expr: &Expression<'_>) -> Evaluation {
         Expression::BinaryExpression(binary) => evaluate_binary(expr, binary),
         Expression::LogicalExpression(logical) => evaluate_logical(expr, logical),
         Expression::ConditionalExpression(conditional) => evaluate_conditional(expr, conditional),
+        Expression::ChainExpression(chain) => short_circuited_operand(chain)
+            .map_or_else(unknown, |operand| {
+                Evaluation::exact(Value::Undefined, operand.discarded())
+            }),
         Expression::UnaryExpression(unary) => evaluate_unary(expr, unary),
         Expression::ArrayExpression(_)
         | Expression::ObjectExpression(_)
@@ -417,6 +433,7 @@ pub fn fold(expr: &Expression<'_>, source: &str, comments: &[Comment]) -> Option
     if !matches!(
         root,
         Expression::SequenceExpression(_)
+            | Expression::ChainExpression(_)
             | Expression::UnaryExpression(_)
             | Expression::BinaryExpression(_)
             | Expression::LogicalExpression(_)
@@ -570,6 +587,51 @@ mod tests {
         (
             "delete-optional-member",
             "let o=choice?{x:1}:null;emit('result',delete o?.x?emit('yes',1):emit('no',0));emit('still',o?.x);",
+            None,
+        ),
+        (
+            "optional-member-skipped-suffix",
+            "emit('result',(void emit('base',choice))?.[emit('dead-key',0)].m(emit('dead-arg',0)));",
+            Some("dead-"),
+        ),
+        (
+            "optional-call-skipped-arguments",
+            "emit('result',(emit('base',choice),null)?.(emit('dead-arg',0)).x);",
+            Some("dead-arg"),
+        ),
+        (
+            "optional-nullish-union",
+            "emit('result',(choice?null:void emit('base',choice))?.[emit('dead-key',0)] ?? emit('fallback',7));",
+            Some("dead-key"),
+        ),
+        (
+            "optional-delete-member",
+            "emit('result',delete (void emit('base',choice))?.[emit('dead-key',0)].x ? 7 : emit('dead-branch',0));",
+            Some("dead-"),
+        ),
+        (
+            "optional-throwing-operand",
+            "try{emit('result',(void (()=>{emit('base',choice);if(choice)throw -0})())?.[emit('dead-key',0)]);}catch(e){emit('caught',e);}",
+            Some("dead-key"),
+        ),
+        (
+            "optional-grouped-chain",
+            "try{emit('result',((void emit('base',choice))?.[emit('dead-key',0)]).x);}catch(e){emit('caught',e.name);}",
+            Some("dead-key"),
+        ),
+        (
+            "optional-grouped-chain-new-optional",
+            "emit('result',((void emit('base',choice))?.[emit('dead-key',0)])?.[emit('dead-outer',0)]);",
+            Some("dead-"),
+        ),
+        (
+            "optional-falsy-not-nullish",
+            "emit('result',false?.toString(emit('arg',choice)));",
+            None,
+        ),
+        (
+            "optional-member-maybe-nullish",
+            "let o=choice?null:{get x(){emit('getter',choice);return 1;}};emit('result',o?.x);",
             None,
         ),
         (

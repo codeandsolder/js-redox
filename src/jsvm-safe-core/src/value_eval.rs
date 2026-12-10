@@ -10,8 +10,9 @@
 mod literal_class;
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, BinaryExpression, Expression, IdentifierReference, LogicalExpression,
-    ObjectPropertyKind, PropertyKey, StringLiteral, TemplateElement, UnaryExpression,
+    ArrayExpressionElement, BinaryExpression, ChainElement, ChainExpression, Expression,
+    IdentifierReference, LogicalExpression, ObjectPropertyKind, PropertyKey, StringLiteral,
+    TemplateElement, UnaryExpression,
 };
 use oxc_ecmascript::{StringToNumber, ToInt32, ToUint32};
 use oxc_syntax::number::ToJsString;
@@ -230,6 +231,55 @@ pub fn render_value_array(values: &[Value]) -> Option<String> {
     Some(format!("[{}]", rendered.join(", ")))
 }
 
+/// The first optional member/call in evaluation order. Only ungrouped
+/// contiguous member/call links belong to this chain. A nested ChainExpression
+/// is an ordinary operand, not a short-circuit signal for its parent.
+pub(crate) fn first_optional_operand<'a, 'e>(
+    chain: &'e ChainExpression<'a>,
+) -> Option<&'e Expression<'a>> {
+    let (mut operand, optional) = match &chain.expression {
+        ChainElement::CallExpression(call) => (&call.callee, call.optional),
+        element => {
+            let member = element.as_member_expression()?;
+            (member.object(), member.optional())
+        }
+    };
+    let mut first = optional.then_some(operand);
+    loop {
+        let (base, optional) = if let Some(member) = operand.as_member_expression() {
+            (member.object(), member.optional())
+        } else if let Expression::CallExpression(call) = operand {
+            (&call.callee, call.optional)
+        } else {
+            return first;
+        };
+        if optional {
+            first = Some(base);
+        }
+        operand = base;
+    }
+}
+
+fn inert_chain_short_circuits<'a, F>(chain: &ChainExpression<'a>, resolve: &F) -> bool
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    first_optional_operand(chain)
+        .and_then(|operand| inert_facts_with_resolver(operand, resolve))
+        .is_some_and(|facts| facts.nullish() == Some(true))
+}
+
+fn chain_short_circuits_with_resolver<'a, F>(chain: &ChainExpression<'a>, resolve: &F) -> bool
+where
+    F: Fn(&Expression<'a>) -> Option<Value>,
+{
+    first_optional_operand(chain).is_some_and(|operand| {
+        eval_with_resolver(operand, resolve)
+            .is_some_and(|value| matches!(value, Value::Null | Value::Undefined))
+            || inert_literal_facts(operand).is_some_and(|facts| facts.nullish() == Some(true))
+    })
+}
+
 #[must_use = "Use the returned value only for supported constant expressions"]
 pub fn eval(expr: &Expression<'_>) -> Option<Value> {
     eval_with_resolver(expr, &|_| None)
@@ -264,6 +314,9 @@ where
         Expression::UnaryExpression(v) => eval_unary_with_resolver(v, resolve),
         Expression::BinaryExpression(v) => eval_binary_with_resolver(v, resolve),
         Expression::LogicalExpression(v) => eval_logical_with_resolver(v, resolve),
+        Expression::ChainExpression(chain) => {
+            chain_short_circuits_with_resolver(chain, resolve).then_some(Value::Undefined)
+        }
         Expression::ConditionalExpression(v) => {
             let test = known_bool_with_resolver(&v.test, resolve)?;
             eval_with_resolver(if test { &v.consequent } else { &v.alternate }, resolve)
@@ -671,26 +724,12 @@ where
                 ResultTypes::OBJECT,
             ))),
         Expression::ParenthesizedExpression(paren) => inert_evaluation(&paren.expression, resolve),
-        Expression::UnaryExpression(unary) => {
-            let facts = inert_evaluation(&unary.argument, resolve)?.facts;
-            match unary.operator.as_str() {
-                "!" => Some(InertResult::literal(ResultFacts {
-                    types: ResultTypes::BOOLEAN,
-                    truthiness: facts.truthiness.map(|value| !value),
-                })),
-                "void" => of_type(ResultTypes::UNDEFINED),
-                "delete" if crate::trivial_loops::inherently_value(&unary.argument) => {
-                    with_truthiness(ResultTypes::BOOLEAN, true)
-                }
-                "typeof" => with_truthiness(ResultTypes::STRING, true),
-                "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
-                    of_type(ResultTypes::NUMBER)
-                }
-                _ => None,
-            }
-        }
+        Expression::UnaryExpression(unary) => inert_unary_facts(unary, resolve),
         Expression::BinaryExpression(binary) => binary_inert_facts(binary, resolve),
         Expression::LogicalExpression(logical) => logical_inert_facts(logical, resolve),
+        Expression::ChainExpression(chain) if inert_chain_short_circuits(chain, resolve) => {
+            of_type(ResultTypes::UNDEFINED)
+        }
         Expression::ConditionalExpression(conditional) => {
             let test = inert_evaluation(&conditional.test, resolve)?.facts;
             match test.truthiness {
@@ -709,6 +748,36 @@ where
         }
         _ => None,
     }
+}
+
+fn inert_unary_facts<'a, F>(unary: &UnaryExpression<'a>, resolve: &F) -> Option<InertResult>
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    let facts = inert_evaluation(&unary.argument, resolve)?.facts;
+    let result = match unary.operator.as_str() {
+        "!" => ResultFacts {
+            types: ResultTypes::BOOLEAN,
+            truthiness: facts.truthiness.map(|value| !value),
+        },
+        "void" => ResultFacts::of_type(ResultTypes::UNDEFINED),
+        "delete"
+            if crate::trivial_loops::inherently_value(&unary.argument)
+                || matches!(
+                    unary.argument.without_parentheses(),
+                    Expression::ChainExpression(_)
+                ) =>
+        {
+            // Inert chain evaluation is admitted only after a proven short circuit.
+            ResultFacts::with_truthiness(ResultTypes::BOOLEAN, true)
+        }
+        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
+        "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
+            ResultFacts::of_type(ResultTypes::NUMBER)
+        }
+        _ => return None,
+    };
+    Some(InertResult::literal(result))
 }
 
 /// Equality of independently evaluated inert operands. Type disjointness
@@ -907,6 +976,11 @@ where
     if op == "delete" {
         // DeleteBinding and DeleteProperty consume References, not values.
         // A non-Reference operand always yields true after normal evaluation.
+        if matches!(v.argument.without_parentheses(),
+            Expression::ChainExpression(chain) if chain_short_circuits_with_resolver(chain, resolve))
+        {
+            return Some(Value::Bool(true));
+        }
         return (crate::trivial_loops::inherently_value(&v.argument)
             && (inert_literal_value(&v.argument)
                 || eval_with_resolver(&v.argument, resolve).is_some()))
@@ -1330,6 +1404,17 @@ mod tests {
             ("delete (obj.x)", None),
             ("delete (obj?.x)", None),
             ("delete missing", None),
+            ("null?.[effect()].foo(effect())", Some("void 0")),
+            ("(void 0)?.(effect()).foo", Some("void 0")),
+            ("(2 ** 1.5 ? null : void 0)?.foo", Some("void 0")),
+            ("(null?.x)?.[effect()]", Some("void 0")),
+            ("delete null?.[effect()].foo", Some("true")),
+            ("delete (void 0)?.(effect())", Some("true")),
+            ("(null?.x).foo", None),
+            ("(null?.x)(effect())", None),
+            ("false?.[effect()]", None),
+            ("choice?.x", None),
+            ("delete (choice?.x)", None),
             ("void `value=${1n}`", Some("void 0")),
             ("void [2 ** 1.5]", Some("void 0")),
             ("!(/x/)", Some("false")),
