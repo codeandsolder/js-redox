@@ -1,14 +1,14 @@
 use crate::source_text::SourceLineIndex;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use jsvm_safe_core::{
-    exact_property_key, is_prototype_setter, ProvenConstantEnvironment, StaticPrimitiveValue,
+    ProvenConstantEnvironment, StaticPrimitiveValue, exact_property_key, is_prototype_setter,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, ComputedMemberExpression, Expression, NewExpression,
     ObjectPropertyKind, Program, StaticMemberExpression, VariableDeclarator, WithStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::symbol::SymbolId;
@@ -168,26 +168,26 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
                     .and_then(direct_reference_id);
                 Some((bound, receiver_ref))
             });
-        if let Some((callable, Some(reference_id))) = resolved {
-            if callable.kind == ApiKind::XhrOpen
-                && !callable
-                    .dispatch_dependencies()
-                    .iter()
-                    .any(|key| self.mutations.any(key))
-                && !self.mutations.any("xhr")
-                && !self.mutations.any("xhr_open_method")
-            {
-                self.refs.insert(reference_id);
-            }
+        if let Some((callable, Some(reference_id))) = resolved
+            && callable.kind == ApiKind::XhrOpen
+            && !callable
+                .dispatch_dependencies()
+                .iter()
+                .any(|key| self.mutations.any(key))
+            && !self.mutations.any("xhr")
+            && !self.mutations.any("xhr_open_method")
+        {
+            self.refs.insert(reference_id);
         }
         walk::walk_call_expression(self, call);
     }
 
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
-        if !member.optional && safe_xhr_member_name(member.property.name.as_str()) {
-            if let Some(reference_id) = direct_reference_id(&member.object) {
-                self.refs.insert(reference_id);
-            }
+        if !member.optional
+            && safe_xhr_member_name(member.property.name.as_str())
+            && let Some(reference_id) = direct_reference_id(&member.object)
+        {
+            self.refs.insert(reference_id);
         }
         walk::walk_static_member_expression(self, member);
     }
@@ -197,10 +197,9 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
             && static_string(&member.expression, self.scoping, self.constants)
                 .as_deref()
                 .is_some_and(safe_xhr_member_name)
+            && let Some(reference_id) = direct_reference_id(&member.object)
         {
-            if let Some(reference_id) = direct_reference_id(&member.object) {
-                self.refs.insert(reference_id);
-            }
+            self.refs.insert(reference_id);
         }
         walk::walk_computed_member_expression(self, member);
     }
@@ -466,10 +465,11 @@ impl SinkMutations {
                         affected.push(family.to_owned());
                     }
                 }
-                if let [Some(array), Some(prototype), None] = normalized {
-                    if array == "Array" && prototype == "prototype" {
-                        affected.push("rest_iterator".to_owned());
-                    }
+                if let [Some(array), Some(prototype), None] = normalized
+                    && array == "Array"
+                    && prototype == "prototype"
+                {
+                    affected.push("rest_iterator".to_owned());
                 }
                 if let [key] = normalized {
                     if let Some(key) = key {
@@ -479,12 +479,13 @@ impl SinkMutations {
                     }
                 }
                 for &(family, target) in OWN_DISPATCH_TARGETS {
-                    if let Some((key, object)) = normalized.split_last() {
-                        if object.len() == target.len() && mutation_prefix_matches(object, target) {
-                            for &operation in DISPATCH_MEMBERS {
-                                if key.as_deref().is_none_or(|key| key == operation) {
-                                    affected.push(format!("{family}_{operation}"));
-                                }
+                    if let Some((key, object)) = normalized.split_last()
+                        && object.len() == target.len()
+                        && mutation_prefix_matches(object, target)
+                    {
+                        for &operation in DISPATCH_MEMBERS {
+                            if key.as_deref().is_none_or(|key| key == operation) {
+                                affected.push(format!("{family}_{operation}"));
                             }
                         }
                     }
@@ -1255,8 +1256,8 @@ pub fn analyze_api_surface(source: &str, budget: &WorkBudget) -> Result<ApiSurfa
 
 #[cfg(test)]
 mod tests {
-    use super::analyze_api_surface as analyze_api_surface_budgeted;
     use super::ApiCallsite;
+    use super::analyze_api_surface as analyze_api_surface_budgeted;
     use anyhow::{Context, Result};
     use work_budget::WorkBudget;
 
@@ -1361,9 +1362,11 @@ transport("https://example.test", "/three", "other", false);
             ],
             "{rows:#?}"
         );
-        assert!(wrappers
-            .iter()
-            .all(|row| row.url_expression.as_deref() == Some("base + path")));
+        assert!(
+            wrappers
+                .iter()
+                .all(|row| row.url_expression.as_deref() == Some("base + path"))
+        );
         assert_eq!(
             wrappers[0].method_expression.as_deref(),
             Some(r#"select ? "PATCH" : "DELETE""#)
@@ -1729,9 +1732,11 @@ one();
             .bound_function_span
             .context("missing bound allocation")?;
         assert_eq!(&source[start as usize..end as usize], r#"make("/one")"#);
-        assert!(rows[1..]
-            .iter()
-            .all(|row| row.mutation_site_ordinals.is_empty()));
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|row| row.mutation_site_ordinals.is_empty())
+        );
         Ok(())
     }
 
@@ -1758,10 +1763,12 @@ Array.prototype[Symbol.iterator] = replacement;
             ],
             "{analysis:#?}"
         );
-        assert!(analysis
-            .callsites
-            .iter()
-            .all(|row| row.mutation_site_ordinals == [0]));
+        assert!(
+            analysis
+                .callsites
+                .iter()
+                .all(|row| row.mutation_site_ordinals == [0])
+        );
         Ok(())
     }
 
@@ -1791,13 +1798,15 @@ request.call(window, "/call");
             ["fetch_candidate", "fetch", "fetch_candidate"],
             "{analysis:#?}"
         );
-        assert!(analysis.callsites[0]
-            .mutation_site_ordinals
-            .iter()
-            .any(|i| analysis.mutation_sites[*i]
-                .affected_families
+        assert!(
+            analysis.callsites[0]
+                .mutation_site_ordinals
                 .iter()
-                .any(|family| family.starts_with("wrapper_global:"))));
+                .any(|i| analysis.mutation_sites[*i]
+                    .affected_families
+                    .iter()
+                    .any(|family| family.starts_with("wrapper_global:")))
+        );
         assert_eq!(
             analysis.callsites[1].mutation_site_ordinals,
             [] as [usize; 0]
@@ -1846,9 +1855,10 @@ asyncIdentity(fetch)("/promise-not-function");
             2
         );
         assert_eq!(rows[2].kind, "websocket");
-        assert!(rows
-            .iter()
-            .all(|row| row.invocation_form == "wrapper" && row.binding_status == "standard"));
+        assert!(
+            rows.iter()
+                .all(|row| row.invocation_form == "wrapper" && row.binding_status == "standard")
+        );
         Ok(())
     }
 
@@ -1873,10 +1883,12 @@ safe(fetch)("/standard");
             Some("conditional")
         );
         assert_eq!(analysis.callsites[0].mutation_site_ordinals, [0]);
-        assert!(analysis.mutation_sites[0]
-            .affected_families
-            .iter()
-            .any(|family| family.starts_with("wrapper_global:")));
+        assert!(
+            analysis.mutation_sites[0]
+                .affected_families
+                .iter()
+                .any(|family| family.starts_with("wrapper_global:"))
+        );
         assert_eq!(analysis.callsites[1].kind, "fetch");
         assert_eq!(
             analysis.callsites[1].mutation_site_ordinals,
@@ -1915,9 +1927,10 @@ apply(navigator.sendBeacon, navigator, ["/apply", payload]);
 "#;
         let rows = analyze_api_surface(source)?;
         assert_eq!(rows.len(), 4, "{rows:#?}");
-        assert!(rows
-            .iter()
-            .all(|row| row.invocation_form == "wrapper" && row.binding_status == "standard"));
+        assert!(
+            rows.iter()
+                .all(|row| row.invocation_form == "wrapper" && row.binding_status == "standard")
+        );
         assert_eq!(
             rows.iter()
                 .map(|row| row.url.as_deref())
@@ -1935,17 +1948,18 @@ apply(navigator.sendBeacon, navigator, ["/apply", payload]);
             let [start, end] = row.forwarded_sink_span.context("missing forwarded span")?;
             let origin = &source[start as usize..end as usize];
             assert!(origin.starts_with("fn.call(") || origin.starts_with("fn.apply("));
-            assert!(row
-                .binding_witnesses
-                .iter()
-                .any(|w| matches!(w.kind.as_str(), "call" | "apply")));
+            assert!(
+                row.binding_witnesses
+                    .iter()
+                    .any(|w| matches!(w.kind.as_str(), "call" | "apply"))
+            );
         }
         Ok(())
     }
 
     #[test]
-    fn forwarded_array_values_survive_multiple_wrapper_frames_and_reflect_namespace_aliases(
-    ) -> Result<()> {
+    fn forwarded_array_values_survive_multiple_wrapper_frames_and_reflect_namespace_aliases()
+    -> Result<()> {
         let source = r#"
 const dispatch = (R, fn, receiver, list) => R["ap" + "ply"](fn, receiver, list);
 const relay = (init, url, fn) => dispatch(Reflect, fn, window, [url, init]);
@@ -1965,10 +1979,12 @@ uncertain(fetch, window, "/unknown-tail", {method: "DELETE"});
                 .count(),
             2
         );
-        assert!(rows[0]
-            .binding_witnesses
-            .iter()
-            .any(|w| w.kind == "reflect_apply"));
+        assert!(
+            rows[0]
+                .binding_witnesses
+                .iter()
+                .any(|w| w.kind == "reflect_apply")
+        );
         assert_eq!(rows[1].url.as_deref(), Some("/unknown-tail"));
         assert_eq!(rows[1].method_status.as_deref(), Some("unknown"));
         Ok(())
@@ -1995,9 +2011,11 @@ reflect(fetch, window, "/reflect", {method: "PATCH"});
             analysis.mutation_sites[rows[0].mutation_site_ordinals[0]].affected_families,
             ["rest_iterator"]
         );
-        assert!(rows[1..]
-            .iter()
-            .all(|row| row.kind == "fetch" && row.mutation_site_ordinals.is_empty()));
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|row| row.kind == "fetch" && row.mutation_site_ordinals.is_empty())
+        );
         assert_eq!(rows[1].method.as_deref(), Some("PUT"));
         assert_eq!(rows[2].method.as_deref(), Some("PATCH"));
         Ok(())
@@ -2031,8 +2049,8 @@ badReceiver({}, "/invalid-receiver");
     }
 
     #[test]
-    fn forwarded_dispatch_does_not_promote_escaped_objects_or_invalidated_callable_values(
-    ) -> Result<()> {
+    fn forwarded_dispatch_does_not_promote_escaped_objects_or_invalidated_callable_values()
+    -> Result<()> {
         let source = r#"
 const mutate = (fn, r, url, init) => fn.apply(r, [url, (modify(init), init)]);
 mutate(fetch, window, "/unknown-method", {method: "POST"});
@@ -2175,9 +2193,10 @@ invoke(fetch.bind(window, "/bound"), {method: "DELETE"});
 "#;
         let rows = analyze_api_surface(source)?;
         assert_eq!(rows.len(), 3, "{rows:#?}");
-        assert!(rows
-            .iter()
-            .all(|row| row.invocation_form == "wrapper" && row.binding_status == "standard"));
+        assert!(
+            rows.iter()
+                .all(|row| row.invocation_form == "wrapper" && row.binding_status == "standard")
+        );
         assert_eq!(rows[0].url.as_deref(), Some("/fetch"));
         assert_eq!(rows[0].method.as_deref(), Some("PUT"));
         assert_eq!(rows[1].kind, "send_beacon");
@@ -2245,10 +2264,11 @@ generator("/not-executed");
         assert_eq!(specialized[0].kind, "fetch_candidate");
         assert_eq!(specialized[0].method_status.as_deref(), Some("conditional"));
         let site = &analysis.mutation_sites[specialized[0].mutation_site_ordinals[0]];
-        assert!(site
-            .affected_families
-            .iter()
-            .any(|family| family.starts_with("wrapper_global:")));
+        assert!(
+            site.affected_families
+                .iter()
+                .any(|family| family.starts_with("wrapper_global:"))
+        );
         assert_eq!(specialized[1].callee, "effects");
         assert!(specialized[1].url.is_none());
         assert!(specialized[1].method.is_none());
@@ -2278,9 +2298,11 @@ Array.prototype[Symbol.iterator] = unsafeIterator;
         assert_eq!(duplicate[0].kind, "fetch_candidate");
         assert_eq!(duplicate[1].url, None);
         assert_eq!(duplicate[1].method_status.as_deref(), Some("unknown"));
-        assert!(duplicate
-            .iter()
-            .all(|row| row.mutation_site_ordinals == [0]));
+        assert!(
+            duplicate
+                .iter()
+                .all(|row| row.mutation_site_ordinals == [0])
+        );
         let omitted = rows
             .iter()
             .find(|row| row.callee == "omitted")
@@ -2570,9 +2592,10 @@ window.fetch.bind(window, endpoint + "/inline")({method: "PUT"});
 "#;
         let rows = analyze_api_surface(source)?;
         assert_eq!(rows.len(), 4, "{rows:#?}");
-        assert!(rows
-            .iter()
-            .all(|row| row.invocation_form == "bound" && row.binding_status == "standard"));
+        assert!(
+            rows.iter()
+                .all(|row| row.invocation_form == "bound" && row.binding_status == "standard")
+        );
         assert_eq!(rows[0].kind, "send_beacon");
         assert_eq!(rows[0].url.as_deref(), Some("https://example.test/beacon"));
         assert_eq!(rows[1].method.as_deref(), Some("POST"));
@@ -2676,9 +2699,10 @@ xhr.open("GET", "https://example.test/maybe-xhr");
                 "xhr_open_candidate"
             ]
         );
-        assert!(rows
-            .iter()
-            .all(|row| !row.mutation_site_ordinals.is_empty()));
+        assert!(
+            rows.iter()
+                .all(|row| !row.mutation_site_ordinals.is_empty())
+        );
         assert_eq!(rows[0].method_status.as_deref(), Some("conditional"));
         assert_eq!(rows[2].method_status.as_deref(), Some("conditional"));
         Ok(())
@@ -2867,10 +2891,12 @@ xhr.open("POST", "https://api.example.test/uncertain");
             ]
         );
         assert!(result.mutation_sites.len() >= 4, "{result:#?}");
-        assert!(result
-            .mutation_sites
-            .iter()
-            .all(|site| site.operation == "Object.assign" && site.certainty == "possible"));
+        assert!(
+            result
+                .mutation_sites
+                .iter()
+                .all(|site| site.operation == "Object.assign" && site.certainty == "possible")
+        );
         for (idx, row) in result.callsites.iter().enumerate() {
             assert!(!row.mutation_site_ordinals.is_empty(), "{idx}: {row:#?}");
             for &ordinal in &row.mutation_site_ordinals {
@@ -2934,10 +2960,12 @@ xhr.open("POST", "https://api.example.test/xhr");
             result.callsites[3].method_status.as_deref(),
             Some("conditional")
         );
-        assert!(result
-            .mutation_sites
-            .iter()
-            .any(|site| { site.affected_families == ["xhr_open_method"] }));
+        assert!(
+            result
+                .mutation_sites
+                .iter()
+                .any(|site| { site.affected_families == ["xhr_open_method"] })
+        );
         Ok(())
     }
 
@@ -2959,10 +2987,12 @@ new WebSocket("wss://api.example.test/verified");
         let result =
             super::analyze_api_surface(src, &WorkBudget::unlimited("reflective-shadowed"))?;
         assert_eq!(result.callsites.len(), 3);
-        assert!(result
-            .callsites
-            .iter()
-            .all(|row| row.binding_status == "standard"));
+        assert!(
+            result
+                .callsites
+                .iter()
+                .all(|row| row.binding_status == "standard")
+        );
         assert!(result.mutation_sites.is_empty(), "{result:#?}");
         Ok(())
     }
@@ -2980,10 +3010,12 @@ new WebSocket("wss://api.example.test/c");
 "#;
         let result = super::analyze_api_surface(src, &WorkBudget::unlimited("reflective-unknown"))?;
         assert_eq!(result.callsites.len(), 3);
-        assert!(result
-            .callsites
-            .iter()
-            .all(|row| row.binding_status == "candidate"));
+        assert!(
+            result
+                .callsites
+                .iter()
+                .all(|row| row.binding_status == "candidate")
+        );
         assert_eq!(result.mutation_sites.len(), 2);
         assert!(result.mutation_sites.iter().any(|site| {
             site.target_pattern == [Some("globalThis".into()), None]
@@ -3038,9 +3070,10 @@ xhr.open("PUT", "https://api.example.test/form");
             rows[3].url.as_deref(),
             Some("https://api.example.test/form")
         );
-        assert!(rows
-            .iter()
-            .all(|row| row.proof.contains("unresolved_global_member_mutation")));
+        assert!(
+            rows.iter()
+                .all(|row| row.proof.contains("unresolved_global_member_mutation"))
+        );
         Ok(())
     }
 

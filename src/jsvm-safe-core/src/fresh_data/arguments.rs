@@ -1,8 +1,8 @@
 //! Function-local arguments objects share the activation's formal cells.
 //! Mapped indices are descriptor edges, not copies of formal values.
 use super::{
-    cells::CellId, heap::charge, parameters::has_parameter_expressions, AllocationKind, Analyzer,
-    Environment, Fact, OwnData, Value,
+    AllocationKind, Analyzer, Environment, Fact, OwnData, Value, cells::CellId, heap::charge,
+    parameters::has_parameter_expressions,
 };
 use oxc_ast::ast::{BindingPattern, FormalParameters};
 use oxc_ecmascript::IsSimpleParameterList;

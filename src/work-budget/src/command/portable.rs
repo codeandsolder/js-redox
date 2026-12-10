@@ -1,6 +1,6 @@
 //! File-backed output capture on platforms without Unix nonblocking pipes.
 
-use super::{collect_snapshot, ChildGuard, CommandRunError, CHECK_INTERVAL};
+use super::{CHECK_INTERVAL, ChildGuard, CommandRunError, collect_snapshot};
 use crate::WorkBudget;
 use std::{
     process::{Command, Output, Stdio},

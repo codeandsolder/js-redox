@@ -8,12 +8,12 @@
 //! through the ordinary safe deobfuscator; this module rechecks the binding
 //! proof and lexical identity before installing any branch.
 use crate::source_tree_specialize::specialize_function;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{Result, anyhow, ensure};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Expression, Function, Statement, VariableDeclaration, VariableDeclarationKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use oxc_syntax::scope::ScopeFlags;
@@ -415,9 +415,9 @@ pub fn install_guarded_specializations(
 
 #[cfg(test)]
 mod tests {
-    use super::{install_guarded_specializations, GuardedVariant};
+    use super::{GuardedVariant, install_guarded_specializations};
     use crate::source_tree_specialize::specialize_function;
-    use anyhow::{ensure, Result};
+    use anyhow::{Result, ensure};
 
     fn variant(
         original: &str,

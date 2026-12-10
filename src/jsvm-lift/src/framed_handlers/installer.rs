@@ -7,15 +7,15 @@ mod fetch;
 mod trace;
 
 use super::{
-    context_linkage::{coordinates, Allocation, BindSite, Coordinates, OriginIndex},
+    BodyEncoding, ByteOrder, HandlerLayout, IntegerField,
+    context_linkage::{Allocation, BindSite, Coordinates, OriginIndex, coordinates},
     cursor_effect::StreamOrigin,
     operand_reader::Callable,
-    BodyEncoding, ByteOrder, HandlerLayout, IntegerField,
 };
 use crate::{numeric::exact_i64, table_ir::reader_paths::immediate_owner};
 use evaluate::Evaluation;
 use jsvm_safe_core::StaticPrimitiveValue;
-use oxc_ast::{ast::Expression, AstKind};
+use oxc_ast::{AstKind, ast::Expression};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use trace::{Affine, Event, HeaderRead};
@@ -163,11 +163,21 @@ fn framing(trace: &Evaluation, origin: StreamOrigin) -> Option<Framing> {
     let [first, second] = trace.reads.as_slice() else {
         return None;
     };
-    let [Event::Header { index: 0, .. }, Event::Header { index: 1, .. }, body1, body2, Event::Source { .. }, Event::Construct { .. }, Event::Bind { .. }, Event::Install { address, .. }, Event::Fetch {
-        dispatch_base,
-        opcode,
-        ..
-    }] = trace.events.as_slice()
+    let [
+        Event::Header { index: 0, .. },
+        Event::Header { index: 1, .. },
+        body1,
+        body2,
+        Event::Source { .. },
+        Event::Construct { .. },
+        Event::Bind { .. },
+        Event::Install { address, .. },
+        Event::Fetch {
+            dispatch_base,
+            opcode,
+            ..
+        },
+    ] = trace.events.as_slice()
     else {
         return None;
     };
@@ -223,14 +233,12 @@ pub(super) fn discover(
             continue;
         };
         if let (Some(installer), Some(allocation)) = (site.installer_span, argument.allocation_span)
+            && site.assignment_span.is_some()
+            && allocations
+                .get(&allocation)
+                .is_some_and(|allocation| allocation.cursor_effect_origin.is_some())
         {
-            if site.assignment_span.is_some()
-                && allocations
-                    .get(&allocation)
-                    .is_some_and(|allocation| allocation.cursor_effect_origin.is_some())
-            {
-                candidates.entry(installer).or_default().push(site);
-            }
+            candidates.entry(installer).or_default().push(site);
         }
     }
     if candidates.is_empty() {
@@ -301,10 +309,10 @@ pub(super) fn discover(
 #[cfg(test)]
 mod tests {
     use crate::framed_handlers::{
-        analyze_generated_contexts, extract_handler_prefix, HandlerLayout,
+        HandlerLayout, analyze_generated_contexts, extract_handler_prefix,
     };
     use anyhow::{Context, Result};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use work_budget::WorkBudget;
 
     const FIXTURE: &str = include_str!("installer/fixture.js");

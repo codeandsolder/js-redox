@@ -1,6 +1,6 @@
 //! IEEE-754 boundary and deterministic primitive numerical observations.
 
-use super::{compare_sources, PRIMITIVE_RESULTS};
+use super::{PRIMITIVE_RESULTS, compare_sources};
 use anyhow::Result;
 use std::{collections::BTreeSet, fmt::Write as _};
 

@@ -3,7 +3,7 @@
 //! a proven immutable alias initialization, or an analyzed forwarding edge.
 use super::{Activation, CallbackArgument, Coordinates, OriginIndex};
 use crate::table_ir::reader_paths::immediate_owner;
-use oxc_ast::{ast::Expression, AstKind};
+use oxc_ast::{AstKind, ast::Expression};
 use oxc_span::GetSpan;
 use oxc_syntax::{node::NodeId, reference::ReferenceId, symbol::SymbolId};
 use serde::Serialize;

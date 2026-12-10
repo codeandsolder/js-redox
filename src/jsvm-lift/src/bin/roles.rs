@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
-use jsvm_lift::effect_shape::{analyze_effect, family_name, EffectShape};
-use jsvm_lift::pipeline::{read_json_records, RoleAssignment, VmRoles};
+use jsvm_lift::effect_shape::{EffectShape, analyze_effect, family_name};
+use jsvm_lift::pipeline::{RoleAssignment, VmRoles, read_json_records};
 use serde::Deserialize;
 
 use std::{

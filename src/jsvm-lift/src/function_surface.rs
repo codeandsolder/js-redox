@@ -3,7 +3,7 @@
 //! Every event retains exact source offsets. Nested closures have a separate
 //! lexical depth: their bodies are not treated as executed parent code.
 use crate::source_text::clip_chars;
-use oxc_ast::{ast::Expression, AstKind};
+use oxc_ast::{AstKind, ast::Expression};
 use oxc_semantic::{Reference, Semantic};
 use oxc_span::{GetSpan, Span};
 use serde::Serialize;
@@ -520,13 +520,12 @@ mod tests {
             .nodes()
             .iter()
             .find_map(|node| {
-                if let AstKind::Function(function) = node.kind() {
-                    if source
+                if let AstKind::Function(function) = node.kind()
+                    && source
                         .get(function.span.start as usize..function.span.end as usize)
                         .is_some_and(|text| text.starts_with("function(arg)"))
-                    {
-                        return Some(function.span);
-                    }
+                {
+                    return Some(function.span);
                 }
                 None
             })
@@ -561,14 +560,18 @@ mod tests {
                 .count(),
             1
         );
-        assert!(result
-            .external_references
-            .iter()
-            .any(|r| r.name == "external" && r.reads == 1));
-        assert!(result
-            .external_references
-            .iter()
-            .any(|r| r.name == "fetch" && r.declaration.is_none()));
+        assert!(
+            result
+                .external_references
+                .iter()
+                .any(|r| r.name == "external" && r.reads == 1)
+        );
+        assert!(
+            result
+                .external_references
+                .iter()
+                .any(|r| r.name == "fetch" && r.declaration.is_none())
+        );
         assert!(!result.external_references.iter().any(|r| r.name == "own"));
         assert!(!result.external_references.iter().any(|r| r.name == "arg"));
         assert_eq!(result.nested_functions.len(), 1);

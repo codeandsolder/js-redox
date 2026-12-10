@@ -5,8 +5,8 @@
 //! branches, lexical mutation, callbacks, dynamic scope, and cross-script
 //! bindings remain independent obligations.
 use oxc_ast::{
-    ast::{Expression, FunctionType},
     AstKind,
+    ast::{Expression, FunctionType},
 };
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
@@ -156,10 +156,10 @@ fn collect_definitions(
         match node.kind() {
             AstKind::Function(fun) if fun.body.is_some() => {
                 functions.insert((fun.span.start, fun.span.end));
-                if fun.r#type == FunctionType::FunctionDeclaration {
-                    if let Some(symbol) = fun.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                        definitions.record(symbol, fun.span);
-                    }
+                if fun.r#type == FunctionType::FunctionDeclaration
+                    && let Some(symbol) = fun.id.as_ref().and_then(|id| id.symbol_id.get())
+                {
+                    definitions.record(symbol, fun.span);
                 }
             }
             AstKind::ArrowFunctionExpression(fun) => {
@@ -299,18 +299,24 @@ mod tests {
             &WorkBudget::unlimited("test-static-calls"),
         )?;
         assert_eq!(graph.functions.len(), 5);
-        assert!(graph
-            .direct_edges
-            .iter()
-            .any(|e| e.caller.is_none() && e.resolution == "lexical_binding_candidate"));
-        assert!(graph
-            .direct_edges
-            .iter()
-            .any(|e| e.resolution == "direct_inline_function"));
-        assert!(graph
-            .unresolved_calls
-            .iter()
-            .any(|e| e.callee_kind == "identifier"));
+        assert!(
+            graph
+                .direct_edges
+                .iter()
+                .any(|e| e.caller.is_none() && e.resolution == "lexical_binding_candidate")
+        );
+        assert!(
+            graph
+                .direct_edges
+                .iter()
+                .any(|e| e.resolution == "direct_inline_function")
+        );
+        assert!(
+            graph
+                .unresolved_calls
+                .iter()
+                .any(|e| e.callee_kind == "identifier")
+        );
         assert_eq!(graph.possibly_reachable_from_top_level.len(), 3);
         assert!(graph.direct_edges.iter().any(|e| e.path_dependent));
         Ok(())

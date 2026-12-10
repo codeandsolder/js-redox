@@ -1,11 +1,11 @@
 use crate::binding_facts::BindingFacts;
-use crate::value_eval::{eval, exact_property_key, is_prototype_setter, Value};
+use crate::value_eval::{Value, eval, exact_property_key, is_prototype_setter};
 use crate::{direct_identifier_name, reference_is_statically_resolved_read};
 use oxc_ast::ast::{
     BindingPattern, ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
     StaticMemberExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_syntax::symbol::SymbolId;
 use std::collections::{HashMap, HashSet};
@@ -91,47 +91,45 @@ fn analyze_proxy_return(
     if params.iter().copied().collect::<HashSet<_>>().len() != params.len() {
         return None;
     }
-    if params.len() == 1 {
-        if let Expression::UnaryExpression(unary) = returned {
-            let operator = unary.operator.as_str();
-            if matches!(operator, "!" | "+" | "-" | "~" | "void")
-                && direct_identifier_name(&unary.argument)? == params[0]
-            {
-                return Some(ProxyProperty::Unary {
-                    operator: operator.to_string(),
-                });
-            }
+    if params.len() == 1
+        && let Expression::UnaryExpression(unary) = returned
+    {
+        let operator = unary.operator.as_str();
+        if matches!(operator, "!" | "+" | "-" | "~" | "void")
+            && direct_identifier_name(&unary.argument)? == params[0]
+        {
+            return Some(ProxyProperty::Unary {
+                operator: operator.to_string(),
+            });
         }
     }
 
-    if params.len() == 1 {
-        if let Expression::StaticMemberExpression(member) = returned {
-            if !member.optional && direct_identifier_name(&member.object)? == params[0] {
-                return Some(ProxyProperty::StaticMember {
-                    property: member.property.name.to_string(),
-                });
-            }
-        }
+    if params.len() == 1
+        && let Expression::StaticMemberExpression(member) = returned
+        && !member.optional
+        && direct_identifier_name(&member.object)? == params[0]
+    {
+        return Some(ProxyProperty::StaticMember {
+            property: member.property.name.to_string(),
+        });
     }
 
     if params.len() == 2 {
-        if let Expression::ComputedMemberExpression(member) = returned {
-            if !member.optional
-                && direct_identifier_name(&member.object)? == params[0]
-                && direct_identifier_name(&member.expression)? == params[1]
-            {
-                return Some(ProxyProperty::ComputedMember);
-            }
+        if let Expression::ComputedMemberExpression(member) = returned
+            && !member.optional
+            && direct_identifier_name(&member.object)? == params[0]
+            && direct_identifier_name(&member.expression)? == params[1]
+        {
+            return Some(ProxyProperty::ComputedMember);
         }
 
-        if let Expression::BinaryExpression(binary) = returned {
-            if direct_identifier_name(&binary.left)? == params[0]
-                && direct_identifier_name(&binary.right)? == params[1]
-            {
-                return Some(ProxyProperty::Binary {
-                    operator: binary.operator.as_str().to_string(),
-                });
-            }
+        if let Expression::BinaryExpression(binary) = returned
+            && direct_identifier_name(&binary.left)? == params[0]
+            && direct_identifier_name(&binary.right)? == params[1]
+        {
+            return Some(ProxyProperty::Binary {
+                operator: binary.operator.as_str().to_string(),
+            });
         }
     }
 

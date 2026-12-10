@@ -1,14 +1,14 @@
 use crate::binding_facts::BindingFacts;
 use crate::fresh_data::FreshDataReads;
-use crate::rewrite::{apply, Counts, Replacement};
-use crate::value_eval::{canonical_array_index, eval, eval_binary, Value};
+use crate::rewrite::{Counts, Replacement, apply};
+use crate::value_eval::{Value, canonical_array_index, eval, eval_binary};
 use crate::{
-    array_element, parse_as, reference_is_statically_resolved_read, semantically_valid_source_type,
-    SafeSourceMode,
+    SafeSourceMode, array_element, parse_as, reference_is_statically_resolved_read,
+    semantically_valid_source_type,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{BindingPattern, ComputedMemberExpression, Expression, VariableDeclarationKind};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::Span;
 use oxc_syntax::symbol::SymbolId;
@@ -62,14 +62,12 @@ struct StaticArrayReadCollector {
 
 impl<'a> Visit<'a> for StaticArrayReadCollector {
     fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
-        if !member.optional {
-            if let (Expression::Identifier(identifier), Some(index)) =
+        if !member.optional
+            && let (Expression::Identifier(identifier), Some(index)) =
                 (&member.object, static_array_index(&member.expression))
-            {
-                if let Some(reference_id) = identifier.reference_id.get() {
-                    self.references.insert(reference_id, index);
-                }
-            }
+            && let Some(reference_id) = identifier.reference_id.get()
+        {
+            self.references.insert(reference_id, index);
         }
         walk::walk_computed_member_expression(self, member);
     }

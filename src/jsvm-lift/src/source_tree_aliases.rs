@@ -5,13 +5,13 @@
 //! computed property, emit a *separate* annotated analysis view displaying
 //! the actual literal candidates, dynamic writes, and their known guards.
 //! Original and deobfuscated executable source files remain unchanged.
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, ComputedMemberExpression, Expression,
     IfStatement, LogicalExpression, SimpleAssignmentTarget, UpdateExpression, VariableDeclarator,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::symbol::SymbolId;
@@ -99,42 +99,40 @@ impl Reader<'_> {
 
 impl<'a> Visit<'a> for Reader<'_> {
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            if let Some(symbol) = id
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            && let Some(symbol) = id
                 .reference_id
                 .get()
                 .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-            {
-                if it.operator.as_str() == "=" {
-                    self.record_write(symbol, &it.right, it.span.start);
-                } else {
-                    // Compound and short-circuit assignments do not merely
-                    // assign their RHS expression value.
-                    self.unmodeled_writes.insert(symbol);
-                }
+        {
+            if it.operator.as_str() == "=" {
+                self.record_write(symbol, &it.right, it.span.start);
+            } else {
+                // Compound and short-circuit assignments do not merely
+                // assign their RHS expression value.
+                self.unmodeled_writes.insert(symbol);
             }
         }
         walk::walk_assignment_expression(self, it);
     }
 
     fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
-        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &it.argument {
-            if let Some(symbol) = id
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &it.argument
+            && let Some(symbol) = id
                 .reference_id
                 .get()
                 .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-            {
-                self.unmodeled_writes.insert(symbol);
-            }
+        {
+            self.unmodeled_writes.insert(symbol);
         }
         walk::walk_update_expression(self, it);
     }
 
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(id), Some(initializer)) = (&it.id, &it.init) {
-            if let Some(symbol) = id.symbol_id.get() {
-                self.record_write(symbol, initializer, it.span.start);
-            }
+        if let (BindingPattern::BindingIdentifier(id), Some(initializer)) = (&it.id, &it.init)
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            self.record_write(symbol, initializer, it.span.start);
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -204,17 +202,16 @@ impl<'a> Visit<'a> for Reader<'_> {
         while let Expression::ParenthesizedExpression(paren) = key {
             key = &paren.expression;
         }
-        if let Expression::Identifier(id) = key {
-            if let Some(symbol) = id
+        if let Expression::Identifier(id) = key
+            && let Some(symbol) = id
                 .reference_id
                 .get()
                 .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-            {
-                self.property_reads
-                    .entry(symbol)
-                    .or_default()
-                    .push(id.span.end);
-            }
+        {
+            self.property_reads
+                .entry(symbol)
+                .or_default()
+                .push(id.span.end);
         }
         walk::walk_computed_member_expression(self, it);
     }
@@ -324,8 +321,8 @@ mod tests {
     use super::explain_property_aliases;
 
     #[test]
-    fn annotates_conditional_string_alias_but_keeps_property_access_executable(
-    ) -> anyhow::Result<()> {
+    fn annotates_conditional_string_alias_but_keeps_property_access_executable()
+    -> anyhow::Result<()> {
         let source = r"function start(H,T,JM){
           T='push';JM='length';
           H.length<2 && (T=H);
@@ -336,25 +333,30 @@ mod tests {
         let result = explain_property_aliases(source)?
             .ok_or_else(|| anyhow::anyhow!("missing lexical aliases"))?;
         assert_eq!(result.annotated_reads, 2);
-        assert!(result
-            .source
-            .contains("out[T /* property alias: \"push\"; H when"));
-        assert!(result
-            .source
-            .contains("out[JM /* property alias: \"length\""));
+        assert!(
+            result
+                .source
+                .contains("out[T /* property alias: \"push\"; H when")
+        );
+        assert!(
+            result
+                .source
+                .contains("out[JM /* property alias: \"length\"")
+        );
         assert!(result.source.contains("H.length<2"));
         let length = result.aliases.iter().find(|a| a.binding == "JM");
-        assert!(length.is_some_and(|a| a.writes.iter().any(|w| w
-            .when
-            .as_deref()
-            .is_some_and(|when| when.contains("H.length<2")))));
+        assert!(length.is_some_and(|a| a.writes.iter().any(|w| {
+            w.when
+                .as_deref()
+                .is_some_and(|when| when.contains("H.length<2"))
+        })));
         assert_eq!(result.aliases.len(), 2);
         Ok(())
     }
 
     #[test]
-    fn finds_final_string_from_effectful_comma_initializer_without_discarding_prefix(
-    ) -> anyhow::Result<()> {
+    fn finds_final_string_from_effectful_comma_initializer_without_discarding_prefix()
+    -> anyhow::Result<()> {
         let source = r#"function f(obj,H,alias){alias=(touch(),H.length,"length");H.length<2&&(alias=H);return obj[alias];}"#;
         let explained = explain_property_aliases(source)?
             .ok_or_else(|| anyhow::anyhow!("missing sequence alias"))?;
@@ -494,10 +496,10 @@ impl Reader<'_> {
                 other_writes_possible: self.unmodeled_writes.contains(symbol)
                     || total_writes > tracked,
             };
-            if let Some((previous, _)) = by_name.insert(name.clone(), (*symbol, alias)) {
-                if previous != *symbol {
-                    ambiguous.insert(name);
-                }
+            if let Some((previous, _)) = by_name.insert(name.clone(), (*symbol, alias))
+                && previous != *symbol
+            {
+                ambiguous.insert(name);
             }
         }
         for name in &ambiguous {
@@ -526,22 +528,20 @@ impl<'a> Visit<'a> for CapturedReads<'_> {
             let unresolved = id.reference_id.get().is_some_and(|reference| {
                 self.scoping.get_reference(reference).symbol_id().is_none()
             });
-            if unresolved {
-                if let Some(alias) = self.candidates.get(id.name.as_str()) {
-                    let property = PropertyAlias {
-                        binding: alias.binding.clone(),
-                        reads: alias.original_reads,
-                        writes: alias.writes.clone(),
-                        other_writes_possible: alias.other_writes_possible,
-                    };
-                    let origin = alias.declaration[0];
-                    let comment = comment_text(&property).replacen(
-                        "property alias:",
-                        &format!("property alias from original declaration byte {origin}:"),
-                        1,
-                    );
-                    self.edits.push((id.span.end as usize, comment));
-                }
+            if unresolved && let Some(alias) = self.candidates.get(id.name.as_str()) {
+                let property = PropertyAlias {
+                    binding: alias.binding.clone(),
+                    reads: alias.original_reads,
+                    writes: alias.writes.clone(),
+                    other_writes_possible: alias.other_writes_possible,
+                };
+                let origin = alias.declaration[0];
+                let comment = comment_text(&property).replacen(
+                    "property alias:",
+                    &format!("property alias from original declaration byte {origin}:"),
+                    1,
+                );
+                self.edits.push((id.span.end as usize, comment));
             }
         }
         walk::walk_computed_member_expression(self, it);
@@ -670,9 +670,10 @@ mod provenance_tests {
         assert_eq!(view.aliases[0].binding, "alias");
         assert_eq!(view.aliases[0].writes[0].literal.as_deref(), Some("push"));
         assert!(view.aliases[0].writes[1].when.is_some());
-        assert!(view
-            .annotated_source
-            .contains("out[alias /* property alias from original declaration byte"));
+        assert!(
+            view.annotated_source
+                .contains("out[alias /* property alias from original declaration byte")
+        );
         Ok(())
     }
 

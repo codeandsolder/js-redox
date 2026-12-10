@@ -1,11 +1,11 @@
 use super::{
-    helper_recognition::{memory_grow_base_slot, SemanticCallNames},
+    helper_recognition::{SemanticCallNames, memory_grow_base_slot},
     ir::i32_const,
     value_flow::unique_transparent_origin,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
-use waffle::{entity::EntityRef, Func, FunctionBody, Operator, Value, ValueDef};
+use waffle::{Func, FunctionBody, Operator, Value, ValueDef, entity::EntityRef};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct OpaqueHostEffectMemoryReadReport {
@@ -58,13 +58,13 @@ pub(super) fn opaque_host_effect_memory_reads(
             if let Some(imported) = names.opaque_host_effect_import(*function_index) {
                 if let [slot, base, offset] = call_args {
                     let slot = unique_transparent_origin(body, *slot, 8);
-                    if memory_grow_base_slot(body, *base, names) == Some(slot) {
-                        if let Some(offset) = i32_const(body, *offset) {
-                            earlier_host_effects.insert(
-                                (unique_transparent_origin(body, *base, 8), offset),
-                                (value, *function_index, imported),
-                            );
-                        }
+                    if memory_grow_base_slot(body, *base, names) == Some(slot)
+                        && let Some(offset) = i32_const(body, *offset)
+                    {
+                        earlier_host_effects.insert(
+                            (unique_transparent_origin(body, *base, 8), offset),
+                            (value, *function_index, imported),
+                        );
                     }
                 }
                 continue;

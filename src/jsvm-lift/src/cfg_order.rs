@@ -1,10 +1,10 @@
 use oxc_ast::{
-    ast::{Expression, FunctionType},
     AstKind,
+    ast::{Expression, FunctionType},
 };
 use oxc_cfg::{
-    graph::{visit::EdgeRef, Direction},
     BlockNodeId, EdgeType,
+    graph::{Direction, visit::EdgeRef},
 };
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
@@ -713,9 +713,9 @@ mod tests {
         prove_event_before_barriers, prove_event_completion_before_event,
         prove_event_completion_before_nested_event, prove_events_before_event,
     };
-    use crate::test_support::{source_slice, TestFailure, TestResult, TestValue};
+    use crate::test_support::{TestFailure, TestResult, TestValue, source_slice};
     use oxc_allocator::Allocator;
-    use oxc_ast::{ast::Program, AstKind};
+    use oxc_ast::{AstKind, ast::Program};
     use oxc_semantic::{Semantic, SemanticBuilder};
     use oxc_span::{SourceType, Span};
     use rolldown_redox::ecmascript::parse_program;
@@ -845,13 +845,10 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let install = assignment_span(&semantic, source, "proto.run = function() {}")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(prove_event_completion_before_nested_event(
-            &semantic,
-            install,
-            target,
-            &test_budget(),
-        )
-        .test_value("nested completion proof")?);
+        assert!(
+            prove_event_completion_before_nested_event(&semantic, install, target, &test_budget(),)
+                .test_value("nested completion proof")?
+        );
 
         Ok(())
     }

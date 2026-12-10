@@ -5,11 +5,11 @@
 //! authoritative contextual candidate inventory.
 
 use super::{
-    array_field, digest_id, field, nonempty_string_field, object_field, string_field, u64_field,
-    GraphBuilder, InlineSourceIndex,
+    GraphBuilder, InlineSourceIndex, array_field, digest_id, field, nonempty_string_field,
+    object_field, string_field, u64_field,
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use work_budget::WorkBudget;
 
 fn reference_resolutions(reference: &Value) -> &[Value] {
@@ -401,15 +401,19 @@ mod tests {
             .values()
             .find(|edge| edge["from"] == "inline:4:1" && edge["document_resource_id"] == 4)
             .context("missing blocked inline reference")?;
-        assert!(unresolved["to"]
-            .as_str()
-            .is_some_and(|to| to.starts_with("specifier:")));
+        assert!(
+            unresolved["to"]
+                .as_str()
+                .is_some_and(|to| to.starts_with("specifier:"))
+        );
         assert_eq!(unresolved["blocked"], true);
         assert_eq!(unresolved["resolution"], "import_map_blocked");
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["resolved_url"] == "https://example.test/WRONG.js"));
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["resolved_url"] == "https://example.test/WRONG.js")
+        );
         Ok(())
     }
 
@@ -443,10 +447,12 @@ mod tests {
         let target = digest_id("specifier:", "pkg");
         assert_eq!(graph.node_value(&target)["type"], "module_specifier");
         assert!(graph.node_value(&target).get("bare").is_none());
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "js_import_static" && edge["bare_specifier"] == true));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "js_import_static" && edge["bare_specifier"] == true)
+        );
         assert_eq!(graph.edges().len(), 2);
         assert!(graph.edges().values().all(|edge| edge["to"] == target));
         Ok(())

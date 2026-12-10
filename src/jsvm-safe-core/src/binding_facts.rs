@@ -1,6 +1,7 @@
 //! Binding initialization and lexical exposure facts shared by rewrites.
 //! Lexical containment alone does not establish execution order:
 //! hoisted function declarations may be invoked before their textual site.
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, CatchClause, Declaration,
     ExportDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
@@ -8,8 +9,7 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, FormalParameters, Function, FunctionType, ModuleExportName,
     Statement, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
-use oxc_ast::AstKind;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_ecmascript::IsSimpleParameterList;
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{GetSpan, Span};
@@ -1093,12 +1093,12 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
-        if let Some(id) = identifier.reference_id.get() {
-            if let Some(&region) = self.instance_initializers.iter().rev().find(|region| {
+        if let Some(id) = identifier.reference_id.get()
+            && let Some(&region) = self.instance_initializers.iter().rev().find(|region| {
                 region.start <= identifier.span.start && identifier.span.end <= region.end
-            }) {
-                self.instance_references.insert(id, region);
-            }
+            })
+        {
+            self.instance_references.insert(id, region);
         }
         if identifier.name == "arguments" {
             self.arguments_references
@@ -1107,13 +1107,13 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if crate::is_potential_direct_eval(call) {
-            if let Some(Some(scope)) = self.scopes.last() {
-                self.eval_sites.push(EvalSite {
-                    scope: *scope,
-                    span: call.span,
-                });
-            }
+        if crate::is_potential_direct_eval(call)
+            && let Some(Some(scope)) = self.scopes.last()
+        {
+            self.eval_sites.push(EvalSite {
+                scope: *scope,
+                span: call.span,
+            });
         }
         walk::walk_call_expression(self, call);
     }
@@ -1141,14 +1141,14 @@ impl<'a> Visit<'a> for BindingFacts {
                 },
                 _ => None,
             };
-            if let Some(function) = function {
-                if let (Some(symbol), Some(scope)) = (
+            if let Some(function) = function
+                && let (Some(symbol), Some(scope)) = (
                     function.id.as_ref().and_then(|id| id.symbol_id.get()),
                     function.scope_id.get(),
-                ) {
-                    self.statement_list_functions.insert(symbol, scope);
-                    self.statement_list_declarations.insert(scope);
-                }
+                )
+            {
+                self.statement_list_functions.insert(symbol, scope);
+                self.statement_list_declarations.insert(scope);
             }
             // This is one actual statement list. A switch case's lexical
             // declaration does not dominate a separately selectable case.
@@ -1238,10 +1238,10 @@ impl<'a> Visit<'a> for BindingFacts {
         }
         if declaration.kind == VariableDeclarationKind::Var {
             for declarator in &declaration.declarations {
-                if declarator.init.is_some() {
-                    if let Some(Some(scope)) = self.scopes.last() {
-                        self.var_initializer_scopes.insert(declarator.span, *scope);
-                    }
+                if declarator.init.is_some()
+                    && let Some(Some(scope)) = self.scopes.last()
+                {
+                    self.var_initializer_scopes.insert(declarator.span, *scope);
                 }
                 self.hoisted_vars.extend(
                     declarator
@@ -1256,12 +1256,12 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_function(&mut self, node: &Function<'a>, flags: ScopeFlags) {
-        if node.r#type == FunctionType::FunctionDeclaration {
-            if let Some(scope) = node.scope_id.get() {
-                self.hoisted_functions.insert(scope);
-                if let Some(symbol) = node.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                    self.hoisted_function_bindings.insert(scope, symbol);
-                }
+        if node.r#type == FunctionType::FunctionDeclaration
+            && let Some(scope) = node.scope_id.get()
+        {
+            self.hoisted_functions.insert(scope);
+            if let Some(symbol) = node.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                self.hoisted_function_bindings.insert(scope, symbol);
             }
         }
         if let Some(scope) = node.scope_id.get() {
@@ -1480,8 +1480,8 @@ mod tests {
 
     #[test]
     fn identity_distinguishes_intercepted_global_and_lexical_references() {
-        use oxc_ast::ast::IdentifierReference;
         use ReferenceIdentity::{Dynamic, Global, Lexical};
+        use oxc_ast::ast::IdentifierReference;
         struct Probe<'a> {
             scoping: &'a Scoping,
             facts: &'a BindingFacts,

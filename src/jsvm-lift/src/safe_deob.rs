@@ -1,5 +1,5 @@
 use crate::{forwarding_alias, js_format::format_source_as, sha256_hex};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use jsvm_safe_core::{SafeSourceMode, SafeSourceRecovery, SafeSourceRejection};
 use oxc_span::SourceType;
 use serde::Serialize;

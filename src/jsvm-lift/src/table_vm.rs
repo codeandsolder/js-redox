@@ -1,27 +1,28 @@
 use crate::ast_utils::target_ident;
 use crate::forwarding_semantics::{
+    ProvenRegistryForwardingCall, ProvenRegistryReadCall,
     structurally_proven_lazy_registry_read_calls, structurally_proven_registry_forwarding_calls,
-    structurally_proven_registry_read_calls, ProvenRegistryForwardingCall, ProvenRegistryReadCall,
+    structurally_proven_registry_read_calls,
 };
 use crate::numeric::exact_u64;
-use crate::receiver_identity::{structurally_proven_runtime_origin_flow, ProvenOriginFlow};
+use crate::receiver_identity::{ProvenOriginFlow, structurally_proven_runtime_origin_flow};
 use crate::registry_call_value::{
     analyze as analyze_accessor_results, join_exact_origin_lazy_accessor_results,
     join_lazy_accessor_results,
 };
 use crate::registry_identity::{
-    proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
     ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin,
+    proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
 };
 use jsvm_safe_core::string_literal_value;
 use oxc_ast::{
+    AstKind,
     ast::{
         ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
         ObjectPropertyKind,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, Span};
 use serde::{Deserialize, Serialize};
@@ -912,10 +913,9 @@ impl<'s> Analyzer<'s> {
                         .elements
                         .iter()
                         .all(|element| matches!(element, ArrayExpressionElement::NumericLiteral(_)))
+                    && let Some(current) = self.current_mut()
                 {
-                    if let Some(current) = self.current_mut() {
-                        current.numeric_schedules.insert(name.clone());
-                    }
+                    current.numeric_schedules.insert(name.clone());
                 }
             }
             Expression::ObjectExpression(object) => self.record_object_table(&name, object),
@@ -964,11 +964,11 @@ impl<'s> Analyzer<'s> {
             return;
         };
         let target = target_source(self.source, &assignment.left);
-        if let Some(current) = self.current_mut() {
-            if let Some(draft) = current.transitions.get_mut(&result) {
-                draft.state_target = Some(target);
-                draft.state_result_index = Some(index);
-            }
+        if let Some(current) = self.current_mut()
+            && let Some(draft) = current.transitions.get_mut(&result)
+        {
+            draft.state_target = Some(target);
+            draft.state_result_index = Some(index);
         }
     }
 
@@ -979,10 +979,10 @@ impl<'s> Analyzer<'s> {
         let Some((result, index)) = result_index(argument) else {
             return;
         };
-        if let Some(current) = self.current_mut() {
-            if let Some(draft) = current.transitions.get_mut(&result) {
-                draft.opcode_result_index = Some(index);
-            }
+        if let Some(current) = self.current_mut()
+            && let Some(draft) = current.transitions.get_mut(&result)
+        {
+            draft.opcode_result_index = Some(index);
         }
     }
 

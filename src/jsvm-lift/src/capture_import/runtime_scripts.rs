@@ -1,14 +1,14 @@
 use super::execution_coverage::CoverageIndex;
 use crate::{
-    analysis_artifacts::{write_artifact, RUNTIME_SCRIPTS},
+    analysis_artifacts::{RUNTIME_SCRIPTS, write_artifact},
     capture_project::CaptureManifest,
     har_project::html::{find_tag_end, parse_attrs},
     runtime_identity::{captured_javascript_digest, session_name},
     sha256_hex,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -146,19 +146,18 @@ fn captured_resource_identity(manifest: &CaptureManifest) -> (BTreeSet<String>, 
         let Some(resource) = resource.as_object() else {
             continue;
         };
-        if let Some(url) = text(resource.get("url")) {
-            if !url.is_empty() {
-                urls.insert(url.to_owned());
-            }
+        if let Some(url) = text(resource.get("url"))
+            && !url.is_empty()
+        {
+            urls.insert(url.to_owned());
         }
         if resource
             .get("body_present")
             .and_then(Value::as_bool)
             .unwrap_or(false)
+            && let Some(digest) = text(resource.get("sha256"))
         {
-            if let Some(digest) = text(resource.get("sha256")) {
-                body_hashes.insert(digest.to_owned());
-            }
+            body_hashes.insert(digest.to_owned());
         }
     }
     (body_hashes, urls)
@@ -206,14 +205,14 @@ fn start_tag_directives(html: &str) -> Vec<(usize, String, String, String)> {
                 output.push((ordinal, tag.clone(), attribute, value));
             }
         }
-        if tag == "script" {
-            if let Some(relative_close) = lower[end + 1..].find("</script") {
-                let close_start = end + 1 + relative_close;
-                offset = lower[close_start..]
-                    .find('>')
-                    .map_or(bytes.len(), |relative_end| close_start + relative_end + 1);
-                continue;
-            }
+        if tag == "script"
+            && let Some(relative_close) = lower[end + 1..].find("</script")
+        {
+            let close_start = end + 1 + relative_close;
+            offset = lower[close_start..]
+                .find('>')
+                .map_or(bytes.len(), |relative_end| close_start + relative_end + 1);
+            continue;
         }
         offset = end + 1;
     }

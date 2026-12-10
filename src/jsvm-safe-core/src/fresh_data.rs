@@ -8,14 +8,14 @@
 use crate::binding_facts::BindingFacts;
 use crate::pure_function::PureFunction;
 use crate::value_eval::{
-    eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter, Value,
+    Value, eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter,
 };
 use oxc_ast::ast::{
     BindingPattern, Expression, ForStatement, IdentifierReference, MemberExpression,
     ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
     VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{
@@ -46,7 +46,7 @@ mod sequences;
 mod statements;
 use cells::CellId;
 use heap::{
-    value_weight, Access, AllocationId, AllocationKind, Environment, Fact, Locations, OwnData,
+    Access, AllocationId, AllocationKind, Environment, Fact, Locations, OwnData, value_weight,
 };
 
 enum Reference {
@@ -693,16 +693,16 @@ impl Analyzer<'_, '_> {
         data: Option<D>,
         environment: &mut Environment,
     ) -> Option<D> {
-        if data.is_none() {
-            if let [getter] = getters.as_slice() {
-                let result = self.invoke_local_method_result(
-                    &getter.callee,
-                    &getter.receiver,
-                    Vec::new(),
-                    environment,
-                )?;
-                return environment.reachable().then_some(result);
-            }
+        if data.is_none()
+            && let [getter] = getters.as_slice()
+        {
+            let result = self.invoke_local_method_result(
+                &getter.callee,
+                &getter.receiver,
+                Vec::new(),
+                environment,
+            )?;
+            return environment.reachable().then_some(result);
         }
         let base = environment.clone();
         let first_new = self.next_identity;
@@ -1286,13 +1286,13 @@ impl Analyzer<'_, '_> {
                 return Evaluation {
                     fact: left.fact,
                     inert: false,
-                }
+                };
             }
             (false, true) => {
                 return Evaluation {
                     fact: right.fact,
                     inert: false,
-                }
+                };
             }
             (false, false) => return Evaluation::default(),
             (true, true) => {}
@@ -1730,21 +1730,22 @@ impl Analyzer<'_, '_> {
             .last()
             .and_then(Option::as_ref)
             .map(scope_instances::ScopeTicket::scope);
-        if at_entry {
-            if let Some(scope) = scope {
-                if self
-                    .initialize_hoisted_callables(scope, &mut environment)
-                    .is_none()
-                {
-                    return;
-                }
-            }
+        if at_entry
+            && let Some(scope) = scope
+            && self
+                .initialize_hoisted_callables(scope, &mut environment)
+                .is_none()
+        {
+            return;
         }
         self.with_execution_scope(scope, |analyzer| {
             let _ = analyzer.statements(statements, &mut environment);
         });
     }
 }
+
+#[cfg(test)]
+mod test_fixtures;
 
 #[cfg(test)]
 mod tests {
@@ -1958,59 +1959,63 @@ mod tests {
     #[test]
     fn loop_and_switch_paths_join_reaching_heaps_by_transfer_target() -> Result<(), BudgetExceeded>
     {
-        for (source, expected) in [
-            ("let a=[0],i=0;while(i<3){a[0]+=2;i++;}a[0];", vec![("a[0]","6")]),
-            ("let a=[0],i=0;do{a[0]+=2;i++;}while(i<3);a[0];", vec![("a[0]","6")]),
-            ("let a=[0];for(;;){a[0]=7;break;}a[0];", vec![("a[0]","7")]),
-            ("let a=[0];for(let i=0;i<4;i++){if(i===1)continue;a[0]+=i;}a[0];", vec![("a[0]","5")]),
-            ("let a=[0];do{a[0]=7;break;}while((a[0]=9,true));a[0];", vec![("a[0]","7")]),
-            ("let a=[0],i=0;outer:while(i<3){i++;for(let j=0;j<3;j++){if(j===1)continue outer;a[0]++;}a[0]=99;}a[0];", vec![("a[0]","3")]),
-            ("let a=[0];outer:{a[0]=7;break outer;a[0]=9;}a[0];", vec![("a[0]","7")]),
-            ("let a=[0];outer:inner:for(let i=0;i<3;i++){a[0]++;continue outer;}a[0];", vec![("a[0]","3")]),
-            ("let a=[0];outer:for(let i=0;i<3;i++){for(;;){a[0]=7;break outer;}a[0]=9;}a[0];", vec![("a[0]","7")]),
-            ("function f(flag){let a=[0];for(let i=0;i<1;i++){a[0]=7;if(flag)break;}return a[0];}", vec![("a[0]","7")]),
-            ("function f(flag){let a=[0];for(let i=0;i<1;i++){if(flag){a[0]=7;break;}a[0]=9;}return a[0];}", vec![]),
-            ("function f(flag){let a=[0];for(let i=0;i<2;i++){a[0]=7;if(flag)continue;a[0]=7;}return a[0];}", vec![("a[0]","7")]),
-            ("let a=[0];switch(2){case (a[0]=1,1):a[0]=99;break;default:a[0]=99;break;case (a[0]=2,2):a[0]=7;break;}a[0];", vec![("a[0]","7")]),
-            ("let a=[0];switch(1){case 1:a[0]=7;case 2:a[0]+=2;break;default:a[0]=99;}a[0];", vec![("a[0]","9")]),
-            ("let a=[0];for(let i=0;i<3;i++){switch(i){case 0:continue;case 1:a[0]+=7;break;default:a[0]+=9;}a[0]++;}a[0];", vec![("a[0]","18")]),
-            ("let a=[0];switch(3){case 1:a[0]=9;break;}a[0];", vec![("a[0]","0")]),
-            ("let f=()=>{let a=[0];while(true){a[0]=7;return a;}};let r=f();r[0];", vec![("r[0]","7")]),
-            ("function outer(flag){function f(){let a=[0];for(let i=0;i<1;i++){if(flag)return [7];a[0]=7;}return a;}let r=f();return r[0];}", vec![("r[0]","7")]),
-            ("function outer(flag){function f(){let a=[0];for(let i=0;i<1;i++){if(flag)return [9];a[0]=7;}return a;}let r=f();return r[0];}", vec![]),
-            ("function outer(flag){let escaped;let f=()=>{let a=[0];escaped=a;if(flag)return [7];a[0]=7;return a;};let r=f();return [r[0],escaped[0]];}", vec![]),
-            ("function outer(flag){let f=()=>{let a=[0];if(flag)return [7];a[0]=7;return a;};let r=f();return r[0];}", vec![("r[0]","7")]),
-            // Closures retain their full lexical instance chain. A constant closure
-            // created inside f still reaches f's cells; the outside factory does not.
-            ("function outer(flag){let f=()=>{let a=[0],g=()=>a[0];if(flag)return ()=>7;a[0]=7;return g;};let g=f();let r=[g()];return r[0];}", vec![]),
-            ("function outer(flag){let make=()=>()=>7;let f=()=>{let a=[0],g=()=>a[0];if(flag)return make();a[0]=7;return g;};let g=f();let r=[g()];return r[0];}", vec![("r[0]","7")]),
-            ("function outer(flag){let a=[0];let f=()=>{if(flag)return [7];a[0]=7;return a;};let r=f();return [r[0],a[0]];}", vec![]),
-
-            ("let a=[0],g;for(let i=0;i<3;i++){if(i===1){g=()=>[i];continue;}}let r=g();r[0];", vec![("r[0]","1")]),
-            ("let a=[7];while(true){try{break;}finally{a[0]=9;}}a[0];", vec![("a[0]","9")]),
-            ("function f(flag){let a=[7];switch(flag){case 1:a[0]=9;}return a[0];}", vec![]),
-        ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
-            assert_eq!(reads(source)?, expected, "{source}");
-        }
+        assert_intrinsic_failures(
+            super::test_fixtures::LOOP_AND_SWITCH_PATHS_JOIN_REACHING_HEAPS_BY_TRANSFER_TARGET,
+        )?;
         Ok(())
     }
 
     #[test]
     fn terminal_expression_paths_preserve_consumer_classifications() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return flag?function(){return {__proto__:null,done:false,value:7}}:null}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=0;return (n=7,flag?function(){return {__proto__:null,done:false,value:n}}:9)}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=0;try{return flag?function(){return {__proto__:null,done:false,value:n}}:null}finally{n=7}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator]:()=>flag?{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}:null};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:false,value:7}:9}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return flag?{}:9}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return flag?{}:9}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
-            ("function f(flag){let r=[0];try{throw flag?{__proto__:null,x:7}:null}catch(e){if(e===null)r[0]=7;else r[0]=e.x;}return r[0];}", &[("e.x","7"), ("r[0]","7")]),
-            ("function f(flag){let g=()=>flag?{__proto__:null,x:7}:{__proto__:null,x:7};let r=g();return r.x;}", &[("r.x","7")]),
-            ("function f(flag){let g=()=>flag?7:9;let r=[g()];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return true&&(flag?function(){return {__proto__:null,done:false,value:7}}:null)}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let r=[0];try{throw flag?7:9}catch(e){r[0]=e;}return r[0];}", &[]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return flag?function(){return {__proto__:null,done:false,value:7}}:null}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=0;return (n=7,flag?function(){return {__proto__:null,done:false,value:n}}:9)}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=0;try{return flag?function(){return {__proto__:null,done:false,value:n}}:null}finally{n=7}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator]:()=>flag?{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}:null};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:false,value:7}:9}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return flag?{}:9}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return flag?{}:9}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let r=[0];try{throw flag?{__proto__:null,x:7}:null}catch(e){if(e===null)r[0]=7;else r[0]=e.x;}return r[0];}",
+                &[("e.x", "7"), ("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let g=()=>flag?{__proto__:null,x:7}:{__proto__:null,x:7};let r=g();return r.x;}",
+                &[("r.x", "7")],
+            ),
+            (
+                "function f(flag){let g=()=>flag?7:9;let r=[g()];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return true&&(flag?function(){return {__proto__:null,done:false,value:7}}:null)}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let r=[0];try{throw flag?7:9}catch(e){r[0]=e;}return r[0];}",
+                &[],
+            ),
         ])
     }
 
@@ -2019,28 +2024,9 @@ mod tests {
         // An unknown computed property key can invoke user code. Initialize
         // the tracked caller heap after that independent effect boundary so
         // these cases specifically exercise protocol exit correlation.
-        let cases = [
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){if(flag){r[0]=1;return {__proto__:null,next(){return {__proto__:null,done:false,value:6};}};}r[0]=2;return {__proto__:null,next(){return {__proto__:null,done:false,value:5};}};}};let r=[0];for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(flag){r[0]=1;return {__proto__:null,done:false,value:6};}r[0]=2;return {__proto__:null,done:false,value:5};}};}};let r=[0];for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag){r[0]=1;return ()=>({__proto__:null,done:false,value:6});}r[0]=2;return ()=>({__proto__:null,done:false,value:5});}};}};let r=[0];for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,get [Symbol.iterator](){if(flag){r[0]=1;return ()=>({__proto__:null,next(){return {__proto__:null,done:false,value:6};}});}r[0]=2;return ()=>({__proto__:null,next(){return {__proto__:null,done:false,value:5};}});}};let r=[0];for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,get done(){if(flag){r[0]=7;return true}r[0]=2;return false},get value(){return r[0]===2?7:9}};}};}};let r=[0];let [x=r[0]]=o;let a=[x];return a[0]}", "a[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(this.i++)return {__proto__:null,done:true,value:0};return {__proto__:null,done:false,get value(){if(flag){r[0]=1;return 6;}r[0]=2;return 5;}};},i:0};}};let r=[0];let g=(x,y)=>[x+y],a=g(...o,r[0]);return a[0]}", "a[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){if(flag){r[0]=7;return 0;}r[0]=9;return {__proto__:null,next(){return {__proto__:null,done:true,value:0};}};}};let r=[7];try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(flag){r[0]=7;return 0;}r[0]=9;return {__proto__:null,done:true,value:0};}};}};let r=[7];try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag){r[0]=7;return 0;}r[0]=9;return ()=>({__proto__:null,done:true,value:0});}};}};let r=[7];try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},return(){if(flag){r[0]=7;return 0;}r[0]=9;return {};}};}};let r=[7];try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},get return(){if(flag){r[0]=7;return 0;}r[0]=9;return ()=>({});}};}};let r=[7];try{let [x]=o;return 0}catch{return r[0]}}", "r[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0};},return(){if(flag){r[0]=7;return 0}r[0]=7;throw 9}};}};let r=[7];try{for(let x of o){throw 3}}catch(e){let a=[r[0],e];return a[0]}}", "a[0]", Some("7")),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){if(flag){r[0]=1;return {__proto__:null,done:false,value:6};}r[0]=2;return {__proto__:null,done:false,value:6};}};}};let r=[0];for(let x of o){let a=[x+r[0]];return a[0]}}", "a[0]", None),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=()=>{r[0]=9;return {}};return c}}}};let r=[7];let [x]=o;return r[0]}", "r[0]", None),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=0;return c}}}};let r=[7];try{let [x]=o}catch(e){r[0]=9}return r[0]}", "r[0]", None),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=()=>{r[0]=9;return {}};return c}}}};let r=[7];try{for(let x of o){throw 3}}catch(e){return r[0]}}", "r[0]", None),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:0}},get return(){let c;if(flag)c=()=>{r[0]=9;return {}};return c}}}};let r=[7];for(let x of o){break}return r[0]}", "r[0]", None),
-            ("function f(Symbol, expose){let r=[7];expose(r);let o={__proto__:null,[Symbol.iterator](){return 0}};try{let [x]=o;}catch{return r[0]}}", "r[0]", None),
-        ];
+        let cases = super::test_fixtures::PROTOCOL_RETURNS_PRESERVE_CALLER_HEAP_CORRELATIONS;
         let mut mismatches = Vec::new();
-        for (source, key, expected) in cases {
+        for &(source, key, expected) in cases {
             let actual = reads(source)?;
             let found = actual
                 .iter()
@@ -2059,62 +2045,194 @@ mod tests {
     #[test]
     fn disjunctive_call_arguments_preserve_actual_invocation_paths() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7)=>[x],r=g(...o);return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7,y=7)=>[x+y],r=g(...o,7);return r[0];}", &[("r[0]","14")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7,y=7,z=7)=>[x+y+z],r=g(...o,...o,7);return r[0];}", &[("r[0]","21")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){r[0]=1;return {__proto__:null,done:this.i++>0,value:6}}}:{__proto__:null,i:0,next(){r[0]=2;return {__proto__:null,done:this.i++>0,value:5}}}}};let r=[0],g=(x,y)=>[x+y],a=g(...o,r[0]);return a[0];}", &[("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){g=()=>[9];return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){g=()=>[9];return {__proto__:null,done:this.i++>0,value:7}}}}};let g=(x=7)=>[x],r=g(...o);return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){q.m=()=>[9];return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){q.m=()=>[9];return {__proto__:null,done:this.i++>0,value:7}}}}};let q={__proto__:null,x:7,m(){return [this.x]}},r=q.m(...o);return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7)=>()=>x,h=g(...o),r=[h()];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=function(x=7){return [x,arguments.length]},r=g(...o);return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(...xs)=>[xs.length?xs[0]:7],r=g(...o);return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7)=>[x],h=(x=7)=>[x],k=flag?g:h,r=k(...o);return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7],g=x=>{if(x===void 0)throw 1;r[0]=x};try{g(...o)}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7],g=x=>{r[0]=x};try{g(...o,(r[0]=7))}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7];try{(0)(...o,(r[0]=7))}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=9)=>[x],r=g(...o);return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){r[0]=7;return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[0],g=(x=(r[0]=7))=>[x],a=g(...o);return [r[0],a[0]];}", &[("r[0]","7"), ("a[0]","7")]),
-            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,next(){return unknown()}}}};let g=(x=7)=>[x],r=g(...o);return r[0];}", &[]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7)=>[x],r=g(...o);return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7,y=7)=>[x+y],r=g(...o,7);return r[0];}",
+                &[("r[0]", "14")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7,y=7,z=7)=>[x+y+z],r=g(...o,...o,7);return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){r[0]=1;return {__proto__:null,done:this.i++>0,value:6}}}:{__proto__:null,i:0,next(){r[0]=2;return {__proto__:null,done:this.i++>0,value:5}}}}};let r=[0],g=(x,y)=>[x+y],a=g(...o,r[0]);return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){g=()=>[9];return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){g=()=>[9];return {__proto__:null,done:this.i++>0,value:7}}}}};let g=(x=7)=>[x],r=g(...o);return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){q.m=()=>[9];return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){q.m=()=>[9];return {__proto__:null,done:this.i++>0,value:7}}}}};let q={__proto__:null,x:7,m(){return [this.x]}},r=q.m(...o);return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7)=>()=>x,h=g(...o),r=[h()];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=function(x=7){return [x,arguments.length]},r=g(...o);return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(...xs)=>[xs.length?xs[0]:7],r=g(...o);return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=7)=>[x],h=(x=7)=>[x],k=flag?g:h,r=k(...o);return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7],g=x=>{if(x===void 0)throw 1;r[0]=x};try{g(...o)}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7],g=x=>{r[0]=x};try{g(...o,(r[0]=7))}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7];try{(0)(...o,(r[0]=7))}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=(x=9)=>[x],r=g(...o);return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){r[0]=7;return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[0],g=(x=(r[0]=7))=>[x],a=g(...o);return [r[0],a[0]];}",
+                &[("r[0]", "7"), ("a[0]", "7")],
+            ),
+            (
+                "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,next(){return unknown()}}}};let g=(x=7)=>[x],r=g(...o);return r[0];}",
+                &[],
+            ),
         ])
     }
 
     #[test]
     fn disjunctive_collections_preserve_finite_array_shapes() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a[0];}", &[("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let a=[...o,7];return a[1];}", &[("a[1]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[,...o,7];return a[1];}", &[("a[1]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,...o,7];return a[0];}", &[("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let [...tail]=o;return tail[0];}", &[("tail[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let a=[null],i=0;[...a[i++]]=o;return a[0][0];}", &[("a[0][0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let [...{0:x}]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a.length;}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a[1];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:8}}}}};let a=[...o];return a.length;}", &[("a.length","1")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:8}}}}};let a=[...o];return a[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=x=>[x],r=g(...o);return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=x=>[x],r=g(...o);return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){r[0]=1;return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){r[0]=2;return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[0];let a=[...o,r[0]+6];return a[0];}", &[("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7];try{let a=[...o];r[0]=a[0];}catch{}return r[0];}", &[("a[0]","7"), ("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){if(this.i++===0)return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7};return {__proto__:null,done:true}}}}};let a=[...o,7];return a[0];}", &[("a[0]","7")]),
-            ("function f(unknown){let a=[7,...unknown,9];return a[0];}", &[("a[0]","7")]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let a=[...o,7];return a[1];}",
+                &[("a[1]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[,...o,7];return a[1];}",
+                &[("a[1]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,...o,7];return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let [...tail]=o;return tail[0];}",
+                &[("tail[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let a=[null],i=0;[...a[i++]]=o;return a[0][0];}",
+                &[("a[0][0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=2,value:7}}}}};let [...{0:x}]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a.length;}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let a=[...o,7];return a[1];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:8}}}}};let a=[...o];return a.length;}",
+                &[("a.length", "1")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:8}}}}};let a=[...o];return a[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=x=>[x],r=g(...o);return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let g=x=>[x],r=g(...o);return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){r[0]=1;return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){r[0]=2;return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[0];let a=[...o,r[0]+6];return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>=1,value:7}}}}};let r=[7];try{let a=[...o];r[0]=a[0];}catch{}return r[0];}",
+                &[("a[0]", "7"), ("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){if(this.i++===0)return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7};return {__proto__:null,done:true}}}}};let a=[...o,7];return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(unknown){let a=[7,...unknown,9];return a[0];}",
+                &[("a[0]", "7")],
+            ),
         ])
     }
 
     #[test]
     fn disjunctive_for_of_preserves_per_record_loop_completions() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[7];for(let x of o)r[0]=x;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:7}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:8}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}};let r=[7];try{for(let x of o)throw 1;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[7];try{for(let x of o)r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:7}},return(){r[0]=9;return {}}}}};let r=[7];outer:for(let x of o){r[0]=x;continue outer;}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true,get value(){r[0]=9;throw 1}}:{__proto__:null,done:false,value:7}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:{__proto__:null,x:7}}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:{__proto__:null,x:7}}}}}};let r=[0];for(let {x} of o)r[0]=x;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:this.i+6}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i+5}}}}};let g=()=>7;for(let x of o)g=()=>x;let r=[g()];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return unknown()}}:{__proto__:null,next(){return {__proto__:null,done:true}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}", &[]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[7];for(let x of o)r[0]=x;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:7}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:8}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}};let r=[7];try{for(let x of o)throw 1;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}}}}};let r=[7];try{for(let x of o)r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:7}},return(){r[0]=9;return {}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:7}},return(){r[0]=9;return {}}}}};let r=[7];outer:for(let x of o){r[0]=x;continue outer;}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true,get value(){r[0]=9;throw 1}}:{__proto__:null,done:false,value:7}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>0,value:{__proto__:null,x:7}}}}:{__proto__:null,i:0,next(){return {__proto__:null,done:this.i++>1,value:{__proto__:null,x:7}}}}}};let r=[0];for(let {x} of o)r[0]=x;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:this.i+6}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i+5}}}}};let g=()=>7;for(let x of o)g=()=>x;let r=[g()];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return unknown()}}:{__proto__:null,next(){return {__proto__:null,done:true}}}}};let r=[7];for(let x of o){r[0]=x;break;}return r[0];}",
+                &[],
+            ),
         ])
     }
 
@@ -2122,58 +2240,178 @@ mod tests {
     fn disjunctive_array_patterns_preserve_defaults_targets_and_heaps() -> Result<(), BudgetExceeded>
     {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7}}}}};let [x=7]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,get value(){r[0]=7;return 7}}}}}};let r=[0];let [x=(r[0]=7)]=o;let a=[x];return [r[0],a[0]];}", &[("r[0]","7"), ("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){if(this.i++===0){r[0]=1;return {__proto__:null,done:false,value:0}}return {__proto__:null,done:false,value:r[0]+6}}}:{__proto__:null,i:0,next(){if(this.i++===0){r[0]=2;return {__proto__:null,done:false,value:0}}return {__proto__:null,done:false,value:r[0]+5}}}}};let r=[0];let [x,y]=o,a=[y];return a[0];}", &[("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:false,value:this.i===1?8:7}}}}};let [x=7,y=x]=o,r=[y];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=7;return 7}}}}}};let r=[0];let [x=(r[0]=7)]=o;let a=[x];return [r[0],a[0]];}", &[("r[0]","7"), ("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){i=1;return {__proto__:null,done:flag,value:7}}}}};let a=[0,0],i=0;[a[i++]=7]=o;let r=[i];return [a[0],a[1],r[0]];}", &[("a[0]","7"), ("a[1]","0"), ("r[0]","1")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:false,value:this.i===1?8:7}}}}};let a=[0,0],i=0;[a[i++]=7,a[i++]=7]=o;let r=[i];return [a[1],r[0]];}", &[("a[1]","7"), ("r[0]","2")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}};let r=[7];try{let [x=(()=>{throw 1})()]=o;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let [x=7,...tail]=o,r=[x];return [r[0],tail.length];}", &[("r[0]","7"), ("tail.length","0")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:{__proto__:null,x:7}}}}}};let [{x}={__proto__:null,x:7}]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:()=>7}}}}};let [g=()=>7]=o,r=[g()];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:9}}}}};let [x=7]=o,r=[x];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,get value(){r[0]=9;return 7}}}}}};let r=[0];let [x=(r[0]=8)]=o;return r[0];}", &[]),
-            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7}}}}};let r=[7];let [x=unknown(r)]=o;return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,get next(){r[0]=1;return function(){return {__proto__:null,done:false,value:r[0]+6}}}}:{__proto__:null,get next(){r[0]=2;return function(){return {__proto__:null,done:false,value:r[0]+5}}}}}};let r=[0];let [x]=o,a=[x];return a[0];}", &[("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:false,value:this.i===1?()=>y:7}}}}};let [g=()=>y,y=7]=o,r=[g()];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:7}}}}};let [x=7,...tail]=o;return tail.length;}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:{__proto__:null,x:7}}}}}};let x=0;[{x}={__proto__:null,x:7}]=o;let r=[x];return r[0];}", &[("r[0]","7")]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7}}}}};let [x=7]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,get value(){r[0]=7;return 7}}}}}};let r=[0];let [x=(r[0]=7)]=o;let a=[x];return [r[0],a[0]];}",
+                &[("r[0]", "7"), ("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,i:0,next(){if(this.i++===0){r[0]=1;return {__proto__:null,done:false,value:0}}return {__proto__:null,done:false,value:r[0]+6}}}:{__proto__:null,i:0,next(){if(this.i++===0){r[0]=2;return {__proto__:null,done:false,value:0}}return {__proto__:null,done:false,value:r[0]+5}}}}};let r=[0];let [x,y]=o,a=[y];return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:false,value:this.i===1?8:7}}}}};let [x=7,y=x]=o,r=[y];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=7;return 7}}}}}};let r=[0];let [x=(r[0]=7)]=o;let a=[x];return [r[0],a[0]];}",
+                &[("r[0]", "7"), ("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){i=1;return {__proto__:null,done:flag,value:7}}}}};let a=[0,0],i=0;[a[i++]=7]=o;let r=[i];return [a[0],a[1],r[0]];}",
+                &[("a[0]", "7"), ("a[1]", "0"), ("r[0]", "1")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:false,value:this.i===1?8:7}}}}};let a=[0,0],i=0;[a[i++]=7,a[i++]=7]=o;let r=[i];return [a[1],r[0]];}",
+                &[("a[1]", "7"), ("r[0]", "2")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}};let r=[7];try{let [x=(()=>{throw 1})()]=o;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let [x=7,...tail]=o,r=[x];return [r[0],tail.length];}",
+                &[("r[0]", "7"), ("tail.length", "0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:{__proto__:null,x:7}}}}}};let [{x}={__proto__:null,x:7}]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:()=>7}}}}};let [g=()=>7]=o,r=[g()];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:9}}}}};let [x=7]=o,r=[x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,get value(){r[0]=9;return 7}}}}}};let r=[0];let [x=(r[0]=8)]=o;return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7}}}}};let r=[7];let [x=unknown(r)]=o;return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,get next(){r[0]=1;return function(){return {__proto__:null,done:false,value:r[0]+6}}}}:{__proto__:null,get next(){r[0]=2;return function(){return {__proto__:null,done:false,value:r[0]+5}}}}}};let r=[0];let [x]=o,a=[x];return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:false,value:this.i===1?()=>y:7}}}}};let [g=()=>y,y=7]=o,r=[g()];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:7}}}}};let [x=7,...tail]=o;return tail.length;}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:{__proto__:null,x:7}}}}}};let x=0;[{x}={__proto__:null,x:7}]=o;let r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
         ])
     }
 
     #[test]
     fn iterator_result_alternatives_keep_done_and_value_correlated() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true,value:9}:{__proto__:null,done:false,value:void 0}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","void 0")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true,get value(){r[0]=9;throw 1}}:{__proto__:null,done:false,value:void 0}}}}};let r=[7];let [x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,get done(){r[0]=7;return true},get value(){r[0]=9}}:{__proto__:null,get done(){r[0]=7;return false},value:void 0}}}}};let r=[0];let [x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,value:void 0}}}}};let [x,y]=o,r=[x,y];return [r[0],r[1]];}", &[("r[0]","void 0"), ("r[1]","void 0")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=7;return void 0}}},return(){r[0]=7;return {}}}}};let r=[7];let [x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=9;throw 1}}},return(){r[0]=8;return {}}}}};let r=[7];try{let [x]=o}catch{}return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:0,value:7}:{__proto__:null,done:'',value:7}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:1,get value(){throw 1}}:{__proto__:null,done:'yes',get value(){throw 2}}},return(){r[0]=9;return {}}}}};let r=[7];let [x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=9;return 7}}}}}};let r=[7];let [,]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,get done(){throw 1}}},return(){r[0]=9;return {}}}}};let r=[7];try{let [x]=o}catch{}return r[0];}", &[("r[0]","7")]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true,value:9}:{__proto__:null,done:false,value:void 0}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "void 0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true,get value(){r[0]=9;throw 1}}:{__proto__:null,done:false,value:void 0}}}}};let r=[7];let [x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,get done(){r[0]=7;return true},get value(){r[0]=9}}:{__proto__:null,get done(){r[0]=7;return false},value:void 0}}}}};let r=[0];let [x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,value:void 0}}}}};let [x,y]=o,r=[x,y];return [r[0],r[1]];}",
+                &[("r[0]", "void 0"), ("r[1]", "void 0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=7;return void 0}}},return(){r[0]=7;return {}}}}};let r=[7];let [x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=9;throw 1}}},return(){r[0]=8;return {}}}}};let r=[7];try{let [x]=o}catch{}return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:0,value:7}:{__proto__:null,done:'',value:7}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:1,get value(){throw 1}}:{__proto__:null,done:'yes',get value(){throw 2}}},return(){r[0]=9;return {}}}}};let r=[7];let [x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:flag,get value(){r[0]=9;return 7}}}}}};let r=[7];let [,]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return flag?{__proto__:null,done:true}:{__proto__:null,get done(){throw 1}}},return(){r[0]=9;return {}}}}};let r=[7];try{let [x]=o}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
         ])
     }
 
     #[test]
     fn iterator_exhaustion_alternatives_preserve_binding_and_close() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","void 0")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x=7]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];let [x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=8;return {}}}}};let r=[7];let [x]=o;return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x,y]=o,r=[x,y];return [r[0],r[1]];}", &[("r[0]","void 0"), ("r[1]","void 0")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];let [,x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];try{let [x=(()=>{throw 1})()]=o;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let x=7;[x]=o;let r=[x];return r[0];}", &[("r[0]","void 0")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let r=[...o];return r.length;}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}", &[]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "void 0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x=7]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];let [x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=8;return {}}}}};let r=[7];let [x]=o;return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let [x,y]=o,r=[x,y];return [r[0],r[1]];}",
+                &[("r[0]", "void 0"), ("r[1]", "void 0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];let [,x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){r[0]=7;return {}}}}};let r=[7];try{let [x=(()=>{throw 1})()]=o;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:void 0}}}}};let x=7;[x]=o;let r=[x];return r[0];}",
+                &[("r[0]", "void 0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let r=[...o];return r.length;}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}};let r=[0];for(let x of o)r[0]=x;return r[0];}",
+                &[],
+            ),
         ])
     }
 
@@ -2181,23 +2419,74 @@ mod tests {
     fn iterator_receiver_method_pairs_preserve_invocation_correlation() -> Result<(), BudgetExceeded>
     {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,get next(){return function(){return {__proto__:null,done:false,value:this.n}}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){let p={__proto__:null,next(){return {__proto__:null,done:false,value:this.n}}},q={__proto__:null,next(){return {__proto__:null,done:false,value:this.n-2}}};return flag?{__proto__:p,n:7}:{__proto__:q,n:9}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o=flag?{__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}:{__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return 9}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:0}},return(){r[0]=this.n;return {}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:0}},return(){r[0]=this.n-2;return {}}}}};let r=[0];let [x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next:0,get return(){return function(){r[0]=this.n;return {}}}}:{__proto__:null,n:9,next:null,return(){r[0]=this.n-2;return {}}}}};let r=[0];let []=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n}}}}};let [x]=o,r=[x];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let r=[0];for(let x of o){r[0]=x;break;}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){throw 1}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return {}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
-            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return unknown()}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,get next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,get done(){throw 1}}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:false,get value(){throw 1}}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){i++;return {__proto__:null,done:i>2,value:this.n+i}}}:{__proto__:null,n:9,next(){i++;return {__proto__:null,done:i>2,value:this.n+i-2}}}}};let i=0,r=[...o];return [r[0],r[1],r.length];}", &[("r[0]","8"), ("r[1]","9"), ("r.length","2")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}", &[]),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,get next(){return function(){return {__proto__:null,done:false,value:this.n}}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){let p={__proto__:null,next(){return {__proto__:null,done:false,value:this.n}}},q={__proto__:null,next(){return {__proto__:null,done:false,value:this.n-2}}};return flag?{__proto__:p,n:7}:{__proto__:q,n:9}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o=flag?{__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}:{__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return 9}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:0}},return(){r[0]=this.n;return {}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:0}},return(){r[0]=this.n-2;return {}}}}};let r=[0];let [x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next:0,get return(){return function(){r[0]=this.n;return {}}}}:{__proto__:null,n:9,next:null,return(){r[0]=this.n-2;return {}}}}};let r=[0];let []=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n}}}}};let [x]=o,r=[x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){return {__proto__:null,done:false,value:this.n}}}:{__proto__:null,n:9,next(){return {__proto__:null,done:false,value:this.n-2}}}}};let r=[0];for(let x of o){r[0]=x;break;}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){throw 1}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){return {}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return unknown()}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,get next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,get done(){throw 1}}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:false,get value(){throw 1}}},return(){r[0]=9;return {}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,n:7,next(){i++;return {__proto__:null,done:i>2,value:this.n+i}}}:{__proto__:null,n:9,next(){i++;return {__proto__:null,done:i>2,value:this.n+i-2}}}}};let i=0,r=[...o];return [r[0],r[1],r.length];}",
+                &[("r[0]", "8"), ("r[1]", "9"), ("r.length", "2")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,next(){return {__proto__:null,done:true}}}:{__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};let [x]=o,r=[x];return r[0];}",
+                &[],
+            ),
         ])
     }
 
@@ -2205,383 +2494,751 @@ mod tests {
     fn activation_result_domains_preserve_method_return_alternatives() -> Result<(), BudgetExceeded>
     {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,get [Symbol.iterator](){if(flag)return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}};return null;}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=7;if(flag)return function(){return {__proto__:null,done:false,value:n}};return 9;}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=0;try{if(flag)return function(){return {__proto__:null,done:false,value:n}};return null;}finally{n=7;}}}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){r[0]=7;return {}};return null;}}}};let r=[7];let [x]=o;return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){r[0]=9;return {}};return null;}}}};let r=[7];let [x]=o;return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){return {}};return 9;}}}};let r=[7];try{let [x]=o;r[0]=8;}catch{}return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return null;}}}};let []=o;let r=[7];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 8;}};let r=[o.x];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 7;}};let r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return unknown();}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
+            (
+                "function f(flag){let o={__proto__:null,get [Symbol.iterator](){if(flag)return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}};return null;}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=7;if(flag)return function(){return {__proto__:null,done:false,value:n}};return 9;}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){let n=0;try{if(flag)return function(){return {__proto__:null,done:false,value:n}};return null;}finally{n=7;}}}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){r[0]=7;return {}};return null;}}}};let r=[7];let [x]=o;return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){r[0]=9;return {}};return null;}}}};let r=[7];let [x]=o;return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){if(flag)return function(){return {}};return 9;}}}};let r=[7];try{let [x]=o;r[0]=8;}catch{}return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return null;}}}};let []=o;let r=[7];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 8;}};let r=[o.x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){if(flag)return 7;return 7;}};let r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){if(flag)return function(){return {__proto__:null,done:false,value:7}};return unknown();}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}",
+                &[],
+            ),
         ])
     }
 
     #[test]
     fn computed_accessor_protocol_preserves_method_alternatives() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}}};let r=[...o];r[0];r[1];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r.length","2")]),
-            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:true}}}}}};let r=[7];for(let x of o)r[0]=9;r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,get [Symbol.iterator](){return 7}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,get [Symbol.iterator](){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,set [Symbol.iterator](v){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let p={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:this.x}} ,x:7}}}},o={__proto__: p};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}},...(flag?{next: null}:{})}}};let [x]=o,r=[x];return r[0];}", &[("r[0]","7")]),
-            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){return function(){return {}}}}}}};let [x]=o,r=[x];r[0];", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}}};let f=(x)=>[x],r=f(...o);r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];[r[0]]=o;r[0];", &[("r[0]","7")]),
-            ("function f(k){let o={__proto__:null,x:7,get [k](){return 7}};let r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(k){let o={__proto__:null,x:7,get [k](){return 9}};let r=[o.x];return r[0];}", &[]),
-            ("function f(k){let o={__proto__:null,get [k](){return 9},x:7};return o.x;}", &[("o.x","7")]),
-            ("function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
-            ("function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,get next(){return unknown()}}:{__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}", &[]),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}}};let r=[...o];r[0];r[1];r.length;",
+                &[("r[0]", "1"), ("r[1]", "2"), ("r.length", "2")],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:true}}}}}};let r=[7];for(let x of o)r[0]=9;r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return 7}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,set [Symbol.iterator](v){throw 1}};let r=[7];try{let []=o;r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let p={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:this.x}} ,x:7}}}},o={__proto__: p};let [x]=o,r=[x];r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}}}}};let [x]=o,r=[x];r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}},...(flag?{next: null}:{})}}};let [x]=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){return function(){return {}}}}}}};let [x]=o,r=[x];r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:7}}}}}};let f=(x)=>[x],r=f(...o);r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];[r[0]]=o;r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(k){let o={__proto__:null,x:7,get [k](){return 7}};let r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(k){let o={__proto__:null,x:7,get [k](){return 9}};let r=[o.x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(k){let o={__proto__:null,get [k](){return 9},x:7};return o.x;}",
+                &[("o.x", "7")],
+            ),
+            (
+                "function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}",
+                &[],
+            ),
+            (
+                "function f(Symbol){let o={__proto__:null,get [Symbol.iterator](){return function(){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}}};let r=[7];try{let [x]=o;r[0]=x;}catch{}return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag,unknown){let o={__proto__:null,[Symbol.iterator](){return flag?{__proto__:null,get next(){return unknown()}}:{__proto__:null,get next(){return function(){return {__proto__:null,done:false,value:7}}}}}};let r=[0];try{let [x]=o;r[0]=x;}catch{r[0]=9;}return r[0];}",
+                &[],
+            ),
         ])
     }
 
     #[test]
-    fn local_iterator_records_share_binding_assignment_spread_and_close_semantics(
-    ) -> Result<(), BudgetExceeded> {
-        assert_intrinsic_failures(&[
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [a,b,c=9]=o;let r=[a,b,c];r[0];r[1];r[2];", &[("r[0]","1"), ("r[1]","2"), ("r[2]","9")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [a,...r]=o;r[0];r.length;", &[("r[0]","2"), ("r.length","1")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [...r]=o;r[0];r[1];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r.length","2")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let [,,,a]=o;let r=[a];r[0];", &[("r[0]","void 0")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let r=[0,0];[r[0],r[1]]=o;r[0];r[1];", &[("r[0]","1"), ("r[1]","2")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let a=0,r;[a,...r]=o;r[0];r.length;", &[("r[0]","2"), ("r.length","1")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let r=[0,...o,,9];r[0];r[1];r[2];r[4];r.length;", &[("r[0]","0"), ("r[1]","1"), ("r[2]","2"), ("r[4]","9"), ("r.length","5")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let r=[...o,...o];r[0];r[1];r[2];r[3];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r[2]","1"), ("r[3]","2"), ("r.length","4")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let f=(a,b,c,d)=>[a,b,c,d],r=f(0,...o,9);r[0];r[1];r[2];r[3];", &[("r[0]","0"), ("r[1]","1"), ("r[2]","2"), ("r[3]","9")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let f=(...args)=>args,r=f(...o);r[0];r[1];r.length;", &[("r[0]","1"), ("r[1]","2"), ("r.length","2")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}};let f=([x,y])=>[x,y],r=f(o);r[0];r[1];", &[("r[0]","1"), ("r[1]","2")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return this.i===1?{__proto__:null,done:false,get value(){throw 1}}:{__proto__:null,done:false,value:7}}}}};let [,x]=o;let r=[x];r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];let [x]=o;r[0];", &[("r[0]","9")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next:7,return(){r[0]=9;return {}}}}},r=[0];let []=o;r[0];", &[("r[0]","9")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:idx}}}}},r=[0],idx=0;[r[(idx=1,0)]]=o;r[0];", &[("r[0]","1")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>1,value:idx}}}}},r=[0],idx=0;[...r[(idx=7,0)]]=o;r[0][0];", &[("r[0][0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true}},return(){r[0]=9;return {}}}}},r=[7],f=()=>{throw 1};try{let [x=f()]=o;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{let [x]=o;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:void 0}},return(){return {}}}}};let [x=7]=o;let r=[x];r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};unknown();return {__proto__:null,done:true}}}}};let r=[0,...o,9];r[0];r[1];r.length;", &[("r[0]","0"), ("r[1]","7"), ("r.length","3")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;if(this.i===1)return {__proto__:null,done:false,value:7};return unknown()}}}};let r=[0,...o,9];r[0];r[1];r.length;", &[("r[0]","0"), ("r[1]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){f=()=>[9];return {__proto__:null,done:true}}}}},f=()=>[7];let r=f(...o);r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{let [x]=o;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7],f=()=>{throw 1};try{[r[f()]]=o;}catch{}r[0];", &[("r[0]","7")]),
-        ])
+    fn local_iterator_records_share_binding_assignment_spread_and_close_semantics()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(super::test_fixtures::LOCAL_ITERATOR_RECORDS_SHARE_BINDING_ASSIGNMENT_SPREAD_AND_CLOSE_SEMANTICS)
     }
 
     #[test]
-    fn local_setters_preserve_receiver_mutation_and_rejection_completions(
-    ) -> Result<(), BudgetExceeded> {
-        assert_intrinsic_failures(&[
-            ("let o={__proto__:null,y:0,set x(v){this.y=v}};o.x=7;o.y;", &[("o.y","7")]),
-            ("let n=0,o={set x(v){n=v;return 99}};let r=[o.x=7,n,o.x];r[0];r[1];r[2];", &[("o.x","void 0"), ("r[0]","7"), ("r[1]","7"), ("r[2]","void 0")]),
-            ("let p={__proto__:null,set x(v){this.y=v}},o={__proto__:p,y:0};o.x=7;o.y;", &[("o.y","7")]),
-            ("let p={__proto__:null,set x(v){this.y=v}},o={__proto__:p,x:0,y:0};o.x=7;o.x;o.y;", &[("o.x","7"), ("o.y","0")]),
-            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[o.x+=3,o.y];r[0];r[1];", &[("o.y","7"), ("r[0]","7"), ("r[1]","7")]),
-            ("let o={__proto__:null,y:4,set x(v){this.y=v},get x(){return this.y}};let r=[o.x++,o.y];r[0];r[1];", &[("o.y","5"), ("r[0]","4"), ("r[1]","5")]),
-            ("let o={__proto__:null,y:4,get x(){return this.y},set x(v){this.y=v}};let r=[++o.x,o.y];r[0];r[1];", &[("o.y","5"), ("r[0]","5"), ("r[1]","5")]),
-            ("let n=0,o={get x(){n++;return 0},set x(v){n+=v}};let r=[o.x||=7,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","8")]),
-            ("let n=0,o={get x(){n++;return 7},set x(v){n+=v}};let r=[o.x||=9,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let n=0,o={get x(){n++;return 7},set x(v){n+=v}};let r=[o.x&&=9,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","10")]),
-            ("let n=0,o={get x(){n++;return null},set x(v){n+=v}};let r=[o.x??=9,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","10")]),
-            ("let n=0,o={set x(v){n=v;throw 1}};try{o.x=7;n=9;}catch{}let r=[n];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={get x(){n++;return 7}};o.x=(n=9);let r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","10")]),
-            ("'use strict';let n=0,o={get x(){n++;return 7}};try{o.x=(n=9);n=4;}catch{}let r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","10")]),
-            ("let p={__proto__:null,get x(){return 7}},o={__proto__:p};o.x=9;let r=[o.x];r[0];", &[("r[0]","7")]),
-            ("'use strict';let p={__proto__:null,get x(){return 7}},o={__proto__:p},r=[0];try{o.x=9;r[0]=1;}catch{r[0]=7;}r[0];", &[("r[0]","7")]),
-            ("let n=0,o={set x(v){n=v},x:4,get x(){return 7}};o.x=9;let r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","0")]),
-            ("let n=0,o={get x(){throw 1},set x(v){n=4},set x(v){n=v}};o.x=7;let r=[n];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={set x(v){n=v},get x(){return 7},get x(){return 9}};o.x=4;let r=[o.x,n];r[0];r[1];", &[("r[0]","9"), ("r[1]","4")]),
-            ("let n=0,o={set x(v){n=v}},r=[0];({a:o.x}={a:7});r[0]=n;r[0];", &[("r[0]","7")]),
-            ("let s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},n=0,o={set x(v){n=v}};[o.x]=s;let r=[n];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};[o.x]=s;let r=[n];r[0];", &[]),
-            ("let s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},n=0,o={set x(v){n=v}};for(o.x of s)break;let r=[n];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={set x(v){n=v}},s={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}};for(o.x of s)break;let r=[n];r[0];", &[]),
-            ("function f(flag){let a={__proto__:null,x:7},b={__proto__:null,set x(v){}},o=flag?a:b;o.x=7;return a.x;}", &[("a.x","7")]),
-            ("function f(flag){let n=0,a={__proto__:null,set x(v){n=v}},b={__proto__:null,set x(v){n=v}},o=flag?a:b;o.x=7;let r=[n];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){'use strict';let n=0,a={__proto__:null,set x(v){n=v}},b={__proto__:null,get x(){return 0}},o=flag?a:b;try{o.x=7;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
-            ("let n=0,o={set x(v){n=v}};for(let i=0;i<256;i++){let a=[i];}o.x=7;let r=[n];r[0];", &[("r[0]","7")]),
-            ("let a=[7],o={get x(){a[0]=9;throw 1},set x(v){a[0]=v}};try{o.x+=4;}catch{}a[0];", &[("a[0]","9")]),
-            ("let a=[7],o={set x(v){a[0]=9;throw 1}};try{o.x=(a[0]=4);}catch{}a[0];", &[("a[0]","9")]),
-        ])
+    fn local_setters_preserve_receiver_mutation_and_rejection_completions()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(super::test_fixtures::LOCAL_SETTERS_PRESERVE_RECEIVER_MUTATION_AND_REJECTION_COMPLETIONS)
     }
 
     #[test]
-    fn accessor_descriptor_alternatives_preserve_data_absence_and_endpoints(
-    ) -> Result<(), BudgetExceeded> {
+    fn accessor_descriptor_alternatives_preserve_data_absence_and_endpoints()
+    -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,set x(v){throw 1}};if(flag)delete o.x;let r=[o.x];return r[0];}", &[("o.x","void 0"), ("r[0]","void 0")]),
-            ("function f(flag){let n=0,o={__proto__:null,get x(){n++;return 7},...(flag?{x: 7}:{})},r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 9}:{})},r=[o.x];return r[0];}", &[]),
-            ("function f(flag){let n=0,p={__proto__:null,x:7},o={__proto__:p,get x(){n++;return 7}};if(flag)delete o.x;let r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r=['x' in o];return r[0];}", &[("r[0]","true")]),
-            ("function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}", &[("r[0]","true")]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};delete o.x;return o.x;}", &[("o.x","void 0")]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};o.x=7;let r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){'use strict';let n=0,o={__proto__:null,get x(){return 7},...(flag?{x: 0}:{})};try{o.x=7;n=7;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let n=0,o={__proto__:null,set x(v){n=v},...(flag?{x: 0}:{})};o.x=7;let r=[n];return [o.x,r[0]];}", &[]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{}),set x(v){}};let r=[o.x];return r[0];}", &[]),
-            ("function f(flag){let o={__proto__:null,set x(v){throw 1},...(flag?{x: 0}:{}),get x(){return 7}};let r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){'use strict';let n=0,o={__proto__:null,set x(v){n=7},...(flag?{x: 0}:{}),get x(){return 0}};try{o.x=9;}catch{n=7;}let r=[n];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let n=7,o={__proto__:null,set x(v){n=v},...(flag?{x: 0}:{}),get x(){return 7}};o.x=7;let r=[n,o.x];return [r[0],r[1]];}", &[("r[0]","7"), ("r[1]","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r={...o};return r.x;}", &[("r.x","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};let {...r}=o;return r.x;}", &[("r.x","7")]),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,set x(v){throw 1}};if(flag)delete o.x;let r=[o.x];return r[0];}",
+                &[("o.x", "void 0"), ("r[0]", "void 0")],
+            ),
+            (
+                "function f(flag){let n=0,o={__proto__:null,get x(){n++;return 7},...(flag?{x: 7}:{})},r=[o.x,n];return [r[0],r[1]];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 9}:{})},r=[o.x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let n=0,p={__proto__:null,x:7},o={__proto__:p,get x(){n++;return 7}};if(flag)delete o.x;let r=[o.x,n];return [r[0],r[1]];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r=['x' in o];return r[0];}",
+                &[("r[0]", "true")],
+            ),
+            (
+                "function f(flag){let p={__proto__:null,x:7},o={__proto__:p,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}",
+                &[("r[0]", "true")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7}};if(flag)delete o.x;let r=['x' in o];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};delete o.x;return o.x;}",
+                &[("o.x", "void 0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};o.x=7;let r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){'use strict';let n=0,o={__proto__:null,get x(){return 7},...(flag?{x: 0}:{})};try{o.x=7;n=7;}catch{n=7;}let r=[n];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let n=0,o={__proto__:null,set x(v){n=v},...(flag?{x: 0}:{})};o.x=7;let r=[n];return [o.x,r[0]];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{}),set x(v){}};let r=[o.x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,set x(v){throw 1},...(flag?{x: 0}:{}),get x(){return 7}};let r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){'use strict';let n=0,o={__proto__:null,set x(v){n=7},...(flag?{x: 0}:{}),get x(){return 0}};try{o.x=9;}catch{n=7;}let r=[n];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let n=7,o={__proto__:null,set x(v){n=v},...(flag?{x: 0}:{}),get x(){return 7}};o.x=7;let r=[n,o.x];return [r[0],r[1]];}",
+                &[("r[0]", "7"), ("r[1]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})},r={...o};return r.x;}",
+                &[("r.x", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){return 7},...(flag?{x: 7}:{})};let {...r}=o;return r.x;}",
+                &[("r.x", "7")],
+            ),
         ])
     }
 
     #[test]
     fn accessor_reads_preserve_receiver_descriptor_correlation() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let p={__proto__:null,get x(){return this.v}},q={__proto__:null,get x(){return this.v-1}},a={__proto__:p,v:7},b={__proto__:q,v:8},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,x:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v}},o=flag?a:b,r=[o.x];return r[0];}", &[]),
-            ("function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;return 0}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b,r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","0"),("r[1]","7")]),
-            ("function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;throw 1}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b;try{o.x;}catch{}let r=[n];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let p={__proto__:null,get x(){return this.v}},a={__proto__:p,v:7},b={__proto__:p,v:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o?.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b;let {x}=o,r=[x];return r[0];}", &[("r[0]","7")]),
+            (
+                "function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let p={__proto__:null,get x(){return this.v}},q={__proto__:null,get x(){return this.v-1}},a={__proto__:p,v:7},b={__proto__:q,v:8},o=flag?a:b,r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,x:7},o=flag?a:b,r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v}},o=flag?a:b,r=[o.x];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;return 0}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b,r=[o.x,n];return [r[0],r[1]];}",
+                &[("r[0]", "0"), ("r[1]", "7")],
+            ),
+            (
+                "function f(flag){let n=0,a={__proto__:null,v:7,get x(){n=this.v;throw 1}},b={__proto__:null,v:8,get x(){n=this.v-1;return 0}},o=flag?a:b;try{o.x;}catch{}let r=[n];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let p={__proto__:null,get x(){return this.v}},a={__proto__:p,v:7},b={__proto__:p,v:7},o=flag?a:b,r=[o.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b,r=[o?.x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
+            (
+                "function f(flag){let a={__proto__:null,v:7,get x(){return this.v}},b={__proto__:null,v:8,get x(){return this.v-1}},o=flag?a:b;let {x}=o,r=[x];return r[0];}",
+                &[("r[0]", "7")],
+            ),
         ])
     }
 
     #[test]
-    fn local_getters_preserve_reference_receivers_effects_and_exception_paths(
-    ) -> Result<(), BudgetExceeded> {
-        assert_intrinsic_failures(&[
-            ("let o={get x(){return 7}},r=[o.x];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={get x(){n++;return 7}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let p={__proto__:null,get x(){return this.y}},o={__proto__:p,y:7},r=[o.x];r[0];", &[("r[0]","7")]),
-            ("let p={__proto__:null,get x(){this.y=7;return 9}},o={__proto__:p,y:0},r=[o.x];o.y;r[0];", &[("o.y","7"), ("r[0]","9")]),
-            ("let n=0,o={get x(){n++;return 7},set x(v){n=v}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let n=0,o={set x(v){n=v},get x(){n++;return 7}},r=[o.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let o={set x(v){throw 1}},r=[o.x];r[0];", &[("o.x","void 0"), ("r[0]","void 0")]),
-            ("let p={__proto__:null,get x(){throw 1}},o={__proto__:p,set x(v){throw 2}},r=[o.x];r[0];", &[("o.x","void 0"), ("r[0]","void 0")]),
-            ("let o={get x(){throw 1},x:4,set x(v){}},r=[o.x];r[0];", &[("o.x","void 0"), ("r[0]","void 0")]),
-            ("let o={get x(){throw 1},get x(){return 7}},r=[o.x];r[0];", &[("r[0]","7")]),
-            ("let o={get x(){return 7},x:9},r=[o.x];r[0];", &[("o.x","9"), ("r[0]","9")]),
-            ("let n=0,o={get x(){n=7;throw 1}};try{o.x;n=9;}catch{}let r=[n];r[0];", &[("r[0]","7")]),
-            ("let n=0,o={get x(){n++;return {__proto__:null,m(){return this.y},y:7}}},r=[o.x.m(),n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let n=0,o={get x(){n++;return function(){return this.y}},y:7},r=[o.x(),n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let n=0,o={get x(){n++;return 7}},r=[o?.x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let n=0,o={get x(){n++;return 7}};let {x}=o,r=[x,n];r[0];r[1];", &[("r[0]","7"), ("r[1]","1")]),
-            ("let n=0,o={get x(){n++;return 7}},r=[0];({x:r[0]}=o);r[0];let a=[n];a[0];", &[("r[0]","7"), ("a[0]","1")]),
-            ("function f(flag){let a={__proto__:null,get x(){return 7}},b={__proto__:null,x:7},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let a={__proto__:null,get x(){return 7}},b={__proto__:null,get x(){return 7}},o=flag?a:b,r=[o.x];return r[0];}", &[("r[0]","7")]),
-            ("function f(flag){let n=0,a={__proto__:null,get x(){n++;return 7}},b={__proto__:null,x:7},o=flag?a:b,r=[o.x,n];return [r[0],r[1]];}", &[("r[0]","7")]),
-            ("function f(flag){let a={__proto__:null,get x(){throw 1}},b={__proto__:null,x:7},o=flag?a:b,r=[7];try{r[0]=o.x;}catch{}return r[0];}", &[("r[0]","7")]),
-            ("let o={get x(){return 7}},n=0;try{o.x+=(n=9);}catch{}let r=[n];r[0];", &[("r[0]","9")]),
-            ("let n=0,o={__proto__:null,get x(){n++;return 7}},r=[''];for(let k in o)r[0]+=k;let a=[n];r[0];a[0];", &[("r[0]","\"x\""), ("a[0]","0")]),
-            ("let n=0,o={__proto__:null,get x(){n++;return 7}},r=['x' in o,n];r[0];r[1];", &[("r[0]","true"), ("r[1]","0")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,get next(){n++;return function(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}}},n=0,r=[0];for(let x of o)r[0]+=x;let a=[n];r[0];a[0];", &[("r[0]","3"), ("a[0]","1")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;let i=this.i;return {__proto__:null,get done(){return i>2},get value(){return i}}}}}},r=[0];for(let x of o)r[0]+=x;r[0];", &[("r[0]","3")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,get done(){throw 1},get value(){r[0]=9;return 7}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,get value(){throw 1}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,get value(){throw 1}}},get return(){r[0]=9;return function(){return {}}}}}},r=[7];try{let []=o;}catch{}r[0];", &[]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},get return(){r[0]=9;return function(){r[0]=8;return {}}}}}},r=[0];for(let x of o){break;}r[0];", &[("r[0]","8")]),
-        ])
+    fn local_getters_preserve_reference_receivers_effects_and_exception_paths()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(super::test_fixtures::LOCAL_GETTERS_PRESERVE_REFERENCE_RECEIVERS_EFFECTS_AND_EXCEPTION_PATHS)
     }
 
     #[test]
-    fn local_iterator_protocol_preserves_normal_and_abrupt_completion_heaps(
-    ) -> Result<(), BudgetExceeded> {
+    fn local_iterator_protocol_preserves_normal_and_abrupt_completion_heaps()
+    -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true}}}}},r=[7];for(let x of o)r[0]=9;r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];", &[("r[0]","3")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;this.next=0;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];", &[("r[0]","3")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];", &[("r[0]","9")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>3,value:this.i}},return(){r[0]=99;return {}}}}},r=[0];outer:for(let x of o){if(x===2)continue outer;r[0]+=x;}r[0];", &[("r[0]","4")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];outer:for(let x of o){r[0]=x;break outer;}r[0];", &[("r[0]","9")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0],f,g;for(let x of o){if(x===1)f=()=>[x];else g=()=>[x];}let a=f(),b=g();a[0];b[0];", &[("a[0]","1"),("b[0]","2")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:{__proto__:null,n:this.i}}}}}},r=[0];for(const {n} of o)r[0]+=n;r[0];", &[("r[0]","3")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(r[0] of o){break;}r[0];", &[("r[0]","9")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return 7}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next:7}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return 7},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true,get value(){throw 1}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7];try{for(let x of o){throw 1;}}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{for(let x of o){break;}}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}},r=[7];try{for(null.x of o){r[0]=9;}}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return:7}}},r=[7];try{for(let x of o){break;}}catch{}r[0];", &[("r[0]","7")]),
-            ("let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;unknown();break;}r[0];", &[]),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true}}}}},r=[7];for(let x of o)r[0]=9;r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];",
+                &[("r[0]", "3")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;this.next=0;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0];for(let x of o)r[0]+=x;r[0];",
+                &[("r[0]", "3")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];",
+                &[("r[0]", "9")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>3,value:this.i}},return(){r[0]=99;return {}}}}},r=[0];outer:for(let x of o){if(x===2)continue outer;r[0]+=x;}r[0];",
+                &[("r[0]", "4")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];outer:for(let x of o){r[0]=x;break outer;}r[0];",
+                &[("r[0]", "9")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:this.i}}}}},r=[0],f,g;for(let x of o){if(x===1)f=()=>[x];else g=()=>[x];}let a=f(),b=g();a[0];b[0];",
+                &[("a[0]", "1"), ("b[0]", "2")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,i:0,next(){this.i++;return {__proto__:null,done:this.i>2,value:{__proto__:null,n:this.i}}}}}},r=[0];for(const {n} of o)r[0]+=n;r[0];",
+                &[("r[0]", "3")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=9;return {}}}}},r=[0];for(r[0] of o){break;}r[0];",
+                &[("r[0]", "9")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;break;}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return 7}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next:7}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return 7},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){throw 1},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:true,get value(){throw 1}}},return(){r[0]=9;return {}}}}},r=[7];try{for(let x of o)r[0]=9;}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;throw 2}}}},r=[7];try{for(let x of o){throw 1;}}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return 0}}}},r=[7];try{for(let x of o){break;}}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return(){r[0]=7;return {}}}}},r=[7];try{for(null.x of o){r[0]=9;}}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}},return:7}}},r=[7];try{for(let x of o){break;}}catch{}r[0];",
+                &[("r[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator](){return {__proto__:null,next(){return {__proto__:null,done:false,value:7}}}}},r=[0];for(let x of o){r[0]=x;unknown();break;}r[0];",
+                &[],
+            ),
             ("let r=[0];for(let x of [1,2])r[0]+=x;r[0];", &[]),
         ])
     }
 
     #[test]
-    fn ordered_enumeration_preserves_keys_values_and_iteration_instances(
-    ) -> Result<(), BudgetExceeded> {
-        assert_intrinsic_failures(&[
-            ("let r=[0];for(let k in { __proto__: null,z:1,2:2,1:3,a:4})r[0]+=k;r[0];", &[("r[0]",r#""012za""#)]),
-            ("let o={ __proto__: null,b:1,a:2};o.b=9;let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""ba""#)]),
-            ("let o={ __proto__: null,b:1,a:2};delete o.b;o.b=9;let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""ab""#)]),
-            ("let p={ __proto__: null,z:1,b:2,1:3},o={__proto__:p,b:4,2:5,a:6};let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""2ba1z""#)]),
-            ("let p={b:1,2:2,a:3},o={__proto__:null,z:4,...p,b:5,c:6};let r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""2zbac""#)]),
-            ("let r=[''];for(const k in {__proto__:null,4294967295:1,1:2,'01':3,4294967294:4})r[0]+=(k+',');r[0];", &[("r[0]",r#""1,4294967294,4294967295,01,""#)]),
-            ("let o={__proto__:null,get a(){throw 1},b:2},r=[''];for(let k in o)r[0]+=k;r[0];", &[("r[0]",r#""ab""#)]),
-            ("let o={__proto__:null,a:1,b:2},r=[0];for(let k in o){o[k]++;r[0]++;}r[0];o.a;o.b;", &[("r[0]","2"),("o.a","2"),("o.b","3")]),
-            ("let r=[''];outer:for(let k in {__proto__:null,a:1,b:2,c:3}){if(k==='b')continue outer;r[0]+=k;}r[0];", &[("r[0]",r#""ac""#)]),
-            ("let r=[''];outer:for(let k in {__proto__:null,a:1,b:2,c:3}){r[0]+=k;if(k==='b')break outer;}r[0];", &[("r[0]",r#""ab""#)]),
-            ("let r=[0],f,g;for(let k in {__proto__:null,a:1,b:2}){if(k==='a')f=()=>[k];else g=()=>[k];}let a=f(),b=g();a[0];b[0];", &[("a[0]",r#""a""#),("b[0]",r#""b""#)]),
-            ("function f(){let r=[''];for(var k in {__proto__:null,a:1,b:2})r[0]+=k;return r[0];}", &[("r[0]",r#""ab""#)]),
-            ("function f(){let r=[''];for(var k=(r[0]='x') in {__proto__:null,a:1,b:2})r[0]+=k;return r[0];}", &[("r[0]",r#""xab""#)]),
-            ("let r=[''],k;for(k in {__proto__:null,a:1,b:2})r[0]+=k;r[0];", &[("r[0]",r#""ab""#)]),
-            ("let r=[''];for(r[0] in {__proto__:null,a:1,b:2}){}r[0];", &[("r[0]",r#""b""#)]),
-            ("let r=[''];for(const { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;r[0];", &[("r[0]",r#""31""#)]),
-            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o={__proto__:null};r[0]+=k;}r[0];", &[("r[0]",r#""ab""#)]),
-            ("function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,x:7,y:8},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}", &[("r[0]",r#""xy""#)]),
-            ("function f(flag){let a={__proto__:null,x:1,y:2},b={__proto__:null,y:8,x:7},r=[''];for(let k in flag?a:b)r[0]+=k;return r[0];}", &[]),
-            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;}r[0];", &[]),
-            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;o.b=2;r[0]+=k;}r[0];", &[]),
-            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;r[0]+=k;}r[0];", &[("r[0]",r#""ab""#)]),
-            ("let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){delete p.b;r[0]+=k;}r[0];", &[]),
-            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){delete o.b;r[0]+=k;break;}r[0];", &[("r[0]",r#""a""#)]),
-            ("let r=[0];try{for(null.x in {__proto__:null,a:1})r[0]=9;}catch{}r[0];", &[("r[0]","0")]),
-            ("let r=[0];try{for(let k in {__proto__:null,a:1,b:2}){r[0]=7;throw 1;}}catch{}r[0];", &[("r[0]","7")]),
-            ("function f(flag){let o={__proto__:null,a:1,b:2},r=[0];for(let k in o){if(flag){delete o.b;r[0]=7;break;}r[0]=7;}return r[0];}", &[("r[0]","7")]),
-            ("let o={__proto__:null,a:1,b:2},p={ __proto__: null },r=[0];for(let k in o){p[k]=7;r[0]++;}r[0];p.a;p.b;", &[("r[0]","2"),("p.a","7"),("p.b","7")]),
-            ("let r=[''];for(let k in {__proto__:null,a:1,b:2}){for(let j in {__proto__:null,x:1,y:2})r[0]+=(k+j);}r[0];", &[("r[0]",r#""axaybxby""#)]),
-            ("function f(){let r=[''];for(var { length: n } in {__proto__:null,abc:1,x:2})r[0]+=n;return r[0];}", &[("r[0]",r#""31""#)]),
-
-            ("function f(flag){let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){if(flag)o.c=3;r[0]+=k;}return r[0];}", &[("r[0]",r#""ab""#)]),
-            ("let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){if(k==='a')o.b=9;r[0]+=k;}r[0];", &[("r[0]",r#""ab""#)]),
-            ("let p={__proto__:null,b:2},o={__proto__:p,a:1},r=[''];for(let k in o){p.c=3;r[0]+=k;}r[0];", &[]),
-            ("function f(flag){let p={__proto__:null,a:1,b:2},o={ __proto__: p },r=[''];for(let k in flag?p:o){p.c=3;r[0]+=k;}return r[0];}", &[]),
-            ("let o={__proto__:null,a:1,b:2},r=[''];for(let k in o){o.c=3;delete o.c;r[0]+=k;}r[0];", &[]),
-        ])
+    fn ordered_enumeration_preserves_keys_values_and_iteration_instances()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(
+            super::test_fixtures::ORDERED_ENUMERATION_PRESERVES_KEYS_VALUES_AND_ITERATION_INSTANCES,
+        )
     }
 
     #[test]
     fn empty_enumeration_preserves_complete_prototype_shapes() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let a=[7],o={ __proto__: null };for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("let a=[7],p={ __proto__: null },o={ __proto__: p };for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("let a=[7],o={__proto__:null,x:1};delete o.x;for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("let a=[7],o={__proto__:null,get x(){throw 1}};delete o.x;for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("let a=[7],o={__proto__:null,...null,...false,...''};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("function f(flag){let a=[7],p={ __proto__: null },q={ __proto__: p },o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}", &[("a[0]", "7")]),
-            ("let a=[0],p={ __proto__: null };for(let k in (a[0]=7,{ __proto__: p })){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("let a=[7],o={ __proto__: null };outer:for(a[(a[0]=9,0)] in o){a[0]=8;break outer;}a[0];", &[("a[0]", "7")]),
+            (
+                "let a=[7],o={ __proto__: null };for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7],p={ __proto__: null },o={ __proto__: p };for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7],o={__proto__:null,x:1};delete o.x;for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7],o={__proto__:null,get x(){throw 1}};delete o.x;for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7],o={__proto__:null,...null,...false,...''};for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=[7],p={ __proto__: null },q={ __proto__: p },o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[0],p={ __proto__: null };for(let k in (a[0]=7,{ __proto__: p })){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7],o={ __proto__: null };outer:for(a[(a[0]=9,0)] in o){a[0]=8;break outer;}a[0];",
+                &[("a[0]", "7")],
+            ),
             ("let a=[7],o={};for(let k in o){a[0]=9;}a[0];", &[]),
-            ("let a=[7],p={__proto__:null,x:1},o={ __proto__: p };for(let k in o){a[0]=9;}a[0];", &[("a[0]", "9")]),
-            ("let a=[7],o={__proto__:null,get x(){throw 1}};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "9")]),
-            ("let o={__proto__:null,[Symbol.iterator]:7},a=[7];for(let k in o){a[0]=9;}a[0];", &[]),
-            ("function f(flag){let a=[7],p={ __proto__: null },q={__proto__:null,x:1},o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}", &[]),
-            ("let a=[7],o={__proto__:null,...[1]};for(let k in o){a[0]=9;}a[0];", &[("a[0]", "9")]),
-            ("let a=[1,2],o={__proto__:null,...a};o.length;o[0];o[1];", &[("o.length", "void 0"), ("o[0]", "1"), ("o[1]", "2")]),
-            ("let a=[];a.length=7;let o={__proto__:null,...a};o.length;for(let k in o){a[0]=9;}a.length;", &[("o.length", "void 0"), ("a.length", "7")]),
+            (
+                "let a=[7],p={__proto__:null,x:1},o={ __proto__: p };for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "9")],
+            ),
+            (
+                "let a=[7],o={__proto__:null,get x(){throw 1}};for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "9")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:7},a=[7];for(let k in o){a[0]=9;}a[0];",
+                &[],
+            ),
+            (
+                "function f(flag){let a=[7],p={ __proto__: null },q={__proto__:null,x:1},o=flag?p:q;for(let k in o){a[0]=9;}return a[0];}",
+                &[],
+            ),
+            (
+                "let a=[7],o={__proto__:null,...[1]};for(let k in o){a[0]=9;}a[0];",
+                &[("a[0]", "9")],
+            ),
+            (
+                "let a=[1,2],o={__proto__:null,...a};o.length;o[0];o[1];",
+                &[("o.length", "void 0"), ("o[0]", "1"), ("o[1]", "2")],
+            ),
+            (
+                "let a=[];a.length=7;let o={__proto__:null,...a};o.length;for(let k in o){a[0]=9;}a.length;",
+                &[("o.length", "void 0"), ("a.length", "7")],
+            ),
         ])
     }
 
     #[test]
     fn noncallable_iterator_and_empty_enumeration_completions() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let o={__proto__:null,[Symbol.iterator]:0},a=[7];try{let [x]=o;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:false},a=[7];try{[a[0]]=o;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:'bad'},a=[7];try{[...o,a[0]=9];}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:{}},a=[7];try{(()=>{})(...o,a[0]=9);}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:[]},a=[7];try{new (function(){}) (...o,a[0]=9);}catch{}a[0];", &[("a[0]", "7")]),
-            ("let p={__proto__:null,[Symbol.iterator]:7},o={__proto__:p},a=[7];try{let [...r]=o;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("function f(flag){let p={__proto__:null,[Symbol.iterator]:7},q={__proto__:null},o={__proto__:flag?p:q},a=[7];try{let []=o;a[0]=9;}catch{}return a[0];}", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:7},a=[0];try{let []=(a[0]=7,o);a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:7},a=[7],f=([x])=>{a[0]=9};try{f(o)}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:()=>({next(){return {done:true}}})},a=[7];try{let []=o;}catch{}a[0];", &[]),
-            ("let o={__proto__:null,get [Symbol.iterator](){return 7}},a=[7];try{let []=o;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={ [Symbol.iterator]:7 },a=[7];try{let []=o;}catch{}a[0];", &[]),
-            ("let a=[7];try{for(let x of null){a[0]=9;}}catch{}a[0];", &[("a[0]", "7")]),
-            ("let a=[0];try{for(let x of (a[0]=7,null)){a[0]=9;}}catch{}a[0];", &[("a[0]", "7")]),
-            ("let a=[7];try{for(a[(a[0]=9,0)] of null){a[0]=8;}}catch{}a[0];", &[("a[0]", "7")]),
-            ("let o={__proto__:null,[Symbol.iterator]:7},a=[7];try{outer:for(const x of o){a[0]=9;break outer;}}catch{}a[0];", &[("a[0]", "7")]),
-            ("let a=[7];for(let x in null){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("let a=[0];for(let x in (a[0]=7,void 0)){a[0]=9;}a[0];", &[("a[0]", "7")]),
-            ("let a=[7];for(a[(a[0]=9,0)] in null){a[0]=8;}a[0];", &[("a[0]", "7")]),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:0},a=[7];try{let [x]=o;a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:false},a=[7];try{[a[0]]=o;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:'bad'},a=[7];try{[...o,a[0]=9];}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:{}},a=[7];try{(()=>{})(...o,a[0]=9);}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:[]},a=[7];try{new (function(){}) (...o,a[0]=9);}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let p={__proto__:null,[Symbol.iterator]:7},o={__proto__:p},a=[7];try{let [...r]=o;a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let p={__proto__:null,[Symbol.iterator]:7},q={__proto__:null},o={__proto__:flag?p:q},a=[7];try{let []=o;a[0]=9;}catch{}return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:7},a=[0];try{let []=(a[0]=7,o);a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:7},a=[7],f=([x])=>{a[0]=9};try{f(o)}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:()=>({next(){return {done:true}}})},a=[7];try{let []=o;}catch{}a[0];",
+                &[],
+            ),
+            (
+                "let o={__proto__:null,get [Symbol.iterator](){return 7}},a=[7];try{let []=o;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={ [Symbol.iterator]:7 },a=[7];try{let []=o;}catch{}a[0];",
+                &[],
+            ),
+            (
+                "let a=[7];try{for(let x of null){a[0]=9;}}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[0];try{for(let x of (a[0]=7,null)){a[0]=9;}}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{for(a[(a[0]=9,0)] of null){a[0]=8;}}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let o={__proto__:null,[Symbol.iterator]:7},a=[7];try{outer:for(const x of o){a[0]=9;break outer;}}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7];for(let x in null){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[0];for(let x in (a[0]=7,void 0)){a[0]=9;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7];for(a[(a[0]=9,0)] in null){a[0]=8;}a[0];",
+                &[("a[0]", "7")],
+            ),
             ("let a=[7];try{for(let x of [1]){a[0]=9;}}catch{}a[0];", &[]),
             ("let a=[7];for(let x in { x: 1 }){a[0]=9;}a[0];", &[]),
-            ("function f(){let a=[7];for(var x=(a[0]=9) in null){a[0]=8;}return a[0];}", &[("a[0]", "9")]),
-            ("function f(){let a=[0];for(var x=(a[0]=7) in (a[0]=9,null)){}return a[0];}", &[("a[0]", "9")]),
+            (
+                "function f(){let a=[7];for(var x=(a[0]=9) in null){a[0]=8;}return a[0];}",
+                &[("a[0]", "9")],
+            ),
+            (
+                "function f(){let a=[0];for(var x=(a[0]=7) in (a[0]=9,null)){}return a[0];}",
+                &[("a[0]", "9")],
+            ),
         ])
     }
 
     #[test]
     fn property_presence_uses_descriptors_without_getting_values() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let o={ __proto__: null,x:7};'x' in o;'y' in o;", vec![("'x' in o","true"),("'y' in o","false")]),
-            ("let o={get x(){throw 1}};'x' in o;", vec![("'x' in o","true")]),
-            ("let o={ __proto__: null,set x(v){throw 1}};'x' in o;delete o.x;'x' in o;", vec![("'x' in o","true"),("'x' in o","false")]),
-            ("let p={get x(){throw 1}},o={ __proto__: p };'x' in o;", vec![("'x' in o","true")]),
-            ("let a=[7,,9];0 in a;2 in a;'length' in a;", vec![("0 in a","true"),("2 in a","true"),("'length' in a","true")]),
-            ("let a=[7,...[8]];a.length=1;let o={ __proto__: null,...a};0 in o;1 in o;'length' in o;", vec![("0 in o","true"),("1 in o","false"),("'length' in o","false")]),
+            (
+                "let o={ __proto__: null,x:7};'x' in o;'y' in o;",
+                vec![("'x' in o", "true"), ("'y' in o", "false")],
+            ),
+            (
+                "let o={get x(){throw 1}};'x' in o;",
+                vec![("'x' in o", "true")],
+            ),
+            (
+                "let o={ __proto__: null,set x(v){throw 1}};'x' in o;delete o.x;'x' in o;",
+                vec![("'x' in o", "true"), ("'x' in o", "false")],
+            ),
+            (
+                "let p={get x(){throw 1}},o={ __proto__: p };'x' in o;",
+                vec![("'x' in o", "true")],
+            ),
+            (
+                "let a=[7,,9];0 in a;2 in a;'length' in a;",
+                vec![
+                    ("0 in a", "true"),
+                    ("2 in a", "true"),
+                    ("'length' in a", "true"),
+                ],
+            ),
+            (
+                "let a=[7,...[8]];a.length=1;let o={ __proto__: null,...a};0 in o;1 in o;'length' in o;",
+                vec![
+                    ("0 in o", "true"),
+                    ("1 in o", "false"),
+                    ("'length' in o", "false"),
+                ],
+            ),
             ("let o={};'x' in o;", vec![]),
-            ("function f(flag){let o=flag?{ x: 7 }:{get x(){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
-            ("function f(k){let o={x:7,get [k](){throw 1}};'x' in o;}", vec![("'x' in o","true")]),
-            ("function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };'x' in o;}", vec![]),
-            ("let o={ __proto__: null,'null':7,'true':8};null in o;true in o;", vec![("null in o","true"),("true in o","true")]),
-            ("function f(k){let o={get [k](){throw 1},__proto__:{ __proto__: null,x:7}};'x' in o;}", vec![("'x' in o","true")]),
+            (
+                "function f(flag){let o=flag?{ x: 7 }:{get x(){throw 1}};'x' in o;}",
+                vec![("'x' in o", "true")],
+            ),
+            (
+                "function f(k){let o={x:7,get [k](){throw 1}};'x' in o;}",
+                vec![("'x' in o", "true")],
+            ),
+            (
+                "function f(flag){let o=flag?{ __proto__: null,x:7}:{ __proto__: null };'x' in o;}",
+                vec![],
+            ),
+            (
+                "let o={ __proto__: null,'null':7,'true':8};null in o;true in o;",
+                vec![("null in o", "true"), ("true in o", "true")],
+            ),
+            (
+                "function f(k){let o={get [k](){throw 1},__proto__:{ __proto__: null,x:7}};'x' in o;}",
+                vec![("'x' in o", "true")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(text,value)|(text.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(text, value)| (text.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(observed(source, true)?, expected, "{source}");
         }
         assert_intrinsic_failures(&[
-            ("let a=[7],o={get x(){a[0]=9;throw 1}};if('x' in o)a[0];", &[("a[0]","7")]),
-            ("let a=[7],o={ __proto__: null };if('x' in o)a[0]=9;a[0];", &[("a[0]","7")]),
-            ("function f(flag){let a=[7],o=flag?{ __proto__: null,x:1}:{ __proto__: null };'x' in o;a[0];}", &[("a[0]","7")]),
-            ("let a=[7],o={ __proto__: null,x:7};let k={toString(){a[0]=9;return 'x'}};k in o;a[0];", &[]),
-            ("let a=[7];try{({toString(){a[0]=9;return 'x'}} in 0);}catch{}a[0];", &[("a[0]","7")]),
-            ("function f(k){let o={ __proto__: null,get [k](){throw 1}},a=[7];'x' in o;a[0];}", &[("a[0]","7")]),
+            (
+                "let a=[7],o={get x(){a[0]=9;throw 1}};if('x' in o)a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7],o={ __proto__: null };if('x' in o)a[0]=9;a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=[7],o=flag?{ __proto__: null,x:1}:{ __proto__: null };'x' in o;a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7],o={ __proto__: null,x:7};let k={toString(){a[0]=9;return 'x'}};k in o;a[0];",
+                &[],
+            ),
+            (
+                "let a=[7];try{({toString(){a[0]=9;return 'x'}} in 0);}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(k){let o={ __proto__: null,get [k](){throw 1}},a=[7];'x' in o;a[0];}",
+                &[("a[0]", "7")],
+            ),
         ])
     }
 
     #[test]
     fn indexed_descriptor_ranges_survive_copies_and_length_changes() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let a=[7,...[8,9]];a.length=1;let o={__proto__:null,...a};o[0];o[1];o.x;", &[("o[0]","7"),("o[1]","void 0"),("o.x","void 0")]),
-            ("let a=[,...[8,9]];a.length=1;let o={__proto__:null,...a};o[0];o[1];", &[("o[0]","void 0"),("o[1]","void 0")]),
-            ("let a=[7,...[8]];let o={__proto__:null,...a,named:9};o.named;o.missing;o['4294967295'];o[0];o[1];", &[("o.named","9"),("o.missing","void 0"),("o['4294967295']","void 0"),("o[0]","7")]),
-            ("let a=[...[]];a.length=0;let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];", &[("b[0]","7")]),
-            ("let a=[7,...[8,9]];a.length=1;a.length=10;let o={__proto__:null,...a};o[0];o[1];o[9];", &[("o[0]","7"),("o[1]","void 0"),("o[9]","void 0")]),
-            ("function f(flag){let a=[7,...[8,9]];if(flag)a.length=1;let o={__proto__:null,...a};o[0];o[1];o.x;}", &[("o[0]","7"),("o.x","void 0")]),
-            ("let a=[7,...[8,9]];a.length=2;let o={__proto__:null,...a};o[0];o[1];o[2];o['01'];", &[("o[0]","7"),("o[2]","void 0"),("o['01']","void 0")]),
-            ("let a=[7,...[8],...[]];a.length=1;let o={__proto__:null,...a};o[0];o[1];", &[("o[0]","7"),("o[1]","void 0")]),
-            ("let a=[...[]];a.length=0;let o={__proto__:null,...a};let b=[7];try{let []=o;}catch{}b[0];", &[("b[0]","7")]),
-            ("let a=[...[]],o={__proto__:null,...a},b=[7];try{let []=o;}catch{}b[0];", &[("b[0]","7")]),
-            ("let a=[...[]];a.length=1;delete a[0];let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];", &[("b[0]","7")]),
+            (
+                "let a=[7,...[8,9]];a.length=1;let o={__proto__:null,...a};o[0];o[1];o.x;",
+                &[("o[0]", "7"), ("o[1]", "void 0"), ("o.x", "void 0")],
+            ),
+            (
+                "let a=[,...[8,9]];a.length=1;let o={__proto__:null,...a};o[0];o[1];",
+                &[("o[0]", "void 0"), ("o[1]", "void 0")],
+            ),
+            (
+                "let a=[7,...[8]];let o={__proto__:null,...a,named:9};o.named;o.missing;o['4294967295'];o[0];o[1];",
+                &[
+                    ("o.named", "9"),
+                    ("o.missing", "void 0"),
+                    ("o['4294967295']", "void 0"),
+                    ("o[0]", "7"),
+                ],
+            ),
+            (
+                "let a=[...[]];a.length=0;let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];",
+                &[("b[0]", "7")],
+            ),
+            (
+                "let a=[7,...[8,9]];a.length=1;a.length=10;let o={__proto__:null,...a};o[0];o[1];o[9];",
+                &[("o[0]", "7"), ("o[1]", "void 0"), ("o[9]", "void 0")],
+            ),
+            (
+                "function f(flag){let a=[7,...[8,9]];if(flag)a.length=1;let o={__proto__:null,...a};o[0];o[1];o.x;}",
+                &[("o[0]", "7"), ("o.x", "void 0")],
+            ),
+            (
+                "let a=[7,...[8,9]];a.length=2;let o={__proto__:null,...a};o[0];o[1];o[2];o['01'];",
+                &[("o[0]", "7"), ("o[2]", "void 0"), ("o['01']", "void 0")],
+            ),
+            (
+                "let a=[7,...[8],...[]];a.length=1;let o={__proto__:null,...a};o[0];o[1];",
+                &[("o[0]", "7"), ("o[1]", "void 0")],
+            ),
+            (
+                "let a=[...[]];a.length=0;let o={__proto__:null,...a};let b=[7];try{let []=o;}catch{}b[0];",
+                &[("b[0]", "7")],
+            ),
+            (
+                "let a=[...[]],o={__proto__:null,...a},b=[7];try{let []=o;}catch{}b[0];",
+                &[("b[0]", "7")],
+            ),
+            (
+                "let a=[...[]];a.length=1;delete a[0];let o={__proto__:null,...a},b=[7];for(let k in o){b[0]=9;}b[0];",
+                &[("b[0]", "7")],
+            ),
         ])
     }
 
     #[test]
-    fn iterator_paths_preserve_acquisition_order_and_fresh_rest_arrays(
-    ) -> Result<(), BudgetExceeded> {
+    fn iterator_paths_preserve_acquisition_order_and_fresh_rest_arrays()
+    -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let a=[7];try{let []=null;}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7];try{let [x]=void 0;}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7];try{[a[0]]=null;}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7];try{[...null,a[0]=9];}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7];try{(()=>{})(...null,a[0]=9);}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7];try{new (function(){}) (...null,a[0]=9);}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7];try{let []={__proto__: null};}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7];try{let []={__proto__: {__proto__: null}};}catch{}a[0];", vec![("a[0]","7")]),
-            ("function f(flag){let a=[7];let o=flag?{__proto__: null}:{__proto__: {__proto__: null}};try{let []=o;}catch{}return a[0];}", vec![("a[0]","7")]),
-            ("let [...r]=[1,2];r.length=0;r.length;", vec![("r.length","0")]),
-            ("let r;[...r]=[1,2];r.length=0;r.length;", vec![("r.length","0")]),
-            ("let [x=([7])[0],,...r]=[1,2];r.length=0;r.length;", vec![("([7])[0]","7"),("r.length","0")]),
-            ("let x,r;[x=([7])[0],,...r]=[1,2];r.length=0;r.length;", vec![("([7])[0]","7"),("r.length","0")]),
+            (
+                "let a=[7];try{let []=null;}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{let [x]=void 0;}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{[a[0]]=null;}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{[...null,a[0]=9];}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{(()=>{})(...null,a[0]=9);}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{new (function(){}) (...null,a[0]=9);}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{let []={__proto__: null};}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{let []={__proto__: {__proto__: null}};}catch{}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=[7];let o=flag?{__proto__: null}:{__proto__: {__proto__: null}};try{let []=o;}catch{}return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let [...r]=[1,2];r.length=0;r.length;",
+                vec![("r.length", "0")],
+            ),
+            (
+                "let r;[...r]=[1,2];r.length=0;r.length;",
+                vec![("r.length", "0")],
+            ),
+            (
+                "let [x=([7])[0],,...r]=[1,2];r.length=0;r.length;",
+                vec![("([7])[0]", "7"), ("r.length", "0")],
+            ),
+            (
+                "let x,r;[x=([7])[0],,...r]=[1,2];r.length=0;r.length;",
+                vec![("([7])[0]", "7"), ("r.length", "0")],
+            ),
             ("let a=[7];let [x]=[1];a[0];", vec![]),
             ("let a=[7];let [x]=\"text\";a[0];", vec![]),
-            ("let a=[7];try{let []={__proto__: null,[unknown]:()=>({next(){return {done: true}}})};}catch{}a[0];", vec![]),
+            (
+                "let a=[7];try{let []={__proto__: null,[unknown]:()=>({next(){return {done: true}}})};}catch{}a[0];",
+                vec![],
+            ),
             ("let a=[7];let [x=()=>{a[0]=9}]=[1];a[0];", vec![]),
         ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         for source in ["let [...r]=[1,2];r===r;", "let r;[...r]=[1,2];r===r;"] {
@@ -2596,50 +3253,9 @@ mod tests {
 
     #[test]
     fn interprocedural_throws_preserve_values_effects_and_order() -> Result<(), BudgetExceeded> {
-        for (source, expected) in [
-            ("let a=[0],f=()=>{a[0]=7;throw a;};try{f();a[0]=9;}catch(e){e[0];}a[0];", vec![("e[0]","7"),("a[0]","7")]),
-            ("let a=[0],f=()=>{throw 7;};try{a[0]=f();a[0]=9;}catch(e){a[0]=e;}a[0];", vec![("a[0]","7")]),
-            ("let f=()=>{throw [7];},a;try{f();}catch(e){a=e;}a[0];", vec![("a[0]","7")]),
-            ("let f=()=>{throw [7];},g=()=>f();let a;try{g();}catch(e){a=e;}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{(f(),a[0]=9);}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{f()+ (a[0]=9);}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{f()[a[0]=9];}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{f()?.[a[0]=9];}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;},g=()=>{a[0]=9;};try{g(f(),a[0]=8);}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{[f(),a[0]=9];}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{({[f()]:a[0]=9});}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{let x=f(),y=(a[0]=9);}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{if(f())a[0]=9;else a[0]=8;}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{switch(f()){case 1:a[0]=9;}}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{switch(1){case f():a[0]=9;default:a[0]=8;}}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{for(let i=f();;){a[0]=9;break;}}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{while(f()){a[0]=9;}}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[0],f=()=>{throw 1;};try{do{a[0]=7;}while(f());}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[0],f=()=>{throw 1;};try{for(let i=0;i<3;f()){a[0]=7;i++;}}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;},g=(x=f(),y=(a[0]=9))=>{a[0]=8;};try{g();}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;},g=()=>{try{return f();}finally{a[0]=9;}};try{g();}catch{}a[0];", vec![("a[0]","9")]),
-            ("let f=()=>{throw [7];},g=()=>{try{f();}finally{return [9];}};let a=g();a[0];", vec![("a[0]","9")]),
-            ("function outer(flag){let a=[0],f=()=>{a[0]=7;throw 1;};try{flag?f():(a[0]=7);}catch{}return a[0];}", vec![("a[0]","7")]),
-            ("function outer(flag){let a=[0],f=()=>{a[0]=9;throw 1;};try{flag?f():(a[0]=7);}catch{}return a[0];}", vec![]),
-            ("function outer(flag){let f=()=>{throw 1;};try{let a=flag?f():[7];return a[0];}catch{return 0;}}", vec![("a[0]","7")]),
-            ("function outer(flag){let f=()=>{throw 1;},g=()=>[7];let h=flag?f:g;try{let a=h();return a[0];}catch{return 0;}}", vec![("a[0]","7")]),
-            ("function outer(flag){let a=[7],f=()=>{throw 1;};try{flag&&f();}catch{}return a[0];}", vec![("a[0]","7")]),
-            ("function outer(flag){let a=[7],f=()=>{throw 1;};try{flag||f();}catch{}return a[0];}", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{throw f();}catch(e){a[0]=e;}a[0];", vec![("a[0]","1")]),
-            ("let a=[7],f=()=>{throw 1;};try{f();}catch{a[0]=9;}a[0];", vec![("a[0]","9")]),
-            ("let a=[7],f=()=>{unknown();throw 1;};try{f();}catch{}a[0];", vec![]),
-            ("let a=[0],f=()=>{a[0]=7;throw 1;};try{while(true){f();}}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[0],f=()=>{a[0]=7;throw 1;};try{for(;;){f();}}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{({}=f());}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{let {[f()]:x,...rest}={};}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{({[f()]:a[0]}={});}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{({x:a[f()],...a[0]}={x:9});}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{let {x=f(),y=(a[0]=9)}={x:void 0,y:void 0};}catch{}a[0];", vec![("a[0]","7")]),
-            ("let a=[7],f=()=>{throw 1;};try{try{throw {x:void 0};}catch({x=f()}){a[0]=9;}}catch{}a[0];", vec![("a[0]","7")]),
-        ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
-            assert_eq!(reads(source)?, expected, "{source}");
-        }
+        assert_intrinsic_failures(
+            super::test_fixtures::INTERPROCEDURAL_THROWS_PRESERVE_VALUES_EFFECTS_AND_ORDER,
+        )?;
         Ok(())
     }
 
@@ -2665,56 +3281,167 @@ mod tests {
     fn descriptor_failures_preserve_reaching_heap() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             ("let a=[7];try{a.length=-1;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let a=[7];try{a.length=(a[0]=9,-1);}catch{}a[0];", &[("a[0]", "9")]),
-            ("let a=[7];try{a.length='3.5';}catch{}a[0];", &[("a[0]", "7")]),
-            ("let a=[7];try{a.length=void 0;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let a=[7];try{a.length=4294967296;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let a=[7];try{a.length={valueOf(){a[0]=9;return -1}};}catch{}a[0];", &[]),
-            ("function f(flag){let a=[7],b={length: 0},r=flag?a:b;try{r.length=-1;}catch{}return a[0];}", &[("a[0]", "7")]),
-            ("let f=function(a=1){return arguments};let r=f(7),a=[0];try{r.callee;a[0]=9;}catch{a[0]=7;}a[0];", &[("a[0]", "7")]),
-            ("let f=function(a=1){return arguments};let r=f(7),a=[0];try{r.callee=(a[0]=7);}catch{}a[0];", &[("a[0]", "7")]),
-            ("let f=function(a=1){return arguments};let r=f(7),a=[0];try{r.callee+=(a[0]=9);}catch{}a[0];", &[("a[0]", "0")]),
-            ("function f(flag){let make=function(a=1){return arguments};let r=make(7),o=flag?r:{callee: 7},a=[0];try{a[0]=o.callee;}catch{a[0]=7;}return a[0];}", &[("a[0]", "7")]),
-            ("function f(flag){let make=function(a=1){return arguments};let r=make(7),o={callee: 0},q=flag?r:o;try{q.callee=9;return o.callee;}catch(e){return o.callee;}}", &[("o.callee", "0")]),
-            ("function f(flag){'use strict';let make=function(a=1){return arguments};let r=make(7),o={callee: 0},q=flag?r:o;try{q.callee=9;return o.callee;}catch(e){return o.callee;}}", &[("o.callee", "9"), ("o.callee", "0")]),
-            ("let r=(function(a=1){return arguments})(7),a=[0];try{r.callee=9;a[0]=7;}catch{}a[0];", &[]),
-            ("'use strict';let r=(function(a=1){return arguments})(7),a=[0];try{r.callee=9;a[0]=7;}catch{}a[0];", &[("a[0]", "0")]),
-            ("function f(flag){let a=[7],o={length: 0},q=flag?a:o;try{q.length=-1;return o.length;}catch{return o.length;}}", &[("o.length", "-1"), ("o.length", "0")]),
+            (
+                "let a=[7];try{a.length=(a[0]=9,-1);}catch{}a[0];",
+                &[("a[0]", "9")],
+            ),
+            (
+                "let a=[7];try{a.length='3.5';}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{a.length=void 0;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{a.length=4294967296;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let a=[7];try{a.length={valueOf(){a[0]=9;return -1}};}catch{}a[0];",
+                &[],
+            ),
+            (
+                "function f(flag){let a=[7],b={length: 0},r=flag?a:b;try{r.length=-1;}catch{}return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let f=function(a=1){return arguments};let r=f(7),a=[0];try{r.callee;a[0]=9;}catch{a[0]=7;}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let f=function(a=1){return arguments};let r=f(7),a=[0];try{r.callee=(a[0]=7);}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let f=function(a=1){return arguments};let r=f(7),a=[0];try{r.callee+=(a[0]=9);}catch{}a[0];",
+                &[("a[0]", "0")],
+            ),
+            (
+                "function f(flag){let make=function(a=1){return arguments};let r=make(7),o=flag?r:{callee: 7},a=[0];try{a[0]=o.callee;}catch{a[0]=7;}return a[0];}",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let make=function(a=1){return arguments};let r=make(7),o={callee: 0},q=flag?r:o;try{q.callee=9;return o.callee;}catch(e){return o.callee;}}",
+                &[("o.callee", "0")],
+            ),
+            (
+                "function f(flag){'use strict';let make=function(a=1){return arguments};let r=make(7),o={callee: 0},q=flag?r:o;try{q.callee=9;return o.callee;}catch(e){return o.callee;}}",
+                &[("o.callee", "9"), ("o.callee", "0")],
+            ),
+            (
+                "let r=(function(a=1){return arguments})(7),a=[0];try{r.callee=9;a[0]=7;}catch{}a[0];",
+                &[],
+            ),
+            (
+                "'use strict';let r=(function(a=1){return arguments})(7),a=[0];try{r.callee=9;a[0]=7;}catch{}a[0];",
+                &[("a[0]", "0")],
+            ),
+            (
+                "function f(flag){let a=[7],o={length: 0},q=flag?a:o;try{q.length=-1;return o.length;}catch{return o.length;}}",
+                &[("o.length", "-1"), ("o.length", "0")],
+            ),
         ])
     }
 
     #[test]
     fn nonconfigurable_delete_preserves_reaching_heap() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let a=[7],r=[delete a.length];r[0];a[0];a.length;", &[("r[0]", "false"), ("a[0]", "7"), ("a.length", "1")]),
-            ("'use strict';let a=[7];try{delete a.length;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("'use strict';let a=[7],b=[0];try{delete a[(b[0]=9,'length')];a[0]=9;}catch{}a[0];b[0];", &[("a[0]", "7"), ("b[0]", "9")]),
-            ("let r=(function(a=1){return arguments})(7),b=[delete r.callee];b[0];r[0];", &[("b[0]", "false"), ("r[0]", "7")]),
-            ("'use strict';let r=(function(a=1){return arguments})(7),a=[0];try{delete r.callee;a[0]=9;}catch{}a[0];", &[("a[0]", "0")]),
-            ("let r=(function(a=1){return arguments})(7),o={__proto__:r},b=[delete o.callee];b[0];r[0];", &[("b[0]", "true"), ("r[0]", "7")]),
-            ("let a=[7],r=[delete a?.length];r[0];a[0];", &[("r[0]", "false"), ("a[0]", "7")]),
-            ("'use strict';let a=[7];try{delete a?.length;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("function f(flag){let a=[7],o={__proto__:null,length:8},q=flag?a:o;let r=[delete q.length];r[0];a.length;o.length;}", &[("a.length", "1")]),
-            ("function f(flag){'use strict';let a=[7],o={__proto__:null,length:8},q=flag?a:o;try{let r=[delete q.length];r[0];o.length;}catch{o.length;}}", &[("r[0]", "true"), ("o.length", "void 0"), ("o.length", "8")]),
+            (
+                "let a=[7],r=[delete a.length];r[0];a[0];a.length;",
+                &[("r[0]", "false"), ("a[0]", "7"), ("a.length", "1")],
+            ),
+            (
+                "'use strict';let a=[7];try{delete a.length;a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "'use strict';let a=[7],b=[0];try{delete a[(b[0]=9,'length')];a[0]=9;}catch{}a[0];b[0];",
+                &[("a[0]", "7"), ("b[0]", "9")],
+            ),
+            (
+                "let r=(function(a=1){return arguments})(7),b=[delete r.callee];b[0];r[0];",
+                &[("b[0]", "false"), ("r[0]", "7")],
+            ),
+            (
+                "'use strict';let r=(function(a=1){return arguments})(7),a=[0];try{delete r.callee;a[0]=9;}catch{}a[0];",
+                &[("a[0]", "0")],
+            ),
+            (
+                "let r=(function(a=1){return arguments})(7),o={__proto__:r},b=[delete o.callee];b[0];r[0];",
+                &[("b[0]", "true"), ("r[0]", "7")],
+            ),
+            (
+                "let a=[7],r=[delete a?.length];r[0];a[0];",
+                &[("r[0]", "false"), ("a[0]", "7")],
+            ),
+            (
+                "'use strict';let a=[7];try{delete a?.length;a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=[7],o={__proto__:null,length:8},q=flag?a:o;let r=[delete q.length];r[0];a.length;o.length;}",
+                &[("a.length", "1")],
+            ),
+            (
+                "function f(flag){'use strict';let a=[7],o={__proto__:null,length:8},q=flag?a:o;try{let r=[delete q.length];r[0];o.length;}catch{o.length;}}",
+                &[("r[0]", "true"), ("o.length", "void 0"), ("o.length", "8")],
+            ),
         ])
     }
 
     #[test]
-    fn primitive_writes_preserve_readonly_descriptors_and_reaching_effects(
-    ) -> Result<(), BudgetExceeded> {
+    fn primitive_writes_preserve_readonly_descriptors_and_reaching_effects()
+    -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let s='abc',a=[0],r=[s.length=(a[0]=7)];r[0];s.length;a[0];", &[("r[0]", "7"), ("s.length", "3"), ("a[0]", "7")]),
-            ("let s='abc',r=[s[0]='z'];r[0];s[0];", &[("r[0]", "\"z\""), ("s[0]", "\"a\"")]),
-            ("'use strict';let s='abc',a=[0];try{s.length=(a[0]=7);a[0]=9;}catch{}a[0];s.length;", &[("a[0]", "7"), ("s.length", "3")]),
-            ("'use strict';let s='abc',a=[0];try{s.length+=(a[0]=2);a[0]=9;}catch{}a[0];", &[("a[0]", "2")]),
-            ("let s='abc',a=[0],r=[s.length+=(a[0]=2)];r[0];s.length;a[0];", &[("r[0]", "5"), ("s.length", "3"), ("a[0]", "2")]),
-            ("let s='7',r=[s[0]++,++s[0]];r[0];r[1];s[0];", &[("r[0]", "7"), ("r[1]", "8"), ("s[0]", "\"7\"")]),
-            ("'use strict';let s='7',a=[0];try{s[0]++;a[0]=9;}catch{}a[0];", &[("a[0]", "0")]),
-            ("'use strict';let s='abc',a=[0],r=[s[0]||=(a[0]=9)];r[0];a[0];", &[("r[0]", "\"a\""), ("a[0]", "0")]),
-            ("'use strict';let s='',a=[0];try{s.length||=(a[0]=7);a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let s='abc',a=[0];s[(s='z',a[0]=7,'length')]=9;s.length;a[0];", &[("s.length", "1"), ("a[0]", "7")]),
-            ("let s='😀',a=[0];s[1]=(a[0]=7);a[0];s.length;", &[("a[0]", "7"), ("s.length", "2")]),
-            ("'use strict';let s='abc',a=[0];try{({x:s.length}={x:(a[0]=7)});a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
+            (
+                "let s='abc',a=[0],r=[s.length=(a[0]=7)];r[0];s.length;a[0];",
+                &[("r[0]", "7"), ("s.length", "3"), ("a[0]", "7")],
+            ),
+            (
+                "let s='abc',r=[s[0]='z'];r[0];s[0];",
+                &[("r[0]", "\"z\""), ("s[0]", "\"a\"")],
+            ),
+            (
+                "'use strict';let s='abc',a=[0];try{s.length=(a[0]=7);a[0]=9;}catch{}a[0];s.length;",
+                &[("a[0]", "7"), ("s.length", "3")],
+            ),
+            (
+                "'use strict';let s='abc',a=[0];try{s.length+=(a[0]=2);a[0]=9;}catch{}a[0];",
+                &[("a[0]", "2")],
+            ),
+            (
+                "let s='abc',a=[0],r=[s.length+=(a[0]=2)];r[0];s.length;a[0];",
+                &[("r[0]", "5"), ("s.length", "3"), ("a[0]", "2")],
+            ),
+            (
+                "let s='7',r=[s[0]++,++s[0]];r[0];r[1];s[0];",
+                &[("r[0]", "7"), ("r[1]", "8"), ("s[0]", "\"7\"")],
+            ),
+            (
+                "'use strict';let s='7',a=[0];try{s[0]++;a[0]=9;}catch{}a[0];",
+                &[("a[0]", "0")],
+            ),
+            (
+                "'use strict';let s='abc',a=[0],r=[s[0]||=(a[0]=9)];r[0];a[0];",
+                &[("r[0]", "\"a\""), ("a[0]", "0")],
+            ),
+            (
+                "'use strict';let s='',a=[0];try{s.length||=(a[0]=7);a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let s='abc',a=[0];s[(s='z',a[0]=7,'length')]=9;s.length;a[0];",
+                &[("s.length", "1"), ("a[0]", "7")],
+            ),
+            (
+                "let s='😀',a=[0];s[1]=(a[0]=7);a[0];s.length;",
+                &[("a[0]", "7"), ("s.length", "2")],
+            ),
+            (
+                "'use strict';let s='abc',a=[0];try{({x:s.length}={x:(a[0]=7)});a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
             ("let s='abc',a=[7];s['01']=9;a[0];", &[]),
             ("let n=1,a=[7];n.x=9;a[0];", &[]),
         ])
@@ -2762,14 +3489,48 @@ mod tests {
     #[test]
     fn primitive_delete_preserves_string_exotic_descriptors() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("let s='abc',r=[delete s.length,delete s[0],delete s[3]];r[0];r[1];r[2];s[0];", &[("r[0]", "false"), ("r[1]", "false"), ("r[2]", "true"), ("s[0]", "\"a\"")]),
-            ("let s='😀',r=[delete s[0],delete s[1],delete s[2]];r[0];r[1];r[2];", &[("r[0]", "false"), ("r[1]", "false"), ("r[2]", "true")]),
-            ("let s='abc',r=[delete s[-0],delete s['-0'],delete s['01'],delete s[1n]];r[0];r[1];r[2];r[3];", &[("r[0]", "false"), ("r[1]", "true"), ("r[2]", "true"), ("r[3]", "false")]),
-            ("'use strict';let a=[7],s='abc';try{delete s.length;a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("'use strict';let a=[0],s='abc';try{delete s[(a[0]=7,0)];a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let s='abc',r=[delete s?.[1],delete s?.x];r[0];r[1];", &[("r[0]", "false"), ("r[1]", "true")]),
-            ("'use strict';let a=[7],s='abc';try{delete s?.[1];a[0]=9;}catch{}a[0];", &[("a[0]", "7")]),
-            ("let n=1,b=true,r=[delete n.x,delete b.x];r[0];r[1];", &[("r[0]", "true"), ("r[1]", "true")]),
+            (
+                "let s='abc',r=[delete s.length,delete s[0],delete s[3]];r[0];r[1];r[2];s[0];",
+                &[
+                    ("r[0]", "false"),
+                    ("r[1]", "false"),
+                    ("r[2]", "true"),
+                    ("s[0]", "\"a\""),
+                ],
+            ),
+            (
+                "let s='😀',r=[delete s[0],delete s[1],delete s[2]];r[0];r[1];r[2];",
+                &[("r[0]", "false"), ("r[1]", "false"), ("r[2]", "true")],
+            ),
+            (
+                "let s='abc',r=[delete s[-0],delete s['-0'],delete s['01'],delete s[1n]];r[0];r[1];r[2];r[3];",
+                &[
+                    ("r[0]", "false"),
+                    ("r[1]", "true"),
+                    ("r[2]", "true"),
+                    ("r[3]", "false"),
+                ],
+            ),
+            (
+                "'use strict';let a=[7],s='abc';try{delete s.length;a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "'use strict';let a=[0],s='abc';try{delete s[(a[0]=7,0)];a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let s='abc',r=[delete s?.[1],delete s?.x];r[0];r[1];",
+                &[("r[0]", "false"), ("r[1]", "true")],
+            ),
+            (
+                "'use strict';let a=[7],s='abc';try{delete s?.[1];a[0]=9;}catch{}a[0];",
+                &[("a[0]", "7")],
+            ),
+            (
+                "let n=1,b=true,r=[delete n.x,delete b.x];r[0];r[1];",
+                &[("r[0]", "true"), ("r[1]", "true")],
+            ),
         ])
     }
 
@@ -2944,27 +3705,81 @@ mod tests {
     #[test]
     fn exceptions_and_finalizers_route_pending_completions() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let a=[0];try{a[0]=7;throw a;}catch(e){a[0]=9;e[0];}a[0];", vec![("e[0]","9"),("a[0]","9")]),
-            ("let f=()=>{let a=[7];try{return a;}finally{a[0]=9;}};let r=f();r[0];", vec![("r[0]","9")]),
-            ("let f=()=>{try{return [7];}finally{return [9];}};let r=f();r[0];", vec![("r[0]","9")]),
-            ("let a=[0];try{try{throw 7;}finally{a[0]=9;}}catch(e){let r=[e];r[0];}a[0];", vec![("r[0]","7"),("a[0]","9")]),
-            ("let a=[0];try{throw {x:7};}catch({x}){a[0]=x;}a[0];", vec![("a[0]","7")]),
-            ("let a=[0];try{throw 7;}catch{a[0]=9;}a[0];", vec![("a[0]","9")]),
-            ("let a=[0];try{a[0]=7;}finally{a[0]++;}a[0];", vec![("a[0]","8")]),
-            ("let a=[0];outer:for(let i=0;i<3;i++){try{continue outer;}finally{a[0]++;}}a[0];", vec![("a[0]","3")]),
-            ("let a=[0];outer:for(;;){try{continue outer;}finally{a[0]=7;break outer;}}a[0];", vec![("a[0]","7")]),
+            (
+                "let a=[0];try{a[0]=7;throw a;}catch(e){a[0]=9;e[0];}a[0];",
+                vec![("e[0]", "9"), ("a[0]", "9")],
+            ),
+            (
+                "let f=()=>{let a=[7];try{return a;}finally{a[0]=9;}};let r=f();r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let f=()=>{try{return [7];}finally{return [9];}};let r=f();r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let a=[0];try{try{throw 7;}finally{a[0]=9;}}catch(e){let r=[e];r[0];}a[0];",
+                vec![("r[0]", "7"), ("a[0]", "9")],
+            ),
+            (
+                "let a=[0];try{throw {x:7};}catch({x}){a[0]=x;}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[0];try{throw 7;}catch{a[0]=9;}a[0];",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "let a=[0];try{a[0]=7;}finally{a[0]++;}a[0];",
+                vec![("a[0]", "8")],
+            ),
+            (
+                "let a=[0];outer:for(let i=0;i<3;i++){try{continue outer;}finally{a[0]++;}}a[0];",
+                vec![("a[0]", "3")],
+            ),
+            (
+                "let a=[0];outer:for(;;){try{continue outer;}finally{a[0]=7;break outer;}}a[0];",
+                vec![("a[0]", "7")],
+            ),
             ("let a=[7];try{unknown();}catch(e){a[0]=9;}a[0];", vec![]),
             ("let a=[7];try{x=1;let x;}catch(e){a[0]=9;}a[0];", vec![]),
-            ("let a=[7];try{let {}=null;}catch(e){a[0]=9;}a[0];", vec![("a[0]","9")]),
-            ("let a=[7];try{({}=null);}catch(e){a[0]=9;}a[0];", vec![("a[0]","9")]),
-            ("function f(flag){let a=[7];try{if(flag)throw 1;a[0]=9;}finally{a[0];}}", vec![]),
-            ("function f(flag){let a=[7];try{if(flag)throw 1;a[0]=7;}finally{a[0];}}", vec![("a[0]","7")]),
-            ("function f(flag){let a=[7];try{let g=()=>{if(flag)throw 1;return 0;};g();}catch(e){a[0]=9;}return a[0];}", vec![]),
-            ("let a=[7];try{try{unknown();}catch(e){}}finally{a[0];}", vec![]),
-            ("let a=[0];try{throw [7];}catch(e){let g=()=>e;a=g();}a[0];", vec![("a[0]","7")]),
-            ("let a=[0];try{throw null;}catch({}){a[0]=9;}finally{a[0];}", vec![("a[0]","0")]),
+            (
+                "let a=[7];try{let {}=null;}catch(e){a[0]=9;}a[0];",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "let a=[7];try{({}=null);}catch(e){a[0]=9;}a[0];",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "function f(flag){let a=[7];try{if(flag)throw 1;a[0]=9;}finally{a[0];}}",
+                vec![],
+            ),
+            (
+                "function f(flag){let a=[7];try{if(flag)throw 1;a[0]=7;}finally{a[0];}}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=[7];try{let g=()=>{if(flag)throw 1;return 0;};g();}catch(e){a[0]=9;}return a[0];}",
+                vec![],
+            ),
+            (
+                "let a=[7];try{try{unknown();}catch(e){}}finally{a[0];}",
+                vec![],
+            ),
+            (
+                "let a=[0];try{throw [7];}catch(e){let g=()=>e;a=g();}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[0];try{throw null;}catch({}){a[0]=9;}finally{a[0];}",
+                vec![("a[0]", "0")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3023,23 +3838,65 @@ mod tests {
     fn immediate_activations_preserve_reaching_allocations() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
             ("let a=(()=>[7])();a[0];", vec![("a[0]", "7")]),
-            ("let a=(()=>{let x=[7];return x;})();a[0];", vec![("a[0]", "7")]),
-            ("let a=(function(){var a=[1,2];for(var i=0;i<2;i++)a[i]+=2;return a;})();a[0];a[1];", vec![("a[0]", "3"),("a[1]", "4")]),
-            ("let a=[1];let b=(x=>{x[0]=7;return x;})(a);a[0];b[0];", vec![("a[0]", "7"),("b[0]", "7")]),
-            ("let a=(()=>{let a=[7];for(let i=0;i<2;i++){if(i===1)return a;}return [9];})();a[0];", vec![("a[0]", "7")]),
-            ("function f(flag){let a=[7];let b=(()=>{if(flag)return a;return a;})();return b[0];}", vec![("b[0]", "7")]),
-            ("function f(flag){let a=[7];let b=(()=>{if(flag)throw 0;return a;})();return b[0];}", vec![("b[0]", "7")]),
-            ("let a=(()=>{effect();return [7];})();a[0];", vec![("a[0]", "7")]),
+            (
+                "let a=(()=>{let x=[7];return x;})();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=(function(){var a=[1,2];for(var i=0;i<2;i++)a[i]+=2;return a;})();a[0];a[1];",
+                vec![("a[0]", "3"), ("a[1]", "4")],
+            ),
+            (
+                "let a=[1];let b=(x=>{x[0]=7;return x;})(a);a[0];b[0];",
+                vec![("a[0]", "7"), ("b[0]", "7")],
+            ),
+            (
+                "let a=(()=>{let a=[7];for(let i=0;i<2;i++){if(i===1)return a;}return [9];})();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=[7];let b=(()=>{if(flag)return a;return a;})();return b[0];}",
+                vec![("b[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=[7];let b=(()=>{if(flag)throw 0;return a;})();return b[0];}",
+                vec![("b[0]", "7")],
+            ),
+            (
+                "let a=(()=>{effect();return [7];})();a[0];",
+                vec![("a[0]", "7")],
+            ),
             ("let a=(function(){effect();return [7];})();a[0];", vec![]),
-            ("let a=(()=>{try{return [7];}finally{}return [9];})();a[0];", vec![("a[0]", "7")]),
-            ("let a=[7];let old=a;a[(()=>{a=[9];return 0;})()]=11;old[0];a[0];", vec![("old[0]", "11"),("a[0]", "9")]),
-            ("let a=[[7],(()=>{let b=[8];return b;})()];a[0][0];a[1][0];", vec![("a[0][0]", "7"),("a[1][0]", "8")]),
-            ("let result=[0,0];for(let i=0;i<2;i++){result[i]=(x=>{let a=[x];return a[0];})(i);}result[0];result[1];", vec![("result[0]", "0"),("result[1]", "1")]),
+            (
+                "let a=(()=>{try{return [7];}finally{}return [9];})();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=[7];let old=a;a[(()=>{a=[9];return 0;})()]=11;old[0];a[0];",
+                vec![("old[0]", "11"), ("a[0]", "9")],
+            ),
+            (
+                "let a=[[7],(()=>{let b=[8];return b;})()];a[0][0];a[1][0];",
+                vec![("a[0][0]", "7"), ("a[1][0]", "8")],
+            ),
+            (
+                "let result=[0,0];for(let i=0;i<2;i++){result[i]=(x=>{let a=[x];return a[0];})(i);}result[0];result[1];",
+                vec![("result[0]", "0"), ("result[1]", "1")],
+            ),
             // Do not erase the invocation in the receiver of a member read.
-            ("let outer=[7];let escaped=(function(){var arguments;return [arguments,outer[0]];})();outer[0]=9;escaped[0].callee()[1];", vec![]),
-            ("let outer=[7];let escaped=(function(){var arguments;return [arguments,outer[0]];})();outer[0]=9;let result=escaped[0].callee();result[1];", vec![("result[1]", "9")]),
+            (
+                "let outer=[7];let escaped=(function(){var arguments;return [arguments,outer[0]];})();outer[0]=9;escaped[0].callee()[1];",
+                vec![],
+            ),
+            (
+                "let outer=[7];let escaped=(function(){var arguments;return [arguments,outer[0]];})();outer[0]=9;let result=escaped[0].callee();result[1];",
+                vec![("result[1]", "9")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         let aliases = "let a=[1];let b=(x=>x)(a);a===b;";
@@ -3051,37 +3908,9 @@ mod tests {
     }
 
     #[test]
-    fn named_activations_preserve_heap_at_each_call_without_specializing_bodies(
-    ) -> Result<(), BudgetExceeded> {
-        for (source, expected) in [
-            ("function outer(){function build(v){let a=[v];return a;}let r=build(7);return r[0];}", vec![("r[0]", "7")]),
-            ("function outer(){let a=[7];function mutate(x){x[0]=9;return x;}let b=mutate(a);return a[0]+b[0];}", vec![("a[0]", "9"), ("b[0]", "9")]),
-            ("function outer(){let a=[7];function mutate(){a[0]=9;}mutate();return a[0];}", vec![("a[0]", "9")]),
-            ("function outer(){let a=[0,0];function write(i){a[i]=i+7;}for(let i=0;i<2;i++){write(i);}return a[0]+a[1];}", vec![("a[0]", "7"), ("a[1]", "8")]),
-            ("function outer(){function pick(v){let a=[v];return a[0];}let b=[pick(7),pick(9)];return b[0]+b[1];}", vec![("b[0]", "7"), ("b[1]", "9")]),
-            ("function outer(){function pick(v){let a=[v];return a[0];}let b=[pick(7)];let c=b[0];let alias=pick;return alias(9)+c;}", vec![("b[0]", "7")]),
-            ("function outer(flag){function build(){if(flag)return [7];return [7];}let b=build();return b[0];}", vec![("b[0]", "7")]),
-            ("function outer(flag){function build(){if(flag)return [7];return [9];}let b=build();return b[0];}", vec![]),
-            ("function outer(){let a=[7];function g(){a[0]=9;return a;}function f(){return g();}let b=f();return b[0]+a[0];}", vec![("b[0]", "9"), ("a[0]", "9")]),
-            ("function outer(){let a=build(7);function build(x){return [x];}return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function f(a,n){if(n)f(a,n-1);a[0]++;return a;}let a=[0];f(a,2);return a[0];}", vec![("a[0]", "3")]),
-            ("function outer(){function build(){effect();return [7];}let a=build();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function f(x,x){return [x];}let a=f(1,7);return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function f(x){arguments[0]=9;return [x];}let a=f(7);return a[0];}", vec![("a[0]", "9")]),
-            ("function outer(){function f(p){function p(){return 9}return [p];}let a=f(7);return a[0];}", vec![]),
-            ("function outer(){function f(){let x=[7];using r={[Symbol.dispose](){x[0]=9;}};return x;}let a=f();return a[0];}", vec![]),
-            ("function outer(){'use strict';{let a=build(7);function build(x){return [x];}return a[0];}}", vec![("a[0]", "7")]),
-            ("function outer(flag){function build(){if(flag)throw 0;return [7];}let a=build();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function f(){return [7];}eval('f=()=>[9]');let a=f();return a[0];}", vec![]),
-            ("function f(){return [7];}globalThis.f=()=>[9];let a=f();a[0];", vec![]),
-            // An unknown first property read may execute a getter and invalidate b.
-            ("function outer(){let a=[7];function f(){effect();return [9];}let b=f();return a[0]+b[0];}", vec![]),
-            ("function outer(){let a=[7];function f(){effect();return [9];}let b=f();return b[0]+a[0];}", vec![("b[0]", "9")]),
-            ("function outer(){function f(v){if(v)return [7];return [9];}let a=f(1);let b=f(0);return a[0]+b[0];}", vec![("a[0]", "7"), ("b[0]", "9")]),
-        ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
-            assert_eq!(reads(source)?, expected, "{source}");
-        }
+    fn named_activations_preserve_heap_at_each_call_without_specializing_bodies()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(super::test_fixtures::NAMED_ACTIVATIONS_PRESERVE_HEAP_AT_EACH_CALL_WITHOUT_SPECIALIZING_BODIES)?;
         let alias = "function outer(){function f(x){return x;}let a=[7];let b=f(a);return a===b;}";
         assert_eq!(
             observed(alias, true)?,
@@ -3261,29 +4090,83 @@ mod tests {
     fn optional_chains_preserve_short_circuit_and_reference_receivers() -> Result<(), BudgetExceeded>
     {
         for (source, expected) in [
-            ("let a=null,b=[7];let r=[a?.[b[0]=9].x];r[0];b[0];", vec![("r[0]", "void 0"),("b[0]", "7")]),
-            ("let a={x: 7},b=[0];let r=[a?.[(b[0]=9,'x')]];r[0];b[0];", vec![("r[0]", "7"),("b[0]", "9")]),
-            ("let a={x: null},b=[7];let r=[a?.x?.[b[0]=9].y];r[0];b[0];", vec![("r[0]", "void 0"),("b[0]", "7")]),
+            (
+                "let a=null,b=[7];let r=[a?.[b[0]=9].x];r[0];b[0];",
+                vec![("r[0]", "void 0"), ("b[0]", "7")],
+            ),
+            (
+                "let a={x: 7},b=[0];let r=[a?.[(b[0]=9,'x')]];r[0];b[0];",
+                vec![("r[0]", "7"), ("b[0]", "9")],
+            ),
+            (
+                "let a={x: null},b=[7];let r=[a?.x?.[b[0]=9].y];r[0];b[0];",
+                vec![("r[0]", "void 0"), ("b[0]", "7")],
+            ),
             ("let a={x: {y:7}};let r=[a?.x.y];r[0];", vec![("r[0]", "7")]),
-            ("let a={x: 7,f(){return [this.x]}};let r=a?.f();r[0];", vec![("r[0]", "7")]),
-            ("let a={x: 7,f(){return [this.x]}};let r=a.f?.();r[0];", vec![("r[0]", "7")]),
-            ("let a={x: 7,f(){return [this.x]}};let r=a?.f?.();r[0];", vec![("r[0]", "7")]),
-            ("let a={x: 7,f(){return [this.x]}};let r=(a?.f)();r[0];", vec![("r[0]", "7")]),
-            ("let a={x: 7,f(){return [this.x]}};let r=(a?.f)?.();r[0];", vec![("r[0]", "7")]),
-            ("let a=null,b=[7];let r=[a?.f(b[0]=9).x];r[0];b[0];", vec![("r[0]", "void 0"),("b[0]", "7")]),
-            ("let a={f: null},b=[7];let r=[a.f?.(b[0]=9).x];r[0];b[0];", vec![("r[0]", "void 0"),("b[0]", "7")]),
-            ("let a={x: 7,f(){return null}},b=[7];let r=[a?.f()?.[b[0]=9]];r[0];b[0];", vec![("r[0]", "void 0"),("b[0]", "7")]),
-            ("let f=(x)=>[x];let a=[7];let r=f?.(a[0]=9);r[0];a[0];", vec![("r[0]", "9"),("a[0]", "9")]),
-            ("let a={x: 7,f(x){return [this.x,x]}};let old=a;let r=a?.f((a={x: 9},11));r[0];r[1];old.x;", vec![("r[0]", "7"),("r[1]", "11"),("old.x", "7")]),
-            ("let a=null,b=[7];let r=[delete a?.[b[0]=9]];r[0];b[0];", vec![("r[0]", "true"),("b[0]", "7")]),
-            ("let a={__proto__: null,x:7};let r=[delete a?.x];r[0];a.x;", vec![("r[0]", "true"),("a.x", "void 0")]),
-            ("let a={__proto__: null,get x(){throw 1}};let r=[delete a?.x];r[0];a.x;", vec![("r[0]", "true"),("a.x", "void 0")]),
-            ("let a={f(){return [7]}};let r=[delete a?.f()];r[0];", vec![("r[0]", "true")]),
+            (
+                "let a={x: 7,f(){return [this.x]}};let r=a?.f();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let a={x: 7,f(){return [this.x]}};let r=a.f?.();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let a={x: 7,f(){return [this.x]}};let r=a?.f?.();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let a={x: 7,f(){return [this.x]}};let r=(a?.f)();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let a={x: 7,f(){return [this.x]}};let r=(a?.f)?.();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let a=null,b=[7];let r=[a?.f(b[0]=9).x];r[0];b[0];",
+                vec![("r[0]", "void 0"), ("b[0]", "7")],
+            ),
+            (
+                "let a={f: null},b=[7];let r=[a.f?.(b[0]=9).x];r[0];b[0];",
+                vec![("r[0]", "void 0"), ("b[0]", "7")],
+            ),
+            (
+                "let a={x: 7,f(){return null}},b=[7];let r=[a?.f()?.[b[0]=9]];r[0];b[0];",
+                vec![("r[0]", "void 0"), ("b[0]", "7")],
+            ),
+            (
+                "let f=(x)=>[x];let a=[7];let r=f?.(a[0]=9);r[0];a[0];",
+                vec![("r[0]", "9"), ("a[0]", "9")],
+            ),
+            (
+                "let a={x: 7,f(x){return [this.x,x]}};let old=a;let r=a?.f((a={x: 9},11));r[0];r[1];old.x;",
+                vec![("r[0]", "7"), ("r[1]", "11"), ("old.x", "7")],
+            ),
+            (
+                "let a=null,b=[7];let r=[delete a?.[b[0]=9]];r[0];b[0];",
+                vec![("r[0]", "true"), ("b[0]", "7")],
+            ),
+            (
+                "let a={__proto__: null,x:7};let r=[delete a?.x];r[0];a.x;",
+                vec![("r[0]", "true"), ("a.x", "void 0")],
+            ),
+            (
+                "let a={__proto__: null,get x(){throw 1}};let r=[delete a?.x];r[0];a.x;",
+                vec![("r[0]", "true"), ("a.x", "void 0")],
+            ),
+            (
+                "let a={f(){return [7]}};let r=[delete a?.f()];r[0];",
+                vec![("r[0]", "true")],
+            ),
             ("let a=[7];let f=x=>{x?.[a[0]=9]};f(unknown);a[0];", vec![]),
             ("let a=null,b=[7];(a?.x)[b[0]=9];b[0];", vec![]),
             ("let a=null,b=[7];(a?.f)(b[0]=9);b[0];", vec![]),
         ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3365,28 +4248,95 @@ mod tests {
     #[test]
     fn arguments_objects_retain_formal_cell_identity() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let f=function(a){arguments[0]=9;return [a]};let r=f(7);r[0];", vec![("r[0]", "9")]),
-            ("let f=function(a){a=9;return [arguments[0]]};let r=f(7);r[0];", vec![("r[0]", "9")]),
-            ("let f=function(a,a){a=9;return arguments};let r=f(7,8);r[0];r[1];", vec![("r[0]", "7"),("r[1]", "9")]),
-            ("let f=function(a,a){a=9;return arguments};let r=f(7);r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a){delete arguments[0];a=9;return [a]};let r=f(7);r[0];", vec![("r[0]", "9")]),
-            ("let f=function(a){'use strict';arguments[0]=9;return [a,arguments[0]]};let r=f(7);r[0];r[1];", vec![("r[0]", "7"),("r[1]", "9")]),
-            ("let f=function(a=1){a=9;return arguments};let r=f(7);r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a,...rest){a=9;return arguments};let r=f(7,8);r[0];r[1];r.length;", vec![("r[0]", "7"),("r[1]", "8"),("r.length", "2")]),
-            ("let f=function(a){return [arguments,()=>[a]]};let p=f(7);p[0][0]=9;let r=p[1]();r[0];", vec![("r[0]", "9")]),
-            ("let f=function(a){return [arguments,()=>[a]]};let p=f(7);for(let i=0;i<256;i++){let x=[i];}p[0][0]=9;let r=p[1]();r[0];", vec![("r[0]", "9")]),
-            ("let f=function(a){let b={__proto__: arguments};b[0]=9;return [a,b[0]]};let r=f(7);r[0];r[1];", vec![("r[0]", "7"),("r[1]", "9")]),
-            ("let f=function(a){a=9;return {__proto__:null,...arguments}};let r=f(7);r[0];r.length;r.callee;", vec![("r[0]", "9"),("r.length", "void 0"),("r.callee", "void 0")]),
-            ("let f=function(a){let b={...arguments};a=9;return b};let r=f(7);r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a){let {0:x,...r}=arguments;return {__proto__:null,...r}};let r=f(7,8);r[0];r[1];r.length;", vec![("r[0]", "void 0"),("r[1]", "8"),("r.length", "void 0")]),
-            ("let f=function(a){var arguments;return arguments};let r=f(7);r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a){let b=arguments;arguments=[9];b[0]=8;return [a,arguments[0]]};let r=f(7);r[0];r[1];", vec![("r[0]", "8"),("r[1]", "9")]),
-            ("let f=function(a){return ()=>arguments};let g=f(7);let r=g();r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a,g=()=>arguments){var arguments=[9];return g};let g=f(7);let r=g();r[0];", vec![("r[0]", "7")]),
-            ("let f=function(arguments){return arguments};let r=f([7]);r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a){return arguments.callee};let g=f(7);let r=[g===f];r[0];", vec![("r[0]", "true")]),
+            (
+                "let f=function(a){arguments[0]=9;return [a]};let r=f(7);r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let f=function(a){a=9;return [arguments[0]]};let r=f(7);r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let f=function(a,a){a=9;return arguments};let r=f(7,8);r[0];r[1];",
+                vec![("r[0]", "7"), ("r[1]", "9")],
+            ),
+            (
+                "let f=function(a,a){a=9;return arguments};let r=f(7);r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a){delete arguments[0];a=9;return [a]};let r=f(7);r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let f=function(a){'use strict';arguments[0]=9;return [a,arguments[0]]};let r=f(7);r[0];r[1];",
+                vec![("r[0]", "7"), ("r[1]", "9")],
+            ),
+            (
+                "let f=function(a=1){a=9;return arguments};let r=f(7);r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a,...rest){a=9;return arguments};let r=f(7,8);r[0];r[1];r.length;",
+                vec![("r[0]", "7"), ("r[1]", "8"), ("r.length", "2")],
+            ),
+            (
+                "let f=function(a){return [arguments,()=>[a]]};let p=f(7);p[0][0]=9;let r=p[1]();r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let f=function(a){return [arguments,()=>[a]]};let p=f(7);for(let i=0;i<256;i++){let x=[i];}p[0][0]=9;let r=p[1]();r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let f=function(a){let b={__proto__: arguments};b[0]=9;return [a,b[0]]};let r=f(7);r[0];r[1];",
+                vec![("r[0]", "7"), ("r[1]", "9")],
+            ),
+            (
+                "let f=function(a){a=9;return {__proto__:null,...arguments}};let r=f(7);r[0];r.length;r.callee;",
+                vec![
+                    ("r[0]", "9"),
+                    ("r.length", "void 0"),
+                    ("r.callee", "void 0"),
+                ],
+            ),
+            (
+                "let f=function(a){let b={...arguments};a=9;return b};let r=f(7);r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a){let {0:x,...r}=arguments;return {__proto__:null,...r}};let r=f(7,8);r[0];r[1];r.length;",
+                vec![("r[0]", "void 0"), ("r[1]", "8"), ("r.length", "void 0")],
+            ),
+            (
+                "let f=function(a){var arguments;return arguments};let r=f(7);r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a){let b=arguments;arguments=[9];b[0]=8;return [a,arguments[0]]};let r=f(7);r[0];r[1];",
+                vec![("r[0]", "8"), ("r[1]", "9")],
+            ),
+            (
+                "let f=function(a){return ()=>arguments};let g=f(7);let r=g();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a,g=()=>arguments){var arguments=[9];return g};let g=f(7);let r=g();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(arguments){return arguments};let r=f([7]);r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a){return arguments.callee};let g=f(7);let r=[g===f];r[0];",
+                vec![("r[0]", "true")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3460,20 +4410,59 @@ mod tests {
     #[test]
     fn defaults_capture_parameter_cells_before_body_instantiation() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let f=(a=7,g=()=>[a])=>{var a=9;return g};let r=f()();r[0];", vec![("r[0]", "7")]),
-            ("let f=(a=7,g=()=>[a])=>{a=9;return g};let r=f()();r[0];", vec![("r[0]", "9")]),
-            ("let f=(g=()=>[a],a=7)=>{var a=9;return g};let r=f()();r[0];", vec![("r[0]", "7")]),
-            ("let f=(a=7,g=()=>[a])=>{var a;return [a,g]};let p=f();let r=p[1]();p[0];r[0];", vec![("p[0]", "7"),("r[0]", "7")]),
-            ("let f=(a=7,g=()=>[a])=>{var a;let h=()=>[a];a=9;return [g,h]};let p=f();let r=p[0](),s=p[1]();r[0];s[0];", vec![("r[0]", "7"),("s[0]", "9")]),
-            ("let f=(a=7,g=()=>[a])=>{if(false){try{}catch(a){var a=11}}a=9;return g;};let r=f()();r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a=7,g=()=>[a]){function a(){return 9}return g;};let r=f()();r[0];", vec![("r[0]", "7")]),
-            ("let f=function(a=7,g=()=>[a]){function a(){return [9]}let p=a();return [g,p];};let p=f();let r=p[0](),s=p[1];r[0];s[0];", vec![("r[0]", "7"),("s[0]", "9")]),
-            ("let a=7;let f=(g=()=>[a])=>{var a=9;return g};let r=f()();r[0];", vec![("r[0]", "7")]),
-            ("let f=(a=7,g=()=>[a])=>{var a=9;return g};let g=f(),h=f(11);let r=g(),s=h();r[0];s[0];", vec![("r[0]", "7"),("s[0]", "11")]),
-            ("let f=(a=7,g=()=>[a])=>{var a=9;return g};let g=f();for(let i=0;i<256;i++){let a=[i];}let r=g();r[0];", vec![("r[0]", "7")]),
-            ("let o={x:7,f:function(g=()=>[this.x]){return g}};let r=o.f()();r[0];", vec![("r[0]", "7")]),
+            (
+                "let f=(a=7,g=()=>[a])=>{var a=9;return g};let r=f()();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=(a=7,g=()=>[a])=>{a=9;return g};let r=f()();r[0];",
+                vec![("r[0]", "9")],
+            ),
+            (
+                "let f=(g=()=>[a],a=7)=>{var a=9;return g};let r=f()();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=(a=7,g=()=>[a])=>{var a;return [a,g]};let p=f();let r=p[1]();p[0];r[0];",
+                vec![("p[0]", "7"), ("r[0]", "7")],
+            ),
+            (
+                "let f=(a=7,g=()=>[a])=>{var a;let h=()=>[a];a=9;return [g,h]};let p=f();let r=p[0](),s=p[1]();r[0];s[0];",
+                vec![("r[0]", "7"), ("s[0]", "9")],
+            ),
+            (
+                "let f=(a=7,g=()=>[a])=>{if(false){try{}catch(a){var a=11}}a=9;return g;};let r=f()();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a=7,g=()=>[a]){function a(){return 9}return g;};let r=f()();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=function(a=7,g=()=>[a]){function a(){return [9]}let p=a();return [g,p];};let p=f();let r=p[0](),s=p[1];r[0];s[0];",
+                vec![("r[0]", "7"), ("s[0]", "9")],
+            ),
+            (
+                "let a=7;let f=(g=()=>[a])=>{var a=9;return g};let r=f()();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let f=(a=7,g=()=>[a])=>{var a=9;return g};let g=f(),h=f(11);let r=g(),s=h();r[0];s[0];",
+                vec![("r[0]", "7"), ("s[0]", "11")],
+            ),
+            (
+                "let f=(a=7,g=()=>[a])=>{var a=9;return g};let g=f();for(let i=0;i<256;i++){let a=[i];}let r=g();r[0];",
+                vec![("r[0]", "7")],
+            ),
+            (
+                "let o={x:7,f:function(g=()=>[this.x]){return g}};let r=o.f()();r[0];",
+                vec![("r[0]", "7")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3546,24 +4535,75 @@ mod tests {
     #[test]
     fn alternative_call_targets_join_return_values_and_effects() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("function outer(flag){let f=flag?()=>[7]:()=>[7];let a=f();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(flag){let f=flag?()=>[7]:()=>[9];let a=f();return a[0];}", vec![]),
-            ("function outer(flag){let a=[0];let f=flag?()=>{a[0]=7}:()=>{a[0]=7};f();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(flag){let a=[0];let f=flag?()=>{a[0]=7}:()=>{a[0]=9};f();return a[0];}", vec![]),
-            ("function outer(flag){let a=[0];let f=flag?()=>{a[0]=7}:()=>{};f();return a[0];}", vec![]),
-            ("function outer(flag){let f=flag?x=>[x]:x=>[x];let n=0;let a=f(++n);let b=[n];return a[0]+b[0];}", vec![("a[0]", "1"),("b[0]", "1")]),
-            ("function outer(flag){let a=[7];let f=flag?()=>a:()=>a;let b=f();b[0]=9;return a[0];}", vec![("a[0]", "9")]),
-            ("function outer(flag){let make=x=>()=>[x];let f=flag?make(7):make(7);let a=f();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(flag){let make=x=>()=>[x];let f=flag?make(7):make(9);let a=f();return a[0];}", vec![]),
-            ("function outer(flag){let f=flag?()=>[7]:()=>{unknown();return [7]};let a=f();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(flag){let a=[7];let f=flag?()=>{}:()=>{unknown()};f();return a[0];}", vec![]),
-            ("function outer(flag){let a=[7];let f=flag?()=>a:{};let b=f();return b[0];}", vec![]),
-            ("function outer(flag){let o={x:7,f:flag?function(){return [this.x]}:function(){return [this.x]}};let a=o.f();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(flag){let f=flag?()=>[7]:()=>[7];let a=f((f=()=>[9],0));return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(flag){let make=()=>{let a=[7];return ()=>a;};let f=flag?make():make();let a=f();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(flag){let a=[7];let f=flag?()=>{a[0]=9;return a}:()=>{a[0]=9;return a};let b=f();return a[0]+b[0];}", vec![("a[0]", "9"),("b[0]", "9")]),
+            (
+                "function outer(flag){let f=flag?()=>[7]:()=>[7];let a=f();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(flag){let f=flag?()=>[7]:()=>[9];let a=f();return a[0];}",
+                vec![],
+            ),
+            (
+                "function outer(flag){let a=[0];let f=flag?()=>{a[0]=7}:()=>{a[0]=7};f();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(flag){let a=[0];let f=flag?()=>{a[0]=7}:()=>{a[0]=9};f();return a[0];}",
+                vec![],
+            ),
+            (
+                "function outer(flag){let a=[0];let f=flag?()=>{a[0]=7}:()=>{};f();return a[0];}",
+                vec![],
+            ),
+            (
+                "function outer(flag){let f=flag?x=>[x]:x=>[x];let n=0;let a=f(++n);let b=[n];return a[0]+b[0];}",
+                vec![("a[0]", "1"), ("b[0]", "1")],
+            ),
+            (
+                "function outer(flag){let a=[7];let f=flag?()=>a:()=>a;let b=f();b[0]=9;return a[0];}",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "function outer(flag){let make=x=>()=>[x];let f=flag?make(7):make(7);let a=f();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(flag){let make=x=>()=>[x];let f=flag?make(7):make(9);let a=f();return a[0];}",
+                vec![],
+            ),
+            (
+                "function outer(flag){let f=flag?()=>[7]:()=>{unknown();return [7]};let a=f();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(flag){let a=[7];let f=flag?()=>{}:()=>{unknown()};f();return a[0];}",
+                vec![],
+            ),
+            (
+                "function outer(flag){let a=[7];let f=flag?()=>a:{};let b=f();return b[0];}",
+                vec![],
+            ),
+            (
+                "function outer(flag){let o={x:7,f:flag?function(){return [this.x]}:function(){return [this.x]}};let a=o.f();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(flag){let f=flag?()=>[7]:()=>[7];let a=f((f=()=>[9],0));return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(flag){let make=()=>{let a=[7];return ()=>a;};let f=flag?make():make();let a=f();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(flag){let a=[7];let f=flag?()=>{a[0]=9;return a}:()=>{a[0]=9;return a};let b=f();return a[0]+b[0];}",
+                vec![("a[0]", "9"), ("b[0]", "9")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3589,21 +4629,63 @@ mod tests {
     #[test]
     fn receiver_bindings_follow_ordered_call_references() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let o={x:7,f:function(){return [this.x]}};let a=o.f();a[0];", vec![("a[0]", "7")]),
-            ("let o={x:7,f(){return [this.x]}};let a=o.f();a[0];", vec![("a[0]", "7")]),
-            ("let o={x:7,f(){this.x++;return this;}};let a=o.f();a.x;o.x;", vec![("a.x", "8"),("o.x", "8")]),
-            ("let o={x:7,f(){return [this.x]}};let a=o.f((o={x: 9},0));a[0];", vec![("a[0]", "7")]),
-            ("let o={x:7,f(){return [this.x]}};let a=o[(o={x: 9},'f')]();a[0];", vec![("a[0]", "7")]),
-            ("let o={x:7,f(){return [this.x]}};let a=(o.f)();a[0];", vec![("a[0]", "7")]),
-            ("let f=function(){'use strict';return [this===void 0]};let a=f();a[0];", vec![("a[0]", "true")]),
-            ("let o={x:7,f(){'use strict';return [this===void 0]}};let a=(0,o.f)();a[0];", vec![("a[0]", "true")]),
-            ("let o={x:7,f(){return [this.x]}};let a=(0,o.f)();a[0];", vec![]),
-            ("let o={x:7,f(){return [this.x]}};let p={x:9,f:o.f};let a=o.f(),b=p.f();a[0];b[0];", vec![("a[0]", "7"),("b[0]", "9")]),
-            ("let o={x:7,f(){return [this.x]}};let a=o.f((o.x=9,0));a[0];", vec![("a[0]", "9")]),
-            ("let o={x:7,f(){return [this.x]}};let a=o.f(unknown());a[0];", vec![]),
-            ("let o={x:7,f(){'use strict';let g=function(){return [this===void 0]};return g();}};let a=o.f();a[0];", vec![("a[0]", "true")]),
+            (
+                "let o={x:7,f:function(){return [this.x]}};let a=o.f();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let a=o.f();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let o={x:7,f(){this.x++;return this;}};let a=o.f();a.x;o.x;",
+                vec![("a.x", "8"), ("o.x", "8")],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let a=o.f((o={x: 9},0));a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let a=o[(o={x: 9},'f')]();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let a=(o.f)();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let f=function(){'use strict';return [this===void 0]};let a=f();a[0];",
+                vec![("a[0]", "true")],
+            ),
+            (
+                "let o={x:7,f(){'use strict';return [this===void 0]}};let a=(0,o.f)();a[0];",
+                vec![("a[0]", "true")],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let a=(0,o.f)();a[0];",
+                vec![],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let p={x:9,f:o.f};let a=o.f(),b=p.f();a[0];b[0];",
+                vec![("a[0]", "7"), ("b[0]", "9")],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let a=o.f((o.x=9,0));a[0];",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "let o={x:7,f(){return [this.x]}};let a=o.f(unknown());a[0];",
+                vec![],
+            ),
+            (
+                "let o={x:7,f(){'use strict';let g=function(){return [this===void 0]};return g();}};let a=o.f();a[0];",
+                vec![("a[0]", "true")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(),value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3612,38 +4694,98 @@ mod tests {
     #[test]
     fn escaped_arrows_keep_lexical_receivers_not_call_receivers() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let o={x:7,f(){return ()=>[this.x]}};let g=o.f();o.x=9;let a=g();a[0];", vec![("a[0]", "9")]),
-            ("let o={x:7,f(){return {x:9,g:()=>[this.x]}}};let p=o.f();let a=p.g();a[0];", vec![("a[0]", "7")]),
-            ("let o={x:7,f(){return ()=>[this.x]}};let p={x:9,f:o.f};let g=o.f(),h=p.f();let a=g(),b=h();a[0];b[0];", vec![("a[0]", "7"),("b[0]", "9")]),
-            ("let o={x:7,f(){return ()=>[this.x]}};let g=o.f();o={x: 9};for(let i=0;i<256;i++){let a=[i];}let a=g();a[0];", vec![("a[0]", "7")]),
-            ("let o={x:7,f(){return [()=>this.x,()=>{this.x=9}]}};let p=o.f();p[1]();let a=[p[0]()];a[0];", vec![("a[0]", "9")]),
-            ("let o={x:7,f(){return ()=>[this.x]}};let g=o.f();unknown(g);let a=g();a[0];", vec![]),
+            (
+                "let o={x:7,f(){return ()=>[this.x]}};let g=o.f();o.x=9;let a=g();a[0];",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "let o={x:7,f(){return {x:9,g:()=>[this.x]}}};let p=o.f();let a=p.g();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let o={x:7,f(){return ()=>[this.x]}};let p={x:9,f:o.f};let g=o.f(),h=p.f();let a=g(),b=h();a[0];b[0];",
+                vec![("a[0]", "7"), ("b[0]", "9")],
+            ),
+            (
+                "let o={x:7,f(){return ()=>[this.x]}};let g=o.f();o={x: 9};for(let i=0;i<256;i++){let a=[i];}let a=g();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let o={x:7,f(){return [()=>this.x,()=>{this.x=9}]}};let p=o.f();p[1]();let a=[p[0]()];a[0];",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "let o={x:7,f(){return ()=>[this.x]}};let g=o.f();unknown(g);let a=g();a[0];",
+                vec![],
+            ),
             ("let o={x:7,f:()=>[this.x]};let a=o.f();a[0];", vec![]),
         ] {
-            let expected = expected.into_iter().map(|(source,value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
     }
 
     #[test]
-    fn hoisted_callable_cells_follow_aliases_and_declaration_instances(
-    ) -> Result<(), BudgetExceeded> {
+    fn hoisted_callable_cells_follow_aliases_and_declaration_instances()
+    -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("function outer(){let f=make;function make(x){return [x];}let a=f(7);return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function make(){let x=7;function f(){return [x++];}return f;}let f=make();let a=f(),b=f();return a[0]+b[0];}", vec![("a[0]", "7"), ("b[0]", "8")]),
-            ("function outer(){function f(){return [7]}let old=f;f=()=>[9];let a=old(),b=f();return a[0]+b[0];}", vec![("a[0]", "7"), ("b[0]", "9")]),
-            ("function outer(){let a=f();function f(){return [7];}return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){let a=[null];{ 'use strict'; }function f(){return [7];}a[0]=f;let b=a[0]();return b[0];}", vec![("b[0]", "7")]),
-            ("function outer(){'use strict';let f;{let x=7;f=inner;function inner(){return [x];}}let a=f();return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){'use strict';let fs=[null,null];for(let i=0;i<2;i++){fs[i]=f;function f(){return [i];}}let a=fs[0](),b=fs[1]();return a[0]+b[0];}", vec![("a[0]", "0"),("b[0]", "1")]),
-            ("function outer(){function f(){return [7];}let g=f;let a=g((f=()=>[9],0));return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function f(){return [7];}let g=f;unknown();let a=g();return a[0];}", vec![]),
-            ("function outer(n){'use strict';switch(n){case 0:f=()=>[9];case 1:let a=f();return a[0];function f(){return [7];}}}", vec![]),
-            ("function outer(){function f(){return [7];}f=()=>[9];function g(){return f();}let a=g();return a[0];}", vec![("a[0]", "9")]),
-            ("function outer(){function f(){return [7];}let a=f((f=()=>[9],0));let b=f();return a[0]+b[0];}", vec![("a[0]", "7"),("b[0]", "9")]),
+            (
+                "function outer(){let f=make;function make(x){return [x];}let a=f(7);return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(){function make(){let x=7;function f(){return [x++];}return f;}let f=make();let a=f(),b=f();return a[0]+b[0];}",
+                vec![("a[0]", "7"), ("b[0]", "8")],
+            ),
+            (
+                "function outer(){function f(){return [7]}let old=f;f=()=>[9];let a=old(),b=f();return a[0]+b[0];}",
+                vec![("a[0]", "7"), ("b[0]", "9")],
+            ),
+            (
+                "function outer(){let a=f();function f(){return [7];}return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(){let a=[null];{ 'use strict'; }function f(){return [7];}a[0]=f;let b=a[0]();return b[0];}",
+                vec![("b[0]", "7")],
+            ),
+            (
+                "function outer(){'use strict';let f;{let x=7;f=inner;function inner(){return [x];}}let a=f();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(){'use strict';let fs=[null,null];for(let i=0;i<2;i++){fs[i]=f;function f(){return [i];}}let a=fs[0](),b=fs[1]();return a[0]+b[0];}",
+                vec![("a[0]", "0"), ("b[0]", "1")],
+            ),
+            (
+                "function outer(){function f(){return [7];}let g=f;let a=g((f=()=>[9],0));return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(){function f(){return [7];}let g=f;unknown();let a=g();return a[0];}",
+                vec![],
+            ),
+            (
+                "function outer(n){'use strict';switch(n){case 0:f=()=>[9];case 1:let a=f();return a[0];function f(){return [7];}}}",
+                vec![],
+            ),
+            (
+                "function outer(){function f(){return [7];}f=()=>[9];function g(){return f();}let a=g();return a[0];}",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "function outer(){function f(){return [7];}let a=f((f=()=>[9],0));let b=f();return a[0]+b[0];}",
+                vec![("a[0]", "7"), ("b[0]", "9")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3667,17 +4809,47 @@ mod tests {
     #[test]
     fn escaped_closures_retain_distinct_and_shared_cells() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let make=x=>()=>[x];let f=make(7),g=make(9);let a=f(),b=g();a[0];b[0];", vec![("a[0]", "7"), ("b[0]", "9")]),
-            ("let make=()=>{let x=0;return [()=>[x++],()=>[x]]};let pair=make();let a=pair[0](),b=pair[1]();a[0];b[0];", vec![("a[0]", "0"), ("b[0]", "1")]),
-            ("let fs=[null,null,null];for(let i=0;i<3;i++)fs[i]=()=>[i];let a=fs[0](),b=fs[1](),c=fs[2]();a[0];b[0];c[0];", vec![("a[0]", "0"), ("b[0]", "1"), ("c[0]", "2")]),
-            ("function outer(){let fs=[null,null,null];for(var i=0;i<3;i++)fs[i]=()=>[i];let a=fs[0](),b=fs[1](),c=fs[2]();return a[0]+b[0]+c[0];}", vec![("a[0]", "3"), ("b[0]", "3"), ("c[0]", "3")]),
-            ("let make=()=>{let a=[7];return ()=>[a[0]++];};let f=make();let g=make();let a=f(),b=g(),c=f();a[0];b[0];c[0];", vec![("a[0]", "7"),("b[0]", "7"),("c[0]", "8")]),
-            ("let f=()=>{let x=[7];return ()=>x;};let g=f();for(let i=0;i<256;i++){let garbage=[i];}let a=g();a[0];", vec![("a[0]", "7")]),
-            ("let f=()=>{let x=[7];return [()=>x,()=>{x[0]=9}];};let pair=f();let a=pair[0]();pair[1]();a[0];", vec![("a[0]", "9")]),
-            ("let f=()=>{let x=[7];return ()=>x;};let g=f();unknown(g);let a=g();a[0];", vec![]),
-            ("let f=()=>{let x=7;return ()=>[x];};let g=f();let a=g();let b=f()();a[0];b[0];", vec![("a[0]", "7"), ("b[0]", "7")]),
+            (
+                "let make=x=>()=>[x];let f=make(7),g=make(9);let a=f(),b=g();a[0];b[0];",
+                vec![("a[0]", "7"), ("b[0]", "9")],
+            ),
+            (
+                "let make=()=>{let x=0;return [()=>[x++],()=>[x]]};let pair=make();let a=pair[0](),b=pair[1]();a[0];b[0];",
+                vec![("a[0]", "0"), ("b[0]", "1")],
+            ),
+            (
+                "let fs=[null,null,null];for(let i=0;i<3;i++)fs[i]=()=>[i];let a=fs[0](),b=fs[1](),c=fs[2]();a[0];b[0];c[0];",
+                vec![("a[0]", "0"), ("b[0]", "1"), ("c[0]", "2")],
+            ),
+            (
+                "function outer(){let fs=[null,null,null];for(var i=0;i<3;i++)fs[i]=()=>[i];let a=fs[0](),b=fs[1](),c=fs[2]();return a[0]+b[0]+c[0];}",
+                vec![("a[0]", "3"), ("b[0]", "3"), ("c[0]", "3")],
+            ),
+            (
+                "let make=()=>{let a=[7];return ()=>[a[0]++];};let f=make();let g=make();let a=f(),b=g(),c=f();a[0];b[0];c[0];",
+                vec![("a[0]", "7"), ("b[0]", "7"), ("c[0]", "8")],
+            ),
+            (
+                "let f=()=>{let x=[7];return ()=>x;};let g=f();for(let i=0;i<256;i++){let garbage=[i];}let a=g();a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let f=()=>{let x=[7];return [()=>x,()=>{x[0]=9}];};let pair=f();let a=pair[0]();pair[1]();a[0];",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "let f=()=>{let x=[7];return ()=>x;};let g=f();unknown(g);let a=g();a[0];",
+                vec![],
+            ),
+            (
+                "let f=()=>{let x=7;return ()=>[x];};let g=f();let a=g();let b=f()();a[0];b[0];",
+                vec![("a[0]", "7"), ("b[0]", "7")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3686,14 +4858,35 @@ mod tests {
     #[test]
     fn recursion_uses_fresh_cells_and_preserves_caller_bindings() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("function outer(){function f(n){let a=[n];if(n){let b=f(n-1);return [a[0]+b[0]];}return a;}let r=f(3);return r[0];}", vec![("r[0]", "6")]),
-            ("let f=function self(n){return n?self(n-1):[7];};let a=f(2);a[0];", vec![("a[0]", "7")]),
-            ("let f=n=>n?f(n-1):[7];let a=f(2);a[0];", vec![("a[0]", "7")]),
-            ("function outer(){let a=[0];function f(n){if(n)g(n-1);a[0]++;}function g(n){if(n)f(n-1);a[0]++;}f(4);return a[0];}", vec![("a[0]", "5")]),
-            ("let make=x=>{let f=()=>[x];return [f,()=>{let a=make(x+1);return a[0]();}]};let a=make(7);let b=a[1]();let c=a[0]();b[0];c[0];", vec![("b[0]", "8"),("c[0]", "7")]),
-            ("let f=n=>{let x=[n];if(n)f(n-1);return x;};let a=f(3);a[0];", vec![("a[0]", "3")]),
+            (
+                "function outer(){function f(n){let a=[n];if(n){let b=f(n-1);return [a[0]+b[0]];}return a;}let r=f(3);return r[0];}",
+                vec![("r[0]", "6")],
+            ),
+            (
+                "let f=function self(n){return n?self(n-1):[7];};let a=f(2);a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let f=n=>n?f(n-1):[7];let a=f(2);a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(){let a=[0];function f(n){if(n)g(n-1);a[0]++;}function g(n){if(n)f(n-1);a[0]++;}f(4);return a[0];}",
+                vec![("a[0]", "5")],
+            ),
+            (
+                "let make=x=>{let f=()=>[x];return [f,()=>{let a=make(x+1);return a[0]();}]};let a=make(7);let b=a[1]();let c=a[0]();b[0];c[0];",
+                vec![("b[0]", "8"), ("c[0]", "7")],
+            ),
+            (
+                "let f=n=>{let x=[n];if(n)f(n-1);return x;};let a=f(3);a[0];",
+                vec![("a[0]", "3")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3710,17 +4903,47 @@ mod tests {
     #[test]
     fn return_paths_preserve_disjoint_allocation_graphs() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("function f(flag){let a=(()=>{if(flag)return [7];return [7];})();return a[0];}", vec![("a[0]", "7")]),
-            ("function f(flag){let a=(()=>{if(flag)return [[7]];return [[7]];})();return a[0][0];}", vec![("a[0][0]", "7")]),
-            ("function f(flag){let a=(()=>{if(flag)return [7];return [9];})();return a[0];}", vec![]),
-            ("function f(flag){let a=(()=>{if(flag)return (()=>[7])();return [7];})();return a[0];}", vec![("a[0]", "7")]),
-            ("function f(flag){let a=(()=>{if(flag)return {__proto__:{'x':7}};return {'x':7};})();return a.x;}", vec![("a.x", "7")]),
-            ("function f(flag){let a=(()=>{if(flag)return [7];for(let i=0;i<2;i++){if(i===1)return [7];}return [9];})();return a[0];}", vec![("a[0]", "7")]),
-            ("function f(flag){let a=(()=>{let x=[7];if(flag){using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x;}return x;})();return a[0];}", vec![]),
-            ("function f(flag){let a=(()=>{let x=[7];if(flag)return x;return [7];})();a[0]=8;return a[0];}", vec![]),
-            ("function f(flag){let a=(()=>{if(flag)return [7];return [7];})();a[0]=7;return a[0];}", vec![("a[0]", "7")]),
+            (
+                "function f(flag){let a=(()=>{if(flag)return [7];return [7];})();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=(()=>{if(flag)return [[7]];return [[7]];})();return a[0][0];}",
+                vec![("a[0][0]", "7")],
+            ),
+            (
+                "function f(flag){let a=(()=>{if(flag)return [7];return [9];})();return a[0];}",
+                vec![],
+            ),
+            (
+                "function f(flag){let a=(()=>{if(flag)return (()=>[7])();return [7];})();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=(()=>{if(flag)return {__proto__:{'x':7}};return {'x':7};})();return a.x;}",
+                vec![("a.x", "7")],
+            ),
+            (
+                "function f(flag){let a=(()=>{if(flag)return [7];for(let i=0;i<2;i++){if(i===1)return [7];}return [9];})();return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let a=(()=>{let x=[7];if(flag){using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x;}return x;})();return a[0];}",
+                vec![],
+            ),
+            (
+                "function f(flag){let a=(()=>{let x=[7];if(flag)return x;return [7];})();a[0]=8;return a[0];}",
+                vec![],
+            ),
+            (
+                "function f(flag){let a=(()=>{if(flag)return [7];return [7];})();a[0]=7;return a[0];}",
+                vec![("a[0]", "7")],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         let source = "function f(flag){let a=[7];let b=(()=>{if(flag)return [7];return [7];})();return a===b;}";
@@ -3734,15 +4957,39 @@ mod tests {
     #[test]
     fn disposal_effects_follow_scope_exit_and_return_value_capture() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("let a;{using r={[Symbol.dispose](){a[0]=9;}};a=[7];a[0];}a[0];", vec![("a[0]", "7")]),
-            ("let a=(()=>{let x;using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x;})();a[0];", vec![]),
-            ("let a=(()=>{let x;{using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x;}})();a[0];", vec![]),
-            ("let a=(()=>{let x;using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x[0];})();let b=[a];b[0];", vec![("x[0]", "7"), ("b[0]", "7")]),
-            ("let a;{using r={[Symbol.dispose](){a[0]=9;}};a=[7];let v=(()=>a[0])();let b=[v];b[0];}a[0];", vec![("a[0]", "7"), ("b[0]", "7")]),
-            ("let a;(()=>{using r={[Symbol.dispose](){a[0]=9;}};a=[7];})();a[0];", vec![]),
-            ("let a=(()=>{let x;using r={[Symbol.dispose](){x[0]=9;}};x=[7];for(let i=0;i<1;i++){return x;}})();a[0];", vec![]),
+            (
+                "let a;{using r={[Symbol.dispose](){a[0]=9;}};a=[7];a[0];}a[0];",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "let a=(()=>{let x;using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x;})();a[0];",
+                vec![],
+            ),
+            (
+                "let a=(()=>{let x;{using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x;}})();a[0];",
+                vec![],
+            ),
+            (
+                "let a=(()=>{let x;using r={[Symbol.dispose](){x[0]=9;}};x=[7];return x[0];})();let b=[a];b[0];",
+                vec![("x[0]", "7"), ("b[0]", "7")],
+            ),
+            (
+                "let a;{using r={[Symbol.dispose](){a[0]=9;}};a=[7];let v=(()=>a[0])();let b=[v];b[0];}a[0];",
+                vec![("a[0]", "7"), ("b[0]", "7")],
+            ),
+            (
+                "let a;(()=>{using r={[Symbol.dispose](){a[0]=9;}};a=[7];})();a[0];",
+                vec![],
+            ),
+            (
+                "let a=(()=>{let x;using r={[Symbol.dispose](){x[0]=9;}};x=[7];for(let i=0;i<1;i++){return x;}})();a[0];",
+                vec![],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(source, value)| (source.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(source, value)| (source.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         Ok(())
@@ -3784,17 +5031,47 @@ mod tests {
     #[test]
     fn scalar_helpers_preserve_heap_and_argument_order() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
-            ("function outer(){function index(x){let y=x;return (x=9,y);}let a=[0,0];for(let i=0;i<2;i++){a[index(i)]=7;}return a[0]+a[1];}", vec![("a[0]", "7"), ("a[1]", "7")]),
-            ("function outer(){function index(x,y){return x+y;}let a=[0,7];let i=0;index(i++,i++);return a[i-1];}", vec![("a[i-1]", "7")]),
-            ("function outer(){function index(x){return x;}let a=[7];index(a[0]=9);return a[0];}", vec![("a[0]", "9")]),
-            ("function outer(){function index(x,y){return x;}let a=[7];index(0,a);return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function index(x){return (x=0,x);}let a=[7];index(a);return a[0];}", vec![("a[0]", "7")]),
-            ("function outer(){function index(x){return x;}let a=[7];index(a[0]=9,a);return a[0];}", vec![("a[0]", "9")]),
-            ("function outer(){function index(x){return x;}let a=[7];index(a);return a[0];}", vec![("a[0]", "7")]),
-            ("function index(x){return x;}let a=[7];index(0);a[0];", vec![]),
-            ("function outer(flag){if(flag){function index(x){return x;}}let a=[7];index(0);return a[0];}", vec![]),
+            (
+                "function outer(){function index(x){let y=x;return (x=9,y);}let a=[0,0];for(let i=0;i<2;i++){a[index(i)]=7;}return a[0]+a[1];}",
+                vec![("a[0]", "7"), ("a[1]", "7")],
+            ),
+            (
+                "function outer(){function index(x,y){return x+y;}let a=[0,7];let i=0;index(i++,i++);return a[i-1];}",
+                vec![("a[i-1]", "7")],
+            ),
+            (
+                "function outer(){function index(x){return x;}let a=[7];index(a[0]=9);return a[0];}",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "function outer(){function index(x,y){return x;}let a=[7];index(0,a);return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(){function index(x){return (x=0,x);}let a=[7];index(a);return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function outer(){function index(x){return x;}let a=[7];index(a[0]=9,a);return a[0];}",
+                vec![("a[0]", "9")],
+            ),
+            (
+                "function outer(){function index(x){return x;}let a=[7];index(a);return a[0];}",
+                vec![("a[0]", "7")],
+            ),
+            (
+                "function index(x){return x;}let a=[7];index(0);a[0];",
+                vec![],
+            ),
+            (
+                "function outer(flag){if(flag){function index(x){return x;}}let a=[7];index(0);return a[0];}",
+                vec![],
+            ),
         ] {
-            let expected = expected.into_iter().map(|(span, value)| (span.to_owned(), value.to_owned())).collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|(span, value)| (span.to_owned(), value.to_owned()))
+                .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
         }
         let source = "function outer(){function index(x){return x%2;}let a=[[],[]];for(let i=0;i<2;i++){a[index(i)]=a[0];}return a[0]===a[1];}";
@@ -3862,8 +5139,8 @@ mod tests {
     }
 
     #[test]
-    fn heap_collection_keeps_outer_aliases_prototypes_and_expression_temporaries(
-    ) -> Result<(), BudgetExceeded> {
+    fn heap_collection_keeps_outer_aliases_prototypes_and_expression_temporaries()
+    -> Result<(), BudgetExceeded> {
         let churn = "{let waste={ x:1 };}".repeat(256);
         let source = format!(
             "let holder;{{let p={{x:7}};let a={{__proto__:p}};holder={{a}};}}{churn}holder.a.x;"
@@ -3981,207 +5258,92 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::literal_string_with_formatting_args,
-        reason = "JavaScript fixture braces are source syntax, not Rust format placeholders"
-    )]
     fn heap_facts_follow_alias_writes_and_nested_references() -> Result<(), BudgetExceeded> {
-        for (source, expected) in [
-            ("const a=[7];a[0]=9;a[0];", vec![("a[0]","9")]),
-            ("let a={x:7,y:8};let b=a;b.x=9;a.x;a.y;",vec![("a.x","9"),("a.y","8")]),
-            ("let a={x:{y:7}};let b=a.x;b.y=9;a.x.y;",vec![("a.x.y","9")]),
-            ("let a={x:7};let b={a};a.x=9;b.a.x;",vec![("b.a.x","9")]),
-            ("let a={x:7};let b={a};b.a.x+=2;a.x;",vec![("a.x","9")]),
-            ("let a={x:7};let b={a};const p=b.a.x++;const q=++b.a.x;a.x;({p,q}).p;({p,q}).q;",vec![("a.x","9"),("({p,q}).p","7"),("({p,q}).q","9")]),
-            ("let a={x:0,y:8};a.x ||= 9;a.x &&= 7;a.x ??= side();a.x;a.y;",vec![("a.x","7"),("a.y","8")]),
-            ("let a={x: null};a.x ??= {y:7};a.x.y;",vec![("a.x.y","7")]),
-            ("let a={x:7};let b=a;a.x=(a={x:8},9);a.x;b.x;",vec![("a.x","8"),("b.x","9")]),
-            ("let a={x:7};let b=a;a[(a={x:8},'x')]=9;a.x;b.x;",vec![("a.x","8"),("b.x","9")]),
-            ("let a=[7,8,9];let b=a;b.length=2;a.length;a[1];",vec![("a.length","2"),("a[1]","8")]),
-            ("let a=[7,8,9];a.length='1';a[0];a.length;",vec![("a[0]","7"),("a.length","1")]),
-            ("let a=[7,8,9];delete a[1];a[0];a[2];a.length;",vec![("a[0]","7"),("a[2]","9"),("a.length","3")]),
-            ("let a={x: null};a.x=a;a.x.x.x===a;a.x.x.x.x.x.x.x.x;",vec![]),
-            ("let a={x:7};let b={x: 9};let c=true?a:b;c.x=8;a.x;b.x;",vec![("a.x","8"),("b.x","9")]),
-            ("function f(flag){let a={x:7};let b={x:8};let c=flag?a:b;c.x=9;a.x;b.x;}",vec![]),
-            ("function f(flag){let a={x:7,y:8};let b={x:7,y:9};let c=flag?a:b;c.x=9;c.y;a.y;b.y;}",vec![("a.y","8"),("b.y","9")]),
-            ("function f(flag){let a={x:7};if(flag)a.x=9;else a.x=9;return a.x;}",vec![("a.x","9")]),
-            ("function f(flag){let a={x:7};if(flag)a.x=9;return a.x;}",vec![]),
-            ("function f(flag,v){let a={x:v,y:7};a.x ||= 9;return a.y;}",vec![("a.y","7")]),
-            ("function f(v){let a={x:7,y:8};a.x=v;return a.y;}",vec![("a.y","8")]),
-            ("let a={x:7};let b={p:a};let c={q:b};c.q.p.x=9;c.q.p.x;",vec![("c.q.p.x","9")]),
-            ("let a={x:7};let b={p:a,y:side()};b.p.x;",vec![]),
-            ("let a={x:7};let b={p:a,y:(a.x=9)};b.p.x;",vec![("b.p.x","9")]),
-            ("let a={x:7};a[(a.x=9,'x')];a.x;",vec![("a.x","9")]),
-            ("let a={x:7};let b={p:a};unknown();b.p.x;",vec![]),
-            ("function f(flag){let a={x:7};let b=flag?{p:a}:{p:a};b.p.x;}",vec![("b.p.x","7")]),
-            ("const a=[7,...iter];a.length=1;a[0];a.length;",vec![("a[0]","7"),("a.length","1")]),
-            ("let a={x:7};a[0n]=8;a.x;",vec![]),
-            ("const a={16:7};a[0x10n]=9;a[16n];",vec![("a[16n]","9")]),
-            ("let a={x:7};let b=a;if(a===b)a.x=9;a.x;", vec![("a.x","9")]),
-            ("let a={x:7};let b={x:8};if(a!==b)a.x=9;a.x;", vec![("a.x","9")]),
-            ("let a={x:7};if(typeof a==='object')a.x=9;a.x;", vec![("a.x","9")]),
-            ("function f(flag){let a={x:7};let b={x:8};let c=flag?a:b;if(c===a)a.x=9;a.x;}",vec![]),
-        ] {
-            let expected = expected.into_iter().map(|(text,value)|(text.to_owned(),value.to_owned())).collect::<Vec<_>>();
-            assert_eq!(reads(source)?, expected, "{source}");
-        }
+        assert_intrinsic_failures(
+            super::test_fixtures::HEAP_FACTS_FOLLOW_ALIAS_WRITES_AND_NESTED_REFERENCES,
+        )?;
         Ok(())
     }
 
     #[test]
-    #[expect(
-        clippy::literal_string_with_formatting_args,
-        reason = "JavaScript fixture braces are source syntax, not Rust format placeholders"
-    )]
-    fn prototype_and_descriptor_facts_support_inheritance_and_new_properties(
-    ) -> Result<(), BudgetExceeded> {
-        for (source, expected) in [
-            ("let a={__proto__:null};a.missing;a.x=7;a.x;delete a.x;a.x;",vec![("a.missing","void 0"),("a.x","7"),("a.x","void 0")]),
-            ("let p={x:7};let a={__proto__:p};a.x;p.x=9;a.x;",vec![("a.x","7"),("a.x","9")]),
-            ("let p={x:7};let a={__proto__:p};a.x=9;a.x;p.x;delete a.x;a.x;",vec![("a.x","9"),("p.x","7"),("a.x","7")]),
-            ("let p={__proto__:null,x:7};let a={__proto__:p};a.y=9;a.y;p.y;delete a.y;a.y;",vec![("a.y","9"),("p.y","void 0"),("a.y","void 0")]),
-            ("let p={__proto__:null,x:{y:7}};let a={__proto__:p};a.x.y=9;p.x.y;a.x.y;",vec![("p.x.y","9"),("a.x.y","9")]),
-            ("let p={x:7};let a={__proto__:{__proto__:p}};a.x;p.x=9;a.x;",vec![("a.x","7"),("a.x","9")]),
-            ("let a={__proto__:{x:7},x:8};delete a.x;a.x;",vec![("a.x","7")]),
-            ("let a={__proto__:null};a.__proto__=9;a.__proto__;",vec![("a.__proto__","9")]),
-            ("let a={['__proto__']:7};a.__proto__;",vec![("a.__proto__","7")]),
-            ("let a={__proto__:null};a.x??=7;a.x;",vec![("a.x","7")]),
-            ("let p={x:7};let a={__proto__:p};a.x+=2;a.x;p.x;",vec![("a.x","9"),("p.x","7")]),
-            ("let p={x:7};let a={__proto__:p};let y=a.x++;a.x;p.x;({y}).y;",vec![("a.x","8"),("p.x","7"),("({y}).y","7")]),
-            ("function f(flag){let a={__proto__:null};if(flag)a.x=7;a.x=9;a.x;}",vec![("a.x","9")]),
-            ("function f(flag){let a={__proto__:null,x:7};if(flag)delete a.x;a.x=9;a.x;}",vec![("a.x","9")]),
-            ("function f(flag){let p={x:7};let a={__proto__:p};if(flag)a.x=7;a.x;}",vec![("a.x","7")]),
-            ("function f(flag){let p={x:7};let a={__proto__:p,x:7};if(flag)delete a.x;a.x;}",vec![("a.x","7")]),
-            ("function f(flag){let p=flag?{x:7}:{x:7};let a={__proto__:p};a.x;}",vec![("a.x","7")]),
-            ("function f(flag){let p=flag?{x:7}:{x: 9};let a={__proto__:p};a.x;}",vec![]),
-            ("function f(flag){let a={__proto__:null};let b={__proto__:null};let c=flag?a:b;c.x=7;c.x=9;}",vec![]),
-            ("function f(k){let a={x:7,[k]:9};a.x=8;a.x;}",vec![("a.x","8")]),
-            ("function f(k){let a={__proto__:null,[k]:9};a.x=8;a.x;}",vec![("a.x","8")]),
-            ("let a={__proto__:null,x:7,...thing};a.x=9;a.x;",vec![("a.x","9")]),
-            ("let a={__proto__:null,...thing};a.x=9;a.x;",vec![("a.x","9")]),
-            ("let a={x:7,...thing};a.x=9;a.x;",vec![("a.x","9")]),
-            ("let a={__proto__:null,get x(){return 7;}};delete a.x;a.x=9;a.x;",vec![("a.x","9")]),
-            ("let p=[7,8];let a={__proto__:p};a.length;a[0];p.length=1;a.length;",vec![("a.length","2"),("a[0]","7"),("a.length","1")]),
-            ("let p=[7];let a={__proto__:p};a.length=9;a.length;p.length;",vec![("a.length","9"),("p.length","1")]),
-            // Unproven prototypes/accessors remain effect barriers, even
-            // when the receiver itself is definitely an ordinary object.
-            ("let a={__proto__:3};a.missing;",vec![]),
-            ("let a={};a.missing;",vec![]),
-            ("let a={};a.x=9;a.x;",vec![]),
-            ("let p={get x(){return 7;}};let a={__proto__:p};a.x;",vec![]),
-            ("let p={set x(v){side(v)}};let a={__proto__:p};a.x=9;a.x;",vec![]),
-            ("let a={__proto__:null,get x(){return 7;}};a.x;",vec![]),
-            ("function f(k){let a={__proto__:null,x:7,get [k](){return 9;}};a.x;}",vec![]),
-            ("function f(k){let a={__proto__:null,x:7,get [k](){return 9;}};a.x=8;a.x;}",vec![]),
-            ("let p={x:7};let a={__proto__:p};unknown();a.x;",vec![]),
-            ("let p={x:7};let a={__proto__:p,y:unknown()};a.x;",vec![]),
-            ("let a={__proto__:null};Object.setPrototypeOf(a,p);a.x;",vec![]),
-            ("let a={__proto__:null};Object.defineProperty(a,'x',{value:7});a.x=9;a.x;",vec![]),
-        ] {
-            let expected = expected.into_iter().map(|(text,value)|(text.to_owned(),value.to_owned())).collect::<Vec<_>>();
-            assert_eq!(reads(source)?, expected, "{source}");
-        }
+    fn prototype_and_descriptor_facts_support_inheritance_and_new_properties()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(super::test_fixtures::PROTOTYPE_AND_DESCRIPTOR_FACTS_SUPPORT_INHERITANCE_AND_NEW_PROPERTIES)?;
         Ok(())
     }
 
     #[test]
     fn conditional_copy_preserves_own_descriptor_alternatives() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
-            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:7,...o};return [r.x,r.y];}", &[("r.x","9"), ("r.y","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:8,...o};return [r.x,r.y];}", &[("r.x","9")]),
-            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}", &[("r.x","9"), ("r.y","7"), ("a[0]","0")]),
-            ("function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}", &[("r.x","9"), ("r.y","7")]),
-            ("function f(flag){let a=[0],o={__proto__:null,get x(){if(flag)delete this.y;return 7},get y(){a[0]=9;throw 1}};try{let r={...o};return r.x;}catch{return a[0]-2;}}", &[("r.x","7"), ("a[0]","9")]),
-            ("function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7},get z(){n=7;return 8}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,r.z,a[0]];}", &[("r.x","9"), ("r.y","7"), ("r.z","8"), ("a[0]","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,...o};return [r.x,r.y];}", &[("r.x","9")]),
-            ("function f(flag){let o={__proto__:null,get x(){if(flag){delete this.y;this.y=7}return 9},y:7},r={...o};return [r.x,r.y];}", &[("r.x","9"), ("r.y","7")]),
-            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7};let {...r}=o,a=[n];return [r.x,a[0],r.y];}", &[("r.x","9"), ("a[0]","0")]),
-            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7};let r;({...r}=o);let a=[n];return [r.x,a[0],r.y];}", &[("r.x","9"), ("a[0]","0")]),
-            ("function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},get y(){return 7}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}", &[("r.x","9"), ("r.y","7"), ("a[0]","0")]),
-            ("function f(flag){let o={__proto__:null,get 1(){if(flag)delete this[2];return 9},2:7},r={__proto__:null,2:7,...o};return [r[1],r[2]];}", &[("r[1]","9"), ("r[2]","7")]),
-            ("function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7}},r={__proto__:null,get y(){return 7},...o},a=[n],b=[r.y];return [r.x,b[0],a[0]];}", &[("r.x","9"), ("b[0]","7")]),
-            ("function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},set y(v){throw 1}},r={__proto__:null,y:void 0,...o};return [r.x,r.y];}", &[("r.x","9"), ("r.y","void 0")]),
+            (
+                "function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:7,...o};return [r.x,r.y];}",
+                &[("r.x", "9"), ("r.y", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:8,...o};return [r.x,r.y];}",
+                &[("r.x", "9")],
+            ),
+            (
+                "function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}",
+                &[("r.x", "9"), ("r.y", "7"), ("a[0]", "0")],
+            ),
+            (
+                "function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}",
+                &[("r.x", "9"), ("r.y", "7")],
+            ),
+            (
+                "function f(flag){let a=[0],o={__proto__:null,get x(){if(flag)delete this.y;return 7},get y(){a[0]=9;throw 1}};try{let r={...o};return r.x;}catch{return a[0]-2;}}",
+                &[("r.x", "7"), ("a[0]", "9")],
+            ),
+            (
+                "function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7},get z(){n=7;return 8}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,r.z,a[0]];}",
+                &[("r.x", "9"), ("r.y", "7"), ("r.z", "8"), ("a[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},y:7},r={__proto__:null,...o};return [r.x,r.y];}",
+                &[("r.x", "9")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){if(flag){delete this.y;this.y=7}return 9},y:7},r={...o};return [r.x,r.y];}",
+                &[("r.x", "9"), ("r.y", "7")],
+            ),
+            (
+                "function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7};let {...r}=o,a=[n];return [r.x,a[0],r.y];}",
+                &[("r.x", "9"), ("a[0]", "0")],
+            ),
+            (
+                "function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},y:7};let r;({...r}=o);let a=[n];return [r.x,a[0],r.y];}",
+                &[("r.x", "9"), ("a[0]", "0")],
+            ),
+            (
+                "function f(flag){let n=0,p={__proto__:null,get y(){n=9;return 8}},o={__proto__:p,get x(){if(flag)delete this.y;return 9},get y(){return 7}},r={__proto__:null,y:7,...o},a=[n];return [r.x,r.y,a[0]];}",
+                &[("r.x", "9"), ("r.y", "7"), ("a[0]", "0")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get 1(){if(flag)delete this[2];return 9},2:7},r={__proto__:null,2:7,...o};return [r[1],r[2]];}",
+                &[("r[1]", "9"), ("r[2]", "7")],
+            ),
+            (
+                "function f(flag){let n=0,o={__proto__:null,get x(){if(flag)delete this.y;return 9},get y(){n++;return 7}},r={__proto__:null,get y(){return 7},...o},a=[n],b=[r.y];return [r.x,b[0],a[0]];}",
+                &[("r.x", "9"), ("b[0]", "7")],
+            ),
+            (
+                "function f(flag){let o={__proto__:null,get x(){if(flag)delete this.y;return 9},set y(v){throw 1}},r={__proto__:null,y:void 0,...o};return [r.x,r.y];}",
+                &[("r.x", "9"), ("r.y", "void 0")],
+            ),
         ])
     }
 
     #[test]
-    fn ordered_accessor_copy_preserves_own_key_snapshot_and_getter_effects(
-    ) -> Result<(), BudgetExceeded> {
-        assert_intrinsic_failures(&[
-            ("let o={get x(){return 7}},r={...o};r.x;", &[("r.x","7")]),
-            ("let n=0,o={get x(){n++;return 7}},r={...o},a=[n];r.x;a[0];", &[("r.x","7"), ("a[0]","1")]),
-            ("let o={__proto__:null,get x(){this.y=9;return 7},y:4},r={...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","9"), ("o.y","9")]),
-            ("let o={__proto__:null,y:4,get x(){this.y=9;return 7}},r={...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","4"), ("o.y","9")]),
-            ("let o={__proto__:null,get x(){delete this.y;return 7},y:4},r={__proto__:null,...o};r.x;r.y;", &[("r.x","7"), ("r.y","void 0")]),
-            ("let p={y: 9},o={__proto__:p,get x(){delete this.y;return 7},y:4},r={__proto__:null,...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","void 0"), ("o.y","9")]),
-            ("let o={__proto__:null,get x(){this.y=9;return 7}},r={__proto__:null,...o};r.x;r.y;o.y;", &[("r.x","7"), ("r.y","void 0"), ("o.y","9")]),
-            ("let o={__proto__:null,get x(){delete this.y;this.y=9;return 7},y:4},r={...o};r.x;r.y;", &[("r.x","7"), ("r.y","9")]),
-            ("let o={__proto__:null,get x(){delete this.x;return 7}},r={__proto__:null,...o};r.x;o.x;", &[("r.x","7"), ("o.x","void 0")]),
-            ("let o={__proto__:null,get 2(){this[1]=9;return 7},1:4},r={...o};r[1];r[2];o[1];", &[("r[1]","4"), ("r[2]","7"), ("o[1]","9")]),
-            ("let o={__proto__:null,get 1(){this[2]=9;return 7},2:4},r={...o};r[1];r[2];", &[("r[1]","7"), ("r[2]","9")]),
-            ("let n=0,o={get z(){n=n*10+3;return n},get 2(){n=n*10+2;return n},get 1(){n=n*10+1;return n}},r={...o},a=[n];r[1];r[2];r.z;a[0];", &[("r[1]","1"), ("r[2]","12"), ("r.z","123"), ("a[0]","123")]),
-            ("let o={__proto__:null,get x(){this.y=9;return 7},y:4};let {x,...r}=o;r.y;let a=[x];a[0];", &[("r.y","9"), ("a[0]","7")]),
-            ("let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let {x,...r}=o;let a=[n];r.y;a[0];", &[("r.y","8"), ("a[0]","2")]),
-            ("let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let x,r;({x,...r}=o);let a=[x,n];r.y;a[0];a[1];", &[("r.y","8"), ("a[0]","7"), ("a[1]","2")]),
-            ("let n=0,o={get x(){n++;return 7},get y(){n++;return 8}};let r={get x(){throw 1},...o};let a=[n];r.x;r.y;a[0];", &[("r.x","7"), ("r.y","8"), ("a[0]","2")]),
-            ("let n=0,o={get x(){n++;return 7}},r={set x(v){n=99},...o},a=[n];r.x;a[0];", &[("r.x","7"), ("a[0]","1")]),
-            ("let o={get ['__proto__'](){return 7}},r={__proto__:null,...o};r.__proto__;r.x;", &[("r.__proto__","7"), ("r.x","void 0")]),
-            ("let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let r={...o,z:(a[0]=9)};}catch{}a[0];", &[("a[0]","7")]),
-            ("let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let {...r}=o;}catch{}a[0];", &[("a[0]","7")]),
-            ("let a=[0],o={get x(){a[0]=7;throw 1},get y(){a[0]=9;return 9}};try{let r;({...r}=o);}catch{}a[0];", &[("a[0]","7")]),
-            ("let o={__proto__:null,x:7,get y(){unknown();return 8},z:9},r={__proto__:null,...o};r.x;r.y;r.z;r.extra;", &[("r.x","7"), ("r.y","8"), ("r.extra","void 0")]),
-            ("let o={__proto__:null,x:7,get y(){return unknown()},z:9},r={__proto__:null,...o};r.x;r.y;r.z;r.extra;", &[("r.x","7"), ("r.extra","void 0")]),
-            ("let o={__proto__:null,x:7,get y(){unknown();return 8},z:9},r={__proto__:null,z:9,...o};r.x;r.y;r.z;r.extra;", &[("r.x","7"), ("r.y","8"), ("r.extra","void 0")]),
-            ("let o={__proto__:null,x:7,get y(){return {__proto__:null,v:8}},get z(){return this.x}},r={...o};r.x;r.y.v;r.z;", &[("r.x","7"), ("r.y.v","8"), ("r.z","7")]),
-            ("function f(flag){let a={get x(){return 7}},b={get x(){return 7}},r={...(flag?a:b)};return r.x;}", &[("r.x","7")]),
-            ("function f(flag){let n=0,a={get x(){n++;return 7}},b={get x(){n++;return 7}},r={...(flag?a:b)},z=[n];return [r.x,z[0]];}", &[("r.x","7"), ("z[0]","1")]),
-            ("function f(flag){let a={get x(){return 7}},b={x: 7},r={...(flag?a:b)};return r.x;}", &[("r.x","7")]),
-            ("function f(flag){let n=0,a={get x(){n++;return 7}},b={x: 7},r={...(flag?a:b)},z=[n];return [r.x,z[0]];}", &[("r.x","7")]),
-            ("function f(flag){let a={get x(){throw 1}},b={get x(){return 7}},r={...(flag?a:b)};return r.x;}", &[("r.x","7")]),
-            ("let o={set x(v){throw 1}},r={...o};r.x;", &[("r.x","void 0")]),
-            ("let o={__proto__:null,get x(){return 7},get y(){throw 1}};let {y:unused,...r}=o;r.x;", &[]),
-        ])
+    fn ordered_accessor_copy_preserves_own_key_snapshot_and_getter_effects()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(super::test_fixtures::ORDERED_ACCESSOR_COPY_PRESERVES_OWN_KEY_SNAPSHOT_AND_GETTER_EFFECTS)
     }
 
     #[test]
-    #[expect(
-        clippy::literal_string_with_formatting_args,
-        reason = "JavaScript fixture braces are source syntax, not Rust format placeholders"
-    )]
-    fn copy_data_properties_preserves_exact_enumerability_aliases_and_effects(
-    ) -> Result<(), BudgetExceeded> {
-        for (source, expected) in [
-            ("let a={x:7};let b={...a};b.x;",vec![("b.x","7")]),
-            ("let a={x:7};let b={...a};a.x=9;b.x;",vec![("b.x","7")]),
-            ("let a={x:{y:7}};let b={...a};b.x.y=9;a.x.y;b.x.y;",vec![("a.x.y","9"),("b.x.y","9")]),
-            ("let a={__proto__:{x:7}};let b={__proto__:null,...a};b.x;",vec![("b.x","void 0")]),
-            ("let a=[7,,9];let b={__proto__:null,...a};b[0];b[1];b[2];b.length;",vec![("b[0]","7"),("b[1]","void 0"),("b[2]","9"),("b.length","void 0")]),
-            ("let a=[7,8];a.length=1;let b={__proto__:null,...a};b[0];b[1];b.length;",vec![("b[0]","7"),("b[1]","void 0"),("b.length","void 0")]),
-            ("let b={x:2,...{x:7},x:9};b.x;",vec![("b.x","9")]),
-            ("let b={x:2,...{x:7}};b.x;",vec![("b.x","7")]),
-            ("let a={__proto__:null,x:7};let b={__proto__:null,...a};b.x;b.y;",vec![("b.x","7"),("b.y","void 0")]),
-            ("let a={__proto__:null,...null,...void 0,...7,...true};a.x;",vec![("a.x","void 0")]),
-            ("let a={__proto__:null,...'ab'};a[0];a[1];a[2];a.length;",vec![("a[0]",r#""a""#),("a[1]",r#""b""#),("a[2]","void 0"),("a.length","void 0")]),
-            ("let a={__proto__:null,...'é中'};a[0];a[1];a[2];",vec![("a[0]",r#""é""#),("a[1]",r#""中""#),("a[2]","void 0")]),
-            ("let a={__proto__:null,...'😀z'};a[0];a[1];a[2];a[3];",vec![("a[2]",r#""z""#),("a[3]","void 0")]),
-            ("let a={['__proto__']:7};let b={__proto__:null,...a};b.__proto__;b.x;",vec![("b.__proto__","7"),("b.x","void 0")]),
-            ("let a={x:7};let b={get x(){return 9},...a};b.x;",vec![("b.x","7")]),
-            ("function f(flag){let a=flag?{x:7}:{y:8};let b={__proto__:null,x:7,...a};b.x;}",vec![("b.x","7")]),
-            ("function f(flag){let a=flag?{x:7}:{y:8};let b={__proto__:null,...a};b.x;b.z;}",vec![("b.z","void 0")]),
-            ("function f(k){const a={__proto__:null,[k]:7};const b={__proto__:null,x:7,...a};b.x;}",vec![("b.x","7")]),
-            ("let a={x:7,...thing};let b={...a};b.x=9;b.x;",vec![("b.x","9")]),
-            ("let p={x:7};let b={...{get x(){p.x=9;return 7}}};p.x;",vec![("p.x","9")]),
-            ("let a={get x(){return 7}};let b={...a};b.x;",vec![("b.x","7")]),
-            ("function f(k){let a={get [k](){return 7}};let b={__proto__:null,...a};b.x;}",vec![]),
-            ("let a={x:7};let b={...a,y:side()};b.x;a.x;",vec![("b.x","7")]),
-            ("let a={x:7};let b={...a,y:side()};a.x;b.x;",vec![]),
-            ("let a={x:7};let b={...a,y:(a.x=9)};a.x;b.x;",vec![("a.x","9"),("b.x","7")]),
-            ("let a={x:7};let b={...a,...(a.x=9,a)};a.x;b.x;",vec![("a.x","9"),("b.x","9")]),
-            ("let a={x:7};let b={...a,...(unknown(),a)};b.x;",vec![]),
-        ] {
-            let expected = expected.into_iter().map(|(text,value)|(text.to_owned(),value.to_owned())).collect::<Vec<_>>();
-            assert_eq!(reads(source)?, expected, "{source}");
-        }
+    fn copy_data_properties_preserves_exact_enumerability_aliases_and_effects()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(super::test_fixtures::COPY_DATA_PROPERTIES_PRESERVES_EXACT_ENUMERABILITY_ALIASES_AND_EFFECTS)?;
         Ok(())
     }
 
@@ -4189,7 +5351,7 @@ mod tests {
     fn no_facts_cross_unknown_effects_or_deferred_execution() -> Result<(), BudgetExceeded> {
         for source in [
             "const a=[7];unknown(a[0]);",
-        "function f(){const a=[7];with(new Proxy({},{has(t,k){if(k==='b')a[0]=9;return false;}})){var b=a[0];}return b;}f();",
+            "function f(){const a=[7];with(new Proxy({},{has(t,k){if(k==='b')a[0]=9;return false;}})){var b=a[0];}return b;}f();",
             "const a=[7];(eval)('a[0]=9');a[0];",
             "const a=[7];a[(mutate(a),0)];",
             "const a=[7];a[8];a[0];",

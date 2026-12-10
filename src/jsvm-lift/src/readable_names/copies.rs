@@ -1,8 +1,8 @@
 //! Descriptive role propagation through stable lexical copy-initializers.
-use super::{meaningful_property_name, minified_binding, NameAgreement, NamedRoles};
+use super::{NameAgreement, NamedRoles, meaningful_property_name, minified_binding};
 use jsvm_safe_core::BindingFacts;
 use oxc_ast::ast::{Program, VariableDeclaration};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{BTreeMap, BTreeSet};

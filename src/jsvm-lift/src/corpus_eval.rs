@@ -1,11 +1,11 @@
 use crate::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     js_format::format_source,
-    safe_deob::{deobfuscate_source, SourceMode, SourceStructureComparison},
-    scan_report::{scan_source, EmbeddedScanReport, ScanReport},
+    safe_deob::{SourceMode, SourceStructureComparison, deobfuscate_source},
+    scan_report::{EmbeddedScanReport, ScanReport, scan_source},
     sha256_hex,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -15,7 +15,7 @@ use std::{
     process::Command,
 };
 use tempfile::TempDir;
-use work_budget::{run_command, WorkBudget};
+use work_budget::{WorkBudget, run_command};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct CorpusDefaults {
@@ -230,10 +230,10 @@ fn validate_manifest(manifest: &CorpusManifest) -> Result<()> {
         if !relative_sample_path(&sample.path) {
             bail!("{}: sample path must stay under corpus root", sample.id);
         }
-        if let Some(path) = sample.pretty_path.as_deref() {
-            if !relative_sample_path(path) {
-                bail!("{}: pretty path must stay under corpus root", sample.id);
-            }
+        if let Some(path) = sample.pretty_path.as_deref()
+            && !relative_sample_path(path)
+        {
+            bail!("{}: pretty path must stay under corpus root", sample.id);
         }
         if sample.pretty_bytes.is_some() != sample.pretty_sha256.is_some() {
             bail!(
@@ -400,10 +400,10 @@ fn validate_sample_policy(
     rewrites: usize,
     metrics: &ScannerMetrics,
 ) -> Result<()> {
-    if let Some(minimum) = sample.expect_deob_rewrites_min {
-        if rewrites < minimum {
-            bail!("{}: deob rewrites {rewrites} < {minimum}", sample.id);
-        }
+    if let Some(minimum) = sample.expect_deob_rewrites_min
+        && rewrites < minimum
+    {
+        bail!("{}: deob rewrites {rewrites} < {minimum}", sample.id);
     }
     for (transform, minimum) in &sample.expect_deob_transforms_min {
         let actual = transforms.get(transform).copied().unwrap_or_default();
@@ -435,32 +435,32 @@ fn validate_sample_policy(
             metrics.diagnostics
         );
     }
-    if let Some(maximum) = sample.expect_confirmed_max {
-        if metrics.confirmed_dispatchers_recursive > maximum {
-            bail!(
-                "{}: confirmed dispatchers {} > {maximum}",
-                sample.id,
-                metrics.confirmed_dispatchers_recursive
-            );
-        }
+    if let Some(maximum) = sample.expect_confirmed_max
+        && metrics.confirmed_dispatchers_recursive > maximum
+    {
+        bail!(
+            "{}: confirmed dispatchers {} > {maximum}",
+            sample.id,
+            metrics.confirmed_dispatchers_recursive
+        );
     }
-    if let Some(maximum) = sample.expect_opcode_map_max {
-        if metrics.opcode_maps_recursive > maximum {
-            bail!(
-                "{}: opcode maps {} > {maximum}",
-                sample.id,
-                metrics.opcode_maps_recursive
-            );
-        }
+    if let Some(maximum) = sample.expect_opcode_map_max
+        && metrics.opcode_maps_recursive > maximum
+    {
+        bail!(
+            "{}: opcode maps {} > {maximum}",
+            sample.id,
+            metrics.opcode_maps_recursive
+        );
     }
-    if let Some(maximum) = sample.expect_table_vm_max {
-        if metrics.table_vms_recursive > maximum {
-            bail!(
-                "{}: table VMs {} > {maximum}",
-                sample.id,
-                metrics.table_vms_recursive
-            );
-        }
+    if let Some(maximum) = sample.expect_table_vm_max
+        && metrics.table_vms_recursive > maximum
+    {
+        bail!(
+            "{}: table VMs {} > {maximum}",
+            sample.id,
+            metrics.table_vms_recursive
+        );
     }
     for (signal, minimum) in &sample.expect_scan_signals_min {
         let actual = metrics

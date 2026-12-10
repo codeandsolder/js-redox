@@ -8,7 +8,7 @@ use super::{
 };
 use crate::numeric::{exact_u32, js_number_from_u64};
 use crate::value_eval::{
-    canonical_array_index_key, identical_primitive_value, strict_primitive_equal, Value,
+    Value, canonical_array_index_key, identical_primitive_value, strict_primitive_equal,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -77,10 +77,10 @@ impl Fact {
     }
 
     fn charge_merge(&self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
-        if let (Self::Objects(a), Self::Objects(b)) = (self, other) {
-            if Rc::ptr_eq(a, b) {
-                return Ok(());
-            }
+        if let (Self::Objects(a), Self::Objects(b)) = (self, other)
+            && Rc::ptr_eq(a, b)
+        {
+            return Ok(());
         }
         charge(
             budget,
@@ -325,11 +325,7 @@ enum Enumerable {
 
 impl Enumerable {
     fn join(self, other: Self) -> Self {
-        if self == other {
-            self
-        } else {
-            Self::Maybe
-        }
+        if self == other { self } else { Self::Maybe }
     }
 }
 
@@ -689,12 +685,13 @@ impl IndexedProperties {
             let end = left_end.min(right_end);
             let property = operation(left, right)?;
             if !matches!(property, Property::Absent) {
-                if let Some(last) = result.ranges.last_mut() {
-                    if last.end == index && last.property.same_descriptor(&property, budget)? {
-                        last.end = end;
-                        index = end;
-                        continue;
-                    }
+                if let Some(last) = result.ranges.last_mut()
+                    && last.end == index
+                    && last.property.same_descriptor(&property, budget)?
+                {
+                    last.end = end;
+                    index = end;
+                    continue;
                 }
                 result.ranges.push(IndexRange {
                     start: index,
@@ -1306,18 +1303,18 @@ impl OwnData {
                 budget,
             )
         } else {
-            if self.kind == AllocationKind::Array {
-                if let Some(index) = canonical_array_index_key(key) {
-                    let length = self.exact_length().map(|length| {
-                        Fact::Primitive(Value::Number(f64::from(length.max(index + 1))))
-                    });
-                    self.properties.replace(
-                        "length",
-                        Property::hidden_data(length),
-                        strength,
-                        budget,
-                    )?;
-                }
+            if self.kind == AllocationKind::Array
+                && let Some(index) = canonical_array_index_key(key)
+            {
+                let length = self
+                    .exact_length()
+                    .map(|length| Fact::Primitive(Value::Number(f64::from(length.max(index + 1)))));
+                self.properties.replace(
+                    "length",
+                    Property::hidden_data(length),
+                    strength,
+                    budget,
+                )?;
             }
             let replacement = self.property(key).assigned(value);
             self.properties.replace(key, replacement, strength, budget)
@@ -3190,8 +3187,8 @@ mod tests {
     }
 
     #[test]
-    fn enumeration_order_and_revisions_preserve_only_structurally_stable_paths(
-    ) -> Result<(), BudgetExceeded> {
+    fn enumeration_order_and_revisions_preserve_only_structurally_stable_paths()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("ordered-key-shapes");
         let mut heap = Environment::new();
         let mut prototype = OwnData::new(AllocationKind::Ordinary);
@@ -3296,8 +3293,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_enumeration_resolves_descriptor_attributes_without_get_value(
-    ) -> Result<(), BudgetExceeded> {
+    fn empty_enumeration_resolves_descriptor_attributes_without_get_value()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("empty-enumeration");
         let mut heap = Environment::new();
         let null = Fact::Primitive(Value::Null);
@@ -3376,8 +3373,8 @@ mod tests {
     }
 
     #[test]
-    fn intrinsic_access_plans_keep_normal_receivers_and_exceptional_paths(
-    ) -> Result<(), BudgetExceeded> {
+    fn intrinsic_access_plans_keep_normal_receivers_and_exceptional_paths()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("descriptor-completions");
         let mut heap = Environment::new();
         let mut poison = OwnData::new(AllocationKind::Ordinary);
@@ -3422,8 +3419,8 @@ mod tests {
     }
 
     #[test]
-    fn rejected_sloppy_writes_keep_unmodified_normal_heaps_and_mapped_cells(
-    ) -> Result<(), BudgetExceeded> {
+    fn rejected_sloppy_writes_keep_unmodified_normal_heaps_and_mapped_cells()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("sloppy-write-completions");
         let mut heap = Environment::new();
         let mut poison = OwnData::new(AllocationKind::Ordinary);
@@ -3618,8 +3615,8 @@ mod tests {
     }
 
     #[test]
-    fn return_joins_keep_disjoint_births_but_never_resurrect_invalidated_data(
-    ) -> Result<(), BudgetExceeded> {
+    fn return_joins_keep_disjoint_births_but_never_resurrect_invalidated_data()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("return-heap-join");
         let mut data = OwnData::new(AllocationKind::Ordinary);
         data.define_data("x".into(), Some(Fact::Primitive(Value::Number(7.0))));
@@ -3675,8 +3672,8 @@ mod tests {
     }
 
     #[test]
-    fn activation_exit_projection_distinguishes_unreachable_from_unknown(
-    ) -> Result<(), BudgetExceeded> {
+    fn activation_exit_projection_distinguishes_unreachable_from_unknown()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("activation-exit-projection");
         let mut data = OwnData::new(AllocationKind::Ordinary);
         data.define_data("x".into(), Some(Fact::Primitive(Value::Number(0.0))));
@@ -3762,8 +3759,8 @@ mod tests {
     }
 
     #[test]
-    fn binding_reads_charge_primitive_copies_but_not_shared_location_contents(
-    ) -> Result<(), BudgetExceeded> {
+    fn binding_reads_charge_primitive_copies_but_not_shared_location_contents()
+    -> Result<(), BudgetExceeded> {
         let unlimited = WorkBudget::unlimited("binding-setup");
         let mut heap = Environment::new();
         let symbol = cell(0);
@@ -3881,9 +3878,11 @@ mod tests {
                 ),
                 (&overlay, |old, new| new.copied_over(old)),
             ] {
-                assert!(summary
-                    .get(index)
-                    .same_descriptor(&operation(left.get(index), right.get(index)), &budget)?);
+                assert!(
+                    summary
+                        .get(index)
+                        .same_descriptor(&operation(left.get(index), right.get(index)), &budget)?
+                );
             }
         }
         let mut weak = joined.clone();
@@ -3891,9 +3890,10 @@ mod tests {
         let mut strong = joined.clone();
         strong.truncate(7, Strength::Strong, &budget)?;
         for index in [0, 3, 6, 7, 11, 12] {
-            assert!(weak
-                .get(index)
-                .same_descriptor(&joined.get(index).join(strong.get(index)), &budget)?);
+            assert!(
+                weak.get(index)
+                    .same_descriptor(&joined.get(index).join(strong.get(index)), &budget)?
+            );
         }
         let full = IndexedProperties::tail(0, Property::maybe_data(None));
         let tiny_budget = WorkBudget::new("max-index-range", work_budget::BudgetLimits::work(32));
@@ -4017,8 +4017,8 @@ mod tests {
     }
 
     #[test]
-    fn budget_accounts_for_prototype_edges_and_weak_descriptor_updates(
-    ) -> Result<(), BudgetExceeded> {
+    fn budget_accounts_for_prototype_edges_and_weak_descriptor_updates()
+    -> Result<(), BudgetExceeded> {
         let unlimited = WorkBudget::unlimited("heap-setup");
         let mut heap = Environment::new();
         let mut base = OwnData::new(AllocationKind::Ordinary);
@@ -4051,14 +4051,15 @@ mod tests {
         let locations = Rc::from([128, 129]);
         let shared = heap.clone();
         let bounded = WorkBudget::new("weak-write-copy", work_budget::BudgetLimits::work(32));
-        assert!(heap
-            .write_normal(
+        assert!(
+            heap.write_normal(
                 &locations,
                 "key0",
                 Some(&Fact::Primitive(Value::Number(9.0))),
                 &bounded
             )
-            .is_err());
+            .is_err()
+        );
         assert!(matches!(
             heap.read(&locations, "key0", &unlimited)?,
             Access::Normal(Some(Fact::Primitive(Value::Number(7.0))))
@@ -4093,9 +4094,10 @@ mod tests {
         let bounded = WorkBudget::new("unchanged-join", work_budget::BudgetLimits::work(0));
         heap.join(&fork, 128, &bounded)?;
         let bounded = WorkBudget::new("map-detach", work_budget::BudgetLimits::work(16));
-        assert!(fork
-            .insert(cell(0), Fact::Primitive(Value::Null), &bounded)
-            .is_err());
+        assert!(
+            fork.insert(cell(0), Fact::Primitive(Value::Null), &bounded)
+                .is_err()
+        );
         fork.insert(cell(0), Fact::Primitive(Value::Null), &unlimited)?;
         let bounded = WorkBudget::new("changed-join", work_budget::BudgetLimits::work(16));
         assert!(heap.join(&fork, 128, &bounded).is_err());
@@ -4209,7 +4211,10 @@ mod tests {
         }
         assert!(peak < MIN_COLLECTION_SIZE);
         assert!(collected_entries < original_entries / 32);
-        eprintln!("peak retained allocations: {peak} vs {}; cumulative fork entries: {collected_entries} vs {original_entries}", uncollected.allocations.len());
+        eprintln!(
+            "peak retained allocations: {peak} vs {}; cumulative fork entries: {collected_entries} vs {original_entries}",
+            uncollected.allocations.len()
+        );
         heap.collect(std::iter::once(ROOT), &budget)?;
         assert_eq!(heap.allocations.len(), 2);
         heap.remove(cell(0), &budget)?;
@@ -4236,8 +4241,8 @@ mod tests {
     }
 
     #[test]
-    fn collection_distinguishes_unreachable_branch_data_from_invalidation(
-    ) -> Result<(), BudgetExceeded> {
+    fn collection_distinguishes_unreachable_branch_data_from_invalidation()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("heap-collection");
         let symbol = cell(0);
         let mut heap = Environment::new();

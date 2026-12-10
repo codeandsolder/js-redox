@@ -1,5 +1,5 @@
 //! Inspect syntactic function behavior without requiring a VM handler proof.
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use jsvm_lift::{
     function_surface::analyze_function_source_surfaces, safe_deob::SourceMode, sha256_hex,

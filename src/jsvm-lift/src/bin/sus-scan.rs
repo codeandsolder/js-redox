@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser as ClapParser;
 use jsvm_lift::sus_scan::{
-    build_report, collect_input_paths, scan_file, SusScanOptions, SusScanReport,
+    SusScanOptions, SusScanReport, build_report, collect_input_paths, scan_file,
 };
 use std::path::PathBuf;
 

@@ -6,7 +6,7 @@ use jsvm_lift::state_flatten::{
     structurally_proven_if_ladder_identifier_equalities_at_event,
 };
 use oxc_allocator::Allocator;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;

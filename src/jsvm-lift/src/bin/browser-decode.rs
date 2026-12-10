@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser as ClapParser, ValueEnum};
 use jsvm_lift::{
-    browser_decode::{decode_html, decode_script, ScriptDecodeContext, ScriptKind},
+    browser_decode::{ScriptDecodeContext, ScriptKind, decode_html, decode_script},
     sha256_hex,
 };
 use serde::Serialize;

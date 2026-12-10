@@ -1,8 +1,8 @@
-use crate::analysis_artifacts::{load_optional_artifact, write_artifact, JSVM_INDEX};
+use crate::analysis_artifacts::{JSVM_INDEX, load_optional_artifact, write_artifact};
 use crate::analysis_budget::{AnalysisBudgets, AnalysisOperation};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     fs,
@@ -703,7 +703,7 @@ pub fn materialize_project(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis_artifacts::{load_artifact, write_artifact, JSVM_INDEX};
+    use crate::analysis_artifacts::{JSVM_INDEX, load_artifact, write_artifact};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_project() -> Result<PathBuf> {
@@ -854,11 +854,13 @@ mod tests {
                 "dynamic_code_units": []
             });
             write_artifact(&project, JSVM_INDEX, &index)?;
-            assert!(materialize_project(
-                &project,
-                &AnalysisBudgets::standard("vm-materialize-escape-test"),
-            )
-            .is_err());
+            assert!(
+                materialize_project(
+                    &project,
+                    &AnalysisBudgets::standard("vm-materialize-escape-test"),
+                )
+                .is_err()
+            );
             Ok(())
         })();
         let cleanup = fs::remove_dir_all(&project);

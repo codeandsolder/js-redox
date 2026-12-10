@@ -315,7 +315,7 @@ pub fn detect_numeric_array(source: &str, array: &ArrayExpression<'_>) -> Option
 mod tests {
     use super::*;
     use oxc_allocator::Allocator;
-    use oxc_ast_visit::{walk, Visit};
+    use oxc_ast_visit::{Visit, walk};
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
 
@@ -375,10 +375,12 @@ mod tests {
         assert_eq!(builder.candidate.arguments, 16);
         assert_eq!(builder.candidate.numeric_literals, 16);
         assert_eq!(builder.candidate.byte_literals, 16);
-        assert!(builder
-            .candidate
-            .width_hints
-            .iter()
-            .any(|hint| hint.width == 2));
+        assert!(
+            builder
+                .candidate
+                .width_hints
+                .iter()
+                .any(|hint| hint.width == 2)
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Best-effort Wax high-level rendering shared by standalone and project WASM views.
 use anyhow::{Context, Result};
 use std::{fs, io::ErrorKind, path::Path, process::Command};
-use work_budget::{run_command, CommandRunError, WorkBudget};
+use work_budget::{CommandRunError, WorkBudget, run_command};
 
 #[derive(Debug, Clone, Copy)]
 pub enum WaxViewOrigin {

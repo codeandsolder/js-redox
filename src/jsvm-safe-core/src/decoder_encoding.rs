@@ -7,12 +7,12 @@
 //! sentinel behavior is not RFC 4648 Base64.
 
 use base64::{
+    Engine as _,
     alphabet::Alphabet,
     engine::{
-        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
         DecodePaddingMode,
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
     },
-    Engine as _,
 };
 use std::sync::LazyLock;
 

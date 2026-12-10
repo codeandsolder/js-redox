@@ -1,10 +1,10 @@
 use crate::{
-    browser_decode::{decode_script, ScriptDecodeContext},
+    browser_decode::{ScriptDecodeContext, decode_script},
     numeric::exact_u64,
-    source_text::{clip_chars, SourceLineIndex},
+    source_text::{SourceLineIndex, clip_chars},
 };
-use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose, Engine as _};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose};
 use jsvm_safe_core::{
     eval_static_primitive, recover_browser_legacy_call_assignments, string_literal_value,
     template_element_value,
@@ -15,7 +15,7 @@ use oxc_ast::ast::{
     AssignmentExpression, BinaryExpression, CallExpression, ComputedMemberExpression, Expression,
     Function, NewExpression, ObjectExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
@@ -501,24 +501,22 @@ impl Collector<'_> {
                     | "require"
             )
             && it.arguments.len() <= 3
+            && let Some(first) = it.arguments.first()
+            && matches!(first, Argument::NumericLiteral(_))
         {
-            if let Some(first) = it.arguments.first() {
-                if matches!(first, Argument::NumericLiteral(_)) {
-                    let raw = self.fragment(first.span()).trim();
-                    let hex = raw.starts_with("0x") || raw.starts_with("0X");
-                    self.push(
-                        "numeric_decoder_call_candidate",
-                        if hex { 3 } else { 2 },
-                        it.span,
-                        Some(format!("call:{callee}")),
-                        if hex {
-                            "identifier call with hexadecimal numeric argument"
-                        } else {
-                            "identifier call with numeric argument"
-                        },
-                    );
-                }
-            }
+            let raw = self.fragment(first.span()).trim();
+            let hex = raw.starts_with("0x") || raw.starts_with("0X");
+            self.push(
+                "numeric_decoder_call_candidate",
+                if hex { 3 } else { 2 },
+                it.span,
+                Some(format!("call:{callee}")),
+                if hex {
+                    "identifier call with hexadecimal numeric argument"
+                } else {
+                    "identifier call with numeric argument"
+                },
+            );
         }
 
         self.record_dynamic_decoder_calls(it, callee, lower);
@@ -591,30 +589,30 @@ impl Collector<'_> {
     }
 
     fn record_string_assembly_calls(&mut self, it: &CallExpression<'_>, callee: &str) {
-        if has_dotted_member_suffix(callee, "join") {
-            if let Expression::StaticMemberExpression(member) = &it.callee {
-                let empty_or_tiny_separator = it
-                    .arguments
-                    .first()
-                    .and_then(Self::argument_string)
-                    .map_or(it.arguments.is_empty(), |sep| sep.len() <= 1);
-                if empty_or_tiny_separator {
-                    let literal_parts = match &member.object {
-                        Expression::ArrayExpression(array) => array.elements.len(),
-                        _ => 0,
-                    };
-                    self.push(
-                        "string_join",
-                        if literal_parts >= 4 { 5 } else { 2 },
-                        it.span,
-                        Self::identifier(&member.object),
-                        if literal_parts >= 4 {
-                            format!("join over {literal_parts} literal array elements")
-                        } else {
-                            "join with empty/tiny separator".to_string()
-                        },
-                    );
-                }
+        if has_dotted_member_suffix(callee, "join")
+            && let Expression::StaticMemberExpression(member) = &it.callee
+        {
+            let empty_or_tiny_separator = it
+                .arguments
+                .first()
+                .and_then(Self::argument_string)
+                .map_or(it.arguments.is_empty(), |sep| sep.len() <= 1);
+            if empty_or_tiny_separator {
+                let literal_parts = match &member.object {
+                    Expression::ArrayExpression(array) => array.elements.len(),
+                    _ => 0,
+                };
+                self.push(
+                    "string_join",
+                    if literal_parts >= 4 { 5 } else { 2 },
+                    it.span,
+                    Self::identifier(&member.object),
+                    if literal_parts >= 4 {
+                        format!("join over {literal_parts} literal array elements")
+                    } else {
+                        "join with empty/tiny separator".to_string()
+                    },
+                );
             }
         }
 
@@ -984,12 +982,12 @@ fn looks_opaque_blob(value: &str) -> bool {
 
 fn plus_binary_stats(expr: &BinaryExpression<'_>) -> (usize, usize) {
     fn walk_expr(expr: &Expression<'_>, parts: &mut usize, strings: &mut usize) {
-        if let Expression::BinaryExpression(binary) = expr {
-            if binary.operator.as_str() == "+" {
-                walk_expr(&binary.left, parts, strings);
-                walk_expr(&binary.right, parts, strings);
-                return;
-            }
+        if let Expression::BinaryExpression(binary) = expr
+            && binary.operator.as_str() == "+"
+        {
+            walk_expr(&binary.left, parts, strings);
+            walk_expr(&binary.right, parts, strings);
+            return;
         }
         *parts += 1;
         if matches!(
@@ -1219,12 +1217,12 @@ fn score_cluster_candidates(
                     kind_counts.remove(signal.kind);
                 }
             }
-            if let Some(subject) = &signal.subject {
-                if let Some(count) = subject_counts.get_mut(subject) {
-                    *count -= 1;
-                    if *count == 0 {
-                        subject_counts.remove(subject);
-                    }
+            if let Some(subject) = &signal.subject
+                && let Some(count) = subject_counts.get_mut(subject)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    subject_counts.remove(subject);
                 }
             }
         }
@@ -1734,8 +1732,8 @@ pub fn build_report(
 #[cfg(test)]
 mod tests {
     use super::{
-        analyze_bytes, analyze_source, collect_input_paths, scan_file, SusFileReport,
-        SusScanOptions,
+        SusFileReport, SusScanOptions, analyze_bytes, analyze_source, collect_input_paths,
+        scan_file,
     };
     use anyhow::{Context, Result};
     use std::{fs, path::PathBuf};
@@ -1850,19 +1848,29 @@ mod tests {
             "function differentInputs(s,a,b,c){if(s===1)return a+b;if(s===2)return a^c;return 0}",
             "function differentInputs(s,{a,b,c}){if(s===1)return a+b;if(s===2)return a^c;return 0}",
             "function redeclared(s,a,b){if(s===1)return a+b;if(s===2)return a^b;function s(){}return 0}",
-
             "function effect(s,a,b){if(effectful()&&s===1)return a+b;if(s===2)return a^b;return 0}",
             "function unreachable(s,a,b){return a+b;if(s===1)return a+b;if(s===2)return a^b}",
             "function sameReturn(s,a,b){if(s===1||s===2)return a+b;return 0}",
         ] {
-            let report = analyze_source(source, PathBuf::from("ordinary.js").as_path(), &options())?;
+            let report =
+                analyze_source(source, PathBuf::from("ordinary.js").as_path(), &options())?;
             assert!(!report.fatal_error, "{source}");
-            assert_eq!(actionable_kind_count(&report, "selector_dispatcher"), 0, "{source}: {:?}", report.signal_kinds);
-            assert_eq!(actionable_kind_count(&report, "numeric_selector_dispatch"), 0, "{source}");
+            assert_eq!(
+                actionable_kind_count(&report, "selector_dispatcher"),
+                0,
+                "{source}: {:?}",
+                report.signal_kinds
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "numeric_selector_dispatch"),
+                0,
+                "{source}"
+            );
         }
         let report = analyze_source(
             "function translate(s){if(s===1)return gl.A;if(s===2)return gl.B;if(s===3)return gl.C;if(s===4)return gl.D;return null}",
-            PathBuf::from("enum.js").as_path(), &options(),
+            PathBuf::from("enum.js").as_path(),
+            &options(),
         )?;
         assert_eq!(kind_count(&report, "numeric_selector_dispatch"), 1);
         assert_eq!(
@@ -2072,7 +2080,9 @@ mod tests {
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_~!@#$%^&*()[]{}:;,.?|"
                 .repeat(6);
         let blobs = analyze_source(
-            &format!("const encoded = {encoded:?};\nconst opaque = {opaque:?};\nsink(encoded, opaque);\n"),
+            &format!(
+                "const encoded = {encoded:?};\nconst opaque = {opaque:?};\nsink(encoded, opaque);\n"
+            ),
             PathBuf::from("data-blobs.js").as_path(),
             &options,
         )?;
@@ -2116,8 +2126,14 @@ mod tests {
     #[test]
     fn numeric_helper_discovery_distinguishes_linear_boolean_arithmetic() -> Result<()> {
         for (expression, linear) in [
-            ("((0xff00ff00&a)+(0xff00ff00&b)>>>0&0xff00ff00)+((0xff00ff&a)+(0xff00ff&b)>>>0&0xff00ff)>>>0", false),
-            ("(-16777216&a)>>>24|(0xff0000&a)>>>8|(65280&a)<<8|(255&a)<<24", false),
+            (
+                "((0xff00ff00&a)+(0xff00ff00&b)>>>0&0xff00ff00)+((0xff00ff&a)+(0xff00ff&b)>>>0&0xff00ff)>>>0",
+                false,
+            ),
+            (
+                "(-16777216&a)>>>24|(0xff0000&a)>>>8|(65280&a)<<8|(255&a)<<24",
+                false,
+            ),
             ("(a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b)", true),
             ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))>>>0", true),
             ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))*(a^b)", true),
@@ -2126,10 +2142,26 @@ mod tests {
         ] {
             let source = format!("function f(a,b){{return {expression};}}");
             let report = analyze_source(&source, std::path::Path::new("numeric.js"), &options())?;
-            assert_eq!(kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
-            assert_eq!(kind_count(&report, "numeric_helper"), usize::from(!linear), "{expression}");
-            assert_eq!(actionable_kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
-            assert_eq!(actionable_kind_count(&report, "numeric_helper"), 0, "{expression}");
+            assert_eq!(
+                kind_count(&report, "mba_helper"),
+                usize::from(linear),
+                "{expression}"
+            );
+            assert_eq!(
+                kind_count(&report, "numeric_helper"),
+                usize::from(!linear),
+                "{expression}"
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "mba_helper"),
+                usize::from(linear),
+                "{expression}"
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "numeric_helper"),
+                0,
+                "{expression}"
+            );
         }
         Ok(())
     }
@@ -2139,19 +2171,52 @@ mod tests {
         let options = options();
         let cases = [
             ("const t=['QQ==']; function f(i){ return atob(t[i]); }", 1),
-            ("const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }", 1),
+            (
+                "const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }",
+                1,
+            ),
             ("const t=['QQ==']; const f=i=>atob(t[i]);", 1),
-            ("const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}", 1),
-            ("const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}", 1),
-            ("function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}", 0),
-            ("const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }", 0),
-            ("const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}", 0),
-            ("const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}", 0),
-            ("const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}", 0),
+            (
+                "const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}",
+                1,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}",
+                1,
+            ),
+            (
+                "function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}",
+                0,
+            ),
             ("const t=['QQ==']; function f(i){return atob(()=>t[i]);}", 0),
-            ("const t=['QQ==']; function f(i,atob){return atob(t[i]);}", 0),
-            ("const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}", 1),
-            ("const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}", 0),
+            (
+                "const t=['QQ==']; function f(i,atob){return atob(t[i]);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}",
+                1,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}",
+                0,
+            ),
         ];
         for (source, expected) in cases {
             let report = analyze_source(source, std::path::Path::new("decoder.js"), &options)?;
@@ -2164,15 +2229,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn generated_corpus_keeps_detector_controls_discriminative() -> Result<()> {
-        let options = options();
-        let load = |name: &str| -> Result<SusFileReport> {
-            let path = fixture(name)?;
-            scan_file(&path, &options).with_context(|| format!("scanning {}", path.display()))
-        };
+    fn load_detector_fixture(name: &str) -> Result<SusFileReport> {
+        let path = fixture(name)?;
+        scan_file(&path, &options()).with_context(|| format!("scanning {}", path.display()))
+    }
 
-        let dense = load("dense-obfuscation.js")?;
+    #[test]
+    fn dense_signals_distinguish_ordinary_and_module_loader_controls() -> Result<()> {
+        let dense = load_detector_fixture("dense-obfuscation.js")?;
         assert!(!dense.clusters.is_empty());
         assert!(dense.top_score >= 30);
         assert!(!dense.actionable_clusters.is_empty());
@@ -2191,52 +2255,64 @@ mod tests {
                 .any(|item| matches!(item.subject.as_str(), "pool" | "chars") && item.count >= 3)
         }));
 
-        let clean = load("clean-control.js")?;
+        let clean = load_detector_fixture("clean-control.js")?;
         assert!(clean.clusters.is_empty());
         assert_eq!(clean.top_score, 0);
         assert!(clean.actionable_clusters.is_empty());
         assert_eq!(clean.actionable_top_score, 0);
 
-        let module_loader = load("module-loader-control.js")?;
+        let module_loader = load_detector_fixture("module-loader-control.js")?;
         assert!(kind_count(&module_loader, "numeric_decoder_call_candidate") >= 4);
         assert!(module_loader.top_score > 0);
         assert_eq!(module_loader.actionable_top_score, 0);
         assert!(module_loader.actionable_clusters.is_empty());
 
-        let asset = load("asset-control.js")?;
+        let asset = load_detector_fixture("asset-control.js")?;
         assert!(asset.clusters.is_empty());
         assert_eq!(kind_count(&asset, "base64_blob"), 0);
 
-        let long_string = load("long-string-control.js")?;
+        let long_string = load_detector_fixture("long-string-control.js")?;
         assert!(long_string.clusters.is_empty());
         assert_eq!(long_string.top_score, 0);
         assert_eq!(kind_count(&long_string, "string_plus_chain"), 1);
 
-        let rotation = load("array-rotation.js")?;
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_signals_distinguish_control_and_bootstrap_patterns() -> Result<()> {
+        let rotation = load_detector_fixture("array-rotation.js")?;
         assert!(!rotation.clusters.is_empty());
         assert_eq!(kind_count(&rotation, "array_rotation"), 2);
-        assert!(rotation
-            .signals
-            .as_deref()
-            .context("rotation signals omitted")?
-            .iter()
-            .filter(|signal| signal.kind == "array_rotation")
-            .all(|signal| signal.subject.as_deref() == Some("table")));
-        let rotation_control = load("array-rotation-control.js")?;
+        assert!(
+            rotation
+                .signals
+                .as_deref()
+                .context("rotation signals omitted")?
+                .iter()
+                .filter(|signal| signal.kind == "array_rotation")
+                .all(|signal| signal.subject.as_deref() == Some("table"))
+        );
+        let rotation_control = load_detector_fixture("array-rotation-control.js")?;
         assert!(rotation_control.clusters.is_empty());
         assert_eq!(kind_count(&rotation_control, "array_rotation"), 1);
 
-        let bootstrap = load("rotation-bootstrap.js")?;
+        let bootstrap = load_detector_fixture("rotation-bootstrap.js")?;
         assert_eq!(kind_count(&bootstrap, "array_rotation"), 2);
         assert_eq!(kind_count(&bootstrap, "rotation_checksum_iife"), 1);
         assert_eq!(
             kind_count(
-                &load("rotation-bootstrap-control.js")?,
+                &load_detector_fixture("rotation-bootstrap-control.js")?,
                 "rotation_checksum_iife"
             ),
             0
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn paired_corpus_controls_discriminate_specialized_detectors() -> Result<()> {
         for (positive, control, kind, expected) in [
             (
                 "operator-proxy-table.js",
@@ -2269,8 +2345,16 @@ mod tests {
                 1,
             ),
         ] {
-            assert_eq!(kind_count(&load(positive)?, kind), expected, "{positive}");
-            assert_eq!(kind_count(&load(control)?, kind), 0, "{control}");
+            assert_eq!(
+                kind_count(&load_detector_fixture(positive)?, kind),
+                expected,
+                "{positive}"
+            );
+            assert_eq!(
+                kind_count(&load_detector_fixture(control)?, kind),
+                0,
+                "{control}"
+            );
         }
         Ok(())
     }

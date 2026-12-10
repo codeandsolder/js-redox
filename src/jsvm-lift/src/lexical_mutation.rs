@@ -112,7 +112,7 @@ pub fn audit_lexical_binding_mutation(
 #[cfg(test)]
 mod tests {
     use super::{audit_lexical_binding_mutation, is_potential_direct_eval};
-    use crate::test_support::{source_offset, TestResult, TestValue};
+    use crate::test_support::{TestResult, TestValue, source_offset};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::{Expression, Statement};
     use oxc_semantic::SemanticBuilder;
@@ -188,9 +188,11 @@ mod tests {
         .test_value("lexical mutation audit")?;
         assert!(audit.unique_expected_write);
         assert_eq!(audit.lexical_direct_eval_calls.len(), 1);
-        assert!(audit.lexical_direct_eval_calls[0]
-            .enclosing_function
-            .is_some());
+        assert!(
+            audit.lexical_direct_eval_calls[0]
+                .enclosing_function
+                .is_some()
+        );
         assert!(!audit.source_mutation_isolated);
         Ok(())
     }

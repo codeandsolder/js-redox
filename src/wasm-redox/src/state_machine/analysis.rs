@@ -1,27 +1,27 @@
 use super::{
-    copied_input::{externref_bulk_copy_candidates, ExternrefBulkCopyCandidateReport},
+    copied_input::{ExternrefBulkCopyCandidateReport, externref_bulk_copy_candidates},
     helper_recognition::build_semantic_call_names,
-    host_effect::{opaque_host_effect_memory_reads, OpaqueHostEffectMemoryReadReport},
+    host_effect::{OpaqueHostEffectMemoryReadReport, opaque_host_effect_memory_reads},
     ir::i32_const,
     nesting::annotate_nested_machines,
     reporting::{
+        MachineMeta, SemanticBindingReport, StateMachinePipelineReport, StateMachineReport,
         annotate_composed_machine_flows, annotate_initial_entries, compose_machine_pipelines,
         linearize_state_graph, root_machine_indices, summarize_state_case, terminal_bindings,
-        MachineMeta, SemanticBindingReport, StateMachinePipelineReport, StateMachineReport,
     },
     semantic_render::{
-        render_return_semantics, SemanticReturnReport, SemanticRuntimeBindingReport,
+        SemanticReturnReport, SemanticRuntimeBindingReport, render_return_semantics,
     },
     transition::{state_cmp_count, transitions_for},
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
 };
 use waffle::{
-    entity::EntityRef, Block, ExportKind, FrontendOptions, FunctionBody, Module, OptOptions, Value,
+    Block, ExportKind, FrontendOptions, FunctionBody, Module, OptOptions, Value, entity::EntityRef,
 };
 use work_budget::WorkBudget;
 
@@ -126,12 +126,11 @@ fn discover_state_machines(
         for (_, pred) in body.blocks.entries() {
             budget.consume(1)?;
             pred.terminator.visit_targets(|target| {
-                if target.block == dispatcher {
-                    if let Some(arg) = target.args.get(param_index) {
-                        if let Some(c) = i32_const(body, *arg) {
-                            initial.insert(c);
-                        }
-                    }
+                if target.block == dispatcher
+                    && let Some(arg) = target.args.get(param_index)
+                    && let Some(c) = i32_const(body, *arg)
+                {
+                    initial.insert(c);
                 }
             });
         }

@@ -5,13 +5,13 @@ mod selective_trace;
 
 use crate::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
-    capture_project::{load_manifest, write_manifest, CaptureManifest},
-    har_project::{import_har_project, HarProjectOptions},
+    capture_project::{CaptureManifest, load_manifest, write_manifest},
+    har_project::{HarProjectOptions, import_har_project},
     project_output::ProjectOutput,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use runtime_scripts::analyze_recorder_runtime_scripts;
-use saved_page::{prepare_saved_page, SavedPageOptions};
+use saved_page::{SavedPageOptions, prepare_saved_page};
 use selective_trace::import_selective_trace;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn recorder_navigation_survives_har_without_pages() {
         use crate::capture_project::{CaptureManifest, CaptureSource};
-        use serde_json::{json, Map};
+        use serde_json::{Map, json};
         use std::collections::BTreeMap;
 
         let mut manifest = CaptureManifest {

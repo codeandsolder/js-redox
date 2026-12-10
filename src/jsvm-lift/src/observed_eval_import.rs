@@ -1,15 +1,15 @@
 //! Execution-conditioned, AST-linked source evidence for static source trees.
 use crate::{
     sha256_hex,
-    source_text::{utf16_byte_offset, SourceLineIndex},
+    source_text::{SourceLineIndex, utf16_byte_offset},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, BindingPattern, CallExpression, Expression,
     FormalParameters, Function, IdentifierReference, VariableDeclarator,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -1542,7 +1542,7 @@ mod tests {
     fn discover_all_direct_eval_sources_with_unicode_shadowing_and_spread() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("original.js");
-        let code="const crab='🦀';var first=D=>eval(D);var nested=D=>eval(eval(D));var shadow=(eval,D)=>eval(D);var spread=D=>eval(...D);eval();";
+        let code = "const crab='🦀';var first=D=>eval(D);var nested=D=>eval(eval(D));var shadow=(eval,D)=>eval(D);var spread=D=>eval(...D);eval();";
         fs::write(&path, code)?;
         let inventory = discover_direct_eval_sites(&path)?;
         assert_eq!(inventory["sourceSha256"], sha256_hex(code.as_bytes()));
@@ -1696,9 +1696,11 @@ mod tests {
             serde_json::from_slice(&fs::read(out.join(directory).join("origin.json"))?)?;
         assert_eq!(origin["sourceProvenance"]["kind"], "direct-executable");
         assert!(origin["outerLoader"].is_null());
-        assert!(origin["staticAstStructuralMatches"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty()));
+        assert!(
+            origin["staticAstStructuralMatches"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
         Ok(())
     }
 
@@ -2068,10 +2070,12 @@ mod tests {
             origin["staticAstStructuralMatches"][0]["path"],
             "original.mjs"
         );
-        assert!(origin["originalEvalSite"]["argument"]
-            .as_str()
-            .context("missing argument canonical form")?
-            .contains("String"));
+        assert!(
+            origin["originalEvalSite"]["argument"]
+                .as_str()
+                .context("missing argument canonical form")?
+                .contains("String")
+        );
         assert_eq!(
             origin["originalEvalSite"]["argumentReferences"][0]["role"],
             "formal:0:0"

@@ -1,6 +1,6 @@
 use jsvm_safe_core::BindingFacts;
 use oxc_ast::ast::{BindingPattern, Expression, Program};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
@@ -193,15 +193,15 @@ fn namespace_global(
     expression: &Expression<'_>,
     namespace: &str,
 ) -> Option<String> {
-    if let Expression::Identifier(identifier) = unparenthesized(expression) {
-        if identifier.name.as_str() == namespace {
-            let reference_id = identifier.reference_id.get()?;
-            if global_aliases
-                .facts
-                .proves_global_reference(scoping, reference_id)
-            {
-                return Some("globalThis".to_string());
-            }
+    if let Expression::Identifier(identifier) = unparenthesized(expression)
+        && identifier.name.as_str() == namespace
+    {
+        let reference_id = identifier.reference_id.get()?;
+        if global_aliases
+            .facts
+            .proves_global_reference(scoping, reference_id)
+        {
+            return Some("globalThis".to_string());
         }
     }
 

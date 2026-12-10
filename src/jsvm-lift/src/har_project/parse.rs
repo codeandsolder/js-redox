@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{fs, path::Path};
 use work_budget::{BudgetPoller, WorkBudget};
@@ -148,14 +148,15 @@ fn salvage_har(raw: &[u8], budget: &WorkBudget) -> Result<(Har, Vec<String>)> {
                     continue;
                 }
                 object_depth -= 1;
-                if object_depth == 0 && array_depth == 1 {
-                    if let Some(start) = entry_start.take() {
-                        match serde_json::from_str::<HarEntry>(&text[start..=i]) {
-                            Ok(entry) => entries.push(entry),
-                            Err(error) => warnings.push(format!(
-                                "skipping malformed salvaged HAR entry at bytes {start}..={i}: {error}"
-                            )),
-                        }
+                if object_depth == 0
+                    && array_depth == 1
+                    && let Some(start) = entry_start.take()
+                {
+                    match serde_json::from_str::<HarEntry>(&text[start..=i]) {
+                        Ok(entry) => entries.push(entry),
+                        Err(error) => warnings.push(format!(
+                            "skipping malformed salvaged HAR entry at bytes {start}..={i}: {error}"
+                        )),
                     }
                 }
             }
