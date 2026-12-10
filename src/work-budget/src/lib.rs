@@ -9,15 +9,15 @@
 use std::{
     error::Error,
     fmt,
-    io::{self, Read},
-    process::{Child, Command, Output, Stdio},
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
-    thread,
     time::{Duration, Instant},
 };
+
+mod command;
+pub use command::{run_command, CommandRunError};
 
 const ACTIVE: u8 = 0;
 const DEADLINE_EXCEEDED: u8 = 1;
@@ -158,164 +158,6 @@ impl fmt::Display for BudgetExceeded {
 impl Error for BudgetExceeded {}
 
 #[derive(Debug)]
-pub enum CommandRunError {
-    Spawn(io::Error),
-    Wait(io::Error),
-    Output(io::Error),
-    Budget(BudgetExceeded),
-}
-
-impl fmt::Display for CommandRunError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Spawn(error) => write!(formatter, "spawning child process: {error}"),
-            Self::Wait(error) => write!(formatter, "waiting for child process: {error}"),
-            Self::Output(error) => write!(formatter, "reading child process output: {error}"),
-            Self::Budget(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for CommandRunError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Spawn(error) | Self::Wait(error) | Self::Output(error) => Some(error),
-            Self::Budget(error) => Some(error),
-        }
-    }
-}
-
-impl CommandRunError {
-    #[must_use = "Inspect the returned budget failure when present"]
-    pub const fn budget(&self) -> Option<&BudgetExceeded> {
-        match self {
-            Self::Budget(error) => Some(error),
-            _ => None,
-        }
-    }
-
-    #[must_use = "Inspect the returned process-spawn error when present"]
-    pub const fn spawn_io_error(&self) -> Option<&io::Error> {
-        match self {
-            Self::Spawn(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-#[cfg(unix)]
-fn configure_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn configure_process_group(_command: &mut Command) {}
-
-#[cfg(unix)]
-fn kill_process_group(child: &Child) {
-    use rustix::process::{kill_process_group, Pid, Signal};
-
-    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-        let _ = kill_process_group(pid, Signal::KILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_child: &Child) {}
-
-fn terminate_child_tree(child: &mut Child) {
-    kill_process_group(child);
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn join_output_reader(
-    handle: thread::JoinHandle<io::Result<Vec<u8>>>,
-) -> Result<Vec<u8>, CommandRunError> {
-    handle.join().map_or_else(
-        |_| {
-            Err(CommandRunError::Output(io::Error::other(
-                "child output reader thread panicked",
-            )))
-        },
-        |result| result.map_err(CommandRunError::Output),
-    )
-}
-
-/// Run a child process under the same cooperative budget used by in-process
-/// analysis.
-///
-/// `stdout` and `stderr` are drained concurrently so a verbose child cannot
-/// deadlock on full pipes. The child is killed and reaped when the budget is
-/// exhausted or cancelled. On Unix the command runs in a dedicated process
-/// group, so descendants are killed with it and cannot keep inherited pipes
-/// open after the parent exits. The budget is checked at most 10 ms apart
-/// while the child is running.
-///
-/// # Errors
-///
-/// Returns `CommandRunError::Budget` if the work budget is exhausted or
-/// cancelled, `CommandRunError::Spawn` if process creation fails, and
-/// `CommandRunError::Output` if output pipes or reader threads fail.
-pub fn run_command(command: &mut Command, budget: &WorkBudget) -> Result<Output, CommandRunError> {
-    budget.checkpoint().map_err(CommandRunError::Budget)?;
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    configure_process_group(command);
-    let mut child = command.spawn().map_err(CommandRunError::Spawn)?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        CommandRunError::Output(io::Error::other("child stdout pipe was not created"))
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        CommandRunError::Output(io::Error::other("child stderr pipe was not created"))
-    })?;
-    let stdout_reader = thread::spawn(move || {
-        let mut reader = stdout;
-        let mut output = Vec::new();
-        reader.read_to_end(&mut output)?;
-        Ok(output)
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut reader = stderr;
-        let mut output = Vec::new();
-        reader.read_to_end(&mut output)?;
-        Ok(output)
-    });
-
-    let status = loop {
-        if let Err(error) = budget.checkpoint() {
-            terminate_child_tree(&mut child);
-            let _ = join_output_reader(stdout_reader);
-            let _ = join_output_reader(stderr_reader);
-            return Err(CommandRunError::Budget(error));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(error) => {
-                terminate_child_tree(&mut child);
-                let _ = join_output_reader(stdout_reader);
-                let _ = join_output_reader(stderr_reader);
-                return Err(CommandRunError::Wait(error));
-            }
-        }
-    };
-
-    // A synchronous command is complete when its parent exits. Any process still
-    // in the dedicated group is a leaked descendant; terminate it before joining
-    // pipe readers so inherited descriptors cannot outlive the command budget.
-    kill_process_group(&child);
-    let stdout = join_output_reader(stdout_reader)?;
-    let stderr = join_output_reader(stderr_reader)?;
-    budget.checkpoint().map_err(CommandRunError::Budget)?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-#[derive(Debug)]
 struct BudgetState {
     scope: Arc<str>,
     started: Instant,
@@ -443,7 +285,7 @@ impl WorkBudget {
 
     #[must_use = "Use the returned child budget to enforce inherited and local limits"]
     pub fn child(&self, scope: impl Into<Arc<str>>, limits: BudgetLimits) -> Self {
-        let mut states = self.states.iter().cloned().collect::<Vec<_>>();
+        let mut states = self.states.to_vec();
         states.push(Arc::new(BudgetState::new(scope.into(), limits)));
         Self {
             states: Arc::from(states),
@@ -598,11 +440,11 @@ impl BudgetPoller {
     /// Returns on an earlier budget failure or when the final checkpoint
     /// detects a cancelled or exhausted budget.
     pub fn finish(&mut self) -> Result<(), BudgetExceeded> {
-        if let Some(error) = self.error.clone() {
-            return Err(error);
+        if self.error.is_none() {
+            self.pending = 0;
+            self.error = self.budget.checkpoint().err();
         }
-        self.pending = 0;
-        self.budget.checkpoint()
+        self.error.clone().map_or(Ok(()), Err)
     }
 }
 
@@ -622,6 +464,8 @@ pub fn find_budget_exceeded<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::process::Command;
 
     #[test]
     fn deterministic_work_limit_is_shared_by_clones() {
@@ -725,6 +569,24 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn finish_latches_failure_before_next_poll_interval() {
+        let budget = WorkBudget::unlimited("visitor");
+        let mut poller = BudgetPoller::new(&budget, 256);
+        assert!(poller.poll(1));
+        budget.cancel();
+        let failure = poller.finish().err();
+        assert!(matches!(
+            failure.as_ref(),
+            Some(error) if error.kind() == BudgetExceededKind::Cancelled
+        ));
+        assert!(!poller.poll(1));
+        assert_eq!(
+            poller.finish().err().map(|error| error.elapsed()),
+            failure.map(|error| error.elapsed())
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn budgeted_command_captures_output() -> Result<(), CommandRunError> {
@@ -734,6 +596,44 @@ mod tests {
         let output = run_command(&mut command, &budget)?;
         assert!(output.status.success());
         assert_eq!(output.stdout, b"stdout");
+        assert_eq!(output.stderr, b"stderr");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn budgeted_command_drains_both_busy_pipes() -> Result<(), CommandRunError> {
+        let budget = WorkBudget::new("child", BudgetLimits::wall_time(Duration::from_secs(5)));
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "head -c 262144 /dev/zero & head -c 262144 /dev/zero >&2 & wait",
+        ]);
+        let output = run_command(&mut command, &budget)?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, vec![0; 262144]);
+        assert_eq!(output.stderr, vec![0; 262144]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn successful_child_does_not_wait_for_escaped_descendant_pipes() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let ready = directory.path().join("ready");
+        let mut command = Command::new("sh");
+        // The marker is created only after the descendant changes session and
+        // writes its output. It retains both descriptors until its short sleep
+        // finishes; the direct child exits without waiting for it.
+        command.args([
+            "-c",
+            "setsid sh -c 'printf escaped; printf stderr >&2; : > \"$1\"; sleep 3' sh \"$1\" & while [ ! -e \"$1\" ]; do sleep 0.01; done; printf parent",
+            "sh",
+        ]).arg(&ready);
+        let budget = WorkBudget::new("child", BudgetLimits::wall_time(Duration::from_secs(1)));
+        let output = run_command(&mut command, &budget)?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"escapedparent");
         assert_eq!(output.stderr, b"stderr");
         Ok(())
     }
