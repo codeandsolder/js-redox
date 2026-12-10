@@ -1343,6 +1343,30 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_kernel_requires_consistent_distinct_state_cells() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("b|=v<<n", "b|=v<<b"),
+            original.replace("n-=8", "b-=8"),
+            original.replace("b>>=8", "n>>=8"),
+            original.replace("out.push(b&255)", "out.push(n&255)"),
+            original.replace("n+=(v&8191)", "n+=(b&8191)"),
+            original.replace("while(n>7)", "while(b>7)"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let recovered = recover_fixture(&original)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
     fn arithmetic_kernel_does_not_match_comments_or_strings() -> Result<(), BudgetExceeded> {
         let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
         let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");

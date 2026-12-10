@@ -7,13 +7,17 @@
 use crate::numeric::exact_i64;
 use crate::value_eval::{Value, canonical_array_index, eval_with_resolver};
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, BinaryExpression, CallExpression,
-    ConditionalExpression, DoWhileStatement, Expression, ForOfStatement, ForStatement, Function,
-    ReturnStatement, Statement, UnaryExpression, WhileStatement,
+    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BinaryExpression,
+    CallExpression, ComputedMemberExpression, ConditionalExpression, DoWhileStatement, Expression,
+    ForOfStatement, ForStatement, Function, IdentifierReference, ReturnStatement, Statement,
+    StaticMemberExpression, UnaryExpression, WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
-use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
+use oxc_syntax::{
+    scope::{ScopeFlags, ScopeId},
+    symbol::SymbolId,
+};
 use std::collections::{HashMap, HashSet};
 
 type Tables = HashMap<SymbolId, Vec<Value>>;
@@ -35,6 +39,39 @@ fn literal_number(value: &Value) -> Option<i64> {
     };
     exact_i64(*number)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BindingIdentity {
+    Lexical(SymbolId),
+    // A name in one dynamic environment is only a conditional identity.
+    // Unresolved ordinary global references are not local state.
+    Dynamic(ScopeId, String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StateKey {
+    Exact(String),
+    Affine {
+        table: SymbolId,
+        state: SymbolId,
+        offset: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatePlace {
+    binding: BindingIdentity,
+    key: Option<StateKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum StateRole {
+    Pending,
+    Accumulator,
+    BitCount,
+}
+
+type Witness = (StateRole, StatePlace);
 
 #[derive(Clone)]
 struct Constants<'s> {
@@ -121,6 +158,115 @@ impl<'s> Constants<'s> {
         }
     }
 
+    fn binding(&self, identifier: &IdentifierReference<'_>) -> Option<BindingIdentity> {
+        let reference = self.scoping.get_reference(identifier.reference_id.get()?);
+        if let Some(symbol) = reference.symbol_id() {
+            return Some(BindingIdentity::Lexical(symbol));
+        }
+        let environment = self
+            .scoping
+            .scope_ancestors(reference.scope_id())
+            .find(|&scope| self.scoping.scope_flags(scope).is_with())?;
+        Some(BindingIdentity::Dynamic(
+            environment,
+            identifier.name.to_string(),
+        ))
+    }
+
+    fn key(&self, expression: &Expression<'_>) -> Option<StateKey> {
+        if let Some(value) = self.value(expression) {
+            return Some(StateKey::Exact(value.js_string()));
+        }
+        let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
+            return None;
+        };
+        if member.optional {
+            return None;
+        }
+        let table = lexical_symbol(&member.object, self.scoping)?;
+        if !self.tables.contains_key(&table) {
+            return None;
+        }
+        let (state, offset) = self.affine(&member.expression)?;
+        Some(StateKey::Affine {
+            table,
+            state,
+            offset,
+        })
+    }
+
+    fn variable(&self, identifier: &IdentifierReference<'_>) -> Option<StatePlace> {
+        Some(StatePlace {
+            binding: self.binding(identifier)?,
+            key: None,
+        })
+    }
+
+    fn member(&self, object: &Expression<'_>, key: StateKey) -> Option<StatePlace> {
+        let Expression::Identifier(identifier) = object.without_parentheses() else {
+            return None;
+        };
+        Some(StatePlace {
+            binding: self.binding(identifier)?,
+            key: Some(key),
+        })
+    }
+
+    fn computed(&self, member: &ComputedMemberExpression<'_>) -> Option<StatePlace> {
+        if member.optional {
+            return None;
+        }
+        self.member(&member.object, self.key(&member.expression)?)
+    }
+
+    fn property(&self, member: &StaticMemberExpression<'_>) -> Option<StatePlace> {
+        if member.optional {
+            return None;
+        }
+        self.member(
+            &member.object,
+            StateKey::Exact(member.property.name.to_string()),
+        )
+    }
+
+    fn place(&self, expression: &Expression<'_>) -> Option<StatePlace> {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => self.variable(identifier),
+            Expression::ComputedMemberExpression(member) => self.computed(member),
+            Expression::StaticMemberExpression(member) => self.property(member),
+            _ => None,
+        }
+    }
+
+    fn target(&self, target: &AssignmentTarget<'_>) -> Option<StatePlace> {
+        match target {
+            AssignmentTarget::AssignmentTargetIdentifier(identifier) => self.variable(identifier),
+            AssignmentTarget::ComputedMemberExpression(member) => self.computed(member),
+            AssignmentTarget::StaticMemberExpression(member) => self.property(member),
+            _ => None,
+        }
+    }
+
+    fn resolved_place(&self, place: &StatePlace) -> Option<(BindingIdentity, Option<String>)> {
+        let key = match &place.key {
+            None => None,
+            Some(StateKey::Exact(key)) => Some(key.clone()),
+            Some(StateKey::Affine {
+                table,
+                state,
+                offset,
+            }) => {
+                let bases = self.bases.get(&(*table, *state))?;
+                if bases.len() != 1 {
+                    return None;
+                }
+                let index = usize::try_from(bases.iter().next()?.checked_add(*offset)?).ok()?;
+                Some(self.tables.get(table)?.get(index)?.js_string())
+            }
+        };
+        Some((place.binding.clone(), key))
+    }
+
     fn unique(&self) -> bool {
         self.bases.values().all(|bases| bases.len() == 1)
     }
@@ -149,18 +295,47 @@ fn method(call: &CallExpression<'_>, name: &str) -> bool {
             .is_some_and(|property| property == name)
 }
 
-fn mask(constants: &mut Constants<'_>, expression: &Expression<'_>, expected: i64) -> bool {
-    binary(expression, "&").is_some_and(|binary| constants.require(&binary.right, expected))
+fn masked_place(
+    constants: &mut Constants<'_>,
+    expression: &Expression<'_>,
+    expected: i64,
+) -> Option<StatePlace> {
+    let binary = binary(expression, "&")?;
+    if !constants.require(&binary.right, expected) {
+        return None;
+    }
+    constants.place(&binary.left)
 }
 
-fn bit_width(constants: &mut Constants<'_>, conditional: &ConditionalExpression<'_>) -> bool {
-    let Some(test) = binary(&conditional.test, ">") else {
-        return false;
-    };
-    mask(constants, &test.left, 8191)
-        && constants.require(&test.right, 88)
-        && constants.require(&conditional.consequent, 13)
-        && constants.require(&conditional.alternate, 14)
+fn width_witness(
+    constants: &mut Constants<'_>,
+    assignment: &AssignmentExpression<'_>,
+    conditional: &ConditionalExpression<'_>,
+) -> Option<Vec<Witness>> {
+    let test = binary(&conditional.test, ">")?;
+    let pending = masked_place(constants, &test.left, 8191)?;
+    if !constants.require(&test.right, 88)
+        || !constants.require(&conditional.consequent, 13)
+        || !constants.require(&conditional.alternate, 14)
+    {
+        return None;
+    }
+    Some(vec![
+        (StateRole::Pending, pending),
+        (StateRole::BitCount, constants.target(&assignment.left)?),
+    ])
+}
+
+fn target_witness(
+    constants: &mut Constants<'_>,
+    assignment: &AssignmentExpression<'_>,
+    expected: i64,
+    role: StateRole,
+) -> Option<Vec<Witness>> {
+    if !constants.require(&assignment.right, expected) {
+        return None;
+    }
+    Some(vec![(role, constants.target(&assignment.left)?)])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,31 +354,58 @@ enum Operation {
 struct Kernel<'s> {
     constants: Constants<'s>,
     operations: HashSet<Operation>,
+    witnesses: Vec<Witness>,
 }
 
 impl Kernel<'_> {
-    fn observe(&mut self, operation: Operation, check: impl FnOnce(&mut Constants<'_>) -> bool) {
+    fn observe(
+        &mut self,
+        operation: Operation,
+        check: impl FnOnce(&mut Constants<'_>) -> Option<Vec<Witness>>,
+    ) {
         if self.operations.contains(&operation) {
             return;
         }
         // A failed alternative must not restrict the accepted witnesses.
         let mut constants = self.constants.clone();
-        if check(&mut constants) {
+        if let Some(witnesses) = check(&mut constants) {
             self.constants = constants;
             self.operations.insert(operation);
+            self.witnesses.extend(witnesses);
         }
     }
 
     fn drain_test(&mut self, test: &Expression<'_>) {
         if let Some(test) = binary(test, ">") {
             self.observe(Operation::Drain, |constants| {
-                constants.require(&test.right, 7)
+                if !constants.require(&test.right, 7) {
+                    return None;
+                }
+                Some(vec![(StateRole::BitCount, constants.place(&test.left)?)])
             });
         }
     }
 
+    fn consistent_state(&self) -> bool {
+        let mut roles = HashMap::new();
+        for (role, witness) in &self.witnesses {
+            let Some(place) = self.constants.resolved_place(witness) else {
+                return false;
+            };
+            if let Some(previous) = roles.insert(*role, place.clone())
+                && previous != place
+            {
+                return false;
+            }
+        }
+        // The three independent state cells cannot share a property or
+        // variable, even if the operations themselves look plausible.
+        roles.len() == 3 && roles.values().collect::<HashSet<_>>().len() == roles.len()
+    }
+
     fn recognized(&self) -> bool {
         self.constants.unique()
+            && self.consistent_state()
             && [
                 Operation::Lookup,
                 Operation::Pair,
@@ -233,7 +435,12 @@ impl<'a> Visit<'a> for Kernel<'_> {
                 self.operations.insert(Operation::Lookup);
             }
             if method(call, "push") {
-                self.observe(Operation::Emit, |constants| mask(constants, argument, 255));
+                self.observe(Operation::Emit, |constants| {
+                    Some(vec![(
+                        StateRole::Accumulator,
+                        masked_place(constants, argument, 255)?,
+                    )])
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -244,28 +451,42 @@ impl<'a> Visit<'a> for Kernel<'_> {
             "+=" => {
                 if let Some(product) = binary(&assignment.right, "*") {
                     self.observe(Operation::Pair, |constants| {
-                        constants.require(&product.right, 91)
+                        if !constants.require(&product.right, 91) {
+                            return None;
+                        }
+                        Some(vec![(
+                            StateRole::Pending,
+                            constants.target(&assignment.left)?,
+                        )])
                     });
                 }
                 if let Expression::ConditionalExpression(conditional) =
                     assignment.right.without_parentheses()
                 {
                     self.observe(Operation::Width, |constants| {
-                        bit_width(constants, conditional)
+                        width_witness(constants, assignment, conditional)
                     });
                 }
             }
-            "|=" if binary(&assignment.right, "<<").is_some() => {
-                self.operations.insert(Operation::Pack);
+            "|=" => {
+                if let Some(shift) = binary(&assignment.right, "<<") {
+                    self.observe(Operation::Pack, |constants| {
+                        Some(vec![
+                            (StateRole::Accumulator, constants.target(&assignment.left)?),
+                            (StateRole::Pending, constants.place(&shift.left)?),
+                            (StateRole::BitCount, constants.place(&shift.right)?),
+                        ])
+                    });
+                }
             }
             ">>=" => self.observe(Operation::Shift, |constants| {
-                constants.require(&assignment.right, 8)
+                target_witness(constants, assignment, 8, StateRole::Accumulator)
             }),
             "-=" => self.observe(Operation::Decrement, |constants| {
-                constants.require(&assignment.right, 8)
+                target_witness(constants, assignment, 8, StateRole::BitCount)
             }),
             "=" => self.observe(Operation::Reset, |constants| {
-                constants.require(&assignment.right, -1)
+                target_witness(constants, assignment, -1, StateRole::Pending)
             }),
             _ => {}
         }
@@ -321,6 +542,7 @@ impl Collector<'_> {
         let mut kernel = Kernel {
             constants: self.constants.clone(),
             operations: HashSet::new(),
+            witnesses: Vec::new(),
         };
         kernel.visit_statement(body);
         if kernel.recognized()
