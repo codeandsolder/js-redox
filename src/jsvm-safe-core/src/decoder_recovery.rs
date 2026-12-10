@@ -157,3 +157,71 @@ pub fn recover_string_stages(
         base91,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Base91IterationAnalysis;
+
+    #[test]
+    fn decoder_pipeline_retains_module_mode_and_counts_all_exposed_reads()
+    -> Result<(), BudgetExceeded> {
+        let alphabet: String = ('!'..='~')
+            .filter(|&ch| !matches!(ch, '\'' | '\\' | '"'))
+            .collect();
+        assert_eq!(alphabet.len(), 91);
+        let source = format!(
+            "const alphabet='{alphabet}'; function f(){{const obj={{x:'alpha'}};return obj.x;}}"
+        );
+        let budget = WorkBudget::unlimited("complete-decoder-counts");
+        let stages = recover_string_stages(&source, SafeSourceMode::Module, 8, &budget)?;
+        assert_eq!(stages.source_type, Some(SourceType::mjs()));
+        let base91 = stages
+            .base91
+            .unwrap_or_else(|| unreachable!("valid module must reach Base91"));
+        assert!(
+            base91.source.contains(r#"return "alpha";"#),
+            "{}",
+            base91.source
+        );
+        assert_eq!(base91.transforms.get("fresh_own_member"), Some(&1));
+        let row = &base91.iterations[0];
+        let Base91IterationAnalysis::Analyzed(counts) = &row.analysis else {
+            unreachable!("alphabet preflight must pass");
+        };
+        assert_eq!(counts.get("fresh_own_member"), Some(&1));
+        assert_eq!(base91.transforms.values().sum::<usize>(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn classic_decoder_stage_counts_rotation_edits_as_well_as_calls() -> Result<(), BudgetExceeded>
+    {
+        let source = concat!(
+            "const table=['a','b','c'];",
+            "(function(a,n){const rotate=function(k){while(--k){a.push(a.shift());}};rotate(++n);})(table,4);",
+            "const decode=function(i,_unused){i=i-0;let value=table[i];return value;};sink(decode(0));"
+        );
+        let budget = WorkBudget::unlimited("rotation-decoder-counts");
+        let stages = recover_string_stages(source, SafeSourceMode::Auto, 8, &budget)?;
+        let classic = stages
+            .classic
+            .unwrap_or_else(|| unreachable!("valid rotated decoder"));
+        assert_eq!(classic.transforms.get("string_array_decode"), Some(&1));
+        assert_eq!(
+            classic.transforms.get("remove_fixed_decoder_rotation_iife"),
+            Some(&1)
+        );
+        assert_eq!(
+            classic.transforms.get("materialize_fixed_decoder_rotation"),
+            Some(&1)
+        );
+        assert_eq!(classic.transforms.values().sum::<usize>(), 3);
+        let base91 = stages
+            .base91
+            .unwrap_or_else(|| unreachable!("valid recovered source"));
+        assert_eq!(base91.source, classic.source);
+        assert!(base91.transforms.is_empty());
+        Ok(())
+    }
+}
