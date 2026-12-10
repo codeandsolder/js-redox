@@ -962,18 +962,25 @@ try {
     }
 
     #[test]
-    fn retains_anonymous_function_name_inference_and_effectful_member_lhs()
-    -> Result<(), BudgetExceeded> {
+    fn assignment_prefix_recovery_respects_reference_order() -> Result<(), BudgetExceeded> {
         let source =
             "function f(){let assigned;assigned=(sideEffect(),function(){});return assigned.name;}";
-        let output = rewritten(source)?;
+        let result = deobfuscate(source, 12, &WorkBudget::unlimited("assignment-prefix-name"))?
+            .unwrap_or_else(|| unreachable!("valid assignment fixture"));
+        // The shared prefix proof can recover this assignment: a retained
+        // comma-value barrier suppresses anonymous function name inference.
+        // Observe the actual name and side effects in the runtime matrix.
         assert!(
-            output.contains("assigned=(sideEffect(),function(){});"),
-            "{output}"
+            result.transforms.contains_key("expression_prefix_lowering"),
+            "{result:?}"
         );
         let source = "function f(o){o.prop=(sideEffect(),value());}";
-        let output = rewritten(source)?;
-        assert!(output.contains("o.prop=(sideEffect(),value())"), "{output}");
+        let result = deobfuscate(source, 12, &WorkBudget::unlimited("member-reference-order"))?
+            .unwrap_or_else(|| unreachable!("valid member assignment fixture"));
+        assert!(
+            !result.transforms.contains_key("expression_prefix_lowering"),
+            "{result:?}"
+        );
         Ok(())
     }
 

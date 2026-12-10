@@ -319,6 +319,22 @@ const BASES: &[(&str, &str)] = &[
         "if_guard_sequence_lowering",
         "if((emit('a',choice),(emit('b',choice),emit))('guard',choice))emit('yes',-0);else emit('no',0);",
     ),
+    (
+        "expression_prefix_lowering",
+        "function f(){let assigned;assigned=(emit('prefix',choice),function(){});return assigned.name;}emit('name',f());",
+    ),
+    (
+        "expression_prefix_lowering",
+        "function f(){let assigned;assigned=(emit('prefix',choice),class{static recorded=this.name;});return assigned.recorded;}emit('name',f());",
+    ),
+    (
+        "expression_prefix_lowering",
+        "function f(){let assigned;assigned=(emit('prefix',choice),()=>-0);return assigned.name;}emit('name',f());",
+    ),
+    (
+        "expression_prefix_lowering",
+        "function f(){let obj={};let o=()=>{emit('base',choice);return obj};o().p=(emit('rhs',choice),-0);return obj.p;}f();",
+    ),
 ];
 
 /// The same transform is observed in a direct statement list, through Empty
