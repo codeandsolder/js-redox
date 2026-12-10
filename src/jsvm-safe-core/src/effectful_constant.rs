@@ -325,6 +325,39 @@ fn evaluate(expr: &Expression<'_>) -> Evaluation {
     }
 }
 
+/// A normal-completion condition proof, with the original evaluations that
+/// must still take place before the selected statement or zero-iteration exit.
+pub(super) struct ConditionPlan {
+    pub(super) truthiness: bool,
+    effects: Vec<Span>,
+}
+
+impl ConditionPlan {
+    pub(super) fn before_statement(self, body: String, source: &str) -> String {
+        if self.effects.is_empty() {
+            return body;
+        }
+        // An expression statement performs GetValue, just as a test does.
+        // Parenthesize each effect to avoid declaration/directive ambiguity.
+        // The caller supplies the original statement's completion semantics.
+        let effects = self
+            .effects
+            .iter()
+            .map(|span| format!("({});", fragment(source, *span)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{{\n{effects}\n{body}\n}}")
+    }
+}
+
+pub(super) fn condition_plan(expr: &Expression<'_>) -> Option<ConditionPlan> {
+    let evaluation = evaluate(expr);
+    Some(ConditionPlan {
+        truthiness: evaluation.facts().truthiness?,
+        effects: evaluation.discarded(),
+    })
+}
+
 pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
     let mut root = expr;
     while let Expression::ParenthesizedExpression(paren) = root {
@@ -428,6 +461,24 @@ mod tests {
         ("parenthesized-reference", "let o={m(){'use strict';return this === o;}};emit('result', (((((((o.m)))))))());", None),
         ("short-circuit-value", "emit('result', typeof missingBinding || emit('dead-branch',0));", Some("dead-branch")),
         ("unselected-typeof-reference", "function f(){let x=0;(typeof missingBinding ? eval : emit('dead-branch',0))('x=7');return x;}f();", Some("dead-branch")),
+        ("statement-if-truthy", "17;if(typeof emit('test',choice)){emit('selected',-0);}else{emit('dead-branch',0);}", Some("dead-branch")),
+        ("statement-if-falsy", "17;if(void emit('test',choice)){emit('dead-branch',0);}else{emit('selected',-0);}", Some("dead-branch")),
+        ("statement-if-empty", "17;if(void emit('test',choice)){emit('dead-branch',0);}", Some("dead-branch")),
+        ("statement-if-throw", "17;try{if(typeof ({get x(){emit('getter',choice);if(choice)throw -0;return 3}}).x) emit('selected',7);else emit('dead-branch',0);}catch(e){emit('caught',e);}", Some("dead-branch")),
+        ("statement-if-label", "17;OUT:{if(typeof emit('test',choice))break OUT;else emit('dead-branch',0);emit('unreachable',0);}", Some("dead-branch")),
+        ("statement-if-continue", "17;for(let i=0;i<2;i++){if(typeof emit('test',i))continue;else emit('dead-branch',0);}", Some("dead-branch")),
+        ("statement-if-finally", "17;OUT:{try{if(typeof emit('test',choice)){break OUT;}else{emit('dead-branch',0);}}finally{emit('finally',-0);}}", Some("dead-branch")),
+        ("statement-if-unbraced", "17;if(choice)if(typeof emit('test',choice))emit('selected',7);else emit('dead-branch',0);else emit('outer',-0);", Some("dead-branch")),
+        ("statement-if-eval-var", "function f(){if((eval('var v=7'),true))return v;else return emit('dead-branch',0);}f();", Some("dead-branch")),
+        ("statement-if-eval-scope", "function f(){let x=2;if((eval('var y=x'),true)){let x=9;return y;}else return emit('dead-branch',0);}f();", Some("dead-branch")),
+        ("statement-if-annex-b-selected", "function f(){if(typeof emit('test',choice)){function h(){return 3;}}else emit('dead-branch',0);return h();}f();", Some("dead-branch")),
+        ("statement-if-var-hoisting", "function f(){if(void emit('test',choice)){var hoisted=emit('dead-branch',0);}return hoisted;}emit('result',f());", None),
+        ("statement-if-annex-b-hoisting", "function f(){if(void emit('test',choice)){function h(){return 3;}}return h;}emit('result',f());", None),
+        ("statement-while-falsy", "17;while(void emit('test',choice)){emit('dead-branch',0);}", Some("dead-branch")),
+        ("statement-while-joined-falsy", "17;while((emit('test',choice) && 0)){emit('dead-branch',0);}", Some("dead-branch")),
+        ("statement-while-label", "17;OUT:while(void emit('test',choice)){continue OUT;emit('dead-branch',0);}", Some("dead-branch")),
+        ("statement-while-abrupt", "17;try{while(void (()=>{emit('test',choice);if(choice)throw -0;})()){emit('dead-branch',0);}}catch(e){emit('caught',e);}", Some("dead-branch")),
+        ("statement-while-var-hoisting", "function f(){while(void emit('test',choice)){var hoisted=emit('dead-branch',0);}return hoisted;}emit('result',f());", None),
     ];
 
     fn completion_cases() -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {

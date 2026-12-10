@@ -1361,8 +1361,8 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span, replacement, "normalize_empty_if");
             return;
         }
-        if let Some(test) = known_bool(&it.test) {
-            let (selected, discarded) = if test {
+        if let Some(plan) = effectful_constant::condition_plan(&it.test) {
+            let (selected, discarded) = if plan.truthiness {
                 (Some(&it.consequent), it.alternate.as_ref())
             } else {
                 (it.alternate.as_ref(), Some(&it.consequent))
@@ -1371,7 +1371,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 .is_some_and(|stmt| statement_hazards::DeclarationHazard::Discard.present(&[stmt]))
             {
                 let replacement = completion::selected_if_branch(selected, self.source, live);
-                self.push(it.span, replacement, "dead_branch");
+                self.push(
+                    it.span,
+                    plan.before_statement(replacement, self.source),
+                    "dead_branch",
+                );
             }
         }
         walk::walk_if_statement(self, it);
@@ -1446,8 +1450,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_while_statement(&mut self, it: &oxc_ast::ast::WhileStatement<'a>) {
         let live = self.completion.needs_value(it.span);
-        if let Some(text) = trivial_loops::never_entered_while(it) {
-            let text = if live { "void 0;".to_owned() } else { text };
+        if let Some(text) = trivial_loops::never_entered_while(it, self.source, live) {
             self.push(it.span, text, "never_entered_loop");
             return;
         }

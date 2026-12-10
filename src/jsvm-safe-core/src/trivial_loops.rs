@@ -3,7 +3,7 @@
 //! whose precise number of iterations is established by their own AST.
 
 use crate::{
-    completion, fragment,
+    completion, effectful_constant, fragment,
     statement_hazards::DeclarationHazard,
     value_eval::{inert_literal_value, known_bool},
 };
@@ -292,13 +292,15 @@ pub fn normalize_empty_if(
     ))
 }
 
-/// A pure false test never enters the body. Preserve hoisted declarations
-/// rather than discarding binding effects along with unreachable statements.
-pub fn never_entered_while(it: &WhileStatement<'_>) -> Option<String> {
-    if known_bool(&it.test) != Some(false) {
+/// A false normal test never enters the body, even if its evaluation runs
+/// user code or throws. Preserve the test and any hoisted body declarations.
+pub fn never_entered_while(it: &WhileStatement<'_>, source: &str, live: bool) -> Option<String> {
+    let plan = effectful_constant::condition_plan(&it.test)?;
+    if plan.truthiness || DeclarationHazard::Discard.present(&[&it.body]) {
         return None;
     }
-    (!DeclarationHazard::Discard.present(&[&it.body])).then_some("{}".to_owned())
+    let body = if live { "void 0;" } else { "{}" };
+    Some(plan.before_statement(body.to_owned(), source))
 }
 
 struct SingleIterationBody {
