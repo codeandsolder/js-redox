@@ -119,6 +119,82 @@ const BASES: &[(&str, &str)] = &[
         "single_iteration_while",
         "OUTER:{while(true){if(choice){emit('abrupt',7);break OUTER;}emit('body',-0);break;}}",
     ),
+    (
+        "never_entered_loop",
+        "for(emit('init',1);void emit('test',-0);emit('update',2)){emit('skip',9);}",
+    ),
+    (
+        "never_entered_loop",
+        "for(var q=emit('init',1);(emit('test',q),false);emit('update',2)){emit('skip',9);}",
+    ),
+    (
+        "never_entered_loop",
+        "for(let q=1,get=()=>q;(q=2,emit('clone',get()),false);emit('update',2)){emit('skip',9);}",
+    ),
+    (
+        "single_iteration_while",
+        "while(typeof emit('test',choice)){emit('body',-0);break;}",
+    ),
+    (
+        "single_iteration_while",
+        "while(typeof emit('test',choice)){if(choice)break;emit('body',-0);break;}",
+    ),
+    (
+        "single_iteration_for",
+        "for(emit('init',1);typeof emit('test',choice);emit('update',2)){emit('body',-0);break;}",
+    ),
+    (
+        "single_iteration_for",
+        "for(let q=1,get=()=>q;(q=2,emit('clone',get()),true);emit('update',2)){emit('body',q);break;}",
+    ),
+    (
+        "constant_switch",
+        "switch((emit('selector',choice),1)){case (emit('label',0),1):emit('body',-0);break;case emit('skip',2):;}",
+    ),
+    (
+        "constant_switch",
+        "switch(typeof emit('selector',choice)){case (emit('label',0),1):emit('skip',7);break;default:;}",
+    ),
+    (
+        "constant_switch",
+        "switch(2){case (emit('label',1),1):break;default:emit('fallback',-0);case (emit('later',3),3):;}",
+    ),
+    (
+        "boolean_switch_structured",
+        "switch(!choice){case typeof emit('label',choice):emit('skip',7);break;case (emit('yes',0),true):emit('body',-0);break;case false:;}",
+    ),
+    (
+        "boolean_switch_structured",
+        "switch(!choice){case (emit('yes-label',0),true):break;case (emit('no-label',1),false):emit('body',-0);break;case emit('skip',2):;}",
+    ),
+    (
+        "effect_statement_lowering",
+        "(emit('prefix',choice),choice?(emit('yes',choice),-0):(emit('no',choice),void 0));",
+    ),
+    (
+        "effect_statement_lowering",
+        "if(choice) (emit('yes',choice),emit('last',-0)); else (emit('no',choice),emit('last',0));",
+    ),
+    (
+        "effect_statement_lowering",
+        "var previous\n(emit('first',1),emit('last',-0));",
+    ),
+    (
+        "effect_statement_lowering",
+        "try{(emit('first',choice),choice?(()=>{throw -0})():emit('normal',7));}catch(e){emit('caught',e);}",
+    ),
+    (
+        "effect_statement_lowering",
+        "switch(choice){case true:(emit('first',1),emit('last',-0));break;default:(emit('first',0),emit('last',0));}",
+    ),
+    (
+        "effect_statement_lowering",
+        "(choice&&(emit('guard',choice),-0),emit('last',NaN));",
+    ),
+    (
+        "effect_statement_lowering",
+        "let q=0;(q=(emit('before',choice),emit('assigned',-0)));",
+    ),
 ];
 
 /// The same transform is observed in a direct statement list, through Empty

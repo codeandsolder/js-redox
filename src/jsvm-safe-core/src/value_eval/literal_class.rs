@@ -2,7 +2,7 @@
 //! constructing one of its instances.
 
 use super::{
-    LiteralTypes, Value, eval, exact_computed_property_key, inert_literal_facts,
+    ResultTypes, Value, eval, exact_computed_property_key, inert_literal_facts,
     inert_literal_value, literal_property_key,
 };
 use oxc_ast::ast::{
@@ -26,7 +26,7 @@ pub(super) fn inert_class_definition(class: &Class<'_>) -> bool {
 /// an independently safe prototype read. Fresh ordinary functions and
 /// proven inert class expressions have an own data prototype.
 fn inert_heritage(expression: &Expression<'_>) -> bool {
-    let permitted = LiteralTypes::NULL.union(LiteralTypes::FRESH_CONSTRUCTOR);
+    let permitted = ResultTypes::NULL.union(ResultTypes::CONSTRUCTOR);
     inert_literal_facts(expression).is_some_and(|facts| facts.types.subset_of(permitted))
         || matches!(eval(expression), Some(Value::Null))
 }
@@ -41,12 +41,12 @@ fn inert_class_key(key: &PropertyKey<'_>, is_static: bool) -> bool {
     let Some(facts) = inert_literal_facts(expression) else {
         return false;
     };
-    let primitive = LiteralTypes::ORDINARY_PRIMITIVE.union(LiteralTypes::BIGINT);
+    let primitive = ResultTypes::ORDINARY_PRIMITIVE.union(ResultTypes::BIGINT);
     if !facts.types.subset_of(primitive) {
         return false;
     }
     !is_static
-        || !facts.types.includes(LiteralTypes::STRING)
+        || !facts.types.includes(ResultTypes::STRING)
         || exact_computed_property_key(expression, eval).is_some_and(|name| name != "prototype")
 }
 
