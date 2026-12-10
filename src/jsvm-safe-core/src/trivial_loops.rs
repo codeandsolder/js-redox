@@ -446,9 +446,8 @@ pub fn bounded_for(
             return None;
         }
         format!(
-            "for ({};{};) {}",
+            "for ({};{test};) {}",
             fragment(source, decl.span),
-            test,
             fragment(source, it.body.span())
         )
     } else {
