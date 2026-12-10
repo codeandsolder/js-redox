@@ -335,6 +335,18 @@ const BASES: &[(&str, &str)] = &[
         "expression_prefix_lowering",
         "function f(){let obj={};let o=()=>{emit('base',choice);return obj};o().p=(emit('rhs',choice),-0);return obj.p;}f();",
     ),
+    (
+        "expression_prefix_lowering",
+        "function f(){let result;for(let i=0;i<2;i++){var x=emit('initial',i);result=x+(emit('prefix',choice),4);emit('result',result);}}f();",
+    ),
+    (
+        "!terminal_arrow_lowering",
+        "function* owner(){for(let i=0;i<2;i++){var x=emit('initial',i);yield ()=>x+(it.next(),0);}}const it=owner();const read=it.next().value;emit('observed',read());",
+    ),
+    (
+        "!terminal_return_lowering",
+        "function f(){var x=emit('initial',1);return x+(eval('x=2'),4);}f();",
+    ),
 ];
 
 /// The same transform is observed in a direct statement list, through Empty
@@ -365,7 +377,7 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
     let mut cases = Vec::new();
     let mut covered = BTreeMap::<&str, usize>::new();
     for &(family, base) in BASES {
-        let count = covered.entry(family).or_default();
+        let forbidden = family.strip_prefix('!');
         for source in contexts(base) {
             let result = deobfuscate_with_source_mode(
                 &source,
@@ -374,7 +386,15 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
                 &WorkBudget::unlimited("specialized-statement-completion-matrix"),
             )?
             .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
-            *count += result.transforms.get(family).copied().unwrap_or(0);
+            if let Some(forbidden) = forbidden {
+                assert!(
+                    !result.transforms.contains_key(forbidden),
+                    "unsafe {forbidden}: {source}"
+                );
+            } else {
+                *covered.entry(family).or_default() +=
+                    result.transforms.get(family).copied().unwrap_or(0);
+            }
             cases.push(json!([family, source, result.source]));
         }
     }
