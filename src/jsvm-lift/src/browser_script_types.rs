@@ -46,13 +46,12 @@ pub fn script_type_essence(value: Option<&str>) -> String {
 #[must_use = "Use the normalized type for script classification"]
 pub fn normalize_script_type(value: Option<&str>) -> String {
     let ty = script_type_essence(value);
-    if let Some((prefix, suffix)) = ty.split_once('-') {
-        if prefix.len() >= 16
-            && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && is_standard_executable_script_type(suffix)
-        {
-            return suffix.to_owned();
-        }
+    if let Some((prefix, suffix)) = ty.split_once('-')
+        && prefix.len() >= 16
+        && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && is_standard_executable_script_type(suffix)
+    {
+        return suffix.to_owned();
     }
     ty
 }

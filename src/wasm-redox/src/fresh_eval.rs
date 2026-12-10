@@ -1,8 +1,8 @@
 use serde::Serialize;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use waffle::{
-    entity::EntityRef, ConstVal, FrontendOptions, Func, ImportKind, InterpContext,
-    InterpMemoryAccessKind, InterpResult, Module, Operator, Table, ValueDef,
+    ConstVal, FrontendOptions, Func, ImportKind, InterpContext, InterpMemoryAccessKind,
+    InterpResult, Module, Operator, Table, ValueDef, entity::EntityRef,
 };
 use work_budget::{BudgetExceeded, WorkBudget};
 
@@ -316,7 +316,7 @@ pub fn evaluate_fresh_i32_sequence(
     if calls.is_empty() || fuel_limit_per_call == 0 {
         return Ok(failed(FreshEvalOutcome::InvalidRequest));
     }
-    if let Ok(report) = catch_unwind(AssertUnwindSafe(|| {
+    let result = catch_unwind(AssertUnwindSafe(|| {
         evaluate_sequence_inner(
             bytes,
             initial_table_grows,
@@ -324,7 +324,8 @@ pub fn evaluate_fresh_i32_sequence(
             fuel_limit_per_call,
             budget,
         )
-    })) {
+    }));
+    if let Ok(report) = result {
         report
     } else {
         budget.checkpoint()?;

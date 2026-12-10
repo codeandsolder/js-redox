@@ -1,14 +1,14 @@
 //! Graph storage and publication invariants shared by every evidence stage.
 
-use super::{digest_id, nonempty_string_field, SourceGraphSummary};
+use super::{SourceGraphSummary, digest_id, nonempty_string_field};
 use crate::{
-    analysis_artifacts::{write_artifact, SOURCE_GRAPH},
+    analysis_artifacts::{SOURCE_GRAPH, write_artifact},
     capture_project::CaptureManifest,
 };
-use anyhow::{ensure, Context, Result};
-use serde_json::{json, Map, Value};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Map, Value, json};
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::Path,
 };
 use work_budget::WorkBudget;
@@ -302,12 +302,16 @@ mod tests {
     fn unique_and_shared_identities_have_distinct_conflict_semantics() -> Result<()> {
         let mut graph = GraphBuilder::default();
         graph.insert_node("source:a", json!({"type":"resource","value":1}))?;
-        assert!(graph
-            .insert_node("source:a", json!({"type":"resource","value":1}))
-            .is_err());
-        assert!(graph
-            .intern_node("source:a", json!({"type":"resource","additional":true}))
-            .is_err());
+        assert!(
+            graph
+                .insert_node("source:a", json!({"type":"resource","value":1}))
+                .is_err()
+        );
+        assert!(
+            graph
+                .intern_node("source:a", json!({"type":"resource","additional":true}))
+                .is_err()
+        );
         assert_eq!(graph.node_value("source:a")["additional"], Value::Null);
         graph.intern_node(
             "source:b",
@@ -318,15 +322,19 @@ mod tests {
             json!({"type":"wasm_module","sha256":"full-a","unknown":42,"metadata":{"items":[1,2]}}),
         )?;
         graph.intern_node("source:b", json!({"type":"wasm_module","unknown":null}))?;
-        assert!(graph
-            .intern_node(
-                "source:b",
-                json!({"type":"wasm_module","sha256":"full-b","should_not_be_added":true})
-            )
-            .is_err());
-        assert!(graph
-            .intern_node("source:b", json!({"type":"runtime_script"}))
-            .is_err());
+        assert!(
+            graph
+                .intern_node(
+                    "source:b",
+                    json!({"type":"wasm_module","sha256":"full-b","should_not_be_added":true})
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .intern_node("source:b", json!({"type":"runtime_script"}))
+                .is_err()
+        );
         assert_eq!(
             graph.node_value("source:b"),
             &json!({"id":"source:b","type":"wasm_module","sha256":"full-a","unknown":42,"metadata":{"items":[1,2]}})
@@ -360,9 +368,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(witnesses, [json!(1), json!(2)]);
         for field in ["from", "to", "kind"] {
-            assert!(graph
-                .add_edge("a", "b", "reference", json!({(field):"spoofed"}))
-                .is_err());
+            assert!(
+                graph
+                    .add_edge("a", "b", "reference", json!({(field):"spoofed"}))
+                    .is_err()
+            );
         }
         assert!(graph.add_edge("a", "b", "reference", Value::Null).is_err());
         assert_eq!(graph.edges().len(), 4);

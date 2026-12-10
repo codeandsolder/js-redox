@@ -1,5 +1,5 @@
 use super::{
-    helper_recognition::{memory_slot_from_table_get, SemanticCallNames},
+    helper_recognition::{SemanticCallNames, memory_slot_from_table_get},
     ir::{i32_const, operator_family},
     scalar::{is_inlineable_scalar, render_scalar_family, reverse_bits_source},
     semantic_normalize::normalize_semantic_expression,
@@ -7,7 +7,7 @@ use super::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use waffle::{entity::EntityRef, Block, FunctionBody, Operator, Terminator, Value, ValueDef};
+use waffle::{Block, FunctionBody, Operator, Terminator, Value, ValueDef, entity::EntityRef};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -85,12 +85,11 @@ struct SemanticExpressionContext<'a> {
 }
 
 fn semantic_binding_leaf(binding: &str) -> SemanticExpression {
-    if let Some(hex) = binding.strip_prefix("0x") {
-        if hex.len() == 8 {
-            if let Ok(value) = u32::from_str_radix(hex, 16) {
-                return SemanticExpression::I32Const { value };
-            }
-        }
+    if let Some(hex) = binding.strip_prefix("0x")
+        && hex.len() == 8
+        && let Ok(value) = u32::from_str_radix(hex, 16)
+    {
+        return SemanticExpression::I32Const { value };
     }
     if let Some(index) = binding
         .strip_prefix("$arg")
@@ -118,13 +117,13 @@ fn build_semantic_expression(
     if let Some(binding) = context.bindings.get(&value) {
         return semantic_binding_leaf(binding);
     }
-    if Some(value) != context.expanded_runtime {
-        if let Some(name) = context.runtime_names.get(&value) {
-            return SemanticExpression::Runtime {
-                value: value.index(),
-                name: name.clone(),
-            };
-        }
+    if Some(value) != context.expanded_runtime
+        && let Some(name) = context.runtime_names.get(&value)
+    {
+        return SemanticExpression::Runtime {
+            value: value.index(),
+            name: name.clone(),
+        };
     }
     if let Some(constant) = i32_const(body, value) {
         return SemanticExpression::I32Const { value: constant };
@@ -367,17 +366,17 @@ fn discover_runtime_roots(
     if discovery.names.contains_key(&value) {
         return std::iter::once(value).collect();
     }
-    if let Some(source) = reverse_bits_source(body, value) {
-        if source != value {
-            return discover_runtime_roots(
-                body,
-                source,
-                bindings,
-                discovery,
-                depth.saturating_sub(1),
-                visiting,
-            );
-        }
+    if let Some(source) = reverse_bits_source(body, value)
+        && source != value
+    {
+        return discover_runtime_roots(
+            body,
+            source,
+            bindings,
+            discovery,
+            depth.saturating_sub(1),
+            visiting,
+        );
     }
     if depth == 0 || !visiting.insert(value) {
         return BTreeSet::new();

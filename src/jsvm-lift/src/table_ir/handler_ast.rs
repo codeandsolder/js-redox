@@ -6,14 +6,14 @@ use super::{ByteTransducerCandidate, PropertyStats};
 use anyhow::{Context, Result};
 use jsvm_safe_core::{BindingFacts, ReferenceIdentity};
 use oxc_ast::{
+    AstKind,
     ast::{
         ArrowFunctionExpression, AssignmentExpression, CallExpression, Class, Expression,
         FormalParameters, Function, MemberExpression, SimpleAssignmentTarget, Statement,
         UnaryExpression, VariableDeclaration, VariableDeclarationKind,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -259,12 +259,12 @@ impl Collector<'_> {
     }
 
     fn mutation(&mut self, member: &MemberExpression<'_>) {
-        if let MemberExpression::ComputedMemberExpression(computed) = member {
-            if let Some([property]) = self.expression_path(&computed.object).as_deref() {
-                self.property_stats(property).indexed_writes += 1;
-                if self.argument_reads.is_some() {
-                    self.indexed_write_spans.insert(member.span());
-                }
+        if let MemberExpression::ComputedMemberExpression(computed) = member
+            && let Some([property]) = self.expression_path(&computed.object).as_deref()
+        {
+            self.property_stats(property).indexed_writes += 1;
+            if self.argument_reads.is_some() {
+                self.indexed_write_spans.insert(member.span());
             }
         }
         match self.member_path(member).as_deref() {
@@ -420,16 +420,15 @@ impl<'a> Visit<'a> for Collector<'_> {
                     .and_then(|id| id.symbol_id.get()),
                 _ => None,
             };
-            if let Some(symbol) = symbol {
-                if self.facts.binding_has_stable_value(self.scoping, symbol)
-                    && declarator
-                        .init
-                        .as_ref()
-                        .and_then(|init| self.expression_path(init))
-                        .is_some_and(|path| path.is_empty())
-                {
-                    self.aliases.insert(symbol);
-                }
+            if let Some(symbol) = symbol
+                && self.facts.binding_has_stable_value(self.scoping, symbol)
+                && declarator
+                    .init
+                    .as_ref()
+                    .and_then(|init| self.expression_path(init))
+                    .is_some_and(|path| path.is_empty())
+            {
+                self.aliases.insert(symbol);
             }
             self.visit_variable_declarator(declarator);
         }
@@ -444,15 +443,13 @@ impl<'a> Visit<'a> for Collector<'_> {
                 assignment.right.without_parentheses(),
                 Expression::ObjectExpression(_)
             )
-        {
-            if let Some([property]) = assignment
+            && let Some([property]) = assignment
                 .left
                 .as_member_expression()
                 .and_then(|member| self.member_path(member))
                 .as_deref()
-            {
-                self.property_stats(property).object_writes += 1;
-            }
+        {
+            self.property_stats(property).object_writes += 1;
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -461,14 +458,13 @@ impl<'a> Visit<'a> for Collector<'_> {
         if !self.poller.poll(1) {
             return;
         }
-        if expression.operator.as_str() == "delete" {
-            if let Some(member) = expression
+        if expression.operator.as_str() == "delete"
+            && let Some(member) = expression
                 .argument
                 .without_parentheses()
                 .as_member_expression()
-            {
-                self.mutation(member);
-            }
+        {
+            self.mutation(member);
         }
         walk::walk_unary_expression(self, expression);
     }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
-use waffle::{entity::EntityRef, Block, FunctionBody, Terminator, Value, ValueDef};
+use waffle::{Block, FunctionBody, Terminator, Value, ValueDef, entity::EntityRef};
 
 pub(super) fn incoming_block_param_edges(
     body: &FunctionBody,

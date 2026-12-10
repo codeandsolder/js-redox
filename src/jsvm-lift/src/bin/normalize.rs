@@ -3,7 +3,7 @@ use clap::Parser as ClapParser;
 use jsvm_lift::pipeline::{BindingInfo, NormalizedOpcode, NormalizedPath, NormalizedVm, VmRoles};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
@@ -82,12 +82,11 @@ impl RenameVisitor<'_> {
 
 impl<'a> Visit<'a> for RenameVisitor<'_> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
-        if let AstKind::IdentifierReference(id) = kind {
-            if let Some(reference_id) = id.reference_id.get() {
-                if self.unresolved.contains(&reference_id.index()) {
-                    self.record(id.name.as_str(), id.span.start, id.span.end);
-                }
-            }
+        if let AstKind::IdentifierReference(id) = kind
+            && let Some(reference_id) = id.reference_id.get()
+            && self.unresolved.contains(&reference_id.index())
+        {
+            self.record(id.name.as_str(), id.span.start, id.span.end);
         }
     }
 

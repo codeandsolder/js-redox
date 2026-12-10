@@ -5,11 +5,11 @@
 //! bytes or output path. Candidate links must preserve every possible owner.
 
 use super::{
-    array_field, field, nonempty_string_field, required_u64, string_field, u64_field, GraphBuilder,
+    GraphBuilder, array_field, field, nonempty_string_field, required_u64, string_field, u64_field,
 };
 use crate::capture_project::CaptureManifest;
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 use work_budget::WorkBudget;
@@ -427,9 +427,11 @@ mod tests {
             graph.node_value("resource:4")["url"],
             "https://example.test/first.js"
         );
-        assert!(graph
-            .captured_targets("https://example.test/second.js")
-            .is_none());
+        assert!(
+            graph
+                .captured_targets("https://example.test/second.js")
+                .is_none()
+        );
     }
 
     #[test]
@@ -459,9 +461,11 @@ mod tests {
         let mut index = InlineSourceIndex::default();
         index.insert("resources/shared.js", 3, 1, "inline:3:1".into())?;
         index.insert("resources/shared.js", 3, 2, "inline:3:2".into())?;
-        assert!(index
-            .for_record(&json!({"raw_path":"resources/shared.js"}))
-            .is_none());
+        assert!(
+            index
+                .for_record(&json!({"raw_path":"resources/shared.js"}))
+                .is_none()
+        );
         assert_eq!(
             index.for_record(&json!({
                 "raw_path":"resources/shared.js","resource_id":3,"ordinal":2
@@ -469,12 +473,16 @@ mod tests {
             Some("inline:3:2".into())
         );
         let error = index.insert("resources/other.js", 3, 2, "inline:3:2".into());
-        assert!(error.as_ref().is_err_and(|error| error
-            .to_string()
-            .contains("duplicate inline script site (3, 2)")));
-        assert!(index
-            .for_record(&json!({"raw_path":"resources/other.js"}))
-            .is_none());
+        assert!(error.as_ref().is_err_and(|error| {
+            error
+                .to_string()
+                .contains("duplicate inline script site (3, 2)")
+        }));
+        assert!(
+            index
+                .for_record(&json!({"raw_path":"resources/other.js"}))
+                .is_none()
+        );
         Ok(())
     }
 

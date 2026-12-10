@@ -5,7 +5,7 @@
 //! and uses `encoding_rs` for WHATWG-compatible decoding instead of assuming
 //! every captured body is a Rust UTF-8 `String`.
 
-use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,10 +244,10 @@ fn sniff_html_meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
                 _ => {}
             }
         }
-        if let (Some(encoding), Some(needs_pragma)) = (charset, need_pragma) {
-            if !needs_pragma || got_pragma {
-                return Some(encoding);
-            }
+        if let (Some(encoding), Some(needs_pragma)) = (charset, need_pragma)
+            && (!needs_pragma || got_pragma)
+        {
+            return Some(encoding);
         }
         i = end + 1;
     }
@@ -394,7 +394,7 @@ pub fn decode_script(bytes: &[u8], context: ScriptDecodeContext<'_>) -> DecodedS
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_script, DecodeSource, ScriptDecodeContext, ScriptKind};
+    use super::{DecodeSource, ScriptDecodeContext, ScriptKind, decode_script};
 
     #[test]
     fn module_invalid_utf8_uses_replacement_without_failing() {

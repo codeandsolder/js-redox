@@ -1,13 +1,13 @@
-use crate::rewrite::{apply, Counts, Replacement};
+use crate::rewrite::{Counts, Replacement, apply};
 use crate::string_exposure::static_string_exposure_pass;
-use crate::value_eval::{string_literal_value, Value};
+use crate::value_eval::{Value, string_literal_value};
 use crate::{
-    array_element, decode_base91_ascii, parse_as, source_type_candidates,
-    statically_resolved_symbol, SafeSourceMode,
+    SafeSourceMode, array_element, decode_base91_ascii, parse_as, source_type_candidates,
+    statically_resolved_symbol,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{SourceType, Span};
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
@@ -104,29 +104,29 @@ impl<'a> Visit<'a> for FunctionCollector<'_> {
     ) {
         if let Some(body_scope) = function.scope_id.get() {
             self.scope_spans.insert(body_scope, function.span);
-            if let Some(id) = &function.id {
-                if let Some(symbol) = id.symbol_id.get() {
-                    let params = function
-                        .params
-                        .items
-                        .iter()
-                        .filter_map(|param| match &param.pattern {
-                            BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
-                            _ => None,
-                        })
-                        .collect();
-                    self.functions.push(FunctionInfo {
-                        symbol,
-                        name: id.name.to_string(),
-                        params,
-                        span: function.span,
-                        owner_scope: owning_function_scope(
-                            self.scoping,
-                            self.scoping.symbol_scope_id(symbol),
-                        ),
-                        body_scope,
-                    });
-                }
+            if let Some(id) = &function.id
+                && let Some(symbol) = id.symbol_id.get()
+            {
+                let params = function
+                    .params
+                    .items
+                    .iter()
+                    .filter_map(|param| match &param.pattern {
+                        BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                self.functions.push(FunctionInfo {
+                    symbol,
+                    name: id.name.to_string(),
+                    params,
+                    span: function.span,
+                    owner_scope: owning_function_scope(
+                        self.scoping,
+                        self.scoping.symbol_scope_id(symbol),
+                    ),
+                    body_scope,
+                });
             }
         }
         walk::walk_function(self, function, flags);
@@ -150,16 +150,15 @@ struct FunctionCallCollector<'s> {
 
 impl<'a> Visit<'a> for FunctionCallCollector<'_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if let Expression::Identifier(callee) = &call.callee {
-            if let Some(reference) = callee.reference_id.get() {
-                if let Some(symbol) = statically_resolved_symbol(self.scoping, reference) {
-                    let caller = owning_function_scope(
-                        self.scoping,
-                        self.scoping.get_reference(reference).scope_id(),
-                    );
-                    self.calls.entry(caller).or_default().insert(symbol);
-                }
-            }
+        if let Expression::Identifier(callee) = &call.callee
+            && let Some(reference) = callee.reference_id.get()
+            && let Some(symbol) = statically_resolved_symbol(self.scoping, reference)
+        {
+            let caller = owning_function_scope(
+                self.scoping,
+                self.scoping.get_reference(reference).scope_id(),
+            );
+            self.calls.entry(caller).or_default().insert(symbol);
         }
         walk::walk_call_expression(self, call);
     }
@@ -222,70 +221,63 @@ fn argument_number(argument: &Argument<'_>) -> Option<f64> {
 
 impl<'a> Visit<'a> for ProviderCollector<'_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left {
-                if let Expression::CallExpression(call) = &assignment.right {
-                    if !call.optional && call.arguments.len() == 2 {
-                        if let Expression::Identifier(rotator) = &call.callee {
-                            if let Argument::ArrayExpression(array) = &call.arguments[0] {
-                                let provider_reference = target.reference_id.get();
-                                let provider_symbol = provider_reference.and_then(|reference| {
-                                    statically_resolved_symbol(self.scoping, reference)
-                                });
-                                let owner_scope = provider_reference.map(|reference| {
-                                    owning_function_scope(
-                                        self.scoping,
-                                        self.scoping.get_reference(reference).scope_id(),
-                                    )
-                                });
-                                let rotator_symbol =
-                                    rotator.reference_id.get().and_then(|reference| {
-                                        statically_resolved_symbol(self.scoping, reference)
-                                    });
-                                let values = array
-                                    .elements
-                                    .iter()
-                                    .map(array_element)
-                                    .map(|value| match value {
-                                        Some(Value::String(value)) => Some(value),
-                                        _ => None,
-                                    })
-                                    .collect::<Option<Vec<_>>>();
-                                let rotation = argument_number(&call.arguments[1])
-                                    .filter(|value| {
-                                        value.is_finite() && *value >= 0.0 && value.fract() == 0.0
-                                    })
-                                    .and_then(crate::exact_usize);
-                                if let (
-                                    Some(provider_symbol),
-                                    Some(rotator_symbol),
-                                    Some(values),
-                                    Some(rotation),
-                                    Some(owner_scope),
-                                ) = (
-                                    provider_symbol,
-                                    rotator_symbol,
-                                    values,
-                                    rotation,
-                                    owner_scope,
-                                ) {
-                                    if !values.is_empty() {
-                                        self.providers.push(ProviderTable {
-                                            provider: target.name.to_string(),
-                                            provider_symbol,
-                                            rotator_symbol,
-                                            rotation: rotation % values.len(),
-                                            values,
-                                            assignment_start: assignment.span.start as usize,
-                                            assignment_end: assignment.span.end as usize,
-                                            owner_scope,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if assignment.operator.as_str() == "="
+            && let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left
+            && let Expression::CallExpression(call) = &assignment.right
+            && !call.optional
+            && call.arguments.len() == 2
+            && let Expression::Identifier(rotator) = &call.callee
+            && let Argument::ArrayExpression(array) = &call.arguments[0]
+        {
+            let provider_reference = target.reference_id.get();
+            let provider_symbol = provider_reference
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            let owner_scope = provider_reference.map(|reference| {
+                owning_function_scope(
+                    self.scoping,
+                    self.scoping.get_reference(reference).scope_id(),
+                )
+            });
+            let rotator_symbol = rotator
+                .reference_id
+                .get()
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            let values = array
+                .elements
+                .iter()
+                .map(array_element)
+                .map(|value| match value {
+                    Some(Value::String(value)) => Some(value),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            let rotation = argument_number(&call.arguments[1])
+                .filter(|value| value.is_finite() && *value >= 0.0 && value.fract() == 0.0)
+                .and_then(crate::exact_usize);
+            if let (
+                Some(provider_symbol),
+                Some(rotator_symbol),
+                Some(values),
+                Some(rotation),
+                Some(owner_scope),
+            ) = (
+                provider_symbol,
+                rotator_symbol,
+                values,
+                rotation,
+                owner_scope,
+            ) && !values.is_empty()
+            {
+                self.providers.push(ProviderTable {
+                    provider: target.name.to_string(),
+                    provider_symbol,
+                    rotator_symbol,
+                    rotation: rotation % values.len(),
+                    values,
+                    assignment_start: assignment.span.start as usize,
+                    assignment_end: assignment.span.end as usize,
+                    owner_scope,
+                });
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -542,12 +534,10 @@ fn semantic_affine_base91_signature_matches(
 
     if let Ok(pattern) = Regex::new(&format!(
         r"&\s*({affine})\s*\)\s*>\s*88\s*\?\s*({affine})\s*:\s*14"
-    )) {
-        if let Some(captures) = pattern.captures(&partial) {
-            if !constrain(&captures[1], 8191) || !constrain(&captures[2], 13) {
-                return false;
-            }
-        }
+    )) && let Some(captures) = pattern.captures(&partial)
+        && (!constrain(&captures[1], 8191) || !constrain(&captures[2], 13))
+    {
+        return false;
     }
     if let Ok(pattern) = Regex::new(&format!(r"\.push\s*\([^()]*&\s*({affine})\s*\)")) {
         for captures in pattern.captures_iter(&partial) {
@@ -646,33 +636,30 @@ struct WrapperLinkCollector<'s> {
 
 impl<'a> Visit<'a> for WrapperLinkCollector<'_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if !call.optional && !call.arguments.is_empty() {
-            if let Expression::Identifier(transform) = &call.callee {
-                if let Some(Argument::ComputedMemberExpression(member)) = call.arguments.first() {
-                    if !member.optional {
-                        if let Expression::Identifier(provider) = &member.object {
-                            let transform_reference = transform.reference_id.get();
-                            let transform_symbol = transform_reference.and_then(|reference| {
-                                statically_resolved_symbol(self.scoping, reference)
-                            });
-                            let scope = transform_reference
-                                .map(|reference| self.scoping.get_reference(reference).scope_id());
-                            let provider_symbol =
-                                provider.reference_id.get().and_then(|reference| {
-                                    statically_resolved_symbol(self.scoping, reference)
-                                });
-                            if let (Some(transform_symbol), Some(provider_symbol), Some(scope)) =
-                                (transform_symbol, provider_symbol, scope)
-                            {
-                                self.links.push(WrapperLink {
-                                    scope,
-                                    provider_symbol,
-                                    transform_symbol,
-                                });
-                            }
-                        }
-                    }
-                }
+        if !call.optional
+            && !call.arguments.is_empty()
+            && let Expression::Identifier(transform) = &call.callee
+            && let Some(Argument::ComputedMemberExpression(member)) = call.arguments.first()
+            && !member.optional
+            && let Expression::Identifier(provider) = &member.object
+        {
+            let transform_reference = transform.reference_id.get();
+            let transform_symbol = transform_reference
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            let scope = transform_reference
+                .map(|reference| self.scoping.get_reference(reference).scope_id());
+            let provider_symbol = provider
+                .reference_id
+                .get()
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            if let (Some(transform_symbol), Some(provider_symbol), Some(scope)) =
+                (transform_symbol, provider_symbol, scope)
+            {
+                self.links.push(WrapperLink {
+                    scope,
+                    provider_symbol,
+                    transform_symbol,
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -849,32 +836,30 @@ impl Base91CallCollector<'_, '_> {
 
 impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if !call.optional && call.arguments.len() == 1 && !call.arguments[0].is_spread() {
-            if let Expression::Identifier(callee) = &call.callee {
-                let decoder_symbol = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
-                if let Some(decoder) = decoder_symbol.and_then(|symbol| self.decoders.get(&symbol))
-                {
-                    if let Some(raw) = self.raw_argument(&call.arguments[0]) {
-                        if let Some(encoded) = decoder.provider.values.get(raw) {
-                            if let Some(decoded) = decode_base91_ascii(encoded, &decoder.alphabet) {
-                                if let Ok(text) = serde_json::to_string(&decoded) {
-                                    self.replacements.push(Replacement {
-                                        start: call.span.start as usize,
-                                        end: call.span.end as usize,
-                                        text,
-                                        kind: "base91_decoder_call",
-                                        arithmetic_state_proof: None,
-                                    });
-                                    *self.counts.entry(decoder.decoder_symbol).or_default() += 1;
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
+        if !call.optional
+            && call.arguments.len() == 1
+            && !call.arguments[0].is_spread()
+            && let Expression::Identifier(callee) = &call.callee
+        {
+            let decoder_symbol = callee
+                .reference_id
+                .get()
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            if let Some(decoder) = decoder_symbol.and_then(|symbol| self.decoders.get(&symbol))
+                && let Some(raw) = self.raw_argument(&call.arguments[0])
+                && let Some(encoded) = decoder.provider.values.get(raw)
+                && let Some(decoded) = decode_base91_ascii(encoded, &decoder.alphabet)
+                && let Ok(text) = serde_json::to_string(&decoded)
+            {
+                self.replacements.push(Replacement {
+                    start: call.span.start as usize,
+                    end: call.span.end as usize,
+                    text,
+                    kind: "base91_decoder_call",
+                    arithmetic_state_proof: None,
+                });
+                *self.counts.entry(decoder.decoder_symbol).or_default() += 1;
+                return;
             }
         }
         walk::walk_call_expression(self, call);

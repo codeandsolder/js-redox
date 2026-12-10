@@ -5,14 +5,14 @@
 //! identify the source of a later debugger witness.
 
 use super::{
-    array_field, compact_key, digest_id, field, nonempty_string_field, string_field, GraphBuilder,
+    GraphBuilder, array_field, compact_key, digest_id, field, nonempty_string_field, string_field,
 };
 use crate::{
     runtime_coverage::{PositiveCoverageWitness, RuntimeCoverageIndex},
-    runtime_identity::{script_id_text, session_name, IdentityState, ScriptIdentityIndex},
+    runtime_identity::{IdentityState, ScriptIdentityIndex, script_id_text, session_name},
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// CDP script IDs are scoped to their session. Store full source digests,
@@ -234,10 +234,10 @@ impl GenerationParent<'_> {
         let claimed = self.claimed_digest();
         let (digest, basis) = match (registered, claimed) {
             (Some(IdentityState::Conflict), _) => {
-                return GenerationParentResolution::Unresolved("conflicting_script_instance")
+                return GenerationParentResolution::Unresolved("conflicting_script_instance");
             }
             (Some(IdentityState::Unique(registered)), Some(claimed)) if registered != claimed => {
-                return GenerationParentResolution::Unresolved("conflicting_parent_digest")
+                return GenerationParentResolution::Unresolved("conflicting_parent_digest");
             }
             (Some(IdentityState::Unique(registered)), _) => (
                 registered.as_str(),
@@ -253,7 +253,7 @@ impl GenerationParent<'_> {
                     GenerationParentResolution::UrlOnly
                 } else {
                     GenerationParentResolution::Unresolved("parent_source_unavailable")
-                }
+                };
             }
         };
         captured_runtime_source(graph, digest).map_or(
@@ -692,9 +692,11 @@ mod tests {
             &BTreeMap::new(),
             &budget,
         );
-        assert!(result.err().is_some_and(|error| error
-            .to_string()
-            .contains("runtime graph node ID collision")));
+        assert!(result.err().is_some_and(|error| {
+            error
+                .to_string()
+                .contains("runtime graph node ID collision")
+        }));
     }
     #[test]
     fn generation_resolution_uses_complete_runtime_inventory_and_full_digest() -> Result<()> {
@@ -753,13 +755,17 @@ mod tests {
                 && edge["kind"] == "runtime_generated_code_unresolved"
                 && edge["exact_parent_source_identity"] == false));
         }
-        assert!(edges
-            .iter()
-            .any(|edge| edge["kind"] == "runtime_generated_code_candidate"
-                && edge["identity_basis"] == "url_only"));
-        assert!(edges
-            .iter()
-            .all(|edge| edge["from"].as_str().is_some_and(|id| graph.has_node(id))));
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge["kind"] == "runtime_generated_code_candidate"
+                    && edge["identity_basis"] == "url_only")
+        );
+        assert!(
+            edges
+                .iter()
+                .all(|edge| edge["from"].as_str().is_some_and(|id| graph.has_node(id)))
+        );
         assert!(captured_runtime_source(&graph, &absent).is_none());
         Ok(())
     }

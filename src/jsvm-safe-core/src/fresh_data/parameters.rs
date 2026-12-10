@@ -5,11 +5,11 @@
 //! patterns use the ordinary heap lookup and enumerable-copy machinery.
 //! Array patterns require iterator proofs, not assumptions about intrinsics.
 use super::{
-    cells::CellId, heap::charge, patterns::ObjectPatternSource, AllocationKind, Analyzer,
-    Environment, Fact, OwnData, Value,
+    AllocationKind, Analyzer, Environment, Fact, OwnData, Value, cells::CellId, heap::charge,
+    patterns::ObjectPatternSource,
 };
 use oxc_ast::ast::{
-    ArrayPattern, BindingPattern, Expression, FormalParameters, ObjectPattern,
+    ArrayPattern, ArrayPatternElement, BindingPattern, Expression, FormalParameters, ObjectPattern,
     VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_span::GetSpan;
@@ -34,7 +34,7 @@ fn pattern_has_expression(pattern: &BindingPattern<'_>) -> bool {
             pattern
                 .elements
                 .iter()
-                .flatten()
+                .filter_map(ArrayPatternElement::as_binding_pattern)
                 .any(pattern_has_expression)
                 || pattern
                     .rest
@@ -129,7 +129,10 @@ impl Analyzer<'_, '_> {
     ) -> Option<()> {
         self.iterator_pattern(
             source,
-            pattern.elements.iter(),
+            pattern
+                .elements
+                .iter()
+                .map(ArrayPatternElement::as_binding_pattern),
             environment,
             |analyzer, element, path| {
                 let mut next = Vec::new();

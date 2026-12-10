@@ -27,12 +27,11 @@ pub fn document_base(html: &str, final_url: &Url) -> Url {
             break;
         };
         let attrs = parse_attrs(&html[start..=end]);
-        if let Some(href) = attrs.get("href") {
-            if let Ok(candidate) = final_url.join(href) {
-                if matches!(candidate.scheme(), "http" | "https") {
-                    return candidate;
-                }
-            }
+        if let Some(href) = attrs.get("href")
+            && let Ok(candidate) = final_url.join(href)
+            && matches!(candidate.scheme(), "http" | "https")
+        {
+            return candidate;
         }
         from = end + 1;
     }
@@ -67,17 +66,17 @@ pub fn script_preload_links(html: &str) -> Vec<(String, &'static str)> {
             && attrs
                 .get("as")
                 .is_some_and(|value| value.eq_ignore_ascii_case("script"));
-        if modulepreload || script_preload {
-            if let Some(url) = attrs.get("href") {
-                urls.push((
-                    url.clone(),
-                    if modulepreload {
-                        "modulepreload"
-                    } else {
-                        "script_preload"
-                    },
-                ));
-            }
+        if (modulepreload || script_preload)
+            && let Some(url) = attrs.get("href")
+        {
+            urls.push((
+                url.clone(),
+                if modulepreload {
+                    "modulepreload"
+                } else {
+                    "script_preload"
+                },
+            ));
         }
         from = end + 1;
     }

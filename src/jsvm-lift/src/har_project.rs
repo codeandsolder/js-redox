@@ -42,7 +42,7 @@ mod tests {
     fn har_archive_preserves_colliding_file_and_directory_paths() -> anyhow::Result<()> {
         use crate::{
             analysis_budget::AnalysisBudgets,
-            capture_import::{import_capture_project, CaptureImportOptions},
+            capture_import::{CaptureImportOptions, import_capture_project},
             capture_project::load_manifest,
             sha256_hex,
         };

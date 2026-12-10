@@ -1,17 +1,17 @@
 mod context;
 
 use crate::{
-    analysis_artifacts::{load_artifact, write_artifact, IMPORT_MAPS, JS_REFERENCES, SOURCE_INDEX},
-    analysis_budget::{recoverable_unit_error, AnalysisBudgets, AnalysisOperation},
-    capture_project::{load_manifest, CaptureManifest},
+    analysis_artifacts::{IMPORT_MAPS, JS_REFERENCES, SOURCE_INDEX, load_artifact, write_artifact},
+    analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
+    capture_project::{CaptureManifest, load_manifest},
     content_dedup::{default_jobs, sha256_path},
-    import_map::{join_url, merge_import_map, parse_import_map, ImportMap},
+    import_map::{ImportMap, join_url, merge_import_map, parse_import_map},
     js_refs::extract_js_references,
 };
 use anyhow::{Context, Result};
-use rayon::{prelude::*, ThreadPoolBuilder};
+use rayon::{ThreadPoolBuilder, prelude::*};
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -400,25 +400,24 @@ impl ReferenceInventory {
         let row_id = self.rows.len();
         // Inline scripts share the parent document URL; runtime scripts can
         // advertise a URL without being captured network response instances.
-        if row.get("origin").and_then(Value::as_str) == Some("resource") {
-            if let Some(url) = row
+        if row.get("origin").and_then(Value::as_str) == Some("resource")
+            && let Some(url) = row
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|url| !url.is_empty())
-            {
-                self.units_by_url
-                    .entry(url.to_owned())
-                    .or_default()
-                    .push(row_id);
-            }
+        {
+            self.units_by_url
+                .entry(url.to_owned())
+                .or_default()
+                .push(row_id);
         }
-        if let Some(raw) = row.get("raw_path").and_then(Value::as_str) {
-            if !raw.is_empty() {
-                self.units_by_raw
-                    .entry(raw.to_owned())
-                    .or_default()
-                    .push(row_id);
-            }
+        if let Some(raw) = row.get("raw_path").and_then(Value::as_str)
+            && !raw.is_empty()
+        {
+            self.units_by_raw
+                .entry(raw.to_owned())
+                .or_default()
+                .push(row_id);
         }
         self.rows.push(row);
         Ok(())

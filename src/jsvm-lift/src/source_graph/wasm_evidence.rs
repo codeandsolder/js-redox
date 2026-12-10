@@ -3,9 +3,9 @@
 //! Resource and inline-script origins preserve exact capture identity. Unknown
 //! or incomplete origin descriptions remain unlinked rather than guessed.
 
-use super::{array_field, bool_field, field, string_field, u64_field, GraphBuilder};
+use super::{GraphBuilder, array_field, bool_field, field, string_field, u64_field};
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use work_budget::WorkBudget;
 
 /// Materialize captured and statically recovered WebAssembly module origins.
@@ -120,10 +120,12 @@ mod tests {
                 "missing {kind} edge from {from}"
             );
         }
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["from"] == "resource:99" || edge["from"] == "inline:3:0"));
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["from"] == "resource:99" || edge["from"] == "inline:3:0")
+        );
         Ok(())
     }
 
@@ -145,12 +147,14 @@ mod tests {
         )?;
         assert_eq!(graph.node_count(), 1);
         assert!(graph.edges().is_empty());
-        assert!(seed_static_wasm_modules(
-            &mut GraphBuilder::default(),
-            &json!({"modules":[{"origins":[]}]}),
-            &budget()
-        )
-        .is_err());
+        assert!(
+            seed_static_wasm_modules(
+                &mut GraphBuilder::default(),
+                &json!({"modules":[{"origins":[]}]}),
+                &budget()
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

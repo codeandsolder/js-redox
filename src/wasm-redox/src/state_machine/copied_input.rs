@@ -6,8 +6,8 @@ use super::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use waffle::{
-    cfg::CFGInfo, entity::EntityRef, Block, Func, FunctionBody, ImportKind, Module, Operator,
-    SideEffect, Value, ValueDef,
+    Block, Func, FunctionBody, ImportKind, Module, Operator, SideEffect, Value, ValueDef,
+    cfg::CFGInfo, entity::EntityRef,
 };
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -517,11 +517,7 @@ fn function_return_trailing_zero_bits(
                 &mut visiting_values,
             ));
         }
-        if found {
-            result
-        } else {
-            0
-        }
+        if found { result } else { 0 }
     });
     visiting_functions.remove(&function);
     function_cache.insert(function, bits);
@@ -867,14 +863,13 @@ impl MemoryBarrierAnalyzer<'_, '_, '_> {
         let value = self.body.resolve_alias(instruction);
         match &self.body.values[value] {
             ValueDef::Operator(Operator::Call { function_index }, args, _) => {
-                if let Some(imported) = self.names.externref_length_import(*function_index) {
-                    if matches!(&self.body.arg_pool[*args], [slot] if same_origin(self.body, *slot, self.source_slot))
-                    {
-                        return MemoryBarrierSummary {
-                            source_length_imports: BTreeSet::from([imported.index()]),
-                            ..MemoryBarrierSummary::default()
-                        };
-                    }
+                if let Some(imported) = self.names.externref_length_import(*function_index)
+                    && matches!(&self.body.arg_pool[*args], [slot] if same_origin(self.body, *slot, self.source_slot))
+                {
+                    return MemoryBarrierSummary {
+                        source_length_imports: BTreeSet::from([imported.index()]),
+                        ..MemoryBarrierSummary::default()
+                    };
                 }
                 let summary = self.function(*function_index);
                 if self.module.funcs[*function_index].body().is_some() && !summary.is_empty() {

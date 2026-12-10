@@ -5,15 +5,15 @@
 //! and is then passed through the existing JS deobfuscator. This is useful
 //! program recovery, not an independently runnable replacement module.
 use crate::source_tree_callflow::{CallerView, ResolvedCallEdge};
-use anyhow::{ensure, Result};
-use jsvm_safe_core::{eval_static_primitive_with_resolver, StaticPrimitiveValue};
+use anyhow::{Result, ensure};
+use jsvm_safe_core::{StaticPrimitiveValue, eval_static_primitive_with_resolver};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Expression, FormalParameters, Function,
     IdentifierReference, NewExpression, Statement, VariableDeclaration, VariableDeclarationKind,
     WithStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{operator::UnaryOperator, scope::ScopeFlags, symbol::SymbolId};
@@ -69,31 +69,31 @@ struct LiteralCallCollector<'s> {
 
 impl<'a> Visit<'a> for LiteralCallCollector<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = unparen(&call.callee) {
-                let unresolved = callee.reference_id.get().is_some_and(|reference| {
-                    self.scoping.get_reference(reference).symbol_id().is_none()
-                });
-                if unresolved {
-                    // Once a spread is encountered, subsequent source
-                    // argument indexes no longer identify formal parameters:
-                    // the spread can contribute any number of values.
-                    let constants = call
-                        .arguments
-                        .iter()
-                        .take_while(|argument| !matches!(argument, Argument::SpreadElement(_)))
-                        .enumerate()
-                        .filter_map(|(index, argument)| {
-                            literal_argument(argument, self.source).map(|literal| (index, literal))
-                        })
-                        .collect::<Vec<_>>();
-                    if !constants.is_empty() {
-                        self.calls.push(LiteralCall {
-                            helper: callee.name.to_string(),
-                            constants,
-                            span: call.span,
-                        });
-                    }
+        if !call.optional
+            && let Expression::Identifier(callee) = unparen(&call.callee)
+        {
+            let unresolved = callee.reference_id.get().is_some_and(|reference| {
+                self.scoping.get_reference(reference).symbol_id().is_none()
+            });
+            if unresolved {
+                // Once a spread is encountered, subsequent source
+                // argument indexes no longer identify formal parameters:
+                // the spread can contribute any number of values.
+                let constants = call
+                    .arguments
+                    .iter()
+                    .take_while(|argument| !matches!(argument, Argument::SpreadElement(_)))
+                    .enumerate()
+                    .filter_map(|(index, argument)| {
+                        literal_argument(argument, self.source).map(|literal| (index, literal))
+                    })
+                    .collect::<Vec<_>>();
+                if !constants.is_empty() {
+                    self.calls.push(LiteralCall {
+                        helper: callee.name.to_string(),
+                        constants,
+                        span: call.span,
+                    });
                 }
             }
         }
@@ -814,10 +814,10 @@ fn root_function_params<'a>(program: &'a oxc_ast::ast::Program<'a>) -> Option<Fu
         if item.initializer.is_some() {
             continue;
         }
-        if let BindingPattern::BindingIdentifier(id) = &item.pattern {
-            if let Some(symbol) = id.symbol_id.get() {
-                params.insert(index, symbol);
-            }
+        if let BindingPattern::BindingIdentifier(id) = &item.pattern
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            params.insert(index, symbol);
         }
     }
     Some(FunctionCandidate { params })
@@ -843,10 +843,9 @@ impl<'a> Visit<'a> for ParameterReferences<'_> {
             .reference_id
             .get()
             .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+            && let Some(literal) = self.target.get(&symbol)
         {
-            if let Some(literal) = self.target.get(&symbol) {
-                self.edits.push((id.span, format!("({literal})")));
-            }
+            self.edits.push((id.span, format!("({literal})")));
         }
     }
 
@@ -979,7 +978,7 @@ pub fn specialize_calls(
 mod tests {
     use super::{literal_calls, specialize_function, specialize_resolved_call_graph};
     use crate::source_tree_callflow::reconstruct_caller_views;
-    use anyhow::{anyhow, Result};
+    use anyhow::{Result, anyhow};
 
     #[test]
     fn function_call_wrapper_propagates_literal_selectors_to_true_leaf() -> Result<()> {
@@ -1259,9 +1258,11 @@ mod tests {
                 [(0, "3".into()), (1, "4".into())],
             ],
         );
-        assert!(pairs
-            .iter()
-            .all(|pair| pair[0].1 != "1" || pair[1].1 == "2"));
+        assert!(
+            pairs
+                .iter()
+                .all(|pair| pair[0].1 != "1" || pair[1].1 == "2")
+        );
         Ok(())
     }
 
@@ -1302,9 +1303,11 @@ mod tests {
         let src = "const leaf=(value)=>value;          const left=(x)=>{leaf(x);return right(x);};          const right=(x)=>left(x);          const api={};api.run=()=>left(7);";
         let views = reconstruct_caller_views(src, Some("run"))?;
         let variants = specialize_resolved_call_graph(src, &views)?;
-        assert!(variants
-            .iter()
-            .any(|variant| { variant.helper == "leaf" && variant.constants == [(0, "7".into())] }));
+        assert!(
+            variants.iter().any(|variant| {
+                variant.helper == "leaf" && variant.constants == [(0, "7".into())]
+            })
+        );
         assert!(variants.len() < 10, "{variants:?}");
         Ok(())
     }
@@ -1451,9 +1454,11 @@ mod tests {
         let specializations =
             super::specialize_calls(&[("handler.js".into(), source.into())], &helpers)?;
         assert_eq!(specializations.len(), 3, "{specializations:?}");
-        assert!(specializations
-            .iter()
-            .any(|specialization| { specialization.arguments == [(0, "8".into())] }));
+        assert!(
+            specializations
+                .iter()
+                .any(|specialization| { specialization.arguments == [(0, "8".into())] })
+        );
         assert!(!specializations.iter().any(|specialization| {
             specialization.arguments == [(1, "16".into()), (2, "16".into())]
         }));
@@ -1475,8 +1480,7 @@ mod tests {
 
     #[test]
     fn ignores_arguments_of_nested_ordinary_function_but_not_arrow() -> Result<()> {
-        let own_arguments =
-            "const M=function(selector,value){const nested=function(){return arguments[0];};return selector+nested(value);};";
+        let own_arguments = "const M=function(selector,value){const nested=function(){return arguments[0];};return selector+nested(value);};";
         let fixed = specialize_function(own_arguments, &[(0, "68".into())])?
             .ok_or_else(|| anyhow!("nested arguments should not alias outer parameters"))?;
         assert!(fixed.contains("return (68)+nested(value)"), "{fixed}");
@@ -1488,8 +1492,7 @@ mod tests {
 
         // A nested direct eval can still resolve or modify an enclosing
         // function parameter. Preserve the previous dynamic-scope veto.
-        let nested_eval =
-            "const M=function(selector){const nested=function(){eval('selector=9')};return selector+nested();};";
+        let nested_eval = "const M=function(selector){const nested=function(){eval('selector=9')};return selector+nested();};";
         assert!(specialize_function(nested_eval, &[(0, "68".into())])?.is_none());
         Ok(())
     }

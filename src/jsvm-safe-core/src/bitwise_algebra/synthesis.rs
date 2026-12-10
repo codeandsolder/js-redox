@@ -6,7 +6,7 @@
 //! bit. These observations determine all 32 Boolean truth tables, including
 //! the negatively weighted sign bit. A carry, borrow, or out-of-range
 //! result violates that certificate and cannot be rendered as bitwise logic.
-use super::{Form, NumericKind, OperandFacts, MAX_VARIABLES};
+use super::{Form, MAX_VARIABLES, NumericKind, OperandFacts};
 use oxc_syntax::symbol::SymbolId;
 use std::collections::BTreeMap;
 
@@ -434,7 +434,7 @@ pub(super) fn recover(form: &Form, facts: &OperandFacts<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value_eval::{eval_with_resolver, Value};
+    use crate::value_eval::{Value, eval_with_resolver};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::{Expression, Statement};
     use oxc_span::SourceType;
@@ -666,6 +666,8 @@ mod tests {
         assert!(rejected > 0);
         let total = accepted + rejected;
         let checks = accepted * 8;
-        println!("{total} coefficient proofs ({accepted} accepted, {rejected} rejected), {checks} independent whole-word checks; scalar {scalar:?}, parallel {parallel:?}");
+        println!(
+            "{total} coefficient proofs ({accepted} accepted, {rejected} rejected), {checks} independent whole-word checks; scalar {scalar:?}, parallel {parallel:?}"
+        );
     }
 }

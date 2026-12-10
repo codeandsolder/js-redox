@@ -4,12 +4,12 @@
 use super::{
     counted_loops::{self, InductionProof, ReaderSpec},
     handler_ast::DirectCall,
-    isolated_context::{with_isolated_context, ContextObservation, Observation},
+    isolated_context::{ContextObservation, Observation, with_isolated_context},
 };
-use crate::cfg_path_cost::{normal_path_costs, CostRange, PathCosts};
-use anyhow::{ensure, Context, Result};
+use crate::cfg_path_cost::{CostRange, PathCosts, normal_path_costs};
+use anyhow::{Context, Result, ensure};
 use jsvm_safe_core::BindingFacts;
-use oxc_ast::{ast::Function, AstKind};
+use oxc_ast::{AstKind, ast::Function};
 use oxc_cfg::BlockNodeId;
 use oxc_semantic::Semantic;
 use oxc_span::GetSpan;
@@ -204,36 +204,36 @@ fn partition_calls(calls: Vec<DirectCall>, domains: &ReaderDomains) -> CallParti
         unclassified: Vec::new(),
     };
     for call in calls {
-        if let [property] = call.path.as_slice() {
-            if !call.has_spread {
-                if let Some(reader) = domains
-                    .readers
-                    .get(property)
-                    .filter(|_| call.arguments.is_empty())
-                {
-                    result.readers.push(MatchedCall {
-                        span: call.span,
-                        property: property.clone(),
-                        width: reader.width,
-                    });
-                    continue;
-                }
-                if let Some(&forward_cost) = domains.effects.get(property) {
-                    result.effects.push(EffectCall {
-                        span: call.span,
-                        property: property.clone(),
-                        forward_cost,
-                    });
-                    continue;
-                }
-                if let Some(&cost) = domains.callbacks.get(property) {
-                    result.callbacks.push(RangedCall {
-                        span: call.span,
-                        property: property.clone(),
-                        cost,
-                    });
-                    continue;
-                }
+        if let [property] = call.path.as_slice()
+            && !call.has_spread
+        {
+            if let Some(reader) = domains
+                .readers
+                .get(property)
+                .filter(|_| call.arguments.is_empty())
+            {
+                result.readers.push(MatchedCall {
+                    span: call.span,
+                    property: property.clone(),
+                    width: reader.width,
+                });
+                continue;
+            }
+            if let Some(&forward_cost) = domains.effects.get(property) {
+                result.effects.push(EffectCall {
+                    span: call.span,
+                    property: property.clone(),
+                    forward_cost,
+                });
+                continue;
+            }
+            if let Some(&cost) = domains.callbacks.get(property) {
+                result.callbacks.push(RangedCall {
+                    span: call.span,
+                    property: property.clone(),
+                    cost,
+                });
+                continue;
             }
         }
         if let Some(intrinsic) = MemoryIntrinsic::from_call(&call, &domains.memory_slots) {
@@ -563,7 +563,7 @@ pub fn analyze_reader_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn analyze(body: &str) -> Result<Value> {
         let source = format!("function anonymous(){{const n=arguments[0];{body}}}");

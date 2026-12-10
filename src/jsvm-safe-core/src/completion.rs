@@ -197,7 +197,7 @@ pub fn selected_if_branch(
 mod tests {
     use super::*;
     use oxc_allocator::Allocator;
-    use oxc_ast_visit::{walk, Visit};
+    use oxc_ast_visit::{Visit, walk};
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
 
@@ -342,8 +342,8 @@ console.log(JSON.stringify(suffixes.map(suffix=>{
 
     #[test]
     #[ignore = "requires Node; compositional script completion liveness oracle"]
-    fn generated_statement_grammar_preserves_preceding_completion_demand(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn generated_statement_grammar_preserves_preceding_completion_demand()
+    -> Result<(), Box<dyn std::error::Error>> {
         let bases = [
             ";",
             "{}",

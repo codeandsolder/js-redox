@@ -1,16 +1,16 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser as ClapParser;
 use jsvm_lift::{
     numeric::{eval_js_bitwise_i64, exact_i64, js_int32_from_i64},
     pipeline::read_json_records,
-    report_file::{resolve_report_source, ReportPathBase},
+    report_file::{ReportPathBase, resolve_report_source},
 };
 use oxc_allocator::Allocator;
 use oxc_ast::{
-    ast::{Argument, AssignmentExpression, AssignmentTarget, Expression, Statement, SwitchCase},
     AstKind,
+    ast::{Argument, AssignmentExpression, AssignmentTarget, Expression, Statement, SwitchCase},
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
 use serde::{Deserialize, Serialize};
@@ -226,63 +226,54 @@ fn computed_decoder_value(
         return Val::Unknown;
     };
 
-    if let Expression::AssignmentExpression(assign) = &expr.expression {
-        if assign.operator.is_assign() {
-            if let (Some(base), Some(expected_base)) =
-                (target_ident(&assign.left), dec.base.as_ref())
-            {
-                if &base == expected_base {
-                    if let Expression::BinaryExpression(bin) = &assign.right {
-                        if bin.operator.as_str() == "*" {
-                            let left_num = num_literal(&bin.left);
-                            let right_num = num_literal(&bin.right);
-                            let left_id = expr_ident(&bin.left);
-                            let right_id = expr_ident(&bin.right);
-                            let matched = (left_num == Some(width)
-                                && right_id.as_deref() == Some(dec.ip.as_str()))
-                                || (right_num == Some(width)
-                                    && left_id.as_deref() == Some(dec.ip.as_str()));
-                            if matched {
-                                env.insert(base, Val::Sym("pc".into()));
-                                return Val::Num(opcode);
-                            }
-                        }
-                    }
-                }
-            }
+    if let Expression::AssignmentExpression(assign) = &expr.expression
+        && assign.operator.is_assign()
+        && let (Some(base), Some(expected_base)) = (target_ident(&assign.left), dec.base.as_ref())
+        && &base == expected_base
+        && let Expression::BinaryExpression(bin) = &assign.right
+        && bin.operator.as_str() == "*"
+    {
+        let left_num = num_literal(&bin.left);
+        let right_num = num_literal(&bin.right);
+        let left_id = expr_ident(&bin.left);
+        let right_id = expr_ident(&bin.right);
+        let matched = (left_num == Some(width) && right_id.as_deref() == Some(dec.ip.as_str()))
+            || (right_num == Some(width) && left_id.as_deref() == Some(dec.ip.as_str()));
+        if matched {
+            env.insert(base, Val::Sym("pc".into()));
+            return Val::Num(opcode);
         }
     }
 
-    if let Expression::BinaryExpression(bin) = &expr.expression {
-        if bin.operator.as_str() == "+" {
-            if let Some(base) = dec.base.as_ref() {
-                let offset = if expr_ident(&bin.left).as_deref() == Some(base.as_str()) {
-                    num_literal(&bin.right)
-                } else if expr_ident(&bin.right).as_deref() == Some(base.as_str()) {
-                    num_literal(&bin.left)
-                } else {
-                    None
-                };
-                if let Some(off) = offset {
-                    if off > 0 && off < width {
-                        return Val::Sym(format!("operand{off}"));
-                    }
-                }
-            }
+    if let Expression::BinaryExpression(bin) = &expr.expression
+        && bin.operator.as_str() == "+"
+        && let Some(base) = dec.base.as_ref()
+    {
+        let offset = if expr_ident(&bin.left).as_deref() == Some(base.as_str()) {
+            num_literal(&bin.right)
+        } else if expr_ident(&bin.right).as_deref() == Some(base.as_str()) {
+            num_literal(&bin.left)
+        } else {
+            None
+        };
+        if let Some(off) = offset
+            && off > 0
+            && off < width
+        {
+            return Val::Sym(format!("operand{off}"));
         }
     }
 
-    if dec.base.is_none() {
-        if let Expression::BinaryExpression(bin) = &expr.expression {
-            if bin.operator.as_str() == "*" {
-                let matched = (num_literal(&bin.left) == Some(width)
-                    && expr_ident(&bin.right).as_deref() == Some(dec.ip.as_str()))
-                    || (num_literal(&bin.right) == Some(width)
-                        && expr_ident(&bin.left).as_deref() == Some(dec.ip.as_str()));
-                if matched {
-                    return Val::Num(opcode);
-                }
-            }
+    if dec.base.is_none()
+        && let Expression::BinaryExpression(bin) = &expr.expression
+        && bin.operator.as_str() == "*"
+    {
+        let matched = (num_literal(&bin.left) == Some(width)
+            && expr_ident(&bin.right).as_deref() == Some(dec.ip.as_str()))
+            || (num_literal(&bin.right) == Some(width)
+                && expr_ident(&bin.left).as_deref() == Some(dec.ip.as_str()));
+        if matched {
+            return Val::Num(opcode);
         }
     }
 
@@ -391,28 +382,27 @@ fn eval_assignment(
     if ctx.state_var == Some(name.as_str())
         && assign.operator.is_assign()
         && matches!(&assign.right, Expression::ConditionalExpression(_))
+        && let Expression::ConditionalExpression(cond) = &assign.right
     {
-        if let Expression::ConditionalExpression(cond) = &assign.right {
-            let test = eval_expr(&cond.test, env, effects, ctx);
-            if test.truthy().is_none() {
-                let mut yes_env = env.clone();
-                let mut no_env = env.clone();
-                let mut sink = Vec::new();
-                let yes = eval_expr(&cond.consequent, &mut yes_env, &mut sink, ctx);
-                let no = eval_expr(&cond.alternate, &mut no_env, &mut sink, ctx);
-                if let (Some(y), Some(n)) = (yes.as_num(), no.as_num()) {
-                    let guard = source_fragment(ctx.source, cond.test.span());
-                    return Val::Fork(vec![
-                        ForkChoice {
-                            guard: guard.clone(),
-                            value: y,
-                        },
-                        ForkChoice {
-                            guard: format!("!({guard})"),
-                            value: n,
-                        },
-                    ]);
-                }
+        let test = eval_expr(&cond.test, env, effects, ctx);
+        if test.truthy().is_none() {
+            let mut yes_env = env.clone();
+            let mut no_env = env.clone();
+            let mut sink = Vec::new();
+            let yes = eval_expr(&cond.consequent, &mut yes_env, &mut sink, ctx);
+            let no = eval_expr(&cond.alternate, &mut no_env, &mut sink, ctx);
+            if let (Some(y), Some(n)) = (yes.as_num(), no.as_num()) {
+                let guard = source_fragment(ctx.source, cond.test.span());
+                return Val::Fork(vec![
+                    ForkChoice {
+                        guard: guard.clone(),
+                        value: y,
+                    },
+                    ForkChoice {
+                        guard: format!("!({guard})"),
+                        value: n,
+                    },
+                ]);
             }
         }
     }
@@ -516,10 +506,10 @@ struct AssignmentCollector<'a> {
 
 impl<'a> Visit<'a> for AssignmentCollector<'a> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
-        if let AstKind::AssignmentExpression(assign) = kind {
-            if assign.span.start < self.max_pos {
-                self.assignments.push(assign);
-            }
+        if let AstKind::AssignmentExpression(assign) = kind
+            && assign.span.start < self.max_pos
+        {
+            self.assignments.push(assign);
         }
     }
 
@@ -921,10 +911,10 @@ fn observed_opcodes(report: &ScanReport, dec: &DecoderCandidate) -> Vec<u64> {
     }
     let mut out = Vec::new();
     for i in (0..builder.values.len()).step_by(width) {
-        if let Some(Some(v)) = builder.values.get(i) {
-            if !out.contains(v) {
-                out.push(*v);
-            }
+        if let Some(Some(v)) = builder.values.get(i)
+            && !out.contains(v)
+        {
+            out.push(*v);
         }
     }
     out.sort_unstable();
@@ -960,10 +950,10 @@ fn reduce_report(
         if dec.builder_var.is_none() || dec.selector_var.is_none() {
             continue;
         }
-        if let Some(wanted) = wanted {
-            if dec.function_id != wanted {
-                continue;
-            }
+        if let Some(wanted) = wanted
+            && dec.function_id != wanted
+        {
+            continue;
         }
         let Some((parent, sm)) = choose_machine(report, dec)? else {
             continue;

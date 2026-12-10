@@ -5,13 +5,13 @@
 //! captured at the bind expression, and unknown spreads never shift a later
 //! argument into a falsely proven position.
 use super::{
-    allowed_fetch_path, allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path,
-    direct_reference_id, exact_property_key, expression_symbol, fetch_init_method, global_path,
-    literal_method_evidence, method_from_init, method_value_evidence, source_fragment,
-    static_string, unparenthesized, walk, xhr_binding_is_not_reassigned, ApiBindingWitness,
-    BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod, GetSpan, MutationPath,
-    Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span, StaticPrimitiveValue, SymbolId,
-    VariableDeclarator, Visit,
+    ApiBindingWitness, BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod,
+    GetSpan, MutationPath, Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span,
+    StaticPrimitiveValue, SymbolId, VariableDeclarator, Visit, allowed_fetch_path,
+    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, direct_reference_id,
+    exact_property_key, expression_symbol, fetch_init_method, global_path, literal_method_evidence,
+    method_from_init, method_value_evidence, source_fragment, static_string, unparenthesized, walk,
+    xhr_binding_is_not_reassigned,
 };
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, VariableDeclaration, VariableDeclarationKind,
@@ -883,23 +883,23 @@ impl CallableIndex {
         constants: &ProvenConstantEnvironment,
     ) -> Option<Callable> {
         let expr = unparenthesized(expr);
-        if let Some(path) = global_path(scoping, constants, expr) {
-            if let Some(kind) = ApiKind::from_global(&path) {
-                let mut callable = Callable::native(kind);
-                callable
-                    .namespace_dependencies
-                    .extend(global_root_dependency(&path));
-                return Some(callable);
-            }
+        if let Some(path) = global_path(scoping, constants, expr)
+            && let Some(kind) = ApiKind::from_global(&path)
+        {
+            let mut callable = Callable::native(kind);
+            callable
+                .namespace_dependencies
+                .extend(global_root_dependency(&path));
+            return Some(callable);
         }
         if let Some(symbol) = expression_symbol(scoping, expr) {
             return self.aliases.get(&symbol)?.at(expr.span().start).cloned();
         }
         if let Some((object, key)) = member_parts(expr, scoping, constants) {
-            if let Some(namespace) = self.namespace(object, scoping, constants) {
-                if let Some(callable) = namespace.callable(&key) {
-                    return Some(callable);
-                }
+            if let Some(namespace) = self.namespace(object, scoping, constants)
+                && let Some(callable) = namespace.callable(&key)
+            {
+                return Some(callable);
             }
             if key == "open" {
                 let symbol = expression_symbol(scoping, object)?;
@@ -1332,18 +1332,17 @@ impl BindingCollector<'_, '_> {
         if !xhr_binding_is_not_reassigned(self.scoping, symbol) {
             return;
         }
-        if let Expression::NewExpression(new) = unparenthesized(init) {
-            if let Some(constructor) = self.resolve(&new.callee) {
-                if constructor.kind == ApiKind::XhrConstructor {
-                    self.index.xhr.insert(
-                        symbol,
-                        Available {
-                            after: declaration.span.end,
-                            value: constructor,
-                        },
-                    );
-                }
-            }
+        if let Expression::NewExpression(new) = unparenthesized(init)
+            && let Some(constructor) = self.resolve(&new.callee)
+            && constructor.kind == ApiKind::XhrConstructor
+        {
+            self.index.xhr.insert(
+                symbol,
+                Available {
+                    after: declaration.span.end,
+                    value: constructor,
+                },
+            );
         }
     }
 }

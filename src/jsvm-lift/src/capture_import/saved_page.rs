@@ -1,8 +1,8 @@
 use crate::{
     archive_storage::reserve_directory,
-    browser_decode::{decode_html, DecodedHtml},
+    browser_decode::{DecodedHtml, decode_html},
     browser_script_types::{inline_script_extension, is_executable_script, script_type_essence},
-    capture_project::{write_manifest, CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA},
+    capture_project::{CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA, write_manifest},
     har_project::{
         html::{extract_script_tags, find_tag_end, parse_attrs},
         resource::resource_kind,
@@ -11,11 +11,11 @@ use crate::{
     sha256_hex,
     source_directive::source_directives,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use encoding_rs::{Encoding, WINDOWS_1252};
 use html_escape::decode_html_entities;
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
@@ -131,13 +131,13 @@ fn clean_ref(raw: &str) -> Option<String> {
     if cleaned.is_empty() || cleaned.starts_with('#') {
         return None;
     }
-    if let Ok(parsed) = Url::parse(cleaned) {
-        if matches!(
+    if let Ok(parsed) = Url::parse(cleaned)
+        && matches!(
             parsed.scheme(),
             "data" | "blob" | "javascript" | "mailto" | "tel" | "about"
-        ) {
-            return None;
-        }
+        )
+    {
+        return None;
     }
     Some(cleaned.replace('\\', "/"))
 }
@@ -169,10 +169,10 @@ fn html_references(html: &str, base: &str) -> Result<Vec<Value>> {
         if tag_name == "script" {
             // Browsers do not fetch src on data-block scripts (including
             // JSON-LD and import maps). Never classify them as executable.
-            if is_executable_script(attrs.get("type").map(String::as_str)) {
-                if let Some(src) = attrs.get("src").filter(|src| !src.is_empty()) {
-                    candidates.push(("script_src".into(), src.clone()));
-                }
+            if is_executable_script(attrs.get("type").map(String::as_str))
+                && let Some(src) = attrs.get("src").filter(|src| !src.is_empty())
+            {
+                candidates.push(("script_src".into(), src.clone()));
             }
         } else if tag_name == "link" && attrs.get("href").is_some_and(|href| !href.is_empty()) {
             let rel = attrs.get("rel").map_or("", String::as_str);

@@ -3,7 +3,7 @@
 //! Copy-on-write maps are partitioned by environment, so changing one
 //! activation or copying a loop's per-iteration environment does not clone
 //! the captured cells of unrelated live closures.
-use super::heap::{charge, clear_shared, Fact, MIN_COLLECTION_SIZE};
+use super::heap::{Fact, MIN_COLLECTION_SIZE, charge, clear_shared};
 use oxc_syntax::symbol::SymbolId;
 use std::{
     collections::{HashMap, HashSet},

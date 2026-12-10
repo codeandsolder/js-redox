@@ -2,18 +2,18 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use jsvm_lift::{
     analysis_artifacts::{
-        load_artifact, load_optional_artifact, ArtifactSpec, API_SURFACE, BUNDLES, DEOBFUSCATION,
-        GENERATED_RECOVERY, JSVM_INDEX, JS_REFERENCES, OBSERVED_SOURCE, RUNTIME_SCRIPTS,
-        SOURCEMAPS, SOURCE_GRAPH, SOURCE_INDEX, WASM_INDEX, WASM_JS_BOUNDARY,
-        WASM_RESOURCE_PROVENANCE,
+        API_SURFACE, ArtifactSpec, BUNDLES, DEOBFUSCATION, GENERATED_RECOVERY, JS_REFERENCES,
+        JSVM_INDEX, OBSERVED_SOURCE, RUNTIME_SCRIPTS, SOURCE_GRAPH, SOURCE_INDEX, SOURCEMAPS,
+        WASM_INDEX, WASM_JS_BOUNDARY, WASM_RESOURCE_PROVENANCE, load_artifact,
+        load_optional_artifact,
     },
     analysis_budget::AnalysisBudgets,
     capture_pipeline::{
-        recover_capture_project, CapturePipelineOptions, CaptureStages, HttpCaptureProvenance,
-        SourceRecovery,
+        CapturePipelineOptions, CaptureStages, HttpCaptureProvenance, SourceRecovery,
+        recover_capture_project,
     },
-    capture_project::{read_manifest, MANIFEST_NAME},
-    http_capture::{capture_url_to_har, HttpCaptureLimits},
+    capture_project::{MANIFEST_NAME, read_manifest},
+    http_capture::{HttpCaptureLimits, capture_url_to_har},
 };
 use serde_json::Value;
 use std::{
@@ -163,7 +163,9 @@ fn print_summary(project: &Path, stages: CaptureStages) -> Result<()> {
             summary_u64(&observed, "formatted_sources")
         );
     }
-    println!("  source graph:         {graph_nodes} nodes / {graph_edges} edges / {graph_unresolved} unresolved claims");
+    println!(
+        "  source graph:         {graph_nodes} nodes / {graph_edges} edges / {graph_unresolved} unresolved claims"
+    );
     Ok(())
 }
 

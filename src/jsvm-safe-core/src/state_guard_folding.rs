@@ -8,12 +8,11 @@
 //! the established numeric state.
 
 use crate::{
-    fragment,
+    BindingFacts, fragment,
     if_ladder_structure::exception_state_is_unaliased,
     statement_hazards::DeclarationHazard,
     statically_resolved_symbol,
-    value_eval::{eval, inert_literal_value, Value},
-    BindingFacts,
+    value_eval::{Value, eval, inert_literal_value},
 };
 use oxc_ast::ast::{AssignmentTarget, Expression, Statement};
 use oxc_semantic::Scoping;

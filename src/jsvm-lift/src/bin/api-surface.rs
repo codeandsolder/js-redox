@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
 use jsvm_lift::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
-    api_surface::{analyze_api_surface, ApiCallsite, ApiMutationSite},
+    api_surface::{ApiCallsite, ApiMutationSite, analyze_api_surface},
 };
 use serde::Serialize;
 use std::{fs, path::PathBuf};

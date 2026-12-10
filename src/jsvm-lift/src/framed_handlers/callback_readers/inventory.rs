@@ -1,8 +1,8 @@
 //! Immediate function inventories indexed once for all callback activations.
 use crate::table_ir::reader_paths::immediate_owner;
 use oxc_ast::{
-    ast::{CallExpression, ForStatement},
     AstKind,
+    ast::{CallExpression, ForStatement},
 };
 use oxc_semantic::Semantic;
 use oxc_syntax::node::NodeId;

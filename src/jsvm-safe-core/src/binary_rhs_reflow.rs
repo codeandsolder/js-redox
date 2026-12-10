@@ -3,7 +3,7 @@
 //! after those effects. This emits fresh block-local value captures, in order.
 //! All output is analyst-only and never replaces the original executable.
 use oxc_ast::ast::{CallExpression, Expression, Function, FunctionType, IfStatement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::scope::ScopeFlags;
 

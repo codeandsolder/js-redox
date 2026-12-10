@@ -2,8 +2,8 @@
 //! constructing one of its instances.
 
 use super::{
-    eval, exact_computed_property_key, inert_literal_facts, inert_literal_value,
-    literal_property_key, LiteralTypes, Value,
+    LiteralTypes, Value, eval, exact_computed_property_key, inert_literal_facts,
+    inert_literal_value, literal_property_key,
 };
 use oxc_ast::ast::{
     Class, ClassElement, Expression, MethodDefinitionType, PropertyDefinitionType, PropertyKey,
@@ -84,7 +84,7 @@ fn inert_static_statement(statement: &Statement<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{eval, inert_literal_value, Value};
+    use super::{Value, eval, inert_literal_value};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;
     use oxc_span::SourceType;

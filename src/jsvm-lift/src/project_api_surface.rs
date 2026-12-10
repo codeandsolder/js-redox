@@ -1,13 +1,13 @@
 use crate::{
     analysis_artifacts::{
-        load_artifact, load_optional_artifact, write_artifact, API_SURFACE, DEOBFUSCATION,
-        SOURCE_INDEX,
+        API_SURFACE, DEOBFUSCATION, SOURCE_INDEX, load_artifact, load_optional_artifact,
+        write_artifact,
     },
-    analysis_budget::{recoverable_unit_error, AnalysisBudgets, AnalysisOperation},
+    analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
     api_surface::analyze_api_surface,
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 use url::Url;
 
@@ -251,11 +251,11 @@ pub fn analyze_project_api_surface(project: &Path, budgets: &AnalysisBudgets) ->
 mod tests {
     use super::analyze_project_api_surface;
     use crate::analysis_artifacts::{
-        load_artifact, write_artifact, API_SURFACE, DEOBFUSCATION, SOURCE_INDEX,
+        API_SURFACE, DEOBFUSCATION, SOURCE_INDEX, load_artifact, write_artifact,
     };
     use crate::analysis_budget::AnalysisBudgets;
     use anyhow::Context;
-    use serde_json::{json, Map, Value};
+    use serde_json::{Map, Value, json};
     use std::{
         collections::BTreeMap,
         fs,
@@ -327,9 +327,11 @@ send("one", "PO");
         );
         assert_eq!(forwarded["url"], "https://api.test/one");
         assert_eq!(forwarded["method"], "POST");
-        assert!(forwarded["binding_witnesses"]
-            .as_array()
-            .is_some_and(|w| w.iter().any(|w| w["kind"] == "apply")));
+        assert!(
+            forwarded["binding_witnesses"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|w| w["kind"] == "apply"))
+        );
         assert_eq!(forwarded["binding_status"], "standard");
         Ok(())
     }
@@ -375,9 +377,11 @@ new WebSocket("wss://api.test/live");
         assert_eq!(call["method"], "POST");
         assert_eq!(call["method_status"], "conditional");
         assert_eq!(document["callsites"][1]["kind"], "websocket");
-        assert!(document["callsites"][1]
-            .get("mutation_site_ordinals")
-            .is_none());
+        assert!(
+            document["callsites"][1]
+                .get("mutation_site_ordinals")
+                .is_none()
+        );
         Ok(())
     }
 
@@ -491,7 +495,7 @@ navigator.sendBeacon("https://api.example.test/events", payload);
 
     fn setup_api_surface_graph_project(project: &std::path::Path) -> anyhow::Result<()> {
         use crate::capture_project::{
-            write_manifest, CaptureManifest, CaptureSource, MANIFEST_NAME,
+            CaptureManifest, CaptureSource, MANIFEST_NAME, write_manifest,
         };
 
         fs::create_dir_all(project.join("resources"))?;
@@ -596,9 +600,11 @@ function shadow(fetch) { fetch("https://fake.invalid/"); }
             .as_array()
             .context("api-surface callsites must be an array")?;
         assert!(callsites.iter().all(|row| row["source_index_ordinal"] == 1));
-        assert!(callsites
-            .iter()
-            .all(|row| !row.to_string().contains("fake.invalid")));
+        assert!(
+            callsites
+                .iter()
+                .all(|row| !row.to_string().contains("fake.invalid"))
+        );
         assert_eq!(artifact["failures"][0]["source_index_ordinal"], 2);
         let users = callsites
             .iter()
@@ -623,9 +629,11 @@ function shadow(fetch) { fetch("https://fake.invalid/"); }
             .find(|row| row["url"] == "https://api.example.test/forbidden")
             .context("missing forbidden-method callsite")?;
         assert_eq!(forbidden["method_status"], "invalid");
-        assert!(forbidden
-            .get("method")
-            .is_none_or(serde_json::Value::is_null));
+        assert!(
+            forbidden
+                .get("method")
+                .is_none_or(serde_json::Value::is_null)
+        );
 
         Ok(())
     }

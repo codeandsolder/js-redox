@@ -5,15 +5,15 @@
 //! their own recorded observation, never an unobserved execution path.
 
 use super::{
-    array_field, field, nonempty_string_field, runtime_evidence::RuntimeInstances, u64_field,
-    GraphBuilder,
+    GraphBuilder, array_field, field, nonempty_string_field, runtime_evidence::RuntimeInstances,
+    u64_field,
 };
 use crate::{
     runtime_identity::{script_id_text, session_name},
     trace_identity::same_verified_stack_shape,
 };
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use work_budget::WorkBudget;
 
@@ -575,14 +575,18 @@ mod tests {
             instances,
             budget,
         )?;
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "observed_ast_guard_value"));
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "observed_next_pause_in_selected_arm"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "observed_ast_guard_value")
+        );
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "observed_next_pause_in_selected_arm")
+        );
         Ok(())
     }
 
@@ -604,9 +608,11 @@ mod tests {
             &budget,
         )?;
         let instances = &runtime_index;
-        assert!(instances
-            .observed_node("worker", &json!("7"), None)
-            .is_none());
+        assert!(
+            instances
+                .observed_node("worker", &json!("7"), None)
+                .is_none()
+        );
         assert_eq!(
             instances.observed_node("other", &json!("7"), None),
             Some(format!("runtime:{}", &second[..20]))
@@ -646,11 +652,13 @@ mod tests {
             graph.node_value("observed-guard:1:0")["exact_original_ast"],
             true
         );
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "observed_guard_candidate"
-                && edge["to"] == "observed-guard:0:0"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "observed_guard_candidate"
+                    && edge["to"] == "observed-guard:0:0")
+        );
         assert!(graph.has_node("observed-step:0:0"));
         assert_eq!(
             graph.node_value("observed-step:0:0")["complete_execution_path"],
@@ -664,19 +672,23 @@ mod tests {
             graph.node_value("observed-guard:1:0")["concrete_observation_only"],
             true
         );
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "observed_ast_guard_value"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "observed_ast_guard_value")
+        );
         assert!(graph.edges().values().any(|edge| {
             edge["kind"] == "observed_next_pause_in_selected_arm"
                 && edge["to"] == "observed-step:1:1"
         }));
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["to"] == "observed-step:2:0"
-                && edge["kind"] == "observed_executed_location"));
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["to"] == "observed-step:2:0"
+                    && edge["kind"] == "observed_executed_location")
+        );
         assert_uncertain_outer_frame(&trace["hits"][1], instances, &budget)?;
         Ok(())
     }
@@ -712,14 +724,18 @@ mod tests {
         );
         hit["steps"][1]["frames"][0]["functionLocation"]["lineNumber"] = json!(9);
         seed_selective_trace_witnesses(&mut graph, &json!({"hits":[hit]}), &index, &budget)?;
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "observed_ast_guard_value"));
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "observed_next_pause_in_selected_arm"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "observed_ast_guard_value")
+        );
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "observed_next_pause_in_selected_arm")
+        );
         let limited = WorkBudget::new("guard-budget", work_budget::BudgetLimits::work(0));
         assert!(exact_guard_identity(&guard, &step, Some("other"), &index, &limited).is_err());
         Ok(())

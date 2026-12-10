@@ -5,10 +5,10 @@
 //! digest coincidence alone never establishes a code parent.
 
 use super::{
-    array_field, field, nonempty_string_field, required_u64, string_field, u64_field, GraphBuilder,
+    GraphBuilder, array_field, field, nonempty_string_field, required_u64, string_field, u64_field,
 };
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use work_budget::WorkBudget;
 
@@ -58,31 +58,33 @@ impl GeneratedSources {
                     "child_scan_id":field(dynamic,"child_scan_id"),
                 }),
             )?;
-            let mut analysis_parent = node_id.clone();
-            if let Some(analysis_path) = nonempty_string_field(dynamic, "analysis_path") {
-                if string_field(dynamic, "raw_dump") != Some(analysis_path) {
-                    let recovery_node = format!("generated-recovery:{parent_scan_id}:{ordinal}");
-                    graph.insert_node(
-                        recovery_node.clone(),
-                        json!({
-                            "type":"generated_recovered_source",
-                            "parent_scan_id":parent_scan_id,
-                            "ordinal":ordinal,
-                            "recovery_stage":field(dynamic,"analysis_stage"),
-                            "source_path":analysis_path,
-                            "readable_source_path":field(dynamic,"source_path"),
-                            "recovery_report":field(dynamic,"recovery_report"),
-                        }),
-                    )?;
-                    graph.add_edge(
-                        &node_id,
-                        &recovery_node,
-                        "generated_safe_recovery",
-                        json!({"recovery_stage":field(dynamic,"analysis_stage")}),
-                    )?;
-                    analysis_parent = recovery_node;
-                }
-            }
+            let analysis_parent = if let Some(analysis_path) =
+                nonempty_string_field(dynamic, "analysis_path")
+                && string_field(dynamic, "raw_dump") != Some(analysis_path)
+            {
+                let recovery_node = format!("generated-recovery:{parent_scan_id}:{ordinal}");
+                graph.insert_node(
+                    recovery_node.clone(),
+                    json!({
+                        "type":"generated_recovered_source",
+                        "parent_scan_id":parent_scan_id,
+                        "ordinal":ordinal,
+                        "recovery_stage":field(dynamic,"analysis_stage"),
+                        "source_path":analysis_path,
+                        "readable_source_path":field(dynamic,"source_path"),
+                        "recovery_report":field(dynamic,"recovery_report"),
+                    }),
+                )?;
+                graph.add_edge(
+                    &node_id,
+                    &recovery_node,
+                    "generated_safe_recovery",
+                    json!({"recovery_stage":field(dynamic,"analysis_stage")}),
+                )?;
+                recovery_node
+            } else {
+                node_id
+            };
             let child_scan_id = u64_field(dynamic, "child_scan_id");
             if let Some(child_scan_id) = child_scan_id {
                 anyhow::ensure!(
@@ -367,10 +369,12 @@ mod tests {
         assert_eq!(generated.len(), 1);
         assert_eq!(generated[0]["from"], "resource:7");
         assert_eq!(generated[0]["to"], "dynamic:1:1");
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "devirtualized_vm"));
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "devirtualized_vm")
+        );
         assert_eq!(
             graph.node_value("dynamic:88:1")["type"],
             "generated_dynamic_code"
@@ -399,18 +403,22 @@ mod tests {
         });
         let mut graph = GraphBuilder::default();
         seed_generated_and_vm_evidence(&mut graph, &jsvm, &BTreeMap::new(), &budget())?;
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "generated_code"
-                && edge["from"] == "resource:7"
-                && edge["to"] == "dynamic:1:1"));
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["from"] == "resource:8"
-                || edge["to"] == "dynamic:2:3"
-                || edge["kind"] == "devirtualized_vm"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "generated_code"
+                    && edge["from"] == "resource:7"
+                    && edge["to"] == "dynamic:1:1")
+        );
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["from"] == "resource:8"
+                    || edge["to"] == "dynamic:2:3"
+                    || edge["kind"] == "devirtualized_vm")
+        );
         assert!(graph.has_node("dynamic:2:3"));
         Ok(())
     }
@@ -485,10 +493,12 @@ mod tests {
         let deob = BTreeMap::from([(3, "deobfuscated:3".to_owned())]);
         seed_generated_and_vm_evidence(&mut graph, &jsvm, &deob, &budget())?;
         assert_eq!(graph.edges().len(), 2);
-        assert!(graph
-            .edges()
-            .values()
-            .all(|edge| edge["from"] == "deobfuscated:3"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .all(|edge| edge["from"] == "deobfuscated:3")
+        );
         Ok(())
     }
 }

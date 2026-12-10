@@ -5,21 +5,21 @@
 //! rendered: irreducible graphs and unmodelled state transitions are left
 //! unchanged rather than emitted with altered execution order.
 use crate::{
+    BindingFacts,
     control_flow::{direct_assignment_name, statement_has_loop_control},
     direct_identifier_name, fragment,
     numeric::exact_u64,
-    value_eval::{eval, inert_literal_value, known_bool, Value},
-    BindingFacts,
+    value_eval::{Value, eval, inert_literal_value, known_bool},
 };
 use oxc_ast::ast::{
     ArrayExpressionElement, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression,
     Expression, ForStatement, ForStatementInit, IdentifierReference, Statement, UpdateExpression,
     VariableDeclarationKind, WhileStatement, WithStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_ecmascript::{
-    side_effects::{MayHaveSideEffects, MayHaveSideEffectsContext, PropertyReadSideEffects},
     GlobalContext,
+    side_effects::{MayHaveSideEffects, MayHaveSideEffectsContext, PropertyReadSideEffects},
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -989,17 +989,16 @@ fn strongly_connected_regions(
             {
                 if !self.index.contains_key(&next) {
                     self.visit(next);
-                    if let Some(&child_low) = self.low.get(&next) {
-                        if let Some(current) = self.low.get_mut(&node) {
-                            *current = (*current).min(child_low);
-                        }
+                    if let Some(&child_low) = self.low.get(&next)
+                        && let Some(current) = self.low.get_mut(&node)
+                    {
+                        *current = (*current).min(child_low);
                     }
-                } else if self.on_stack.contains(&next) {
-                    if let Some(&target_index) = self.index.get(&next) {
-                        if let Some(current) = self.low.get_mut(&node) {
-                            *current = (*current).min(target_index);
-                        }
-                    }
+                } else if self.on_stack.contains(&next)
+                    && let Some(&target_index) = self.index.get(&next)
+                    && let Some(current) = self.low.get_mut(&node)
+                {
+                    *current = (*current).min(target_index);
                 }
             }
             if self.low.get(&node) == self.index.get(&node) {
@@ -1848,20 +1847,20 @@ impl<'a> Visit<'a> for ExceptionStateWrites<'_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assignment.left {
-            if let Some(reference) = self.state_reference(id) {
-                if assignment.operator.as_str() != "=" {
-                    self.unsafe_write = true;
-                } else if let Some(route) =
-                    parse_target(&assignment.right, self.state_name, self.source)
-                {
-                    self.modeled_writes.insert(reference);
-                    let mut targets = Vec::new();
-                    route.targets(&mut targets);
-                    self.targets.extend(targets);
-                } else {
-                    self.unsafe_write = true;
-                }
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assignment.left
+            && let Some(reference) = self.state_reference(id)
+        {
+            if assignment.operator.as_str() != "=" {
+                self.unsafe_write = true;
+            } else if let Some(route) =
+                parse_target(&assignment.right, self.state_name, self.source)
+            {
+                self.modeled_writes.insert(reference);
+                let mut targets = Vec::new();
+                route.targets(&mut targets);
+                self.targets.extend(targets);
+            } else {
+                self.unsafe_write = true;
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -1870,10 +1869,9 @@ impl<'a> Visit<'a> for ExceptionStateWrites<'_> {
     fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
         if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) =
             &update.argument
+            && self.state_reference(id).is_some()
         {
-            if self.state_reference(id).is_some() {
-                self.unsafe_write = true;
-            }
+            self.unsafe_write = true;
         }
         walk::walk_update_expression(self, update);
     }
@@ -2501,18 +2499,16 @@ fn terminal_rhs_edits(
             }
         }
         value if inert_literal_value(value) => {
-            if let Some(crate::value_eval::Value::Number(number)) = eval(value) {
-                if let Some(from) = exact_u64(number) {
-                    if let Some(to) = resolve_inert_exception_chain(from, silent) {
-                        if from != to {
-                            edits.push(TerminalStateEdit {
-                                span: value.span(),
-                                from,
-                                to,
-                            });
-                        }
-                    }
-                }
+            if let Some(crate::value_eval::Value::Number(number)) = eval(value)
+                && let Some(from) = exact_u64(number)
+                && let Some(to) = resolve_inert_exception_chain(from, silent)
+                && from != to
+            {
+                edits.push(TerminalStateEdit {
+                    span: value.span(),
+                    from,
+                    to,
+                });
             }
         }
         _ => {}
@@ -3961,24 +3957,21 @@ struct CatchSelectorFiniteWrites<'s> {
 
 impl<'a> Visit<'a> for CatchSelectorFiniteWrites<'_> {
     fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &expr.left {
-            if let Some(reference) = id.reference_id.get() {
-                if self.scoping.get_reference(reference).symbol_id() == Some(self.symbol) {
-                    if expr.operator.as_str() == "=" {
-                        if let Some(route) =
-                            parse_target(&expr.right, id.name.as_str(), self.source)
-                        {
-                            let mut targets = Vec::new();
-                            route.targets(&mut targets);
-                            self.values.extend(targets);
-                            self.modeled.insert(reference);
-                        } else {
-                            self.valid = false;
-                        }
-                    } else {
-                        self.valid = false;
-                    }
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &expr.left
+            && let Some(reference) = id.reference_id.get()
+            && self.scoping.get_reference(reference).symbol_id() == Some(self.symbol)
+        {
+            if expr.operator.as_str() == "=" {
+                if let Some(route) = parse_target(&expr.right, id.name.as_str(), self.source) {
+                    let mut targets = Vec::new();
+                    route.targets(&mut targets);
+                    self.values.extend(targets);
+                    self.modeled.insert(reference);
+                } else {
+                    self.valid = false;
                 }
+            } else {
+                self.valid = false;
             }
         }
         walk::walk_assignment_expression(self, expr);
@@ -4184,30 +4177,28 @@ fn dead_exception_state_writes(
                 })
         }
         Statement::ExpressionStatement(expr) => {
-            if let Expression::AssignmentExpression(assignment) = unparen(&expr.expression) {
-                if assignment.operator.as_str() == "="
-                    && matches!(
-                        &assignment.left,
-                        AssignmentTarget::AssignmentTargetIdentifier(id)
-                            if id.reference_id.get().is_some_and(|reference|
-                                scoping.get_reference(reference).symbol_id() == Some(symbol))
-                    )
-                    && inert_literal_value(&assignment.right)
-                    && number(&assignment.right).is_some()
+            if let Expression::AssignmentExpression(assignment) = unparen(&expr.expression)
+                && assignment.operator.as_str() == "="
+                && matches!(
+                    &assignment.left,
+                    AssignmentTarget::AssignmentTargetIdentifier(id)
+                        if id.reference_id.get().is_some_and(|reference|
+                            scoping.get_reference(reference).symbol_id() == Some(symbol))
+                )
+                && inert_literal_value(&assignment.right)
+                && number(&assignment.right).is_some()
+            {
+                // A dead cell write can still supply an observable
+                // statement value. Retain the proven inert RHS span.
+                if !live_after
+                    && number(&assignment.right).is_some_and(|value| !case_labels.contains(&value))
                 {
-                    // A dead cell write can still supply an observable
-                    // statement value. Retain the proven inert RHS span.
-                    if !live_after
-                        && number(&assignment.right)
-                            .is_some_and(|value| !case_labels.contains(&value))
-                    {
-                        dead.push(DeadExceptionWrite {
-                            span: expr.span,
-                            value: assignment.right.span(),
-                        });
-                    }
-                    return false;
+                    dead.push(DeadExceptionWrite {
+                        span: expr.span,
+                        value: assignment.right.span(),
+                    });
                 }
+                return false;
             }
             live_after
                 || state_binding_read(symbol, scoping, |reads| {
@@ -4244,10 +4235,9 @@ impl<'a> Visit<'a> for NumericStateCaseLabels<'_> {
                 if matches!(unparen(candidate), Expression::Identifier(id)
                     if id.reference_id.get().is_some_and(|reference|
                         self.scoping.get_reference(reference).symbol_id() == Some(self.symbol)))
+                    && let Some(value) = comparison_number(other, strict)
                 {
-                    if let Some(value) = comparison_number(other, strict) {
-                        self.labels.insert(value);
-                    }
+                    self.labels.insert(value);
                 }
             }
         }
@@ -4820,33 +4810,32 @@ fn exception_terminal_completion_tail(
             if branch.test.may_have_side_effects(&effects) {
                 return None;
             }
-            if reachable.contains(&label) {
-                if let Some((completion, binding)) = terminal_returns.get(&label) {
-                    // This tail is emitted in the original try block, beside
-                    // the dispatch statement. A return identifier must bind
-                    // to precisely the same symbol in that enclosing scope.
-                    let Expression::BinaryExpression(test) = unparen(&branch.test) else {
-                        return None;
-                    };
-                    let state_id = [unparen(&test.left), unparen(&test.right)]
-                        .into_iter()
-                        .find_map(|side| match side {
-                            Expression::Identifier(id) if id.name == state => Some(id),
-                            _ => None,
-                        })?;
-                    let scope = scoping
-                        .get_reference(state_id.reference_id.get()?)
-                        .scope_id();
-                    if binding.is_none_or(|symbol| {
-                        scoping.find_binding(scope, scoping.symbol_name(symbol).into())
-                            == Some(symbol)
-                    }) {
-                        completion_tail.push((
-                            label,
-                            fragment(source, branch.test.span()).to_owned(),
-                            completion.clone(),
-                        ));
-                    }
+            if reachable.contains(&label)
+                && let Some((completion, binding)) = terminal_returns.get(&label)
+            {
+                // This tail is emitted in the original try block, beside
+                // the dispatch statement. A return identifier must bind
+                // to precisely the same symbol in that enclosing scope.
+                let Expression::BinaryExpression(test) = unparen(&branch.test) else {
+                    return None;
+                };
+                let state_id = [unparen(&test.left), unparen(&test.right)]
+                    .into_iter()
+                    .find_map(|side| match side {
+                        Expression::Identifier(id) if id.name == state => Some(id),
+                        _ => None,
+                    })?;
+                let scope = scoping
+                    .get_reference(state_id.reference_id.get()?)
+                    .scope_id();
+                if binding.is_none_or(|symbol| {
+                    scoping.find_binding(scope, scoping.symbol_name(symbol).into()) == Some(symbol)
+                }) {
+                    completion_tail.push((
+                        label,
+                        fragment(source, branch.test.span()).to_owned(),
+                        completion.clone(),
+                    ));
                 }
             }
             match branch.alternate.as_ref() {
@@ -5513,13 +5502,14 @@ fn reconstruct_state_loop(
 #[cfg(test)]
 mod tests {
     use super::{
+        ExceptionEntryProof, Next, NumericLoopCompletion, Route, RouteCompletion,
         closed_exception_dag_region, ordered_natural_loop_side, prove_normal_exit_completions,
-        reconstruct_for, ExceptionEntryProof, Next, NumericLoopCompletion, Route, RouteCompletion,
+        reconstruct_for,
     };
     use crate::deobfuscate;
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;
-    use oxc_ast_visit::{walk, Visit};
+    use oxc_ast_visit::{Visit, walk};
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
     use std::collections::{BTreeMap, BTreeSet};
@@ -5527,8 +5517,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node; verify observable signed-zero assignment and effect order"]
-    fn node_confirms_signed_zero_state_assignment_keeps_original_expression(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn node_confirms_signed_zero_state_assignment_keeps_original_expression()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
         let source = r"
 let s, seen=[];
@@ -5589,8 +5579,8 @@ try {
 
     #[test]
     #[ignore = "requires Node; differential matrix over concrete dispatcher paths"]
-    fn node_confirms_composed_dispatcher_completion_matrix(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn node_confirms_composed_dispatcher_completion_matrix()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
         let entry_cases = [
             "s=9;",
@@ -5668,7 +5658,8 @@ try {
                             let after = observe(&recovered.source)?;
                             assert_eq!(
                                 before, after,
-                                "dispatcher ({first_index},{second_index},{third_index}),                                  flag={flag}, mode={mode}: {}", recovered.source
+                                "dispatcher ({first_index},{second_index},{third_index}),                                  flag={flag}, mode={mode}: {}",
+                                recovered.source
                             );
                             comparisons += 1;
                         }
@@ -5683,8 +5674,8 @@ try {
 
     #[test]
     #[ignore = "requires Node; confirm exact signed-zero ScriptEvaluation Completion"]
-    fn node_confirms_signed_zero_exit_completions_are_not_conflated(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn node_confirms_signed_zero_exit_completions_are_not_conflated()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
         let sources = [
             ("let s;for(s=1;s!=0;)s==1?(s=0):s==0&&(s=0);", false),
@@ -5768,8 +5759,8 @@ try{
     }
 
     #[test]
-    fn route_local_proof_distinguishes_separate_exits_from_ambiguous_empty_edge(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn route_local_proof_distinguishes_separate_exits_from_ambiguous_empty_edge()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut graph = BTreeMap::from([
             (
                 1,
@@ -5792,10 +5783,12 @@ try{
             return Err("missing fork".into());
         };
         assert!(yes.effects.iter().any(|effect| effect.contains("9;")));
-        assert!(graph[&3]
-            .effects
-            .iter()
-            .any(|effect| effect.contains("void 0;")));
+        assert!(
+            graph[&3]
+                .effects
+                .iter()
+                .any(|effect| effect.contains("void 0;"))
+        );
 
         let mut graph = BTreeMap::from([
             (
@@ -6401,10 +6394,7 @@ try{
     #[test]
     fn live_statement_dispatchers_preserve_if_update_empty_values() {
         for (source, suffix) in [
-            (
-                "let s;for(s=1;s!=9;)if(s==1){s=9;}else if(s==9){s=9;}",
-                "9",
-            ),
+            ("let s;for(s=1;s!=9;)if(s==1){s=9;}else if(s==9){s=9;}", "9"),
             (
                 "let s;for(s=1;s!=9;)if(s==1){let x=(s=9,[]);}else if(s==9){s=9;}",
                 "void 0",
@@ -6415,73 +6405,164 @@ try{
             ),
         ] {
             let recovered = deobfuscate(
-                source, 12, &WorkBudget::unlimited("statement-loop-script-completion")
+                source,
+                12,
+                &WorkBudget::unlimited("statement-loop-script-completion"),
             );
             assert!(recovered.is_ok(), "{recovered:?}");
-            let Some(recovered) = recovered.ok().flatten() else { unreachable!() };
+            let Some(recovered) = recovered.ok().flatten() else {
+                unreachable!()
+            };
             assert!(
-                recovered.transforms.get("if_ladder_structured").is_some_and(|n| *n > 0),
-                "{source}: {:?}: {}",recovered.transforms,recovered.source
+                recovered
+                    .transforms
+                    .get("if_ladder_structured")
+                    .is_some_and(|n| *n > 0),
+                "{source}: {:?}: {}",
+                recovered.transforms,
+                recovered.source
             );
-            assert!(recovered.source.contains(suffix), "{source} -> {}",recovered.source);
+            assert!(
+                recovered.source.contains(suffix),
+                "{source} -> {}",
+                recovered.source
+            );
         }
     }
 
     const ROUTE_LOCAL_CASES: &[(&str, bool)] = &[
         // Direct numeric exit versus IfStatement's explicit undefined.
-        ("let s;for(s=1;s!=9;)if(s==1){s=flag?9:3;}else if(s==3){let x=(s=9,[]);}else if(s==9){s=9;}", true),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){s=flag?9:3;}else if(s==3){let x=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
         // Different zero signs must remain different even at the same target.
         ("let s;for(s=1;s!=0;)s==1?(s=flag?-0:0):s==0&&(s=0);", true),
         ("let s=1;while(s!=0)s==1?(s=flag?-0:0):s==0&&(s=0);", true),
         // A natural loop followed by two distinct terminal routes.
-        ("let n=2,s;for(s=1;s!=9;)if(s==1){s=n--?2:3;}else if(s==2){push('loop');s=1;}else if(s==3){s=flag?9:4;}else if(s==4){let z=(s=9,[]);}else if(s==9){s=9;}", true),
+        (
+            "let n=2,s;for(s=1;s!=9;)if(s==1){s=n--?2:3;}else if(s==2){push('loop');s=1;}else if(s==3){s=flag?9:4;}else if(s==4){let z=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
         // A cycle with early exits at different states; generated breaks
         // must carry the explicit edge Completion through the new loop.
-        ("let n=2,s;for(s=1;s!=9;)if(s==1){s=n--?2:9;}else if(s==2){s=flag?1:3;}else if(s==3){let z=(s=9,[]);}else if(s==9){s=9;}", true),
+        (
+            "let n=2,s;for(s=1;s!=9;)if(s==1){s=n--?2:9;}else if(s==2){s=flag?1:3;}else if(s==3){let z=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
         // No normal exit is needed for an unconditional throw.
-        ("let s;for(s=1;s!=9;)if(s==1){throw new TypeError('x');}else if(s==9){s=9;}", true),
-        ("try{let s;for(s=1;s!=9;)if(s==1){if(flag){throw new TypeError('x');}else{s=9;}}else if(s==9){s=9;}}catch(e){push(e.name);4;}finally{push('finally');}", true),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){throw new TypeError('x');}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "try{let s;for(s=1;s!=9;)if(s==1){if(flag){throw new TypeError('x');}else{s=9;}}else if(s==9){s=9;}}catch(e){push(e.name);4;}finally{push('finally');}",
+            true,
+        ),
         // Uninitialized var declarations preserve the preceding Completion.
-        ("let s;for(s=1;s!=9;)if(s==1){s=9;var x;}else if(s==9){s=9;}", true),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){s=9;var x;}else if(s==9){s=9;}",
+            true,
+        ),
     ];
 
     const STATEMENT_COMPOSITION_CASES: &[(&str, bool)] = &[
-        ("function f(value){let state=0;while(true)try{if(state==0){let value='inner';push(value);state=1;}else if(state==1)return value;}catch(error){throw error;}}f('outer');", false),
+        (
+            "function f(value){let state=0;while(true)try{if(state==0){let value='inner';push(value);state=1;}else if(state==1)return value;}catch(error){throw error;}}f('outer');",
+            false,
+        ),
         // The numeric exit label is not an abrupt completion. Its guard
         // can execute effects and retarget the next iteration.
-        ("let s;for(s=1;s!=9;)if(s==1){s=9;if(s==9){push('retarget');s=3;}}else if(s==3){push('third');s=9;}else if(s==9){s=9;}", true),
-        ("let s=1;while(s!=9)if(s==1){s=9;if(s==9){push('retarget');s=3;}}else if(s==3){push('third');s=9;}else if(s==9){s=9;}", true),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){s=9;if(s==9){push('retarget');s=3;}}else if(s==3){push('third');s=9;}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s=1;while(s!=9)if(s==1){s=9;if(s==9){push('retarget');s=3;}}else if(s==3){push('third');s=9;}else if(s==9){s=9;}",
+            true,
+        ),
         // An unmatched final if overwrites the value with undefined.
-        ("7;let s;for(s=1;s!=9;)if(s==1){s=9;if(s==3){s=4;}}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){s=flag?9:3;if(s==3){push('guard');s=9;}}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){s=2;var hidden;{}if(s==2){push('first');s=3;};;if(s==3){push('second');s=9;}var other;}else if(s==9){s=9;}", true),
+        (
+            "7;let s;for(s=1;s!=9;)if(s==1){s=9;if(s==3){s=4;}}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){s=flag?9:3;if(s==3){push('guard');s=9;}}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){s=2;var hidden;{}if(s==2){push('first');s=3;};;if(s==3){push('second');s=9;}var other;}else if(s==9){s=9;}",
+            true,
+        ),
         // The selected guard itself has Empty Completion.
-        ("let s;for(s=1;s!=9;)if(s==1){s=2;if(s==2){let x=(s=9,[]);}}else if(s==9){s=9;}", true),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){s=2;if(s==2){let x=(s=9,[]);}}else if(s==9){s=9;}",
+            true,
+        ),
         // Source statement list UpdateEmpty, including nested blocks.
-        ("let s;for(s=1;s!=9;)if(s==1){push('prefix');{3;}var x=(s=9,[]);}else if(s==9){s=9;}", false),
-        ("let s;for(s=1;s!=9;)if(s==1){push('prefix');{-0;}let x=(s=9,[]);}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){push('prefix');7;let x=(s=9,[]);}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){push(typeof x);7;let x=(s=9,[]);}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){let x=3;push(x);s=9;}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){if(flag){7;}else{7;}let x=(s=9,[]);}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){if(flag){7;}else{8;}let x=(s=9,[]);}else if(s==9){s=9;}", false),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){push('prefix');{3;}var x=(s=9,[]);}else if(s==9){s=9;}",
+            false,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){push('prefix');{-0;}let x=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){push('prefix');7;let x=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){push(typeof x);7;let x=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){let x=3;push(x);s=9;}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){if(flag){7;}else{7;}let x=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){if(flag){7;}else{8;}let x=(s=9,[]);}else if(s==9){s=9;}",
+            false,
+        ),
         // Unknown prefix normal values are harmless if a final known
         // assignment replaces them. The original try/finally stays put.
-        ("let s;for(s=1;s!=9;)if(s==1){try{push('try');if(flag)throw new TypeError('x');}finally{push('finally');}s=9;}else if(s==9){s=9;}", true),
-        ("let s;for(s=1;s!=9;)if(s==1){for(let i=0;i<1;i++){push('nested');break;}s=9;}else if(s==9){s=9;}", true),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){try{push('try');if(flag)throw new TypeError('x');}finally{push('finally');}s=9;}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){for(let i=0;i<1;i++){push('nested');break;}s=9;}else if(s==9){s=9;}",
+            true,
+        ),
         // Abrupt completion cannot execute a later state guard.
-        ("let s;for(s=1;s!=9;)if(s==1){throw new TypeError('x');if(s==9){push('bad');s=3;}}else if(s==9){s=9;}", true),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){throw new TypeError('x');if(s==9){push('bad');s=3;}}else if(s==9){s=9;}",
+            true,
+        ),
         // Unmodeled control transfers must not be relocated into generated
         // loops or blocks whose break/continue targets differ.
-        ("let s;for(s=1;s!=9;)if(s==1){if(flag)break;s=9;}else if(s==9){s=9;}", false),
-        ("let n=2,s;L:for(s=1;s!=9;)if(s==1){if(n--)continue L;s=9;}else if(s==9){s=9;}", false),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){if(flag)break;s=9;}else if(s==9){s=9;}",
+            false,
+        ),
+        (
+            "let n=2,s;L:for(s=1;s!=9;)if(s==1){if(n--)continue L;s=9;}else if(s==9){s=9;}",
+            false,
+        ),
         // A later initialized declaration could invoke a global setter.
-        ("let s;for(s=1;s!=9;)if(s==1){s=9;var x=push('tail');}else if(s==9){s=9;}", false),
+        (
+            "let s;for(s=1;s!=9;)if(s==1){s=9;var x=push('tail');}else if(s==9){s=9;}",
+            false,
+        ),
     ];
 
     #[test]
-    fn composes_ordered_guards_and_statement_list_completion(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn composes_ordered_guards_and_statement_list_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
         for &(source, should_structure) in STATEMENT_COMPOSITION_CASES {
             recover_live_loop(source, should_structure)?;
         }
@@ -6596,24 +6677,60 @@ try{
     /// for-loop path, but with a lexical or reaching while-loop initializer.
     const LIVE_WHILE_CASES: &[(&str, bool)] = &[
         ("let s=1;while(s!=9)s==1?(s=9):s==9&&(s=9);", true),
-        ("let s;s=1;while(s!=9)s==1?(s=3):s==3?(s=9):s==9&&(s=9);", true),
-        ("let s=1;while(s!=9)s==1?(push('A'),s=3):s==3?(push('B'),s=9):s==9&&(s=9);", true),
-        ("let s=1;while(s!=9)s==1?(s=flag?9:3):s==3?(push('B'),s=9):s==9&&(s=9);", true),
-        ("7;let s=9;while(s!=9)s==1?(push('NEVER'),s=9):s==9&&(s=9);", true),
+        (
+            "let s;s=1;while(s!=9)s==1?(s=3):s==3?(s=9):s==9&&(s=9);",
+            true,
+        ),
+        (
+            "let s=1;while(s!=9)s==1?(push('A'),s=3):s==3?(push('B'),s=9):s==9&&(s=9);",
+            true,
+        ),
+        (
+            "let s=1;while(s!=9)s==1?(s=flag?9:3):s==3?(push('B'),s=9):s==9&&(s=9);",
+            true,
+        ),
+        (
+            "7;let s=9;while(s!=9)s==1?(push('NEVER'),s=9):s==9&&(s=9);",
+            true,
+        ),
         ("let s=1;while(s!=0)s==1?(s=-0):s==0&&(s=0);", true),
         ("let s=1;while(s!=0)s==1?(s=0):s==0&&(s=0);", true),
-        ("let s=1;while(s!=9)if(s==1){let x=(s=9,[]);}else if(s==9){s=9;}", true),
-        ("let s=1;while(s!=9)if(s==1){let x=(s=3,[]);}else if(s==3){let y=(s=9,[]);}else if(s==9){s=9;}", true),
-        ("{let s=1;push('before');while(s!=9)s==1?(s=9):s==9&&(s=9);}", true),
-        ("{let s=1;push('before');{while(s!=9)s==1?(s=9):s==9&&(s=9);}}", true),
-        ("let other=push('before'),s=1;while(s!=9)s==1?(s=9):s==9&&(s=9);", true),
+        (
+            "let s=1;while(s!=9)if(s==1){let x=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "let s=1;while(s!=9)if(s==1){let x=(s=3,[]);}else if(s==3){let y=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
+        (
+            "{let s=1;push('before');while(s!=9)s==1?(s=9):s==9&&(s=9);}",
+            true,
+        ),
+        (
+            "{let s=1;push('before');{while(s!=9)s==1?(s=9):s==9&&(s=9);}}",
+            true,
+        ),
+        (
+            "let other=push('before'),s=1;while(s!=9)s==1?(s=9):s==9&&(s=9);",
+            true,
+        ),
         // Different normal exit values use edge-local suffixes.
-        ("let s=1;while(s!=9)if(s==1){s=flag?9:3;}else if(s==3){let x=(s=9,[]);}else if(s==9){s=9;}", true),
+        (
+            "let s=1;while(s!=9)if(s==1){s=flag?9:3;}else if(s==3){let x=(s=9,[]);}else if(s==9){s=9;}",
+            true,
+        ),
         // A later initializer may change the state before the first test.
-        ("let s=1,later=(()=>{s=3;return 0;})();while(s!=9)s==1?(push('wrong'),s=9):s==3?(push('right'),s=9):s==9&&(s=9);", false),
+        (
+            "let s=1,later=(()=>{s=3;return 0;})();while(s!=9)s==1?(push('wrong'),s=9):s==3?(push('right'),s=9):s==9&&(s=9);",
+            false,
+        ),
         // Classic-script var may be backed by an accessor.
         ("var s=1;while(s!=9)s==1?(s=9):s==9&&(s=9);", false),
-        ("let s=1;while(s!=9)s==1?(eval('0'),s=9):s==9&&(s=9);", false),
+        (
+            "let s=1;while(s!=9)s==1?(eval('0'),s=9):s==9&&(s=9);",
+            false,
+        ),
     ];
 
     fn recover_live_loop(
@@ -6637,8 +6754,8 @@ try{
     }
 
     #[test]
-    fn live_while_dispatchers_require_a_completion_certificate(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn live_while_dispatchers_require_a_completion_certificate()
+    -> Result<(), Box<dyn std::error::Error>> {
         for &(source, should_structure) in LIVE_WHILE_CASES {
             recover_live_loop(source, should_structure)?;
         }
@@ -6706,8 +6823,8 @@ try {
 
     #[test]
     #[ignore = "requires Node; compare live script and direct-eval Completion Records"]
-    fn node_confirms_recovered_live_numeric_loops_and_zero_iterations(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn node_confirms_recovered_live_numeric_loops_and_zero_iterations()
+    -> Result<(), Box<dyn std::error::Error>> {
         let source_cases = [
             "let s;for(s=1;s!=9;)s==1?(s=9):s==9&&(s=9);",
             "let s;for(s=1;s!=9;)s==1?(s=3):s==3?(s=9):s==9&&(s=9);",
@@ -6729,8 +6846,8 @@ try {
 
     #[test]
     #[ignore = "requires installed Node; compare real script and direct-eval results"]
-    fn global_accessor_after_state_write_keeps_real_successor(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn global_accessor_after_state_write_keeps_real_successor()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
         // Different numeric-graph producers must agree on the binding-aware
         // GetValue effect proof, including nonadjacent while.
@@ -6832,8 +6949,8 @@ try{
     }
 
     #[test]
-    fn semantic_local_binding_reads_still_allow_numeric_state_recovery(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn semantic_local_binding_reads_still_allow_numeric_state_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
         let source = r"
 function dispatch(input, log) {
     let value;
@@ -7152,8 +7269,8 @@ function dispatch(input, log) {
 
     #[test]
     #[ignore = "requires Node; real differential for moved lexical bindings"]
-    fn node_confirms_adjacent_while_preserves_lexical_initializer_scope(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn node_confirms_adjacent_while_preserves_lexical_initializer_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
         let cases = [
             "function run(){let s=1;while(s!=9)s==1?(s=9):s==9&&(s=9);return s;}run();",

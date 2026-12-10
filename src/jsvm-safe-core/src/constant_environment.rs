@@ -1,12 +1,12 @@
 //! Shared stable primitive initializer and captured-read proofs.
 use crate::{
+    BindingFacts, StaticPrimitiveValue,
     control_flow::collect_reference_spans,
     exact_i64,
-    value_eval::{eval_with_resolver, Value},
-    BindingFacts, StaticPrimitiveValue,
+    value_eval::{Value, eval_with_resolver},
 };
 use oxc_ast::ast::{Expression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
@@ -51,10 +51,10 @@ impl ConstantValueCollector<'_, '_> {
         let Some(value) = self.constants.exact_primitive(init, self.scoping) else {
             return Ok(());
         };
-        if let (VariableDeclarationKind::Var, Value::Number(number)) = (kind, &value) {
-            if let Some(number) = exact_i64(*number) {
-                self.constants.stable_var_numbers.insert(symbol, number);
-            }
+        if let (VariableDeclarationKind::Var, Value::Number(number)) = (kind, &value)
+            && let Some(number) = exact_i64(*number)
+        {
+            self.constants.stable_var_numbers.insert(symbol, number);
         }
         self.constants.bindings.insert(symbol, value);
 
@@ -340,28 +340,85 @@ mod tests {
     #[test]
     fn stable_primitive_initializers_share_arithmetic_and_captured_observation_proofs() {
         let cases: &[(&str, &[Option<&str>])] = &[
-            ("function outer(){var a=3,b=a+2;let c=b*4;const d=c+1;sink(a);sink(b);sink(c);sink(d)}", &[Some("3"), Some("5"), Some("20"), Some("21")]),
-            ("function outer(){var a=3,b=a+2;function f(){sink(b)};f()}", &[Some("5")]),
-            ("function outer(){function f(){sink(a)};var a=3;f()}", &[Some("3")]),
-            ("function outer(){var a=3;function f(){sink(a)};function g(){f()};g()}", &[Some("3")]),
-            ("function outer(){var a=3;function f(){sink(a)};return f}", &[Some("3")]),
-            ("function outer(){var a=3;const f=()=>sink(a);return f}", &[Some("3")]),
-            ("function outer(){var a=3;function f(){const a=5;sink(a)};sink(a);f()}", &[Some("5"), Some("3")]),
-            ("function outer(){sink(a);var a=3;sink(a)}", &[None, Some("3")]),
-            ("function outer(){f();var a=3;function f(){sink(a)};f()}", &[None]),
-            ("function outer(){leak(f);var a=3;function f(){sink(a)}}", &[None]),
-            ("function outer(){var a=3;function f(){sink(a)};f=other;f()}", &[Some("3")]),
-            ("function outer(){var a=3;function f(){sink(a)};leak(f);f=other}", &[Some("3")]),
-            ("function outer(){var a=3;function f(){sink(a)};function g(){f()};leak(g);a=4}", &[None]),
+            (
+                "function outer(){var a=3,b=a+2;let c=b*4;const d=c+1;sink(a);sink(b);sink(c);sink(d)}",
+                &[Some("3"), Some("5"), Some("20"), Some("21")],
+            ),
+            (
+                "function outer(){var a=3,b=a+2;function f(){sink(b)};f()}",
+                &[Some("5")],
+            ),
+            (
+                "function outer(){function f(){sink(a)};var a=3;f()}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){var a=3;function f(){sink(a)};function g(){f()};g()}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){var a=3;function f(){sink(a)};return f}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){var a=3;const f=()=>sink(a);return f}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){var a=3;function f(){const a=5;sink(a)};sink(a);f()}",
+                &[Some("5"), Some("3")],
+            ),
+            (
+                "function outer(){sink(a);var a=3;sink(a)}",
+                &[None, Some("3")],
+            ),
+            (
+                "function outer(){f();var a=3;function f(){sink(a)};f()}",
+                &[None],
+            ),
+            (
+                "function outer(){leak(f);var a=3;function f(){sink(a)}}",
+                &[None],
+            ),
+            (
+                "function outer(){var a=3;function f(){sink(a)};f=other;f()}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){var a=3;function f(){sink(a)};leak(f);f=other}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){var a=3;function f(){sink(a)};function g(){f()};leak(g);a=4}",
+                &[None],
+            ),
             ("function outer(){let a=3;eval('a=4');sink(a)}", &[None]),
-            ("function outer(){var a=3;function f(){eval('var a=4');sink(a)};f()}", &[None]),
+            (
+                "function outer(){var a=3;function f(){eval('var a=4');sink(a)};f()}",
+                &[None],
+            ),
             ("function outer(a){var a=3;arguments[0]=4;sink(a)}", &[None]),
-            ("function outer(){var a=3;with(other){sink(a)};sink(a)}", &[None,Some("3")]),
-            ("function outer(){var a=3;try{throw 0}catch(a){var a=4;sink(a)};sink(a)}", &[None,None]),
-            ("function outer(){var a=3;for(var a of items){sink(a)};sink(a)}", &[None,None]),
+            (
+                "function outer(){var a=3;with(other){sink(a)};sink(a)}",
+                &[None, Some("3")],
+            ),
+            (
+                "function outer(){var a=3;try{throw 0}catch(a){var a=4;sink(a)};sink(a)}",
+                &[None, None],
+            ),
+            (
+                "function outer(){var a=3;for(var a of items){sink(a)};sink(a)}",
+                &[None, None],
+            ),
             ("function outer(){if(test){var a=3};sink(a)}", &[None]),
-            ("function outer(){var a=3;function f(){sink(a)};function g(){f()};g();leak(g)}", &[Some("3")]),
-            ("var a=3;let b=4;const c=5;sink(a);sink(b);sink(c)", &[None,None,Some("5")]),
+            (
+                "function outer(){var a=3;function f(){sink(a)};function g(){f()};g();leak(g)}",
+                &[Some("3")],
+            ),
+            (
+                "var a=3;let b=4;const c=5;sink(a);sink(b);sink(c)",
+                &[None, None, Some("5")],
+            ),
         ];
         for (source, expected) in cases {
             let actual = observations(source, SourceType::cjs());
@@ -390,11 +447,13 @@ mod tests {
         );
         let semantic = SemanticBuilder::new().build(&parsed.program);
         let budget = WorkBudget::new("test", work_budget::BudgetLimits::work(0));
-        assert!(ProvenConstantEnvironment::collect(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &budget
-        )
-        .is_err());
+        assert!(
+            ProvenConstantEnvironment::collect(
+                &parsed.program,
+                semantic.semantic.scoping(),
+                &budget
+            )
+            .is_err()
+        );
     }
 }

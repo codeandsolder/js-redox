@@ -5,19 +5,19 @@
 use super::{
     callback_readers::{CallbackIndex, CallbackReaderEvidence},
     cursor_effect::{CursorEffectEvidence, StreamOrigin},
-    operand_reader::{Callable, ReaderEvidence, ASSUMPTIONS},
+    operand_reader::{ASSUMPTIONS, Callable, ReaderEvidence},
 };
 use crate::{
-    global_builtin::{collect_global_aliases, global_constructor, GlobalAliases},
+    global_builtin::{GlobalAliases, collect_global_aliases, global_constructor},
     sha256_hex,
     stable_origins::{ResolvedOrigin as Resolved, StableOrigins},
 };
-use anyhow::{ensure, Context, Result};
-use jsvm_safe_core::{exact_computed_property_key, ProvenConstantEnvironment};
+use anyhow::{Context, Result, ensure};
+use jsvm_safe_core::{ProvenConstantEnvironment, exact_computed_property_key};
 use oxc_allocator::Allocator;
 use oxc_ast::{
-    ast::{Argument, Expression, MemberExpression},
     AstKind,
+    ast::{Argument, Expression, MemberExpression},
 };
 use oxc_semantic::{AstNodes, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -863,7 +863,7 @@ mod tests {
 #[cfg(test)]
 mod reader_tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn reader(body: &str, setup: &str) -> Result<Value> {
         let source = format!(
@@ -890,17 +890,94 @@ mod reader_tests {
 
     fn positive_cases() -> Vec<ReaderCase> {
         vec![
-            ReaderCase {body: "()=>memory[base+memory[cell]++]", endian: "single", order: &[0], signed: false, writes: 1, base: 100},
-            ReaderCase {body: "function(){let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<8|b;}", endian: "big", order: &[1,0], signed: false, writes: 1, base: 100},
-            ReaderCase {body: "()=>{const m=memory;let p=m[cell];let a=m[base+p],b=m[base+p+1];m[cell]+=2;return a+(b<<8);}", endian: "little", order: &[0,1], signed: false, writes: 1, base: 100},
-            ReaderCase {body: "()=>{let a=memory[base+memory[cell]++], b=memory[base+memory[cell]++], c=memory[base+memory[cell]++];return (b<<16)|(a<<8)|c;}", endian: "permuted", order: &[2,0,1], signed: false, writes: 3, base: 100},
-            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+4;return memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3];}", endian: "big", order: &[3,2,1,0], signed: true, writes: 1, base: 100},
-            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+4;return (memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3])>>>0;}", endian: "big", order: &[3,2,1,0], signed: false, writes: 1, base: 100},
-            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+5;return memory[base+p]*4294967296+memory[base+p+1]*16777216+memory[base+p+2]*65536+memory[base+p+3]*256+memory[base+p+4];}", endian: "big", order: &[4,3,2,1,0], signed: false, writes: 1, base: 100},
-            ReaderCase {body: "()=>{let p=memory[cell];memory[cell]=p+6;return memory[base+p]*1099511627776+memory[base+p+1]*4294967296+memory[base+p+2]*16777216+memory[base+p+3]*65536+memory[base+p+4]*256+memory[base+p+5];}", endian: "big", order: &[5,4,3,2,1,0], signed: false, writes: 1, base: 100},
-            ReaderCase {body: "()=>memory[base+ ++memory[cell]]&255", endian: "single", order: &[0], signed: false, writes: 1, base: 101},
-            ReaderCase {body: "()=>{let p=memory[cell],v;{let cell=9;v=memory[base+p];}return memory[3]=p+1,v;}", endian: "single", order: &[0], signed: false, writes: 1, base: 100},
-            ReaderCase {body: "()=>{let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<40^b;}", endian: "big", order: &[1,0], signed: false, writes: 1, base: 100},
+            ReaderCase {
+                body: "()=>memory[base+memory[cell]++]",
+                endian: "single",
+                order: &[0],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "function(){let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<8|b;}",
+                endian: "big",
+                order: &[1, 0],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>{const m=memory;let p=m[cell];let a=m[base+p],b=m[base+p+1];m[cell]+=2;return a+(b<<8);}",
+                endian: "little",
+                order: &[0, 1],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>{let a=memory[base+memory[cell]++], b=memory[base+memory[cell]++], c=memory[base+memory[cell]++];return (b<<16)|(a<<8)|c;}",
+                endian: "permuted",
+                order: &[2, 0, 1],
+                signed: false,
+                writes: 3,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>{let p=memory[cell];memory[cell]=p+4;return memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3];}",
+                endian: "big",
+                order: &[3, 2, 1, 0],
+                signed: true,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>{let p=memory[cell];memory[cell]=p+4;return (memory[base+p]<<24|memory[base+p+1]<<16|memory[base+p+2]<<8|memory[base+p+3])>>>0;}",
+                endian: "big",
+                order: &[3, 2, 1, 0],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>{let p=memory[cell];memory[cell]=p+5;return memory[base+p]*4294967296+memory[base+p+1]*16777216+memory[base+p+2]*65536+memory[base+p+3]*256+memory[base+p+4];}",
+                endian: "big",
+                order: &[4, 3, 2, 1, 0],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>{let p=memory[cell];memory[cell]=p+6;return memory[base+p]*1099511627776+memory[base+p+1]*4294967296+memory[base+p+2]*16777216+memory[base+p+3]*65536+memory[base+p+4]*256+memory[base+p+5];}",
+                endian: "big",
+                order: &[5, 4, 3, 2, 1, 0],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>memory[base+ ++memory[cell]]&255",
+                endian: "single",
+                order: &[0],
+                signed: false,
+                writes: 1,
+                base: 101,
+            },
+            ReaderCase {
+                body: "()=>{let p=memory[cell],v;{let cell=9;v=memory[base+p];}return memory[3]=p+1,v;}",
+                endian: "single",
+                order: &[0],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
+            ReaderCase {
+                body: "()=>{let p=memory[cell],a=memory[base+p],b=memory[base+p+1];memory[cell]=p+2;return a<<40^b;}",
+                endian: "big",
+                order: &[1, 0],
+                signed: false,
+                writes: 1,
+                base: 100,
+            },
         ]
     }
 
@@ -949,22 +1026,58 @@ mod reader_tests {
     fn does_not_certify_partial_or_effectful_readers() -> Result<()> {
         let cases = [
             ("()=>memory[base+memory[cell]]", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p];}", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<8|memory[base+p];}", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<8|memory[base+p+2];}", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]+memory[base+p+1];}", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<24|memory[base+p+1];}", ""),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<8|memory[base+p];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<8|memory[base+p+2];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]+memory[base+p+1];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+2;return memory[base+p]<<24|memory[base+p+1];}",
+                "",
+            ),
             ("()=>memory[base+memory[cell]++]&127", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+1;return other[base+p];}", ""),
-            ("()=>{let p=memory[cell];memory[cell+1]=p+1;return memory[base+p];}", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+1;memory[20]=p;return memory[base+p];}", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+1;sideEffect();return memory[base+p];}", ""),
-            ("()=>{let p=memory[cell];if(test)memory[cell]=p+1;return memory[base+p];}", ""),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+1;return other[base+p];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell+1]=p+1;return memory[base+p];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+1;memory[20]=p;return memory[base+p];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+1;sideEffect();return memory[base+p];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];if(test)memory[cell]=p+1;return memory[base+p];}",
+                "",
+            ),
             ("(n)=>memory[base+memory[cell]++]", ""),
             ("(...n)=>memory[base+memory[cell]++]", ""),
             ("async()=>memory[base+memory[cell]++]", ""),
-            ("()=>{const p=memory[cell];p++;memory[cell]=p;return memory[base+p];}", ""),
-            ("()=>{let p=memory[cell];memory[cell]=p+1;return memory[base+p];var memory;}", ""),
+            (
+                "()=>{const p=memory[cell];p++;memory[cell]=p;return memory[base+p];}",
+                "",
+            ),
+            (
+                "()=>{let p=memory[cell];memory[cell]=p+1;return memory[base+p];var memory;}",
+                "",
+            ),
             ("()=>memory[base+memory[cell]++]", "memory=other;"),
             ("()=>memory[base+memory[cell]++]", "arguments[0]=other;"),
         ];
@@ -978,7 +1091,7 @@ mod reader_tests {
 #[cfg(test)]
 mod effect_tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn effect(body: &str) -> Result<Value> {
         let source = format!(
@@ -1001,22 +1114,54 @@ mod effect_tests {
     }
 
     const CASES: [(&str, usize, usize); 16] = [
-        ("function(){let p=memory[3],b=memory[1000+p];memory[3]=p+1;let target=memory[100+b];memory[5]=target;memory[6]=b;}", 1, 0),
+        (
+            "function(){let p=memory[3],b=memory[1000+p];memory[3]=p+1;let target=memory[100+b];memory[5]=target;memory[6]=b;}",
+            1,
+            0,
+        ),
         ("function(q){memory[memory[7]++]=memory[400+q];}", 0, 1),
         ("function(q){memory[400+q]=memory[memory[7]-1];}", 0, 1),
         ("function(){memory[8]=memory[--memory[7]];}", 0, 0),
         ("function(q){memory[8]=q;return q;}", 0, 1),
         ("function(q){}", 0, 1),
-        ("function(q,r){memory[memory[7]+q-r]=memory[9];return memory[8];}", 0, 2),
-        ("()=>{const p=memory[3];memory[3]=p+2;memory[6]=memory[1000+p]*256+memory[1001+p];}", 2, 0),
-        ("function(){let k=memory[--memory[7]],o=memory[memory[7]-1];memory[memory[7]-1]=o[k];}", 0, 0),
-        ("function(){let k=memory[--memory[7]];memory[--memory[7]][k]=memory[memory[7]-1];}", 0, 0),
-        ("function(){let o=memory[10];o.field+=memory[13];return o.field;}", 0, 0),
+        (
+            "function(q,r){memory[memory[7]+q-r]=memory[9];return memory[8];}",
+            0,
+            2,
+        ),
+        (
+            "()=>{const p=memory[3];memory[3]=p+2;memory[6]=memory[1000+p]*256+memory[1001+p];}",
+            2,
+            0,
+        ),
+        (
+            "function(){let k=memory[--memory[7]],o=memory[memory[7]-1];memory[memory[7]-1]=o[k];}",
+            0,
+            0,
+        ),
+        (
+            "function(){let k=memory[--memory[7]];memory[--memory[7]][k]=memory[memory[7]-1];}",
+            0,
+            0,
+        ),
+        (
+            "function(){let o=memory[10];o.field+=memory[13];return o.field;}",
+            0,
+            0,
+        ),
         (r#"function(){return memory[10].child["a\u0062"];}"#, 0, 0),
         ("function(){return memory[10][memory[11]]++;}", 0, 0),
         ("function(q){memory[10][q]=memory[9];}", 0, 1),
-        ("function(){memory[10].field=(memory[10]=memory[9],memory[13]);return memory[12].field;}", 0, 0),
-        ("function(){memory[10][memory[11]]=(memory[11]=memory[13],memory[13]);return memory[12].field;}", 0, 0),
+        (
+            "function(){memory[10].field=(memory[10]=memory[9],memory[13]);return memory[12].field;}",
+            0,
+            0,
+        ),
+        (
+            "function(){memory[10][memory[11]]=(memory[11]=memory[13],memory[13]);return memory[12].field;}",
+            0,
+            0,
+        ),
     ];
 
     #[test]
@@ -1119,9 +1264,11 @@ mod effect_tests {
         let source = "function f(m){const c=[];c[0]=()=>m[1000+m[3]++];c[1]=()=>m[2000+m[3]++];c[2]=()=>{};return Function(body).bind(null,c);}";
         let report = analyze_generated_contexts(source, &WorkBudget::unlimited("test"))?;
         assert!(report.allocations[0].cursor_effect_origin.is_none());
-        assert!(report.allocations[0].direct_assignments[2]
-            .cursor_effect
-            .is_none());
+        assert!(
+            report.allocations[0].direct_assignments[2]
+                .cursor_effect
+                .is_none()
+        );
         Ok(())
     }
 
