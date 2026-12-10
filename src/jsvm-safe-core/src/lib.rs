@@ -1262,19 +1262,18 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_arrow_function_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
         self.within_function(it.span, it.scope_id.get(), |visitor| {
-            if visitor.allow_effect_statements {
-                if let Some(expr) = it.get_expression() {
-                    if let Some(text) = effect_statements::lower_terminal(
-                        expr,
-                        expr.span(),
-                        effect_statements::TerminalExit::Return,
-                        visitor.source,
-                        visitor.comments,
-                        effect_statements::TerminalPlacement::SingleBody,
-                    ) {
-                        visitor.push(expr.span(), text, "terminal_arrow_lowering");
-                    }
-                }
+            if visitor.allow_effect_statements
+                && let Some(expr) = it.get_expression()
+                && let Some(text) = effect_statements::lower_terminal(
+                    expr,
+                    expr.span(),
+                    effect_statements::TerminalExit::Return,
+                    visitor.source,
+                    visitor.comments,
+                    effect_statements::TerminalPlacement::SingleBody,
+                )
+            {
+                visitor.push(expr.span(), text, "terminal_arrow_lowering");
             }
             walk::walk_arrow_function_expression(visitor, it);
         });
@@ -1368,20 +1367,19 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_return_statement(&mut self, it: &oxc_ast::ast::ReturnStatement<'a>) {
-        if self.allow_effect_statements {
-            if let Some(expr) = &it.argument {
-                if let Some(text) = effect_statements::lower_terminal(
-                    expr,
-                    it.span,
-                    effect_statements::TerminalExit::Return,
-                    self.source,
-                    self.comments,
-                    self.terminal_placement(it.span),
-                ) {
-                    self.push(it.span, text, "terminal_return_lowering");
-                    return;
-                }
-            }
+        if self.allow_effect_statements
+            && let Some(expr) = &it.argument
+            && let Some(text) = effect_statements::lower_terminal(
+                expr,
+                it.span,
+                effect_statements::TerminalExit::Return,
+                self.source,
+                self.comments,
+                self.terminal_placement(it.span),
+            )
+        {
+            self.push(it.span, text, "terminal_return_lowering");
+            return;
         }
         if let Some(Expression::SequenceExpression(sequence)) = it.argument.as_ref()
             && let Some((last, preceding)) = sequence.expressions.split_last()
@@ -1404,18 +1402,18 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_throw_statement(&mut self, it: &oxc_ast::ast::ThrowStatement<'a>) {
-        if self.allow_effect_statements {
-            if let Some(text) = effect_statements::lower_terminal(
+        if self.allow_effect_statements
+            && let Some(text) = effect_statements::lower_terminal(
                 &it.argument,
                 it.span,
                 effect_statements::TerminalExit::Throw,
                 self.source,
                 self.comments,
                 self.terminal_placement(it.span),
-            ) {
-                self.push(it.span, text, "terminal_throw_lowering");
-                return;
-            }
+            )
+        {
+            self.push(it.span, text, "terminal_throw_lowering");
+            return;
         }
         walk::walk_throw_statement(self, it);
     }

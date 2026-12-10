@@ -96,7 +96,7 @@ fn first_sequence<'a, 'e>(
     for _ in 0..MAX_DEPTH {
         match expr.without_parentheses() {
             Expression::SequenceExpression(sequence) => {
-                return Some((sequence, consumer, expr.span()))
+                return Some((sequence, consumer, expr.span()));
             }
             inner => (expr, consumer) = first_operand(inner)?,
         }
@@ -358,7 +358,7 @@ pub fn lower_terminal(
 
 #[cfg(test)]
 mod tests {
-    use super::{lower_terminal, TerminalExit, TerminalPlacement};
+    use super::{TerminalExit, TerminalPlacement, lower_terminal};
     use crate::{completion_runtime::verify_runtime_cases, deobfuscate, parse_as};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;
@@ -367,55 +367,251 @@ mod tests {
     use work_budget::WorkBudget;
 
     const CASES: &[(&str, &str, bool)] = &[
-        ("terminal_return_lowering", "function f(){return (emit('first',choice),emit('last',-0));}f()", false),
-        ("terminal_return_lowering", "function f(){return (eval('var local=7'),emit('local',local));}f()", false),
-        ("terminal_return_lowering", "function f(){return choice?(emit('yes',choice),-0):(emit('no',choice),void 0);}f()", false),
-        ("terminal_return_lowering", "function f(){return (emit('test',choice),choice)?emit('yes',-0):emit('no',0);}f()", false),
-        ("terminal_return_lowering", "function f(){return choice?emit('first',-0):emit('second',choice)?emit('third',7):emit('fourth',0);}f()", false),
-        ("terminal_return_lowering", "function f(){if(choice)return (emit('yes',1),-0);return (emit('no',2),0);}f()", false),
-        ("terminal_return_lowering", "function f(){try{return (emit('try',-0),7);}finally{if(choice)return (emit('finally',NaN),void 0);}}f()", false),
-        ("terminal_throw_lowering", "try{throw choice?(emit('yes',7),-0):(emit('no',0),void 0);}catch(e){emit('caught',e);}", false),
-        ("terminal_throw_lowering", "try{throw (emit('prefix',choice),(()=>{if(choice)throw -0;return 7;})());}catch(e){emit('caught',e);}", false),
-        ("terminal_arrow_lowering", "const f=(x)=>(emit('prefix',x),x?emit('yes',-0):emit('no',0));f(choice)", false),
-        ("terminal_arrow_lowering", "function f(x){return (()=>(emit('arg',arguments[0]),this.value))();}f.call({value:-0},choice)", false),
-        ("terminal_arrow_lowering", "const f=(x=emit('default',choice))=>x?(emit('yes',x),-0):(emit('no',x),0);f()", false),
-        ("terminal_return_lowering", "function f(){let o={x:7,m(){emit('this',this.x);return -0;}};return (emit('prefix',choice),o).m();}f()", false),
-        ("terminal_return_lowering", "function f(){let o={m(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.m)();}f()", false),
-        ("terminal_return_lowering", "function f(){let local=9;return (emit('prefix',choice),eval)('typeof local');}f()", false),
-        ("terminal_return_lowering", "function f(){return typeof (emit('prefix',choice),missingName);}try{f();}catch(e){emit('caught',e.name);}", false),
-        ("terminal_return_lowering", "function f(){let o={x:7};let result=(()=>{return delete (emit('prefix',choice),o.x);})();emit('still',o.x);return result;}f()", false),
-        ("terminal_return_lowering", "function f(){let o={tag(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.tag)`x`;}f()", false),
-        ("terminal_return_lowering", "function f(){let o={tag(){emit('bound',this===o);return -0;}};return (emit('prefix',choice),o).tag`x`;}f()", false),
-        ("terminal_return_lowering", "function f(){let o={m(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.m)?.();}f()", false),
-        ("terminal_return_lowering", "function f(){let o=choice?null:{x:{y:7}};return (emit('prefix',choice),o)?.x[emit('key','y')];}f()", false),
-        ("terminal_return_lowering", "function f(){let o={valueOf(){emit('coerce',choice);return 3;}};return (emit('prefix',choice),o)+emit('right',4);}f()", false),
-        ("terminal_return_lowering", "function f(){let o={get x(){emit('get',7);return 7;},set x(v){emit('set',v);}};return ++(emit('prefix',choice),o).x;}f()", false),
-        ("terminal_return_lowering", "function f(){function C(v){emit('construct',v);this.x=v;}return new (emit('prefix',choice),C)(-0).x;}f()", false),
-        ("terminal_return_lowering", "function f(){return !!emit('left',choice)&&(emit('right',choice),-0);}f()", false),
-        ("terminal_return_lowering", "function f(){return !emit('left',choice)||(emit('right',choice),-0);}f()", false),
-        ("terminal_return_lowering", "function f(){return (emit('left',choice),choice?null:false)??(emit('right',choice),-0);}f()", false),
-        ("terminal_return_lowering", "function f(){return (emit('left',choice),choice?0:-0)&&(emit('right',choice),7);}f()", false),
-        ("terminal_return_lowering", "function* f(){return (emit('before',choice),yield emit('yield',-0),emit('last',NaN));}let it=f();emit('first',it.next().value);let last=it.next(choice);emit('done',last.done);last.value", false),
-        ("terminal_return_lowering", "function* f(){return yield* (emit('prefix',choice),[1,2]);}let it=f();emit('a',it.next().value);emit('b',it.next().value);let end=it.next();emit('done',end.done);end.value", false),
-        ("terminal_return_lowering", "class Base{constructor(){emit('super',7);this.x=-0;}}class Child extends Base{constructor(){return (emit('prefix',choice),super(),this);}}new Child().x", false),
-        ("terminal_return_lowering", "async function f(){return (await Promise.resolve(emit('prefix',choice)),choice?(emit('yes',1),-0):(emit('no',2),void 0));}f()", true),
-        ("terminal_arrow_lowering", "const f=async()=>(emit('prefix',choice),await Promise.resolve(emit('after',-0)));f()", true),
-        ("terminal_return_lowering", "async function* f(){return (await Promise.resolve(emit('before',choice)),yield emit('yield',-0),emit('last',NaN));}(async()=>{let it=f();emit('first',(await it.next()).value);let last=await it.next(choice);emit('done',last.done);return last.value;})()", true),
-        ("terminal_return_lowering", "async function f(){try{return await (emit('prefix',choice),choice?Promise.reject(-0):Promise.resolve(7));}catch(e){emit('caught',e);return e;}}f()", true),
-        ("terminal_throw_lowering", "async function f(){throw (await Promise.resolve(emit('prefix',choice)),-0);}f().catch(e=>emit('caught',e))", true),
-        ("terminal_return_lowering", "function f(){return (emit('prefix',choice),(()=>{})).name;}f()", false),
-        ("terminal_return_lowering", "function f(){return (emit('prefix',choice),(function(){return -0;}))();}f()", false),
-        ("terminal_return_lowering", "function f(){return (emit('prefix',choice),{x:7}).x;}f()", false),
-        ("terminal_return_lowering", "function f(){let o={x:0};return ((emit('prefix',choice),o).x=emit('rhs',-0));}f()", false),
-        ("terminal_return_lowering", "function f(){emit('before',choice)\nreturn (emit('prefix',choice),-0)}f()", false),
-        ("terminal_return_lowering", "function f(){'use strict'\nreturn ('use sloppy',emit('prefix',choice),this===undefined)}f()", false),
-        ("terminal_return_lowering", "function f(){return ('use strict',emit('prefix',choice),this===globalThis)}f()", false),
-        ("terminal_return_lowering", "function f(){if(choice)if(emit('inner',true))return (emit('yes',choice),-0);else return (emit('no',choice),0);return 7}f()", false),
-        ("terminal_return_lowering", "function f(){switch(choice){case true:emit('before',1)\nreturn (emit('yes',choice),-0);default:return (emit('no',choice),0)}}f()", false),
-        ("terminal_throw_lowering", "17;try{switch(choice){case true:emit('before',7)\nthrow (emit('yes',choice),-0);default:throw (emit('no',choice),0)}}catch(e){emit('caught',e)}", false),
-        ("terminal_return_lowering", "function f(){label:if(choice)return (emit('yes',choice),-0);return (emit('no',choice),0)}f()", false),
-        ("terminal_return_lowering", "function f(){while(choice)return (emit('inside',choice),-0);return (emit('outside',choice),0)}f()", false),
-        ("terminal_throw_lowering", "try{throw (emit('outer',choice),-0)}catch(e){try{throw (emit('inner',e),e)}catch(v){emit('caught',v)}}", false),
+        (
+            "terminal_return_lowering",
+            "function f(){return (emit('first',choice),emit('last',-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (eval('var local=7'),emit('local',local));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return choice?(emit('yes',choice),-0):(emit('no',choice),void 0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (emit('test',choice),choice)?emit('yes',-0):emit('no',0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return choice?emit('first',-0):emit('second',choice)?emit('third',7):emit('fourth',0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){if(choice)return (emit('yes',1),-0);return (emit('no',2),0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){try{return (emit('try',-0),7);}finally{if(choice)return (emit('finally',NaN),void 0);}}f()",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "try{throw choice?(emit('yes',7),-0):(emit('no',0),void 0);}catch(e){emit('caught',e);}",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "try{throw (emit('prefix',choice),(()=>{if(choice)throw -0;return 7;})());}catch(e){emit('caught',e);}",
+            false,
+        ),
+        (
+            "terminal_arrow_lowering",
+            "const f=(x)=>(emit('prefix',x),x?emit('yes',-0):emit('no',0));f(choice)",
+            false,
+        ),
+        (
+            "terminal_arrow_lowering",
+            "function f(x){return (()=>(emit('arg',arguments[0]),this.value))();}f.call({value:-0},choice)",
+            false,
+        ),
+        (
+            "terminal_arrow_lowering",
+            "const f=(x=emit('default',choice))=>x?(emit('yes',x),-0):(emit('no',x),0);f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={x:7,m(){emit('this',this.x);return -0;}};return (emit('prefix',choice),o).m();}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={m(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.m)();}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let local=9;return (emit('prefix',choice),eval)('typeof local');}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return typeof (emit('prefix',choice),missingName);}try{f();}catch(e){emit('caught',e.name);}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={x:7};let result=(()=>{return delete (emit('prefix',choice),o.x);})();emit('still',o.x);return result;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={tag(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.tag)`x`;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={tag(){emit('bound',this===o);return -0;}};return (emit('prefix',choice),o).tag`x`;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={m(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.m)?.();}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o=choice?null:{x:{y:7}};return (emit('prefix',choice),o)?.x[emit('key','y')];}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={valueOf(){emit('coerce',choice);return 3;}};return (emit('prefix',choice),o)+emit('right',4);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={get x(){emit('get',7);return 7;},set x(v){emit('set',v);}};return ++(emit('prefix',choice),o).x;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){function C(v){emit('construct',v);this.x=v;}return new (emit('prefix',choice),C)(-0).x;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return !!emit('left',choice)&&(emit('right',choice),-0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return !emit('left',choice)||(emit('right',choice),-0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (emit('left',choice),choice?null:false)??(emit('right',choice),-0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (emit('left',choice),choice?0:-0)&&(emit('right',choice),7);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function* f(){return (emit('before',choice),yield emit('yield',-0),emit('last',NaN));}let it=f();emit('first',it.next().value);let last=it.next(choice);emit('done',last.done);last.value",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function* f(){return yield* (emit('prefix',choice),[1,2]);}let it=f();emit('a',it.next().value);emit('b',it.next().value);let end=it.next();emit('done',end.done);end.value",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "class Base{constructor(){emit('super',7);this.x=-0;}}class Child extends Base{constructor(){return (emit('prefix',choice),super(),this);}}new Child().x",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "async function f(){return (await Promise.resolve(emit('prefix',choice)),choice?(emit('yes',1),-0):(emit('no',2),void 0));}f()",
+            true,
+        ),
+        (
+            "terminal_arrow_lowering",
+            "const f=async()=>(emit('prefix',choice),await Promise.resolve(emit('after',-0)));f()",
+            true,
+        ),
+        (
+            "terminal_return_lowering",
+            "async function* f(){return (await Promise.resolve(emit('before',choice)),yield emit('yield',-0),emit('last',NaN));}(async()=>{let it=f();emit('first',(await it.next()).value);let last=await it.next(choice);emit('done',last.done);return last.value;})()",
+            true,
+        ),
+        (
+            "terminal_return_lowering",
+            "async function f(){try{return await (emit('prefix',choice),choice?Promise.reject(-0):Promise.resolve(7));}catch(e){emit('caught',e);return e;}}f()",
+            true,
+        ),
+        (
+            "terminal_throw_lowering",
+            "async function f(){throw (await Promise.resolve(emit('prefix',choice)),-0);}f().catch(e=>emit('caught',e))",
+            true,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (emit('prefix',choice),(()=>{})).name;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (emit('prefix',choice),(function(){return -0;}))();}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (emit('prefix',choice),{x:7}).x;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={x:0};return ((emit('prefix',choice),o).x=emit('rhs',-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){emit('before',choice)\nreturn (emit('prefix',choice),-0)}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){'use strict'\nreturn ('use sloppy',emit('prefix',choice),this===undefined)}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ('use strict',emit('prefix',choice),this===globalThis)}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){if(choice)if(emit('inner',true))return (emit('yes',choice),-0);else return (emit('no',choice),0);return 7}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){switch(choice){case true:emit('before',1)\nreturn (emit('yes',choice),-0);default:return (emit('no',choice),0)}}f()",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "17;try{switch(choice){case true:emit('before',7)\nthrow (emit('yes',choice),-0);default:throw (emit('no',choice),0)}}catch(e){emit('caught',e)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){label:if(choice)return (emit('yes',choice),-0);return (emit('no',choice),0)}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){while(choice)return (emit('inside',choice),-0);return (emit('outside',choice),0)}f()",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "try{throw (emit('outer',choice),-0)}catch(e){try{throw (emit('inner',e),e)}catch(v){emit('caught',v)}}",
+            false,
+        ),
     ];
 
     #[test]
@@ -445,7 +641,7 @@ mod tests {
 
     #[test]
     fn terminal_recovery_respects_dynamic_scope_rejection() {
-        use crate::{safe_source_rejection, SafeSourceMode, SafeSourceRejection};
+        use crate::{SafeSourceMode, SafeSourceRejection, safe_source_rejection};
         let source = "function f(){with({x:7})return (emit('prefix',choice),x)}f()";
         assert!(matches!(
             safe_source_rejection(source, SafeSourceMode::Auto),
@@ -454,8 +650,8 @@ mod tests {
     }
 
     #[test]
-    fn terminal_statement_lists_need_no_synthetic_block_cleanup(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn terminal_statement_lists_need_no_synthetic_block_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
         let source = "function f(){return (side(), value());}";
         let result = deobfuscate(source, 8, &WorkBudget::unlimited("terminal-list"))?
             .ok_or("valid terminal fixture rejected")?;
@@ -464,9 +660,11 @@ mod tests {
         assert!(result.source.contains("return (value());"));
         assert_eq!(result.iterations, 1, "{result:?}");
         assert!(!result.transforms.contains_key("flatten_redundant_block"));
-        assert!(!result
-            .transforms
-            .contains_key("remove_empty_function_statement"));
+        assert!(
+            !result
+                .transforms
+                .contains_key("remove_empty_function_statement")
+        );
         Ok(())
     }
 
