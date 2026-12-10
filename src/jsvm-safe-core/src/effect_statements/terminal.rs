@@ -204,12 +204,19 @@ impl Plan {
                 }
                 self.start_exit(exit);
                 self.original(source, Span::new(expr.span().start, sequence.span.start));
-                self.text.push('(');
+                // An inner comma expression normally already has explicit
+                // grouping, copied in the surrounding fragments. Reuse it.
+                let needs_group = wrapper == sequence.span;
+                if needs_group {
+                    self.text.push('(');
+                }
                 if matches!(consumer, Consumer::ReferenceSensitive) && !inherently_value(last) {
                     self.text.push_str("0, ");
                 }
                 self.original(source, last.span());
-                self.text.push(')');
+                if needs_group {
+                    self.text.push(')');
+                }
                 self.original(source, Span::new(sequence.span.end, expr.span().end));
                 self.end_exit();
                 return Some(());
