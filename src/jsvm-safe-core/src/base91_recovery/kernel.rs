@@ -538,8 +538,8 @@ impl Kernel<'_> {
                 return None;
             }
         }
-        // The digit and three independent state cells cannot share a
-        // property or variable, even if the operations look plausible.
+        // The digit, arithmetic state and output cells cannot share
+        // a property or variable, even if the operations look plausible.
         if roles.len() != 5 || roles.values().collect::<HashSet<_>>().len() != roles.len() {
             return None;
         }

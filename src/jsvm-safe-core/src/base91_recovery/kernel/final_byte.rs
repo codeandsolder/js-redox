@@ -10,7 +10,7 @@ use oxc_ast::ast::{
     ReturnStatement, Statement,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 use oxc_syntax::scope::ScopeFlags;
 use std::collections::HashMap;
 
@@ -29,6 +29,7 @@ impl FinalEmissionEvidence {
         }
     }
 
+    #[must_use = "The combined evidence preserves conditional control-flow limitations"]
     pub const fn combine(self, other: Self) -> Self {
         match (self, other) {
             (Self::Guarded, Self::Guarded) => Self::Guarded,
