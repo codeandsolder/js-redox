@@ -625,6 +625,106 @@ pub(super) fn simple_parameters(function: &Function<'_>) -> Option<Vec<SymbolId>
     (symbols.iter().collect::<HashSet<_>>().len() == symbols.len()).then_some(symbols)
 }
 
+/// Recognize a bounded, ordinary function returning its rotated input array.
+/// The full body must consist of the induction loop and the return; text
+/// fragments in comments, dead branches, or unrelated scopes are not evidence.
+pub(crate) fn prove_returning_rotation(
+    function: &Function<'_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+) -> Option<()> {
+    let parameters = simple_parameters(function)?;
+    let [table, count, ..] = parameters.as_slice() else {
+        return None;
+    };
+    let body = function.body.as_ref()?;
+    let [
+        Statement::ForStatement(loop_),
+        Statement::ReturnStatement(returned),
+    ] = body.statements.as_slice()
+    else {
+        return None;
+    };
+    if exact_identifier(returned.argument.as_ref()?, scoping, facts) != Some(*table) {
+        return None;
+    }
+
+    let cursor = rotation_cursor(loop_.init.as_ref()?, &parameters, scoping, facts)?;
+    if cursor == *table || cursor == *count {
+        return None;
+    }
+    let Expression::BinaryExpression(test) = unparenthesized(loop_.test.as_ref()?) else {
+        return None;
+    };
+    let left = exact_identifier(&test.left, scoping, facts)?;
+    let right = exact_identifier(&test.right, scoping, facts)?;
+    if !matches!(
+        (
+            test.operator.as_str(),
+            left == cursor && right == *count,
+            left == *count && right == cursor
+        ),
+        ("<", true, _) | (">", _, true)
+    ) {
+        return None;
+    }
+    let Expression::UpdateExpression(update) = unparenthesized(loop_.update.as_ref()?) else {
+        return None;
+    };
+    let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) =
+        &update.argument
+    else {
+        return None;
+    };
+    if update.operator.as_str() != "++"
+        || facts.fixed_assignment_reference(scoping, identifier.reference_id.get()?) != Some(cursor)
+    {
+        return None;
+    }
+    rotation_step(&loop_.body, *table, scoping, facts)
+}
+
+fn rotation_cursor(
+    initializer: &ForStatementInit<'_>,
+    parameters: &[SymbolId],
+    scoping: &Scoping,
+    facts: &BindingFacts,
+) -> Option<SymbolId> {
+    let cursor = if let ForStatementInit::VariableDeclaration(declaration) = initializer {
+        if !matches!(
+            declaration.kind,
+            VariableDeclarationKind::Var | VariableDeclarationKind::Let
+        ) {
+            return None;
+        }
+        let [declarator] = declaration.declarations.as_slice() else {
+            return None;
+        };
+        let identifier = declarator.id.get_binding_identifier()?;
+        if expression_integer(declarator.init.as_ref()?) != Some(0) {
+            return None;
+        }
+        let symbol = identifier.symbol_id.get()?;
+        if declaration.kind == VariableDeclarationKind::Var
+            && facts.var_initializer_target(scoping, declarator) != Some(symbol)
+        {
+            return None;
+        }
+        symbol
+    } else {
+        let (target, value) = assignment_identifier(initializer.as_expression()?)?;
+        let symbol = facts.fixed_assignment_reference(scoping, target.reference_id.get()?)?;
+        if !parameters.contains(&symbol) || expression_integer(value) != Some(0) {
+            return None;
+        }
+        symbol
+    };
+    scoping
+        .symbol_redeclarations(cursor)
+        .is_empty()
+        .then_some(cursor)
+}
+
 /// Prove a helper implementing an exact nonnegative countdown:
 /// increment the original count once, then decrement before each test.
 /// Restrict the input so both increment and decrement are exact Numbers.

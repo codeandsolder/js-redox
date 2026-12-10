@@ -1,4 +1,6 @@
 use crate::base91::Base91Alphabet;
+use crate::binding_facts::BindingFacts;
+use crate::decoder::prove_returning_rotation;
 use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
 use crate::rewrite::{Counts, Replacement, prepare_validated};
 use crate::string_exposure::expose_static_strings_validated;
@@ -96,7 +98,6 @@ fn scope_is_descendant_of(scoping: &Scoping, scope: ScopeId, ancestor: ScopeId) 
 struct FunctionInfo {
     symbol: SymbolId,
     name: String,
-    params: Vec<String>,
     span: Span,
     owner_scope: ScopeId,
     body_scope: ScopeId,
@@ -104,6 +105,8 @@ struct FunctionInfo {
 
 struct FunctionCollector<'s> {
     scoping: &'s Scoping,
+    facts: &'s BindingFacts,
+    rotation_helpers: HashSet<SymbolId>,
     functions: Vec<FunctionInfo>,
     scope_spans: HashMap<ScopeId, Span>,
 }
@@ -119,19 +122,14 @@ impl<'a> Visit<'a> for FunctionCollector<'_> {
             if let Some(id) = &function.id
                 && let Some(symbol) = id.symbol_id.get()
             {
-                let params = function
-                    .params
-                    .items
-                    .iter()
-                    .filter_map(|param| match &param.pattern {
-                        BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
-                        _ => None,
-                    })
-                    .collect();
+                if prove_returning_rotation(function, self.scoping, self.facts).is_some()
+                    && self.facts.binding_has_stable_value(self.scoping, symbol)
+                {
+                    self.rotation_helpers.insert(symbol);
+                }
                 self.functions.push(FunctionInfo {
                     symbol,
                     name: id.name.to_string(),
-                    params,
                     span: function.span,
                     owner_scope: owning_function_scope(
                         self.scoping,
@@ -264,7 +262,7 @@ impl<'a> Visit<'a> for ProviderCollector<'_> {
                 })
                 .collect::<Option<Vec<_>>>();
             let rotation = argument_number(&call.arguments[1])
-                .filter(|value| value.is_finite() && *value >= 0.0 && value.fract() == 0.0)
+                .filter(|value| (0.0..=9_007_199_254_740_992.0).contains(value))
                 .and_then(crate::exact_usize);
             if let (
                 Some(provider_symbol),
@@ -355,19 +353,6 @@ fn function_scope_span(
     scope_spans
         .get(&scope)
         .map(|span| (span.start as usize, span.end as usize))
-}
-
-fn rotator_matches(source: &str, function: &FunctionInfo) -> bool {
-    let [array, count, ..] = function.params.as_slice() else {
-        return false;
-    };
-    let compact = function_body(source, function)
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect::<String>();
-    compact.contains(&format!("{array}.push({array}.shift())"))
-        && compact.contains(&format!("return{array}"))
-        && compact.contains(&format!("<{count}"))
 }
 
 fn parse_number(text: &str) -> Option<i64> {
@@ -668,6 +653,7 @@ struct DecoderDiscoveryContext<'a> {
     scoping: &'a Scoping,
     scope_spans: &'a HashMap<ScopeId, Span>,
     functions: &'a [FunctionInfo],
+    rotation_helpers: &'a HashSet<SymbolId>,
     calls: &'a HashMap<ScopeId, HashSet<SymbolId>>,
     wrapper_links: &'a [WrapperLink],
     string_values: &'a [StringValue],
@@ -779,11 +765,9 @@ fn discover_decoders(
         {
             continue;
         }
-        let Some(_rotator) = context.functions.iter().find(|function| {
-            function.symbol == provider.rotator_symbol && rotator_matches(context.source, function)
-        }) else {
+        if !context.rotation_helpers.contains(&provider.rotator_symbol) {
             continue;
-        };
+        }
         out.extend(
             context
                 .functions
@@ -925,8 +909,12 @@ fn base91_collect_iteration_proofs(
     strings: &StringValueCollector,
     budget: &WorkBudget,
 ) -> Result<Base91IterationPlan, BudgetExceeded> {
+    let facts = BindingFacts::analyze(program, scoping);
+    budget.checkpoint()?;
     let mut function_collector = FunctionCollector {
         scoping,
+        facts: &facts,
+        rotation_helpers: HashSet::new(),
         functions: Vec::new(),
         scope_spans: HashMap::new(),
     };
@@ -956,6 +944,7 @@ fn base91_collect_iteration_proofs(
         scoping,
         scope_spans: &function_collector.scope_spans,
         functions: &function_collector.functions,
+        rotation_helpers: &function_collector.rotation_helpers,
         calls: &call_collector.calls,
         wrapper_links: &wrapper_collector.links,
         string_values: &strings.values,
@@ -1278,6 +1267,55 @@ mod tests {
         );
         assert!(recovered.decoders.is_empty());
         assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_requires_the_complete_bounded_loop_and_stable_helper() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(
+            declaration,
+            "a=rotate(['AA',ENCODED],1);",
+            "sink(decode(0));",
+        );
+        let positive = [
+            original.clone(),
+            original
+                .replace("rotate(a, n)", "rotate(a, n, i)")
+                .replace("let i=0", "i=0"),
+            original.replace("i<n; i++", "n>i; ++i"),
+            original.replace("a.push(a.shift())", "a['push'](a['shift']())"),
+        ];
+        for source in positive {
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{}",
+                recovered.source
+            );
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        let negative = [
+            original.replace("i<n; i++", "i<n; i+=2"),
+            original.replace("i<n; i++", "i<n; i--"),
+            original.replace("i<n; i++", "i<=n; i++"),
+            original.replace("a.push(a.shift());", "if(false) a.push(a.shift());"),
+            original.replace("a.push(a.shift());", "a.push(a.shift()); effect();"),
+            original.replace("a.push(a.shift());", "/* a.push(a.shift()); */ ;"),
+            original.replace("a=rotate(", "rotate = function(a,n){return a;}; a=rotate("),
+            original.replace("],1);", "],9007199254740994);"),
+        ];
+        for source in negative {
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(recovered.decoders.is_empty());
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        }
         Ok(())
     }
 
