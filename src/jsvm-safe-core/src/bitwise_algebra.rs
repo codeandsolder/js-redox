@@ -8,11 +8,11 @@
 //! original arithmetic must be exact and identifier reads effect-free.
 use crate::{
     bitwise_ast::{integer_literal, unparen},
-    fragment, statically_resolved_symbol, BindingFacts,
+    fragment, BindingFacts,
 };
 use oxc_ast::ast::{
-    AssignmentTarget, BindingPattern, Expression, Statement, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    AssignmentExpression, AssignmentTarget, BindingPattern, Expression, Statement,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
@@ -120,68 +120,108 @@ impl Form {
     }
 }
 
-fn symbol_from_expression(expr: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
-    let Expression::Identifier(id) = unparen(expr) else {
-        return None;
-    };
-    statically_resolved_symbol(scoping, id.reference_id.get()?)
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum NumericKind {
+    #[default]
+    Unknown,
+    Number,
+    Int32,
 }
 
+impl NumericKind {
+    const fn is_number(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    /// The result is one of two alternatives; retain only their common
+    /// guarantees. In particular Uint32 and negative zero are Numbers,
+    /// not signed Int32 values.
+    const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Int32, Self::Int32) => Self::Int32,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            _ => Self::Number,
+        }
+    }
+}
+
+struct OperandFacts<'s> {
+    scoping: &'s Scoping,
+    bindings: &'s BindingFacts,
+    kinds: &'s BTreeMap<SymbolId, NumericKind>,
+}
+
+impl OperandFacts<'_> {
+    fn symbol(&self, expr: &Expression<'_>) -> Option<SymbolId> {
+        let Expression::Identifier(id) = unparen(expr) else {
+            return None;
+        };
+        self.bindings
+            .resolved_symbol(self.scoping, id.reference_id.get()?)
+    }
+
+    fn kind(&self, symbol: SymbolId) -> NumericKind {
+        self.kinds.get(&symbol).copied().unwrap_or_default()
+    }
+
+    fn identifier_kind(&self, expr: &Expression<'_>) -> NumericKind {
+        self.symbol(expr)
+            .map_or(NumericKind::Unknown, |symbol| self.kind(symbol))
+    }
+}
+
+/// A Number is admissible only where the original syntax already applies
+/// `ToInt32`. Arithmetic operands still require the stronger signed Int32
+/// fact, so the proof never silently replaces fractional/unsigned values.
 fn bits(
     expr: &Expression<'_>,
-    scoping: &Scoping,
-    primitive: &BTreeSet<SymbolId>,
+    facts: &OperandFacts<'_>,
     used: &mut BTreeSet<SymbolId>,
+    coerced: bool,
 ) -> Option<Bits> {
     let expr = unparen(expr);
-    if let Some(symbol) = symbol_from_expression(expr, scoping) {
-        if !primitive.contains(&symbol) {
+    if let Some(symbol) = facts.symbol(expr) {
+        let kind = facts.kind(symbol);
+        if kind != NumericKind::Int32 && !(coerced && kind.is_number()) {
             return None;
         }
         used.insert(symbol);
         return Some(Bits::Variable(symbol));
     }
-    if let Some(number) = integer_literal(expr) {
-        // ECMAScript ToInt32: modulo 2^32 followed by signed interpretation.
-        let low = u32::try_from(number.rem_euclid(1_i64 << 32)).ok()?;
-        return Some(Bits::Constant(i32::from_ne_bytes(low.to_ne_bytes())));
-    }
     match expr {
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "~" => Some(Bits::Not(
-            Box::new(bits(&unary.argument, scoping, primitive, used)?),
+            Box::new(bits(&unary.argument, facts, used, true)?),
         )),
-        Expression::BinaryExpression(binary) => {
-            let left = bits(&binary.left, scoping, primitive, used)?;
-            let right = bits(&binary.right, scoping, primitive, used)?;
+        Expression::BinaryExpression(binary)
+            if matches!(binary.operator.as_str(), "&" | "|" | "^") =>
+        {
+            let left = Box::new(bits(&binary.left, facts, used, true)?);
+            let right = Box::new(bits(&binary.right, facts, used, true)?);
             match binary.operator.as_str() {
-                "&" => Some(Bits::And(Box::new(left), Box::new(right))),
-                "|" => Some(Bits::Or(Box::new(left), Box::new(right))),
-                "^" => Some(Bits::Xor(Box::new(left), Box::new(right))),
+                "&" => Some(Bits::And(left, right)),
+                "|" => Some(Bits::Or(left, right)),
+                "^" => Some(Bits::Xor(left, right)),
                 _ => None,
             }
         }
+        _ if coerced => crate::value_eval::eval(expr)
+            .map(|value| Bits::Constant(crate::value_eval::js_to_int32(value.number()))),
         _ => None,
     }
 }
 
-fn form(expr: &Expression<'_>, scoping: &Scoping, primitive: &BTreeSet<SymbolId>) -> Option<Form> {
+fn form(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> Option<Form> {
     let expr = unparen(expr);
     if let Expression::BinaryExpression(binary) = expr {
         match binary.operator.as_str() {
-            "+" => {
-                return form(&binary.left, scoping, primitive)?
-                    .combined(form(&binary.right, scoping, primitive)?, 1)
-            }
-            "-" => {
-                return form(&binary.left, scoping, primitive)?
-                    .combined(form(&binary.right, scoping, primitive)?, -1)
-            }
+            "+" => return form(&binary.left, facts)?.combined(form(&binary.right, facts)?, 1),
+            "-" => return form(&binary.left, facts)?.combined(form(&binary.right, facts)?, -1),
             "*" => {
                 if let Some(scalar) = integer_literal(&binary.left) {
-                    return form(&binary.right, scoping, primitive)?.scaled(scalar);
+                    return form(&binary.right, facts)?.scaled(scalar);
                 }
                 if let Some(scalar) = integer_literal(&binary.right) {
-                    return form(&binary.left, scoping, primitive)?.scaled(scalar);
+                    return form(&binary.left, facts)?.scaled(scalar);
                 }
                 return None;
             }
@@ -190,7 +230,7 @@ fn form(expr: &Expression<'_>, scoping: &Scoping, primitive: &BTreeSet<SymbolId>
     }
     if let Expression::UnaryExpression(unary) = expr {
         if unary.operator.as_str() == "-" {
-            return form(&unary.argument, scoping, primitive)?.scaled(-1);
+            return form(&unary.argument, facts)?.scaled(-1);
         }
     }
     if let Some(number) = integer_literal(expr) {
@@ -199,7 +239,7 @@ fn form(expr: &Expression<'_>, scoping: &Scoping, primitive: &BTreeSet<SymbolId>
             .then(|| Form::literal(number));
     }
     let mut used = BTreeSet::new();
-    let bitexpr = bits(expr, scoping, primitive, &mut used)?;
+    let bitexpr = bits(expr, facts, &mut used, false)?;
     let result = Form::bitwise(bitexpr, used);
     result.bounded().then_some(result)
 }
@@ -209,15 +249,11 @@ fn form(expr: &Expression<'_>, scoping: &Scoping, primitive: &BTreeSet<SymbolId>
 /// integer value; prove the entire expression cannot return -0 before replacing
 /// it by a bitwise candidate. In particular, `-0`, `-x`, and `-2 * x` cannot
 /// be discarded merely because integer algebra says they are zero.
-fn cannot_be_negative_zero(
-    expr: &Expression<'_>,
-    primitive: &BTreeSet<SymbolId>,
-    scoping: &Scoping,
-) -> bool {
+fn cannot_be_negative_zero(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> bool {
     match unparen(expr) {
-        Expression::Identifier(_) => {
-            symbol_from_expression(expr, scoping).is_some_and(|symbol| primitive.contains(&symbol))
-        }
+        Expression::Identifier(_) => facts
+            .symbol(expr)
+            .is_some_and(|symbol| facts.kind(symbol) == NumericKind::Int32),
         Expression::NumericLiteral(number) => {
             number.value != 0.0 || !number.value.is_sign_negative()
         }
@@ -228,17 +264,17 @@ fn cannot_be_negative_zero(
         Expression::BinaryExpression(binary) => match binary.operator.as_str() {
             "&" | "|" | "^" | "<<" | ">>" | ">>>" => true,
             "+" => {
-                cannot_be_negative_zero(&binary.left, primitive, scoping)
-                    || cannot_be_negative_zero(&binary.right, primitive, scoping)
+                cannot_be_negative_zero(&binary.left, facts)
+                    || cannot_be_negative_zero(&binary.right, facts)
             }
-            "-" => cannot_be_negative_zero(&binary.left, primitive, scoping),
+            "-" => cannot_be_negative_zero(&binary.left, facts),
             "*" => integer_literal(&binary.left).map_or_else(
                 || {
                     integer_literal(&binary.right).is_some_and(|scalar| {
-                        scalar > 0 && cannot_be_negative_zero(&binary.left, primitive, scoping)
+                        scalar > 0 && cannot_be_negative_zero(&binary.left, facts)
                     })
                 },
-                |scalar| scalar > 0 && cannot_be_negative_zero(&binary.right, primitive, scoping),
+                |scalar| scalar > 0 && cannot_be_negative_zero(&binary.right, facts),
             ),
             _ => false,
         },
@@ -246,20 +282,15 @@ fn cannot_be_negative_zero(
     }
 }
 
-fn simplify(
-    expr: &Expression<'_>,
-    source: &str,
-    scoping: &Scoping,
-    primitive: &BTreeSet<SymbolId>,
-) -> Option<String> {
-    if primitive.is_empty() || !cannot_be_negative_zero(expr, primitive, scoping) {
+fn simplify(expr: &Expression<'_>, source: &str, facts: &OperandFacts<'_>) -> Option<String> {
+    if facts.kinds.is_empty() || !cannot_be_negative_zero(expr, facts) {
         return None;
     }
-    let value = form(expr, scoping, primitive)?;
+    let value = form(expr, facts)?;
     if value.variables.is_empty() {
         return None;
     }
-    let candidate = synthesis::recover(&value, scoping)?;
+    let candidate = synthesis::recover(&value, facts)?;
     (candidate.len() < fragment(source, expr.span()).len()).then_some(candidate)
 }
 
@@ -267,74 +298,100 @@ fn root_assignment<'e, 'a>(
     expr: &'e Expression<'a>,
     scoping: &Scoping,
     bindings: &BindingFacts,
-) -> Option<(SymbolId, &'e Expression<'a>)> {
+) -> Option<(SymbolId, &'e AssignmentExpression<'a>)> {
     let Expression::AssignmentExpression(assign) = unparen(expr) else {
         return None;
     };
-    if assign.operator.as_str() != "=" {
-        return None;
-    }
     let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left else {
         return None;
     };
     let symbol = bindings.fixed_assignment_reference(scoping, id.reference_id.get()?)?;
-    Some((symbol, &assign.right))
+    Some((symbol, assign))
 }
 
-/// Bitwise operators can return `BigInt` when both operands are `BigInt`.
-/// Only mark a result as primitive Int32 if at least one operand is proven
-/// Number: on the successful path the other operand must have been coerced to
-/// Number as well (otherwise JavaScript throws before the assignment).
-fn proven_number(expr: &Expression<'_>, scoping: &Scoping, numeric: &BTreeSet<SymbolId>) -> bool {
-    match unparen(expr) {
-        Expression::NumericLiteral(_) => true,
-        Expression::Identifier(_) => {
-            symbol_from_expression(expr, scoping).is_some_and(|symbol| numeric.contains(&symbol))
-        }
-        Expression::UnaryExpression(unary) if unary.operator.as_str() == "-" => {
-            proven_number(&unary.argument, scoping, numeric)
-        }
-        Expression::BinaryExpression(binary)
-            if matches!(
-                binary.operator.as_str(),
-                "&" | "|" | "^" | "<<" | ">>" | ">>>"
-            ) =>
-        {
-            binary.operator.as_str() == ">>>"
-                || proven_number(&binary.left, scoping, numeric)
-                || proven_number(&binary.right, scoping, numeric)
-        }
-        _ => false,
+/// On normal completion, mixed Number/BigInt arithmetic either produced a
+/// Number or threw. Addition needs two Number operands because it may
+/// concatenate strings. Unsigned right shift always produces a Number,
+/// and a nonzero effective shift bounds the result by `i32::MAX`.
+fn binary_kind(
+    operator: &str,
+    left: NumericKind,
+    right: NumericKind,
+    rhs: &Expression<'_>,
+) -> NumericKind {
+    use NumericKind::{Int32, Number, Unknown};
+    match operator {
+        ">>>" if integer_literal(rhs).is_some_and(|shift| shift.rem_euclid(32) != 0) => Int32,
+        ">>>" => Number,
+        "&" | "|" | "^" | "<<" | ">>" if left.is_number() || right.is_number() => Int32,
+        "+" if left.is_number() && right.is_number() => Number,
+        "-" | "*" | "/" | "%" | "**" if left.is_number() || right.is_number() => Number,
+        "??" if left.is_number() => left,
+        "&&" | "||" | "??" => left.join(right),
+        _ => Unknown,
     }
 }
 
-fn is_int32(expr: &Expression<'_>, scoping: &Scoping, numeric: &BTreeSet<SymbolId>) -> bool {
-    match unparen(expr) {
-        Expression::Identifier(_) => {
-            symbol_from_expression(expr, scoping).is_some_and(|symbol| numeric.contains(&symbol))
+fn infer_kind(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> NumericKind {
+    use NumericKind::{Int32, Number, Unknown};
+    let expr = unparen(expr);
+    if let Some(value) = integer_literal(expr) {
+        return if i32::try_from(value).is_ok() && cannot_be_negative_zero(expr, facts) {
+            Int32
+        } else {
+            Number
+        };
+    }
+    match expr {
+        Expression::NumericLiteral(_) => Number,
+        Expression::Identifier(_) => facts.identifier_kind(expr),
+        Expression::UnaryExpression(unary) => {
+            let argument = infer_kind(&unary.argument, facts);
+            match unary.operator.as_str() {
+                "+" if argument == Int32 => Int32,
+                "+" => Number,
+                "-" if argument.is_number() => Number,
+                "~" if argument.is_number() => Int32,
+                _ => Unknown,
+            }
         }
-        Expression::BinaryExpression(binary)
-            if matches!(binary.operator.as_str(), "&" | "|" | "^" | "<<" | ">>") =>
-        {
-            proven_number(&binary.left, scoping, numeric)
-                || proven_number(&binary.right, scoping, numeric)
+        Expression::BinaryExpression(binary) => binary_kind(
+            binary.operator.as_str(),
+            infer_kind(&binary.left, facts),
+            infer_kind(&binary.right, facts),
+            &binary.right,
+        ),
+        Expression::LogicalExpression(logical) => binary_kind(
+            logical.operator.as_str(),
+            infer_kind(&logical.left, facts),
+            infer_kind(&logical.right, facts),
+            &logical.right,
+        ),
+        Expression::ConditionalExpression(conditional) => {
+            infer_kind(&conditional.consequent, facts)
+                .join(infer_kind(&conditional.alternate, facts))
         }
-        Expression::UnaryExpression(unary) if unary.operator.as_str() == "~" => {
-            proven_number(&unary.argument, scoping, numeric)
+        Expression::SequenceExpression(sequence) => sequence
+            .expressions
+            .last()
+            .map_or(Unknown, |last| infer_kind(last, facts)),
+        Expression::AssignmentExpression(assignment) if assignment.operator.as_str() == "=" => {
+            // The assignment expression returns its RHS even when an
+            // immutable sloppy self-binding ignores the actual write.
+            infer_kind(&assignment.right, facts)
         }
-        literal => integer_literal(literal).is_some_and(|value| {
-            i32::try_from(value).is_ok() && cannot_be_negative_zero(literal, numeric, scoping)
-        }),
+        _ => Unknown,
     }
 }
 
 /// Establish a type only for an ordinary private declarative cell. Sloppy
 /// assignment to a named function expression's immutable self-binding can
 /// complete normally without changing its value.
-fn private_int32_cell(scoping: &Scoping, bindings: &BindingFacts, symbol: SymbolId) -> bool {
+fn private_numeric_cell(scoping: &Scoping, bindings: &BindingFacts, symbol: SymbolId) -> bool {
     let flags = scoping.symbol_flags(symbol);
     (flags.is_variable() || flags.is_catch_variable())
         && !flags.contains(oxc_semantic::SymbolFlags::FunctionExpression)
+        && bindings.has_declarative_storage(scoping, symbol)
         && bindings.is_private(scoping, symbol)
         && !bindings.is_mapped_arguments_exposed(scoping, symbol)
         && !bindings.implicit_arguments_symbol(scoping, symbol)
@@ -346,7 +403,7 @@ fn private_int32_cell(scoping: &Scoping, bindings: &BindingFacts, symbol: Symbol
 /// actually written, before using any input type facts about this RHS.
 struct InvalidateWrites<'a> {
     scoping: &'a Scoping,
-    numeric: &'a mut BTreeSet<SymbolId>,
+    kinds: &'a mut BTreeMap<SymbolId, NumericKind>,
 }
 
 impl<'a> Visit<'a> for InvalidateWrites<'_> {
@@ -355,7 +412,7 @@ impl<'a> Visit<'a> for InvalidateWrites<'_> {
             let reference = self.scoping.get_reference(id);
             if reference.is_write() {
                 if let Some(symbol) = reference.symbol_id() {
-                    self.numeric.remove(&symbol);
+                    self.kinds.remove(&symbol);
                 }
             }
         }
@@ -369,23 +426,31 @@ struct Int32Flow<'s> {
     source: &'s str,
     scoping: &'s Scoping,
     bindings: &'s BindingFacts,
-    numeric: BTreeSet<SymbolId>,
+    kinds: BTreeMap<SymbolId, NumericKind>,
     eligible_cells: BTreeMap<SymbolId, bool>,
     replacements: Vec<(Span, String)>,
 }
 
 impl Int32Flow<'_> {
     fn invalidate(&mut self, visit: impl FnOnce(&mut InvalidateWrites<'_>)) {
-        if !self.numeric.is_empty() {
+        if !self.kinds.is_empty() {
             visit(&mut InvalidateWrites {
                 scoping: self.scoping,
-                numeric: &mut self.numeric,
+                kinds: &mut self.kinds,
             });
         }
     }
 
+    const fn facts(&self) -> OperandFacts<'_> {
+        OperandFacts {
+            scoping: self.scoping,
+            bindings: self.bindings,
+            kinds: &self.kinds,
+        }
+    }
+
     fn rewrite(&mut self, expression: &Expression<'_>) -> bool {
-        if let Some(text) = simplify(expression, self.source, self.scoping, &self.numeric) {
+        if let Some(text) = simplify(expression, self.source, &self.facts()) {
             self.replacements.push((expression.span(), text));
             true
         } else {
@@ -393,21 +458,46 @@ impl Int32Flow<'_> {
         }
     }
 
-    fn evaluate(&mut self, expression: &Expression<'_>) -> bool {
+    fn evaluate(&mut self, expression: &Expression<'_>) -> NumericKind {
         self.invalidate(|writes| writes.visit_expression(expression));
-        self.rewrite(expression) || is_int32(expression, self.scoping, &self.numeric)
+        if self.rewrite(expression) {
+            NumericKind::Int32
+        } else {
+            infer_kind(expression, &self.facts())
+        }
     }
 
-    fn commit(&mut self, symbol: SymbolId, int32: bool) {
-        self.numeric.remove(&symbol);
-        if int32
+    fn commit(&mut self, symbol: SymbolId, kind: NumericKind) {
+        self.kinds.remove(&symbol);
+        if kind.is_number()
             && *self
                 .eligible_cells
                 .entry(symbol)
-                .or_insert_with(|| private_int32_cell(self.scoping, self.bindings, symbol))
+                .or_insert_with(|| private_numeric_cell(self.scoping, self.bindings, symbol))
         {
-            self.numeric.insert(symbol);
+            self.kinds.insert(symbol, kind);
         }
+    }
+
+    fn assignment(&mut self, target: SymbolId, assignment: &AssignmentExpression<'_>) {
+        // Compound assignment reads the left value before evaluating its
+        // RHS. A nested write to the same cell cannot alter that snapshot.
+        let previous = self.facts().kind(target);
+        let right = self.evaluate(&assignment.right);
+        let operator = assignment.operator.as_str();
+        let kind = if operator == "=" {
+            right
+        } else if let Some(binary) = operator.strip_suffix('=') {
+            binary_kind(binary, previous, right, &assignment.right)
+        } else {
+            NumericKind::Unknown
+        };
+        let kind = if self.scoping.symbol_flags(target).is_const_variable() {
+            NumericKind::Unknown
+        } else {
+            kind
+        };
+        self.commit(target, kind);
     }
 
     fn declaration_targets(
@@ -437,7 +527,7 @@ impl Int32Flow<'_> {
                 | VariableDeclarationKind::Let
                 | VariableDeclarationKind::Const
         ) {
-            self.numeric.clear();
+            self.kinds.clear();
             return;
         }
         for declarator in &declaration.declarations {
@@ -448,16 +538,16 @@ impl Int32Flow<'_> {
                 continue;
             }
             let Some(targets) = self.declaration_targets(declaration.kind, declarator) else {
-                self.numeric.clear();
+                self.kinds.clear();
                 continue;
             };
-            let int32 = init.is_some_and(|expression| self.evaluate(expression));
+            let kind = init.map_or(NumericKind::Unknown, |expression| self.evaluate(expression));
             self.invalidate(|writes| writes.visit_binding_pattern(&declarator.id));
             // Destructuring's extracted values are not the initializer's
             // value. Its computed keys/defaults can also write other cells.
             let simple = matches!(&declarator.id, BindingPattern::BindingIdentifier(_));
             for target in targets {
-                self.commit(target, simple && int32);
+                self.commit(target, if simple { kind } else { NumericKind::Unknown });
             }
         }
     }
@@ -466,39 +556,39 @@ impl Int32Flow<'_> {
         match statement {
             Statement::VariableDeclaration(declaration) => self.declaration(declaration),
             Statement::ExpressionStatement(expr_stmt) => {
-                if let Some((target, rhs)) =
+                if let Some((target, assignment)) =
                     root_assignment(&expr_stmt.expression, self.scoping, self.bindings)
                 {
-                    let int32 = self.evaluate(rhs);
-                    self.commit(
-                        target,
-                        int32 && !self.scoping.symbol_flags(target).is_const_variable(),
-                    );
+                    self.assignment(target, assignment);
                 } else {
-                    self.numeric.clear();
+                    // Unknown calls cannot mutate an unexposed declarative
+                    // cell. Explicit semantic writes in any expression
+                    // still invalidate their exact target identities.
+                    self.invalidate(|writes| writes.visit_expression(&expr_stmt.expression));
+                    self.rewrite(&expr_stmt.expression);
                 }
             }
             Statement::IfStatement(branch) => {
                 self.rewrite(&branch.test);
-                self.numeric.clear();
+                self.kinds.clear();
             }
             Statement::ReturnStatement(ret) => {
                 if let Some(argument) = &ret.argument {
                     self.rewrite(argument);
                 }
-                self.numeric.clear();
+                self.kinds.clear();
             }
             Statement::ThrowStatement(throw) => {
                 self.rewrite(&throw.argument);
-                self.numeric.clear();
+                self.kinds.clear();
             }
-            _ => self.numeric.clear(),
+            _ => self.kinds.clear(),
         }
     }
 }
 
-/// Visit a straight-line statement list. Facts cross ordinary declaration
-/// initializers in evaluation order and are consumed by pure expressions.
+/// Visit a straight-line statement list. Exact private-cell facts survive
+/// unrelated expression effects and are consumed by pure expressions.
 /// Control-flow and unmodeled statement boundaries reset the type domain.
 pub fn scan(
     statements: &[Statement<'_>],
@@ -510,7 +600,7 @@ pub fn scan(
         source,
         scoping,
         bindings,
-        numeric: BTreeSet::new(),
+        kinds: BTreeMap::new(),
         eligible_cells: BTreeMap::new(),
         replacements: Vec::new(),
     };
@@ -617,6 +707,51 @@ mod tests {
     }
 
     #[test]
+    fn exact_numeric_facts_across_effects_and_value_alternatives() -> Result<(), BudgetExceeded> {
+        for &(label, should_rewrite, source) in crate::completion_runtime::BITWISE_FLOW_CASES
+            .iter()
+            .chain(crate::completion_runtime::BITWISE_COERCION_CASES)
+        {
+            let (output, count) = recover(source)?;
+            assert_eq!(count != 0, should_rewrite, "{label}: {output}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_module_cells_are_eligible_but_exported_cells_are_not() -> Result<(), BudgetExceeded>
+    {
+        use crate::{deobfuscate_with_source_mode, SafeSourceMode};
+        for (source, should_rewrite) in [
+            (
+                "let a=read()|0,b=read()|0; let c=(a+b)-(a&b); emit(c);",
+                true,
+            ),
+            (
+                "export let a=read()|0; let b=read()|0,c=(a+b)-(a&b); emit(c);",
+                false,
+            ),
+        ] {
+            let result = deobfuscate_with_source_mode(
+                source,
+                16,
+                SafeSourceMode::Module,
+                &WorkBudget::unlimited("bitwise-module-cells"),
+            )?;
+            let Some(result) = result else {
+                unreachable!("valid module");
+            };
+            assert_eq!(
+                result.transforms.contains_key("bitwise_algebra"),
+                should_rewrite,
+                "{}",
+                result.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn extreme_coefficients_are_rejected_without_overflow() {
         let term = super::Form::bitwise(
             super::Bits::Constant(1),
@@ -631,7 +766,6 @@ mod tests {
     ) -> Result<(), BudgetExceeded> {
         for source in [
             "function f(a,b,c){c=~a-2*~(a|b)+(a|~b);return c;}",
-            "function f(a,b,c,x){a=x&127; mutate(); b=x<<7;c=~a-2*~(a|b)+(a|~b);return c;}",
             "function f(a,b,c,x){a=x&127; if(x){b=x<<7;} c=~a-2*~(a|b)+(a|~b);return c;}",
             "function f(a,b,c,x){a=x&127;b=(a={},x)<<7;c=~a-2*~(a|b)+(a|~b);return c;}",
             "function f(a,b,c,x){let change=()=>{a={};};a=x&127;b=(change(),x)<<7;c=~a-2*~(a|b)+(a|~b);return c;}",
