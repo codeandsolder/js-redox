@@ -4,13 +4,14 @@
 //! evaluation that must still occur, in its original order.
 use crate::{
     fragment,
+    rewrite::comments::preserves_comments,
     value_eval::{
         ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
         identical_primitive_value, inert_literal_facts, logical_evaluates_right,
         strict_primitive_equal, template_element_value,
     },
 };
-use oxc_ast::ast::Expression;
+use oxc_ast::ast::{Comment, Expression};
 use oxc_span::{GetSpan, Span};
 
 enum ResultValue {
@@ -399,7 +400,7 @@ pub fn condition_plan(expr: &Expression<'_>) -> Option<ConditionPlan> {
     })
 }
 
-pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
+pub fn fold(expr: &Expression<'_>, source: &str, comments: &[Comment]) -> Option<String> {
     let mut root = expr;
     while let Expression::ParenthesizedExpression(paren) = root {
         root = &paren.expression;
@@ -418,7 +419,7 @@ pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
     ) {
         return None;
     }
-    let Evaluation { effects, value } = evaluate(expr);
+    let Evaluation { mut effects, value } = evaluate(expr);
     let mut rendered_effects = effects
         .iter()
         .map(|span| fragment(source, *span))
@@ -444,9 +445,13 @@ pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
             if rendered_effects.is_empty() {
                 rendered_effects.push("0");
             }
+            effects.push(span);
             fragment(source, span).to_owned()
         }
     };
+    if !preserves_comments(expr.span(), comments, &mut effects) {
+        return None;
+    }
     let replacement = format!("({}, {rendered})", rendered_effects.join(", "));
     (replacement.len() < fragment(source, expr.span()).len()).then_some(replacement)
 }

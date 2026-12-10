@@ -6,6 +6,7 @@
 //! lexical separators required when an otherwise-safe rewrite would join
 //! JavaScript tokens into a different token.
 
+pub mod comments;
 mod directives;
 
 use self::directives::DirectiveInventory;

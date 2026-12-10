@@ -78,6 +78,15 @@ impl CompletionLiveness {
                 }
                 false // successful evaluation always supplies a value
             }
+            // A declaration has Empty completion. Introducing a preceding
+            // value-producing expression into this slot would replace the
+            // incoming value, so record when its emptiness is observable.
+            Statement::VariableDeclaration(_) => {
+                if demand.normal {
+                    self.live.insert((span.start, span.end));
+                }
+                demand.normal
+            }
             Statement::BreakStatement(_) | Statement::ContinueStatement(_) => demand.jump,
             Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => false,
             Statement::BlockStatement(block) => self.list(&block.body, demand),

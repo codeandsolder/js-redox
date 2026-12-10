@@ -8,7 +8,9 @@
 //! literals valid statement syntax. Dynamic branches run exactly once.
 mod terminal;
 
-pub use terminal::{TerminalExit, lower_expression_prefix, lower_guard, lower_terminal};
+pub use terminal::{
+    TerminalExit, lower_declaration_prefix, lower_expression_prefix, lower_guard, lower_terminal,
+};
 
 use crate::{
     binding_facts::BindingFacts,
