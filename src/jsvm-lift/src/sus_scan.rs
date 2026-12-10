@@ -5,10 +5,8 @@ use crate::{
     source_text::{SourceLineIndex, clip_chars},
 };
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose};
 use jsvm_safe_core::{
     eval_static_primitive, recover_browser_legacy_call_assignments, string_literal_value,
-    template_element_value,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -30,7 +28,9 @@ use std::{
 use crate::structural_signals::{self as structures, apiish_name};
 use work_budget::{BudgetPoller, WorkBudget};
 
+mod blob;
 mod clustering;
+use blob::{base64_probe, looks_hex_blob, looks_opaque_blob, trimmed};
 use clustering::{cluster_signals, normalize_signals};
 
 #[derive(Debug, Clone)]
@@ -216,11 +216,11 @@ impl Collector<'_> {
             .unwrap_or_default()
     }
 
-    fn argument_string(arg: &Argument<'_>) -> Option<String> {
+    fn argument_string<'a>(arg: &'a Argument<'_>) -> Option<&'a str> {
         match arg {
-            Argument::StringLiteral(value) => string_literal_value(value),
+            Argument::StringLiteral(value) => value.value.as_str(),
             Argument::TemplateLiteral(value) if value.expressions.is_empty() => {
-                value.quasis.first().and_then(template_element_value)
+                value.quasis.first()?.value.cooked.as_ref()?.as_str()
             }
             _ => None,
         }
@@ -238,10 +238,15 @@ impl Collector<'_> {
     }
 
     fn record_blob(&mut self, span: Span, value: &str) {
-        let Some(probe) = base64_probe(value, self.blob_min_len) else {
-            if value.len() >= self.blob_min_len * 2
-                && looks_hex_blob(value)
-                && !value.bytes().all(|b| b == b'0')
+        if value.len() < self.blob_min_len {
+            return;
+        }
+        let Some(trimmed) = trimmed(value, &mut self.poller) else {
+            return;
+        };
+        let Some(probe) = base64_probe(trimmed, self.blob_min_len, &mut self.poller) else {
+            if trimmed.len() >= self.blob_min_len.saturating_mul(2)
+                && looks_hex_blob(trimmed, &mut self.poller)
             {
                 self.push(
                     "hex_blob",
@@ -250,7 +255,9 @@ impl Collector<'_> {
                     None,
                     format!("{} hex chars", value.len()),
                 );
-            } else if value.len() >= self.blob_min_len * 4 && looks_opaque_blob(value) {
+            } else if trimmed.len() >= self.blob_min_len.saturating_mul(4)
+                && looks_opaque_blob(trimmed, &mut self.poller)
+            {
                 self.push(
                     "opaque_blob",
                     3,
@@ -289,10 +296,7 @@ impl Collector<'_> {
                 } else {
                     "binary"
                 },
-                probe
-                    .magic
-                    .as_deref()
-                    .map_or_default(|kind| format!(" ({kind})"))
+                probe.magic.map_or_default(|kind| format!(" ({kind})"))
             ),
         );
     }
@@ -665,7 +669,11 @@ impl Collector<'_> {
             let Some(value) = Self::argument_string(arg) else {
                 continue;
             };
-            if base64_probe(&value, self.blob_min_len).is_some_and(|probe| !probe.asset_like) {
+            if value.len() >= self.blob_min_len
+                && let Some(trimmed) = trimmed(value, &mut self.poller)
+                && base64_probe(trimmed, self.blob_min_len, &mut self.poller)
+                    .is_some_and(|probe| !probe.asset_like)
+            {
                 self.push(
                     "base64_call_arg",
                     7,
@@ -849,172 +857,6 @@ impl<'a> Visit<'a> for Collector<'_> {
         self.record_new(it);
         walk::walk_new_expression(self, it);
     }
-}
-
-#[derive(Debug)]
-struct Base64Probe {
-    text_like: bool,
-    asset_like: bool,
-    magic: Option<String>,
-}
-
-fn base64_probe(value: &str, min_len: usize) -> Option<Base64Probe> {
-    let trimmed = value.trim();
-    if trimmed.len() < min_len {
-        return None;
-    }
-
-    let lower = trimmed.get(..trimmed.len().min(64))?.to_ascii_lowercase();
-    if lower.starts_with("data:image/")
-        || lower.starts_with("data:font/")
-        || lower.starts_with("data:audio/")
-        || lower.starts_with("data:video/")
-    {
-        return Some(Base64Probe {
-            text_like: false,
-            asset_like: true,
-            magic: Some("data-uri asset".into()),
-        });
-    }
-
-    let payload = if lower.starts_with("data:") {
-        let comma = trimmed.find(',')?;
-        if !trimmed[..comma].to_ascii_lowercase().contains(";base64") {
-            return None;
-        }
-        &trimmed[comma + 1..]
-    } else {
-        trimmed
-    };
-
-    if payload.len() < min_len {
-        return None;
-    }
-
-    let mut valid = 0usize;
-    let mut seen = 0usize;
-    for b in payload
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .take(8192)
-    {
-        seen += 1;
-        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=') {
-            valid += 1;
-        }
-    }
-    if seen < min_len.min(128) || valid * 100 < seen * 98 {
-        return None;
-    }
-
-    let mut sample: String = payload
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .take(4096)
-        .collect();
-    if sample.len() < min_len {
-        return None;
-    }
-    let usable = sample.len() / 4 * 4;
-    if usable < 16 {
-        return None;
-    }
-    sample.truncate(usable);
-
-    let decoded = general_purpose::STANDARD
-        .decode(sample.as_bytes())
-        .or_else(|_| general_purpose::URL_SAFE.decode(sample.as_bytes()))
-        .or_else(|_| {
-            general_purpose::STANDARD_NO_PAD.decode(sample.trim_end_matches('=').as_bytes())
-        })
-        .or_else(|_| {
-            general_purpose::URL_SAFE_NO_PAD.decode(sample.trim_end_matches('=').as_bytes())
-        })
-        .ok()?;
-
-    let magic = decoded_magic(&decoded);
-    let asset_like = magic.is_some_and(|kind| {
-        matches!(
-            kind,
-            "png" | "jpeg" | "gif" | "webp" | "svg" | "woff" | "woff2" | "ttf" | "otf" | "pdf"
-        )
-    });
-
-    let printable = decoded
-        .iter()
-        .filter(|&&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b))
-        .count();
-    let text_like = !decoded.is_empty() && printable * 100 >= decoded.len() * 82;
-
-    Some(Base64Probe {
-        text_like,
-        asset_like,
-        magic: magic.map(str::to_string),
-    })
-}
-
-fn decoded_magic(decoded: &[u8]) -> Option<&'static str> {
-    if decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if decoded.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("jpeg")
-    } else if decoded.starts_with(b"GIF87a") || decoded.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if decoded.len() >= 12 && decoded.starts_with(b"RIFF") && &decoded[8..12] == b"WEBP" {
-        Some("webp")
-    } else if decoded
-        .iter()
-        .copied()
-        .skip_while(u8::is_ascii_whitespace)
-        .take(4)
-        .eq(b"<svg".iter().copied())
-    {
-        Some("svg")
-    } else if decoded.starts_with(b"wOFF") {
-        Some("woff")
-    } else if decoded.starts_with(b"wOF2") {
-        Some("woff2")
-    } else if decoded.starts_with(&[0x00, 0x01, 0x00, 0x00]) {
-        Some("ttf")
-    } else if decoded.starts_with(b"OTTO") {
-        Some("otf")
-    } else if decoded.starts_with(b"%PDF-") {
-        Some("pdf")
-    } else if decoded.starts_with(b"PK\x03\x04") {
-        Some("zip")
-    } else if decoded.starts_with(&[0x1f, 0x8b]) {
-        Some("gzip")
-    } else if decoded.starts_with(b"\0asm") {
-        Some("wasm")
-    } else {
-        None
-    }
-}
-
-fn looks_hex_blob(value: &str) -> bool {
-    let trimmed = value.trim();
-    trimmed.len() >= 128
-        && trimmed.len().is_multiple_of(2)
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn looks_opaque_blob(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-        return false;
-    }
-    let mut seen = [false; 128];
-    let mut unique = 0usize;
-    for b in trimmed.bytes().take(8192) {
-        if !b.is_ascii() || b.is_ascii_control() {
-            return false;
-        }
-        if !seen[b as usize] {
-            seen[b as usize] = true;
-            unique += 1;
-        }
-    }
-    unique >= 32
 }
 
 fn plus_binary_stats(
@@ -1604,6 +1446,64 @@ mod tests {
 
     fn scan_file(path: &Path, options: &SusScanOptions) -> Result<SusFileReport> {
         super::scan_file(path, options, &WorkBudget::unlimited("scanner-fixture"))
+    }
+
+    #[test]
+    fn blob_probes_handle_utf8_boundaries_and_large_minimums() -> Result<()> {
+        let options = options();
+        let path = Path::new("blob-boundaries.js");
+        // The old character-count sample was truncated to a byte boundary
+        // inside this final multibyte character.
+        let malformed = format!("{}AAA€", "QUJD".repeat(1023));
+        let report = analyze_source(&format!("sink({malformed:?});"), path, &options)?;
+        assert_eq!(kind_count(&report, "base64_blob"), 0);
+        assert_eq!(kind_count(&report, "base64_call_arg"), 0);
+        let mut uri = "data:text/plain;name=".to_owned();
+        uri.push_str(&"x".repeat(63 - uri.len()));
+        uri.push_str("€;BASE64,");
+        uri.push_str(&"QUJD".repeat(40));
+        let report = analyze_source(&format!("sink({uri:?});"), path, &options)?;
+        assert_eq!(kind_count(&report, "base64_blob"), 1);
+        assert_eq!(kind_count(&report, "base64_call_arg"), 1);
+
+        let encoded = "QUJD".repeat(3000);
+        let source = format!("sink({encoded:?});");
+        let large_minimum = SusScanOptions {
+            blob_min_len: 10_000,
+            ..options.clone()
+        };
+        let report = analyze_source(&source, path, &large_minimum)?;
+        assert_eq!(kind_count(&report, "base64_blob"), 1);
+        assert_eq!(kind_count(&report, "base64_call_arg"), 1);
+        let impossible_minimum = SusScanOptions {
+            blob_min_len: usize::MAX,
+            ..options
+        };
+        let report = analyze_source(&source, path, &impossible_minimum)?;
+        assert_eq!(kind_count(&report, "base64_blob"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn blob_probes_charge_skipped_whitespace_and_reject_nonascii_opaque_suffix() -> Result<()> {
+        let options = options();
+        let path = Path::new("blob-budget.js");
+        let payload = format!("QUJD{}{}", " ".repeat(20_000), "QUJD".repeat(40));
+        let source = format!("const blob = {payload:?};");
+        let budget = WorkBudget::new("blob-fuel", BudgetLimits::work(1024));
+        let error = super::analyze_source(&source, path, &options, &budget)
+            .err()
+            .context("long whitespace scan must exhaust the work budget")?;
+        assert!(work_budget::find_budget_exceeded(error.as_ref()).is_some());
+
+        let opaque = format!(
+            "{}€",
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_~!@#$%^&*()[]{}:;,.?|"
+                .repeat(130)
+        );
+        let report = analyze_source(&format!("const opaque = {opaque:?};"), path, &options)?;
+        assert_eq!(kind_count(&report, "opaque_blob"), 0);
+        Ok(())
     }
 
     #[test]
