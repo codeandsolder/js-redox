@@ -2698,6 +2698,7 @@ fn prove_rotation_order(
     rotations: &[RotationIife],
     decoders: &mut HashMap<SymbolId, Decoder>,
     context: &DecoderBindingContext<'_>,
+    uses: &CallableUses<'_>,
 ) -> Result<(), BudgetExceeded> {
     let DecoderBindingContext {
         scoping,
@@ -2743,7 +2744,10 @@ fn prove_rotation_order(
             continue;
         }
         'observations: for function in views {
-            let references = scoping.get_resolved_reference_ids(function.symbol);
+            let invocations = uses.invocation_sites(function.symbol, None, budget)?;
+            let references = invocations
+                .as_deref()
+                .unwrap_or_else(|| scoping.get_resolved_reference_ids(function.symbol));
             budget.consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
             for &reference in references {
                 let Some(&span) = reference_spans.get(&reference) else {
@@ -2758,13 +2762,13 @@ fn prove_rotation_order(
                     continue;
                 }
                 let scope = scoping.get_reference(reference).scope_id();
-                if !facts.proves_execution_region_through_observations(
+                if !facts.proves_execution_region_through_invocations(
                     scoping,
                     reference_spans,
-                    last.owner,
-                    last.after,
+                    last,
                     (scope, span),
                     budget,
+                    uses,
                 )? {
                     invalid.insert(provider);
                     break 'observations;
@@ -2923,7 +2927,8 @@ fn detect_decoders(
 
     retain_unobservable_installations(functions, program, &mut decoders, context)?;
     retain_confined_providers(functions, rotations, &mut decoders, context);
-    prove_rotation_order(functions, rotations, &mut decoders, context)?;
+    let uses = CallableUses::collect(program, scoping, facts);
+    prove_rotation_order(functions, rotations, &mut decoders, context, &uses)?;
     let RotationApplication {
         protected_spans,
         replacements: rotation_replacements,
