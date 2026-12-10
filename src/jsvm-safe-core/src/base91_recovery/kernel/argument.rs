@@ -62,6 +62,7 @@ pub enum IndexEvidence {
 }
 
 impl IndexEvidence {
+    #[must_use = "Use the evidence name when reporting the argument origin"]
     pub const fn name(self) -> &'static str {
         match self {
             Self::StableFormal => "stable_first_formal",
@@ -70,6 +71,7 @@ impl IndexEvidence {
         }
     }
 
+    #[must_use = "The combined evidence records the weakest admitted origin"]
     pub const fn combine(self, other: Self) -> Self {
         match (self, other) {
             (Self::ConditionalAffineRestSlot, _) | (_, Self::ConditionalAffineRestSlot) => {

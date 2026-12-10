@@ -809,6 +809,16 @@ fn base91_collect_iteration_proofs(
         &array_uses,
     );
     budget.checkpoint()?;
+    collect_decoder_rewrites(program, scoping, &facts, decoders, budget)
+}
+
+fn collect_decoder_rewrites(
+    program: &oxc_ast::ast::Program<'_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+    decoders: Vec<DecoderCandidate>,
+    budget: &WorkBudget,
+) -> Result<Base91IterationPlan, BudgetExceeded> {
     let decoder_map: HashMap<_, _> = decoders
         .iter()
         .map(|decoder| (decoder.decoder_symbol, decoder))
@@ -816,14 +826,14 @@ fn base91_collect_iteration_proofs(
     let array_reads = if decoder_map.is_empty() {
         HashMap::new()
     } else {
-        confined_array_read_values(program, scoping, &facts, budget)?
+        confined_array_read_values(program, scoping, facts, budget)?
     };
     let reference_spans = collect_reference_spans(program);
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
         array_reads: &array_reads,
-        facts: &facts,
+        facts,
         reference_spans: &reference_spans,
         budget,
         failure: None,
