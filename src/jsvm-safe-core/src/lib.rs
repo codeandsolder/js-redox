@@ -2198,6 +2198,9 @@ pub fn deobfuscate_with_source_mode(
 }
 
 #[cfg(test)]
+mod decoder_test_fixtures;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
