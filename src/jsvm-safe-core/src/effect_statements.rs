@@ -1017,8 +1017,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node; compare script and direct-eval completion before/after source lowering"]
-    fn script_and_eval_completion_match_after_value_preserving_lowering(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn script_and_eval_completion_match_after_value_preserving_lowering()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
 
         fn observe(
@@ -1087,8 +1087,8 @@ try {
     }
 
     #[test]
-    fn lowers_effectful_comma_and_short_circuit_without_repeating_test(
-    ) -> Result<(), BudgetExceeded> {
+    fn lowers_effectful_comma_and_short_circuit_without_repeating_test()
+    -> Result<(), BudgetExceeded> {
         let input = "function f(Y){true && (U=AM(Y), 129 + (U&-129) + (~U^128) && (U=(L=U&127,v=AM(Y)<<7,~L-2*~(L|v)+(L|~v))),u=U), false;return u;}";
         let output = rewritten(input)?;
         assert!(!output.contains("true &&"), "{output}");
@@ -1100,8 +1100,8 @@ try {
     }
 
     #[test]
-    fn discards_inert_values_without_evaluating_implementation_dependent_results(
-    ) -> Result<(), BudgetExceeded> {
+    fn discards_inert_values_without_evaluating_implementation_dependent_results()
+    -> Result<(), BudgetExceeded> {
         let source = "function f(x, log){return (2 ** 1.5, [1,2], log('kept'), x+1);}";
         let output = rewritten(source)?;
         assert!(!output.contains("**"), "{output}");
@@ -1149,8 +1149,8 @@ try {
     }
 
     #[test]
-    fn retains_anonymous_function_name_inference_and_effectful_member_lhs(
-    ) -> Result<(), BudgetExceeded> {
+    fn retains_anonymous_function_name_inference_and_effectful_member_lhs()
+    -> Result<(), BudgetExceeded> {
         let source =
             "function f(){let assigned;assigned=(sideEffect(),function(){});return assigned.name;}";
         let output = rewritten(source)?;
@@ -1165,8 +1165,8 @@ try {
     }
 
     #[test]
-    fn nested_member_target_reassociation_stays_inside_outer_assignment(
-    ) -> Result<(), BudgetExceeded> {
+    fn nested_member_target_reassociation_stays_inside_outer_assignment()
+    -> Result<(), BudgetExceeded> {
         // The outer target is deliberately unresolved: no safe transformation
         // is allowed to pull the side effects before its reference lookup.
         let source = "function f(U,log){root = 1 + ((log('pre'), U).x = log('rhs'));return root;}";
@@ -1179,8 +1179,8 @@ try {
     }
 
     #[test]
-    fn nested_member_target_reassociation_keeps_member_assignment_kinds(
-    ) -> Result<(), BudgetExceeded> {
+    fn nested_member_target_reassociation_keeps_member_assignment_kinds()
+    -> Result<(), BudgetExceeded> {
         let inputs = [
             "function f(obj,log){return ((log('pre'),obj).x += log('rhs'));}",
             "function f(obj,log,key){return ((log('pre'),obj)[key()] = log('rhs'));}",
@@ -1215,8 +1215,8 @@ try {
     }
 
     #[test]
-    fn nested_member_target_reassociation_preserves_comment_boundaries_and_callees(
-    ) -> Result<(), BudgetExceeded> {
+    fn nested_member_target_reassociation_preserves_comment_boundaries_and_callees()
+    -> Result<(), BudgetExceeded> {
         for source in [
             "function f(obj,log){return ((log('pre')/*annotation*/,obj).x=2);}",
             "function f(obj,log){return ((log('pre'),/*annotation*/obj).x=2);}",
@@ -1256,8 +1256,8 @@ try {
     }
 
     #[test]
-    fn drops_pure_branches_but_preserves_computed_access_and_direct_eval(
-    ) -> Result<(), BudgetExceeded> {
+    fn drops_pure_branches_but_preserves_computed_access_and_direct_eval()
+    -> Result<(), BudgetExceeded> {
         let input = "function f(o){(o.value ? 1 : 2, o.value && (0,eval)('foo'));}";
         let output = rewritten(input)?;
         assert!(output.contains("o.value"), "{output}");
@@ -1267,8 +1267,8 @@ try {
     }
 
     #[test]
-    fn constant_effectful_result_eliminates_dead_closure_before_statement_lowering(
-    ) -> Result<(), BudgetExceeded> {
+    fn constant_effectful_result_eliminates_dead_closure_before_statement_lowering()
+    -> Result<(), BudgetExceeded> {
         let source = "function f(Y){let U; (62 ^ (U=AM(Y),7)) >= 68 && (U=function(){deadCall()});return U;}";
         let output = rewritten(source)?;
         assert!(!output.contains("deadCall"), "{output}");
@@ -1372,8 +1372,8 @@ try {
     }
 
     #[test]
-    fn separates_first_binary_left_sequence_preserving_right_operand_order(
-    ) -> Result<(), BudgetExceeded> {
+    fn separates_first_binary_left_sequence_preserving_right_operand_order()
+    -> Result<(), BudgetExceeded> {
         let input = "function f(o,limit,trace){let p;if(((p=(trace.push('left'),o),o.value)<(trace.push('right'),limit))){trace.push('yes');}return p;}";
         let output = rewritten(input)?;
         assert!(!output.contains("),o.value)<"), "{output}");
@@ -1545,8 +1545,8 @@ try {
     }
 
     #[test]
-    fn assignment_reference_motion_requires_a_fixed_environment_record(
-    ) -> Result<(), BudgetExceeded> {
+    fn assignment_reference_motion_requires_a_fixed_environment_record()
+    -> Result<(), BudgetExceeded> {
         for source in [
             "let x;function f(){x=(eval('var x=1'),2);return x;}",
             "let x;function f(){x=eval('var x=1;true')?2:3;return x;}",
@@ -1582,8 +1582,8 @@ try {
     }
 
     #[test]
-    fn conditional_assignment_named_function_and_class_leaves_remain_named(
-    ) -> Result<(), BudgetExceeded> {
+    fn conditional_assignment_named_function_and_class_leaves_remain_named()
+    -> Result<(), BudgetExceeded> {
         let source = "function f(flag){let chosen;chosen=flag?function Exact(){}:class Visible{};return chosen.name;}";
         let output = rewritten(source)?;
         assert!(output.contains("if (flag)"), "{output}");
@@ -1593,8 +1593,8 @@ try {
     }
 
     #[test]
-    fn conditional_assignment_preserves_comments_in_parenthesis_wrappers(
-    ) -> Result<(), BudgetExceeded> {
+    fn conditional_assignment_preserves_comments_in_parenthesis_wrappers()
+    -> Result<(), BudgetExceeded> {
         for source in [
             "function f(flag){let chosen;chosen=(/*wrapper*/flag?yes():no());return chosen;}",
             "function f(flag){let chosen;chosen=(flag?yes():no()/*tail*/);return chosen;}",
@@ -1687,8 +1687,8 @@ try {
     }
 
     #[test]
-    fn if_test_split_retains_comments_and_refuses_ambiguous_operand_comments(
-    ) -> Result<(), BudgetExceeded> {
+    fn if_test_split_retains_comments_and_refuses_ambiguous_operand_comments()
+    -> Result<(), BudgetExceeded> {
         let input = "function f(flag){if((ping(),flag))/*branch note*/act();if((ping()/*operand note*/,flag))other();}";
         let output = rewritten(input)?;
         assert!(output.contains("/*branch note*/"), "{output}");

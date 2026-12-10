@@ -3,8 +3,8 @@
 //! Accessor-bearing copies snapshot keys, then recheck the own descriptor at
 //! each step. No destination property is exposed to source getter code.
 use super::{
-    heap::{charge, OwnCopyPlan, ReadPlan},
     Access, AllocationId, Analyzer, Environment, Fact, OwnData,
+    heap::{OwnCopyPlan, ReadPlan, charge},
 };
 use std::collections::HashSet;
 

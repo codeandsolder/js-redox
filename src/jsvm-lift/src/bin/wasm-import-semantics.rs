@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use jsvm_lift::analysis_budget::{AnalysisBudgets, AnalysisOperation};
 use serde::Serialize;

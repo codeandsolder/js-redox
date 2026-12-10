@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
 use jsvm_lift::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
-    js_format::{format_readable_source, format_source, PresentationMetrics, ReadableSource},
+    js_format::{PresentationMetrics, ReadableSource, format_readable_source, format_source},
     sha256_hex,
 };
 use std::{fs, path::PathBuf};

@@ -1,8 +1,8 @@
 use crate::{
     analysis_artifacts::{
-        load_optional_artifact, API_SURFACE, BUNDLES, DEOBFUSCATION, GENERATED_RECOVERY,
-        IMPORT_MAPS, JSVM_INDEX, JS_REFERENCES, RUNTIME_SCRIPTS, SOURCEMAPS, SOURCE_GRAPH,
-        SOURCE_INDEX, WASM_RESOURCE_PROVENANCE,
+        API_SURFACE, BUNDLES, DEOBFUSCATION, GENERATED_RECOVERY, IMPORT_MAPS, JS_REFERENCES,
+        JSVM_INDEX, RUNTIME_SCRIPTS, SOURCE_GRAPH, SOURCE_INDEX, SOURCEMAPS,
+        WASM_RESOURCE_PROVENANCE, load_optional_artifact,
     },
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     capture_project::load_manifest,
@@ -10,7 +10,7 @@ use crate::{
     report_markdown::{code_span, literal_text},
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {

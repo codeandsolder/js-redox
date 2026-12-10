@@ -1,25 +1,25 @@
 use crate::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
-    bundle_materialize::{materialize_bundle_modules, BundleMaterializeSummary},
-    capture_import::{prepare_capture_project, CaptureImportOptions, CaptureImportSummary},
-    capture_project::{read_manifest, write_manifest, MANIFEST_NAME},
+    bundle_materialize::{BundleMaterializeSummary, materialize_bundle_modules},
+    capture_import::{CaptureImportOptions, CaptureImportSummary, prepare_capture_project},
+    capture_project::{MANIFEST_NAME, read_manifest, write_manifest},
     http_capture::HttpCaptureSummary,
     invocation_views::materialize_invocation_views,
-    observed_runtime::{materialize_observed_runtime_sources, ObservedSourceSummary},
+    observed_runtime::{ObservedSourceSummary, materialize_observed_runtime_sources},
     project_api_surface::analyze_project_api_surface,
-    project_deob::{materialize_project_deobfuscation, ProjectDeobOptions, ProjectDeobSummary},
-    project_js_refs::{scan_project_references, ReferenceScanSummary},
+    project_deob::{ProjectDeobOptions, ProjectDeobSummary, materialize_project_deobfuscation},
+    project_js_refs::{ReferenceScanSummary, scan_project_references},
     project_readme::refresh_project_readme,
-    project_scan::{scan_project, ProjectScanOptions, ProjectScanSummary},
-    project_sourcemaps::{recover_project_sourcemaps, ProjectSourcemapSummary},
-    source_graph::{build_source_graph, SourceGraphSummary},
-    source_materialize::{materialize_capture_source, SourceMaterializeSummary},
-    vm_materialize::{materialize_project as materialize_vm_project, MaterializeSummary},
-    wasm_js_boundary::{correlate_project as correlate_wasm_js_boundary, WasmJsBoundarySummary},
-    wasm_materialize::{materialize_wasm, WasmMaterializeSummary},
-    wasm_resource_provenance::{correlate_wasm_resource_provenance, WasmResourceProvenanceSummary},
+    project_scan::{ProjectScanOptions, ProjectScanSummary, scan_project},
+    project_sourcemaps::{ProjectSourcemapSummary, recover_project_sourcemaps},
+    source_graph::{SourceGraphSummary, build_source_graph},
+    source_materialize::{SourceMaterializeSummary, materialize_capture_source},
+    vm_materialize::{MaterializeSummary, materialize_project as materialize_vm_project},
+    wasm_js_boundary::{WasmJsBoundarySummary, correlate_project as correlate_wasm_js_boundary},
+    wasm_materialize::{WasmMaterializeSummary, materialize_wasm},
+    wasm_resource_provenance::{WasmResourceProvenanceSummary, correlate_wasm_resource_provenance},
 };
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use std::path::{Path, PathBuf};
 
 /// Source reconstruction stages form a dependency chain: bundle recovery
@@ -247,18 +247,18 @@ mod tests {
     use super::*;
     use crate::{
         analysis_artifacts::{
-            load_artifact, BUNDLES, GENERATED_RECOVERY, JSVM_INDEX, JS_REFERENCES, SOURCEMAPS,
-            SOURCE_GRAPH,
+            BUNDLES, GENERATED_RECOVERY, JS_REFERENCES, JSVM_INDEX, SOURCE_GRAPH, SOURCEMAPS,
+            load_artifact,
         },
         capture_import::import_capture_project,
         capture_project::read_manifest,
     };
     use anyhow::Context;
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use serde_json::{json, Value};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json};
     use std::{collections::BTreeMap, fs, path::Path};
     use tempfile::TempDir;
-    use work_budget::{find_budget_exceeded, BudgetExceededKind, BudgetLimits};
+    use work_budget::{BudgetExceededKind, BudgetLimits, find_budget_exceeded};
 
     fn har_entry(url: &str, mime: &str, body: &[u8], binary: bool) -> Value {
         let content = if binary {
@@ -407,15 +407,16 @@ mod tests {
             member.get("bundle_kind").and_then(Value::as_str),
             Some("member_named_modules")
         );
-        assert!(modules.iter().all(|row| row
-            .get("source_path")
-            .and_then(Value::as_str)
-            .is_some_and(|path| project.join(path).is_file())));
+        assert!(modules.iter().all(|row| {
+            row.get("source_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| project.join(path).is_file())
+        }));
         Ok(())
     }
 
     fn verify_embedded_paths(report_path: &Path, rows: &Value) -> Result<()> {
-        use crate::report_file::{resolve_report_source, ReportPathBase};
+        use crate::report_file::{ReportPathBase, resolve_report_source};
         for row in rows.as_array().context("embedded rows missing")? {
             if let Some(path) = row["dump_path"].as_str() {
                 assert!(
@@ -428,7 +429,7 @@ mod tests {
     }
 
     fn verify_vm_report_paths(project: &Path, units: &[Value]) -> Result<()> {
-        use crate::report_file::{read_json, resolve_report_source, ReportPathBase};
+        use crate::report_file::{ReportPathBase, read_json, resolve_report_source};
         for unit in units {
             for (field, source_field) in [
                 ("report", "file"),
@@ -529,9 +530,11 @@ mod tests {
             include_str!("../../../corpus/generated/js-vm-obfuscator/virtualized.js"),
             |project, index, code_units, materialized, graph| {
                 assert!(materialized.switch_vms >= 1);
-                assert!(code_units
-                    .iter()
-                    .any(|unit| { unit["confirmed_vm_signal"].as_bool().unwrap_or(false) }));
+                assert!(
+                    code_units
+                        .iter()
+                        .any(|unit| { unit["confirmed_vm_signal"].as_bool().unwrap_or(false) })
+                );
                 let devirtualized = index["devirtualized_units"]
                     .as_array()
                     .context("devirtualized units missing")?
@@ -559,18 +562,22 @@ mod tests {
             include_str!("../../../corpus/generated/js-virtualizer/vm.js"),
             |project, index, code_units, materialized, graph| {
                 assert!(materialized.table_vms >= 1);
-                assert!(code_units
-                    .iter()
-                    .any(|unit| { unit["table_vms"].as_u64().unwrap_or_default() > 0 }));
+                assert!(
+                    code_units
+                        .iter()
+                        .any(|unit| { unit["table_vms"].as_u64().unwrap_or_default() > 0 })
+                );
                 let devirtualized = index["devirtualized_units"]
                     .as_array()
                     .context("devirtualized units missing")?
                     .iter()
                     .filter(|unit| unit["vm_kind"] == "function_table")
                     .collect::<Vec<_>>();
-                assert!(devirtualized
-                    .iter()
-                    .any(|unit| unit["handler_count"].as_u64().unwrap_or_default() >= 74));
+                assert!(
+                    devirtualized
+                        .iter()
+                        .any(|unit| unit["handler_count"].as_u64().unwrap_or_default() >= 74)
+                );
 
                 assert_devirtualized_paths(project, &devirtualized);
                 let count = index["devirtualized_units"]
@@ -593,17 +600,21 @@ mod tests {
                 "../../../corpus/generated/reversible-obfuscation/generated-child-safe.js"
             ),
             |project, index, code_units, _materialized, graph| {
-                assert!(index["dynamic_code_units"]
-                    .as_array()
-                    .is_some_and(|units| !units.is_empty()));
+                assert!(
+                    index["dynamic_code_units"]
+                        .as_array()
+                        .is_some_and(|units| !units.is_empty())
+                );
                 let generated = code_units
                     .iter()
                     .find(|unit| unit["origin"] == "generated_dynamic_code")
                     .context("generated safe unit missing")?;
                 assert_eq!(generated["analysis_origin"], "safe_deobfuscation");
-                assert!(generated["path"]
-                    .as_str()
-                    .is_some_and(|path| path.starts_with("src/_dynamic_deobfuscated/")));
+                assert!(
+                    generated["path"]
+                        .as_str()
+                        .is_some_and(|path| path.starts_with("src/_dynamic_deobfuscated/"))
+                );
 
                 let recovery = artifact(project, GENERATED_RECOVERY)?;
                 assert!(
@@ -631,9 +642,11 @@ mod tests {
                         >= 1
                 );
                 for field in ["analysis_path", "readable_path"] {
-                    assert!(unit[field]
-                        .as_str()
-                        .is_some_and(|path| project.join(path).is_file()));
+                    assert!(
+                        unit[field]
+                            .as_str()
+                            .is_some_and(|path| project.join(path).is_file())
+                    );
                 }
                 assert!(edge_count(graph, "generated_code") >= 1);
                 assert!(edge_count(graph, "generated_safe_recovery") >= 1);
@@ -690,9 +703,11 @@ mod tests {
             "generated-obfuscated",
             include_str!("../../../corpus/generated/js-virtualizer/vm-obfuscated.js"),
             |project, index, code_units, materialized, graph| {
-                assert!(index["dynamic_code_units"]
-                    .as_array()
-                    .is_some_and(|units| !units.is_empty()));
+                assert!(
+                    index["dynamic_code_units"]
+                        .as_array()
+                        .is_some_and(|units| !units.is_empty())
+                );
                 assert!(code_units.len() >= 2);
                 let recovery = artifact(project, GENERATED_RECOVERY)?;
                 assert!(
@@ -708,9 +723,11 @@ mod tests {
                     .max_by_key(|unit| unit["largest_handler_table"].as_u64().unwrap_or_default())
                     .context("generated VM unit missing")?;
                 assert_eq!(generated["analysis_origin"], "string_recovery_only");
-                assert!(generated["path"]
-                    .as_str()
-                    .is_some_and(|path| path.starts_with("src/_dynamic_deobfuscated/")));
+                assert!(
+                    generated["path"]
+                        .as_str()
+                        .is_some_and(|path| path.starts_with("src/_dynamic_deobfuscated/"))
+                );
                 assert!(
                     generated["largest_handler_table"]
                         .as_u64()
@@ -732,9 +749,11 @@ mod tests {
                             && unit["parent_scan_id"].as_u64() == Some(scan_id)
                     })
                     .collect::<Vec<_>>();
-                assert!(devirtualized
-                    .iter()
-                    .any(|unit| unit["handler_count"].as_u64().unwrap_or_default() >= 74));
+                assert!(
+                    devirtualized
+                        .iter()
+                        .any(|unit| unit["handler_count"].as_u64().unwrap_or_default() >= 74)
+                );
 
                 assert_devirtualized_paths(project, &devirtualized);
                 let recovered = recovery["units"]
@@ -759,14 +778,16 @@ mod tests {
                 assert_ne!(recovered["analysis_path"], recovered["raw_path"]);
                 assert!(edge_count(graph, "generated_code") >= 1);
                 assert!(edge_count(graph, "devirtualized_vm") >= 1);
-                assert!(graph["nodes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|node| node["type"] == "generated_dynamic_code")
-                    .any(|node| node
-                        .get("child_scan_id")
-                        .is_some_and(|value| !value.is_null())));
+                assert!(
+                    graph["nodes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|node| node["type"] == "generated_dynamic_code")
+                        .any(|node| node
+                            .get("child_scan_id")
+                            .is_some_and(|value| !value.is_null()))
+                );
                 Ok(())
             },
         )
@@ -870,10 +891,12 @@ mod tests {
 
     fn assert_no_staging_directories(root: &Path) -> Result<()> {
         for entry in fs::read_dir(root)? {
-            assert!(!entry?
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".capture-project-"));
+            assert!(
+                !entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".capture-project-")
+            );
         }
         Ok(())
     }
@@ -1092,10 +1115,11 @@ mod tests {
             .and_then(Value::as_array)
             .context("dynamic import candidates missing")?;
         assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().all(|row| row
-            .get("resolved_url")
-            .and_then(Value::as_str)
-            .is_some_and(|url| !url.contains("/deep/"))));
+        assert!(candidates.iter().all(|row| {
+            row.get("resolved_url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| !url.contains("/deep/"))
+        }));
 
         representative_bundle_assertions(&project)?;
         let graph = artifact(&project, SOURCE_GRAPH)?;
@@ -1127,12 +1151,14 @@ mod tests {
         assert_eq!(truncated.resources, 7);
         let truncated_manifest = read_manifest(&truncated_project.join(MANIFEST_NAME))?;
         assert!(truncated_manifest.source.salvaged);
-        assert!(truncated_manifest
-            .source
-            .extra
-            .get("parse_error")
-            .and_then(Value::as_str)
-            .is_some());
+        assert!(
+            truncated_manifest
+                .source
+                .extra
+                .get("parse_error")
+                .and_then(Value::as_str)
+                .is_some()
+        );
         Ok(())
     }
 
@@ -1249,13 +1275,15 @@ mod tests {
         assert!(fs::read_to_string(project.join(module_path))?.contains('©'));
 
         let sourcemaps = artifact(&project, SOURCEMAPS)?;
-        assert!(sourcemaps
-            .get("source_maps")
-            .and_then(Value::as_array)
-            .is_some_and(|rows| rows
-                .iter()
-                .all(|row| row.get("raw_reference").and_then(Value::as_str)
-                    != Some("fake-string.js.map"))));
+        assert!(
+            sourcemaps
+                .get("source_maps")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows
+                    .iter()
+                    .all(|row| row.get("raw_reference").and_then(Value::as_str)
+                        != Some("fake-string.js.map")))
+        );
         representative_bundle_assertions(&project)?;
         let graph = artifact(&project, SOURCE_GRAPH)?;
         assert!(edge_count(&graph, "script_src") >= 1);

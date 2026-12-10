@@ -1,9 +1,9 @@
 use crate::{
     forwarding_semantics::{
+        ProvenRegistryForwardingCall, ProvenRegistryForwardingValueCall, ProvenRegistryReadCall,
         structurally_proven_registry_forwarding_calls,
         structurally_proven_registry_forwarding_value_calls,
-        structurally_proven_registry_read_calls, ProvenRegistryForwardingCall,
-        ProvenRegistryForwardingValueCall, ProvenRegistryReadCall,
+        structurally_proven_registry_read_calls,
     },
     receiver_identity::{ProvenOriginContext, ProvenOriginFlow},
 };

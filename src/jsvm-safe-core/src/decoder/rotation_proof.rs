@@ -2,8 +2,8 @@
 //! checksum-controlled rotation. Bindings here are semantic IDs, never
 //! names recovered by a regular expression.
 use super::{
-    assignment_identifier, exact_identifier, js_number_from_i64, js_parse_int,
-    numeric_object_values, unparenthesized, Decoder,
+    Decoder, assignment_identifier, exact_identifier, js_number_from_i64, js_parse_int,
+    numeric_object_values, unparenthesized,
 };
 use crate::{
     binding_facts::BindingFacts,
@@ -642,8 +642,10 @@ pub(super) fn prove_fixed_rotation(
         return None;
     };
     let statements = function.body.as_ref()?.statements.as_slice();
-    let [Statement::VariableDeclaration(declaration), Statement::ExpressionStatement(invocation)] =
-        statements
+    let [
+        Statement::VariableDeclaration(declaration),
+        Statement::ExpressionStatement(invocation),
+    ] = statements
     else {
         return None;
     };

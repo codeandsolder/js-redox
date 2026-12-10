@@ -3,8 +3,8 @@
 //! This only rewrites local bindings in `src/_readable/` and never changes
 //! import specifiers, public ESM export names, or exact deobfuscated sources.
 use crate::{
-    analysis_artifacts::{load_optional_artifact, DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX},
-    readable_names::{recover_readable_names_with_imports, ImportedNames},
+    analysis_artifacts::{DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX, load_optional_artifact},
+    readable_names::{ImportedNames, recover_readable_names_with_imports},
     report_markdown::{code_span, link_destination},
     source_text::SourceLineIndex,
 };
@@ -19,7 +19,7 @@ use oxc_syntax::{identifier, keyword};
 use rolldown_redox::ecmascript::parse_program;
 use serde_json::Value;
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs,
     path::{Component, Path},
 };
@@ -471,10 +471,9 @@ Names come from readable source and statically resolved captured ESM exports. Th
                 .local
                 .iter()
                 .any(|(key, local)| key == public && local == descriptive)
+                && let Some(line) = declaration_lines_by_name.get(descriptive)
             {
-                if let Some(line) = declaration_lines_by_name.get(descriptive) {
-                    write!(output, "; declaration line {line}")?;
-                }
+                write!(output, "; declaration line {line}")?;
             }
             if let Some(consumers) = incoming.get(&(url.clone(), public.clone())) {
                 let consumer_module_links = consumers
@@ -523,16 +522,16 @@ fn readable_modules(project: &Path, deob: &Value) -> Result<BTreeMap<String, (St
     for unit in deob["units"].as_array().into_iter().flatten() {
         if let (Some(raw), Some(readable)) =
             (field(unit, "raw_path"), field(unit, "readable_output_path"))
+            && safe_readable_path(readable)
+            && project.join(readable).is_file()
         {
-            if safe_readable_path(readable) && project.join(readable).is_file() {
-                by_raw.insert(
-                    raw.to_owned(),
-                    (
-                        readable.to_owned(),
-                        fs::read_to_string(project.join(readable))?,
-                    ),
-                );
-            }
+            by_raw.insert(
+                raw.to_owned(),
+                (
+                    readable.to_owned(),
+                    fs::read_to_string(project.join(readable))?,
+                ),
+            );
         }
     }
     Ok(by_raw)
@@ -667,7 +666,7 @@ pub fn propagate_imported_names(project: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis_artifacts::{write_artifact, DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX};
+    use crate::analysis_artifacts::{DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX, write_artifact};
     use serde_json::json;
 
     #[test]
@@ -692,84 +691,78 @@ mod tests {
     const NAMING_INDEX_SOURCE: &str =
         "import {u as b} from './Star.js'; const obj={b}; export {b}; console.log(b);";
     const NAMING_FILES: &[(&str, &str)] = &[
-            (
-                "Footer.js",
-                "const Footer={label:'Footer'}; export {Footer as t}; export default Footer;",
-            ),
-            ("Barrel.js", "export {t as u} from './Footer.js';"),
-            ("Star.js", "export * from './Barrel.js';"),
-            (
-                "Aliased.js",
-                "import {t as b} from './Footer.js'; export {b as forwarded};",
-            ),
-            (
-                "consumer.js",
-                "import {forwarded as z} from './Aliased.js'; use(z);",
-            ),
-            ("Other.js", "const Different = {}; export {Different as u};"),
-            (
-                "Conflicted.js",
-                "export * from './Star.js'; export * from './Other.js';",
-            ),
-            (
-                "index.js",
-                NAMING_INDEX_SOURCE,
-            ),
-            ("shorthand.js", "import {t} from './Footer.js'; use(t);"),
-            ("default.js", "import x from './Footer.js'; use(x);"),
-            (
-                "conflict.js",
-                "import {u as b} from './Conflicted.js'; consume(b);",
-            ),
-            (
-                "collision.js",
-                "import {u as b} from './Star.js'; const Footer = 1; consume(b);",
-            ),
-            (
-                "PublicApi.js",
-                "const z=()=>7; export {z as createApp};",
-            ),
-            (
-                "ApiBarrel.js",
-                "export {createApp as createApplication} from './PublicApi.js';",
-            ),
-            (
-                "ApiConsumer.js",
-                "import {createApplication as q} from './ApiBarrel.js'; console.log(q());",
-            ),
-            (
-                "DirectApiConsumer.js",
-                "import {createApp as q} from './PublicApi.js'; console.log(q());",
-            ),
-            (
-                "ApiCollision.js",
-                "import {createApplication as q} from './ApiBarrel.js'; const createApp=1; console.log(q());",
-            ),
-            (
-                "DescriptiveLocal.js",
-                "const decodeResponse=(data)=>data; export {decodeResponse as r};",
-            ),
-            (
-                "LocalConsumer.js",
-                "import {r as q} from './DescriptiveLocal.js'; use(q);",
-            ),
-            (
-                "Transition.js",
-                "const Transition=((e)=>(e.displayName='Transition',e))(function(){}); export {Transition as x};",
-            ),
-            (
-                "TransitionConsumer.js",
-                "import {x as ve} from './Transition.js'; console.log(ve.displayName);",
-            ),
-            (
-                "Decorated.js",
-                "import {t as h} from './Footer.js'; const b=__name(function(){}, 'DeferredPanel'); export {b as x}; consume(h);",
-            ),
-            (
-                "DeferredConsumer.js",
-                "import {x as v} from './Decorated.js'; use(v);",
-            ),
-        ];
+        (
+            "Footer.js",
+            "const Footer={label:'Footer'}; export {Footer as t}; export default Footer;",
+        ),
+        ("Barrel.js", "export {t as u} from './Footer.js';"),
+        ("Star.js", "export * from './Barrel.js';"),
+        (
+            "Aliased.js",
+            "import {t as b} from './Footer.js'; export {b as forwarded};",
+        ),
+        (
+            "consumer.js",
+            "import {forwarded as z} from './Aliased.js'; use(z);",
+        ),
+        ("Other.js", "const Different = {}; export {Different as u};"),
+        (
+            "Conflicted.js",
+            "export * from './Star.js'; export * from './Other.js';",
+        ),
+        ("index.js", NAMING_INDEX_SOURCE),
+        ("shorthand.js", "import {t} from './Footer.js'; use(t);"),
+        ("default.js", "import x from './Footer.js'; use(x);"),
+        (
+            "conflict.js",
+            "import {u as b} from './Conflicted.js'; consume(b);",
+        ),
+        (
+            "collision.js",
+            "import {u as b} from './Star.js'; const Footer = 1; consume(b);",
+        ),
+        ("PublicApi.js", "const z=()=>7; export {z as createApp};"),
+        (
+            "ApiBarrel.js",
+            "export {createApp as createApplication} from './PublicApi.js';",
+        ),
+        (
+            "ApiConsumer.js",
+            "import {createApplication as q} from './ApiBarrel.js'; console.log(q());",
+        ),
+        (
+            "DirectApiConsumer.js",
+            "import {createApp as q} from './PublicApi.js'; console.log(q());",
+        ),
+        (
+            "ApiCollision.js",
+            "import {createApplication as q} from './ApiBarrel.js'; const createApp=1; console.log(q());",
+        ),
+        (
+            "DescriptiveLocal.js",
+            "const decodeResponse=(data)=>data; export {decodeResponse as r};",
+        ),
+        (
+            "LocalConsumer.js",
+            "import {r as q} from './DescriptiveLocal.js'; use(q);",
+        ),
+        (
+            "Transition.js",
+            "const Transition=((e)=>(e.displayName='Transition',e))(function(){}); export {Transition as x};",
+        ),
+        (
+            "TransitionConsumer.js",
+            "import {x as ve} from './Transition.js'; console.log(ve.displayName);",
+        ),
+        (
+            "Decorated.js",
+            "import {t as h} from './Footer.js'; const b=__name(function(){}, 'DeferredPanel'); export {b as x}; consume(h);",
+        ),
+        (
+            "DeferredConsumer.js",
+            "import {x as v} from './Decorated.js'; use(v);",
+        ),
+    ];
     const NAMING_REFS: &[(&str, &str, &str, &str)] = &[
         ("Barrel.js", "./Footer.js", "reexport_named", "Footer.js"),
         ("Star.js", "./Barrel.js", "reexport_all", "Barrel.js"),

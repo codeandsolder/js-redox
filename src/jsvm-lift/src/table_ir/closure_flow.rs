@@ -3,12 +3,12 @@
 //! Every origin is a source site, not a reaching-heap value or an assertion
 //! that a property access succeeds or a deferred body actually executes.
 use crate::stable_origins::{ResolvedOrigin, StableOrigins};
-use jsvm_safe_core::{eval_static_primitive, exact_computed_property_key, BindingFacts};
+use jsvm_safe_core::{BindingFacts, eval_static_primitive, exact_computed_property_key};
 use oxc_ast::{
+    AstKind,
     ast::{
         ComputedMemberExpression, Expression, Function, MemberExpression, StaticMemberExpression,
     },
-    AstKind,
 };
 use oxc_semantic::{AstNodes, Semantic};
 use oxc_span::{GetSpan, Span};
@@ -259,18 +259,18 @@ fn deferred_functions(
         if !poller.poll(1) {
             break;
         }
-        if let Some((scope, span, kind)) = function_scope(node.kind()) {
-            if span != root {
-                result.insert(
-                    scope,
-                    DeferredBuilder {
-                        span,
-                        kind,
-                        captures: BTreeMap::new(),
-                        accesses: Vec::new(),
-                    },
-                );
-            }
+        if let Some((scope, span, kind)) = function_scope(node.kind())
+            && span != root
+        {
+            result.insert(
+                scope,
+                DeferredBuilder {
+                    span,
+                    kind,
+                    captures: BTreeMap::new(),
+                    accesses: Vec::new(),
+                },
+            );
         }
     }
     poller.finish()?;
@@ -435,10 +435,10 @@ pub(super) fn analyze<'a>(
                 }
             }
             _ => {
-                if let Some(body) = deferred.get_mut(&scope) {
-                    if let Some(path) = deferred_access(&origins, kind)? {
-                        body.accesses.push(path);
-                    }
+                if let Some(body) = deferred.get_mut(&scope)
+                    && let Some(path) = deferred_access(&origins, kind)?
+                {
+                    body.accesses.push(path);
                 }
             }
         }

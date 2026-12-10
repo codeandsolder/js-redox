@@ -3,9 +3,9 @@ use super::{
     indexed_table_symbol, is_base64_alphabet, rotation_iife_function, unparenthesized,
 };
 use crate::{
-    expression_integer, statically_resolved_symbol, statically_unresolved_global_reference,
-    value_eval::{eval_with_resolver, inert_literal_value, Value},
-    BindingFacts,
+    BindingFacts, expression_integer, statically_resolved_symbol,
+    statically_unresolved_global_reference,
+    value_eval::{Value, eval_with_resolver, inert_literal_value},
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -13,8 +13,8 @@ use oxc_ast::ast::{
     VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_regular_expression::{
-    ast::{CharacterClassContents, CharacterClassContentsKind, Term},
     LiteralParser as RegExpLiteralParser, Options as RegExpOptions,
+    ast::{CharacterClassContents, CharacterClassContentsKind, Term},
 };
 use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
@@ -409,10 +409,8 @@ impl FixedBase64Eval<'_> {
 
     fn value(&mut self, expression: &Expression<'_>, writes: bool) -> Option<ValueId> {
         let expression = unparenthesized(expression);
-        if writes {
-            if let Some(value) = self.sextet(expression) {
-                return Some(value);
-            }
+        if writes && let Some(value) = self.sextet(expression) {
+            return Some(value);
         }
         match expression {
             Expression::NumericLiteral(_) => Some(self.symbolic.intern(FixedBase64Value::Const(
@@ -602,13 +600,12 @@ impl SetupState<'_> {
                 return Some(value);
             }
             Expression::CallExpression(call) => {
-                if let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) {
-                    if !call.optional
-                        && !member.optional
-                        && member.property.name.as_str() == "replace"
-                    {
-                        return self.sanitize(call, &member.object);
-                    }
+                if let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee)
+                    && !call.optional
+                    && !member.optional
+                    && member.property.name.as_str() == "replace"
+                {
+                    return self.sanitize(call, &member.object);
                 }
             }
             _ => {}
@@ -862,7 +859,8 @@ fn fixed_base64_loop_guard(
     let Expression::BinaryExpression(test) = unparenthesized(expression) else {
         return false;
     };
-    let loop_test = match test.operator.as_str() {
+
+    match test.operator.as_str() {
         "<" => {
             statically_resolved_identifier_symbol(&test.left, scoping) == Some(cursor)
                 && matches!(unparenthesized(&test.right), Expression::StaticMemberExpression(member)
@@ -878,8 +876,7 @@ fn fixed_base64_loop_guard(
                         && statically_resolved_identifier_symbol(&member.object, scoping) == Some(input))
         }
         _ => false,
-    };
-    loop_test
+    }
 }
 
 pub(super) struct FixedBase64Proof {

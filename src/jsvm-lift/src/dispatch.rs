@@ -277,7 +277,7 @@ pub fn detect_array_handler_table(
 mod tests {
     use super::*;
     use oxc_allocator::Allocator;
-    use oxc_ast_visit::{walk, Visit};
+    use oxc_ast_visit::{Visit, walk};
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
 

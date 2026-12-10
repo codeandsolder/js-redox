@@ -12,9 +12,9 @@ mod wasm_evidence;
 
 use crate::{
     analysis_artifacts::{
-        load_optional_artifact, API_SURFACE, BUNDLES, DEOBFUSCATION, IMPORT_MAPS, JSVM_INDEX,
-        JS_REFERENCES, RUNTIME_SCRIPTS, SELECTIVE_TRACE, SOURCEMAPS, SOURCE_INDEX, WASM_INDEX,
-        WASM_RESOURCE_PROVENANCE,
+        API_SURFACE, BUNDLES, DEOBFUSCATION, IMPORT_MAPS, JS_REFERENCES, JSVM_INDEX,
+        RUNTIME_SCRIPTS, SELECTIVE_TRACE, SOURCE_INDEX, SOURCEMAPS, WASM_INDEX,
+        WASM_RESOURCE_PROVENANCE, load_optional_artifact,
     },
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     capture_project::load_manifest,
@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use builder::GraphBuilder;
 use capture_evidence::InlineSourceIndex;
 use runtime_evidence::seed_runtime_script_evidence;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,8 +208,8 @@ mod tests {
     use super::*;
     use crate::runtime_coverage::RuntimeCoverageIndex;
     use crate::{
-        analysis_artifacts::{load_artifact, write_artifact, JS_REFERENCES, SOURCE_GRAPH},
-        capture_project::{write_manifest, CaptureManifest, CaptureSource, MANIFEST_NAME},
+        analysis_artifacts::{JS_REFERENCES, SOURCE_GRAPH, load_artifact, write_artifact},
+        capture_project::{CaptureManifest, CaptureSource, MANIFEST_NAME, write_manifest},
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -310,9 +310,11 @@ mod tests {
                 Some(format!("inline:3:{ordinal}"))
             );
         }
-        assert!(inline
-            .for_record(&json!({"raw_path":"resources/inline.js"}))
-            .is_none());
+        assert!(
+            inline
+                .for_record(&json!({"raw_path":"resources/inline.js"}))
+                .is_none()
+        );
         let destination = tempfile::tempdir()?;
         let summary = graph.finish(destination.path(), &manifest, &budget)?;
         assert_eq!(summary.external_urls, 1);
@@ -349,8 +351,8 @@ mod tests {
     }
 
     #[test]
-    fn runtime_network_execution_requires_unique_hash_url_and_positive_matching_instance(
-    ) -> Result<()> {
+    fn runtime_network_execution_requires_unique_hash_url_and_positive_matching_instance()
+    -> Result<()> {
         let budget = work_budget::WorkBudget::unlimited("runtime-network-test");
         for (instance_url, conflict, executed) in [
             ("https://fixture.invalid/copy.js", false, false),
@@ -469,9 +471,11 @@ mod tests {
             sources.for_record(&json!({"raw_path":"resources/shared.js"})),
             None
         );
-        assert!(sources
-            .insert("resources/shared.js", 7, 2, "other".into())
-            .is_err());
+        assert!(
+            sources
+                .insert("resources/shared.js", 7, 2, "other".into())
+                .is_err()
+        );
         Ok(())
     }
 
@@ -599,9 +603,11 @@ mod tests {
                 "no_matching_contextual_resolution"
             );
             assert!(unresolved[0]["resolved_url"].is_null());
-            assert!(unresolved[0]["to"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("specifier:")));
+            assert!(
+                unresolved[0]["to"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("specifier:"))
+            );
         }
         let blocked = at("dynamic_blocked");
         assert_eq!(blocked.len(), 1);
@@ -616,16 +622,17 @@ mod tests {
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0]["to"], "resource:99");
         assert!(legacy[0]["document_resource_id"].is_null());
-        assert!(refs
-            .iter()
-            .all(|edge| { edge["to"] != "resource:99" || edge["specifier"] == "legacy" }));
+        assert!(
+            refs.iter()
+                .all(|edge| { edge["to"] != "resource:99" || edge["specifier"] == "legacy" })
+        );
         Ok(())
     }
 
     #[test]
     fn runtime_script_exact_source_identity_connects_to_safe_deob_result() -> Result<()> {
         use crate::analysis_artifacts::{
-            write_artifact, DEOBFUSCATION, RUNTIME_SCRIPTS, SOURCE_INDEX,
+            DEOBFUSCATION, RUNTIME_SCRIPTS, SOURCE_INDEX, write_artifact,
         };
 
         let temp = tempfile::tempdir()?;
@@ -695,13 +702,13 @@ mod tests {
             &AnalysisBudgets::standard("runtime-origin-graph-test"),
         )?;
         let graph = load_artifact(&project, SOURCE_GRAPH).context("missing graph")?;
-        assert!(graph["edges"]
-            .as_array()
-            .is_some_and(|edges| edges
+        assert!(
+            graph["edges"].as_array().is_some_and(|edges| edges
                 .iter()
                 .any(|edge| edge["from"] == format!("runtime:{}", &digest[..20])
                     && edge["to"] == "deobfuscated:0"
-                    && edge["kind"] == "safe_deobfuscation")));
+                    && edge["kind"] == "safe_deobfuscation"))
+        );
         let runtime = graph["nodes"]
             .as_array()
             .into_iter()
@@ -761,16 +768,20 @@ mod tests {
         assert_eq!(summary.edges, 1);
         assert_eq!(summary.external_urls, 0);
         let artifact = load_artifact(&project, SOURCE_GRAPH).context("missing graph")?;
-        assert!(artifact["nodes"]
-            .as_array()
-            .is_some_and(|nodes| nodes.iter().any(|node| node["id"] == "resource:42")));
-        assert!(artifact["edges"]
-            .as_array()
-            .is_some_and(|edges| edges.iter().any(|edge| {
-                edge["from"] == "resource:7"
-                    && edge["to"] == "resource:42"
-                    && edge["kind"] == "redirect"
-            })));
+        assert!(
+            artifact["nodes"]
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().any(|node| node["id"] == "resource:42"))
+        );
+        assert!(
+            artifact["edges"]
+                .as_array()
+                .is_some_and(|edges| edges.iter().any(|edge| {
+                    edge["from"] == "resource:7"
+                        && edge["to"] == "resource:42"
+                        && edge["kind"] == "redirect"
+                }))
+        );
         Ok(())
     }
     #[test]

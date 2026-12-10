@@ -1,10 +1,10 @@
 //! Independent exceptional entries must survive every region rewrite.
 //! A guarded switch entry is equivalent to an original numeric if guard.
 use super::{number, state_test, unparen};
-use crate::{completion_runtime::verify_runtime_cases, deobfuscate, SafeTransformResult};
+use crate::{SafeTransformResult, completion_runtime::verify_runtime_cases, deobfuscate};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, IfStatement, Statement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::SourceType;
 use serde_json::json;
 use work_budget::WorkBudget;

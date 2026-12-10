@@ -1,6 +1,6 @@
 //! A bounded, operation-local cache of exact captured source snapshots.
 use crate::{sha256_hex, source_text::SourceLineIndex};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, VecDeque},
     fs,

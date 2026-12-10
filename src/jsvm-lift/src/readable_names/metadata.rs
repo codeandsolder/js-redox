@@ -1,7 +1,7 @@
 //! Descriptive source metadata; only the presentation copy uses these names.
 use jsvm_safe_core::{
-    eval_static_primitive, exact_property_key, is_prototype_setter, statically_resolved_symbol,
-    statically_unresolved_global_reference, StaticPrimitiveValue,
+    StaticPrimitiveValue, eval_static_primitive, exact_property_key, is_prototype_setter,
+    statically_resolved_symbol, statically_unresolved_global_reference,
 };
 use oxc_ast::ast::{
     BindingPattern, CallExpression, Expression, MemberExpression, ObjectExpression,
@@ -44,7 +44,7 @@ fn own_property<'e, 'a>(object: &'e ObjectExpression<'a>, wanted: &str) -> OwnPr
             ObjectPropertyKind::ObjectProperty(property) if is_prototype_setter(property, &key) => {
             }
             ObjectPropertyKind::ObjectProperty(property) => {
-                return OwnProperty::Data(&property.value)
+                return OwnProperty::Data(&property.value);
             }
             _ => return OwnProperty::Unknown,
         }

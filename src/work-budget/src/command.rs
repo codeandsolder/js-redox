@@ -80,7 +80,7 @@ impl ChildGuard {
     fn kill_group(&self) -> io::Result<()> {
         use rustix::{
             io::Errno,
-            process::{kill_process_group, Pid, Signal},
+            process::{Pid, Signal, kill_process_group},
         };
 
         match kill_process_group(Pid::from_child(&self.child), Signal::KILL) {
@@ -102,7 +102,7 @@ impl ChildGuard {
     fn try_complete(&mut self) -> io::Result<Option<ExitStatus>> {
         use rustix::{
             io::Errno,
-            process::{waitid, Pid, WaitId, WaitIdOptions},
+            process::{Pid, WaitId, WaitIdOptions, waitid},
         };
 
         // Observe exit without reaping first: the child's PID remains reserved

@@ -2,11 +2,11 @@
 //! A positive range is a witness that code ran in the recorded interval.
 //! Zero/absent coverage is deliberately not evidence of non-execution.
 use crate::{
-    analysis_artifacts::{write_artifact, EXECUTION_COVERAGE},
-    runtime_identity::{script_id_text, session_name, IdentityState, ScriptIdentityIndex},
+    analysis_artifacts::{EXECUTION_COVERAGE, write_artifact},
+    runtime_identity::{IdentityState, ScriptIdentityIndex, script_id_text, session_name},
 };
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::{collections::HashSet, fs, path::Path};
 use work_budget::WorkBudget;
 

@@ -5,15 +5,15 @@
 use crate::{
     binding_facts::BindingFacts,
     value_eval::{
-        eval_binary, eval_logical_left, eval_unary_value, string_literal_value,
-        template_element_value, LogicalStep, Value,
+        LogicalStep, Value, eval_binary, eval_logical_left, eval_unary_value, string_literal_value,
+        template_element_value,
     },
 };
 use oxc_ast::ast::{
     BindingPattern, Expression, Function, FunctionType, IdentifierReference,
     SimpleAssignmentTarget, Statement, VariableDeclarationKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::Span;
 use oxc_syntax::{

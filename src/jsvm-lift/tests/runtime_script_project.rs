@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
     analysis_budget::AnalysisBudgets,
-    capture_import::{import_capture_project, CaptureImportOptions},
+    capture_import::{CaptureImportOptions, import_capture_project},
     sha256_hex,
     source_graph::build_source_graph,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -316,14 +316,18 @@ fn assert_runtime_response_identities(project: &Path, edges: &[Value]) -> Result
             .and_then(|value| value.strip_prefix("resource:"))
             .and_then(|value| value.parse::<u64>().ok())
             .context("missing candidate capture resource ID")?;
-        assert!(resources
-            .iter()
-            .any(|resource| resource["id"] == response_id
-                && resource["url"] == "https://fixture.invalid/body-missed.js"));
+        assert!(
+            resources
+                .iter()
+                .any(|resource| resource["id"] == response_id
+                    && resource["url"] == "https://fixture.invalid/body-missed.js")
+        );
     }
-    assert!(!edges
-        .iter()
-        .any(|edge| edge["to"] == network_runtime && edge["kind"] == "runtime_execution"));
+    assert!(
+        !edges
+            .iter()
+            .any(|edge| edge["to"] == network_runtime && edge["kind"] == "runtime_execution")
+    );
 
     Ok(())
 }
@@ -448,12 +452,16 @@ fn assert_observed_collision_sources(project: &Path, budget: &AnalysisBudgets) -
     let observed =
         jsvm_lift::observed_runtime::materialize_observed_runtime_sources(project, budget)?;
     assert_eq!(observed.witnessed, 1);
-    assert!(project
-        .join(format!("src/_observed/{}.js", digest(COLLISION_CHILD)))
-        .is_file());
-    assert!(!project
-        .join(format!("src/_observed/{}.js", digest(COLLISION_PARENT)))
-        .is_file());
+    assert!(
+        project
+            .join(format!("src/_observed/{}.js", digest(COLLISION_CHILD)))
+            .is_file()
+    );
+    assert!(
+        !project
+            .join(format!("src/_observed/{}.js", digest(COLLISION_PARENT)))
+            .is_file()
+    );
     Ok(())
 }
 
@@ -518,10 +526,12 @@ fn missing_conflicting_parent_body_does_not_turn_claim_into_exact_graph_link() -
     build_source_graph(&project, &budget)?;
     let graph = read_json(&project.join("analysis/source-graph.json"))?;
     let edges = graph["edges"].as_array().context("graph edges missing")?;
-    assert!(!edges
-        .iter()
-        .any(|edge| edge["kind"] == "runtime_generated_code"
-            || edge["kind"] == "runtime_generated_code_candidate"));
+    assert!(
+        !edges
+            .iter()
+            .any(|edge| edge["kind"] == "runtime_generated_code"
+                || edge["kind"] == "runtime_generated_code_candidate")
+    );
     let unresolved = edges
         .iter()
         .find(|edge| edge["kind"] == "runtime_generated_code_unresolved")

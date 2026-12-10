@@ -9,17 +9,17 @@ use super::{
 };
 use crate::cfg_path_cost::{CostRange, CountedRegion};
 use anyhow::{Context, Result};
-use jsvm_safe_core::{eval_static_primitive, exact_i64, BindingFacts, StaticPrimitiveValue};
+use jsvm_safe_core::{BindingFacts, StaticPrimitiveValue, eval_static_primitive, exact_i64};
 use oxc_ast::{
+    AstKind,
     ast::{
         Expression, ForStatement, ForStatementInit, IdentifierReference, SimpleAssignmentTarget,
         VariableDeclarationKind,
     },
-    AstKind,
 };
 use oxc_cfg::{
-    graph::{visit::EdgeRef, Direction},
     EdgeType,
+    graph::{Direction, visit::EdgeRef},
 };
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};
@@ -304,10 +304,10 @@ impl<'a> ProofContext<'_, 'a> {
             }
             _ => false,
         };
-        if fold || !structural {
-            if let Some(value) = integer(expression) {
-                return Some(Leaf::Literal(value));
-            }
+        if (fold || !structural)
+            && let Some(value) = integer(expression)
+        {
+            return Some(Leaf::Literal(value));
         }
         if let Some(call) = self.calls.get(&coordinates(expression.span())) {
             let reader = self.readers.get(&call.property)?;

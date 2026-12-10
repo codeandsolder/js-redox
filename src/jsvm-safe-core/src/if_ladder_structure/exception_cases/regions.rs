@@ -4,11 +4,11 @@
 //! membership-tested do/while executes cyclic cases one iteration at a time.
 //! Each original dispatch contributes its own non-Empty completion. Neither
 //! emitter needs a temporary result cell or evaluates an original case twice.
-use super::{fragment, Ladder, StateDomain};
+use super::{Ladder, StateDomain, fragment};
 use crate::{
     control_flow::statement_has_loop_control,
     if_ladder_structure::{
-        parse_statement_route, strongly_connected_regions, Route, RouteCompletion,
+        Route, RouteCompletion, parse_statement_route, strongly_connected_regions,
     },
     statement_hazards::DeclarationHazard,
 };
@@ -171,10 +171,10 @@ pub fn recover(
         // The exact symbol domain admits unrelated shadowed bindings.
         // Never derive an outgoing edge from a name-based parser in such
         // an arm. It can still be the last case of a fallthrough chain.
-        if !ladder.name_conflicts.contains(&index) {
-            if let Some(route) = parse_statement_route(body, state.name, u64::MAX, state.source) {
-                graph.insert(label, route);
-            }
+        if !ladder.name_conflicts.contains(&index)
+            && let Some(route) = parse_statement_route(body, state.name, u64::MAX, state.source)
+        {
+            graph.insert(label, route);
         }
     }
     let regions = discover_regions(&graph, nodes);

@@ -5,17 +5,17 @@ mod frame;
 mod values;
 
 use super::{
-    callables::{member_parts, DispatchOperands},
-    expression_symbol, unparenthesized, xhr_binding_is_not_reassigned, ApiBindingWitness, BTreeSet,
-    CallExpression, Callable, CallableIndex, Collector, Expression, GetSpan,
-    ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, WorkBudget,
+    ApiBindingWitness, BTreeSet, CallExpression, Callable, CallableIndex, Collector, Expression,
+    GetSpan, ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, WorkBudget,
+    callables::{DispatchOperands, member_parts},
+    expression_symbol, unparenthesized, xhr_binding_is_not_reassigned,
 };
 pub(super) use factories::collect_returned_values;
 use factories::resolve_returned_callable;
-use frame::{append_local_witnesses, instantiate, FrameProof, Wrapper};
+use frame::{FrameProof, Wrapper, append_local_witnesses, instantiate};
 use oxc_ast::{
-    ast::{Argument, Function},
     AstKind,
+    ast::{Argument, Function},
 };
 use oxc_semantic::Semantic;
 use oxc_syntax::scope::ScopeId;
@@ -162,11 +162,10 @@ impl<'a> WrapperIndex<'a> {
                 _ => 0,
             };
             positional_limit = positional_limit.saturating_add(params);
-            if let AstKind::CallExpression(call) = node.kind() {
-                if matches!(unparenthesized(&call.callee), Expression::Identifier(id) if id.name == "eval")
-                {
-                    eval_scopes.insert(node.scope_id());
-                }
+            if let AstKind::CallExpression(call) = node.kind()
+                && matches!(unparenthesized(&call.callee), Expression::Identifier(id) if id.name == "eval")
+            {
+                eval_scopes.insert(node.scope_id());
             }
         }
         Ok((eval_scopes, positional_limit))
@@ -303,7 +302,7 @@ impl<'a> WrapperIndex<'a> {
             }
             match binding {
                 LocalBinding::Function(fun) => {
-                    return Ok(Some(BindingOrigin::Declaration(symbol, fun)))
+                    return Ok(Some(BindingOrigin::Declaration(symbol, fun)));
                 }
                 LocalBinding::Initializer { value, declaration } => {
                     if expr.span().start < declaration.end {
@@ -539,18 +538,18 @@ impl<'a> ForwardingChain<'a> {
         };
         append_local_witnesses(&wrapper, &mut self.witnesses);
         let next_args = builder.call(forwarded)?;
-        if !is_new {
-            if let Some(callable) = forwarded_dispatch(
+        if !is_new
+            && let Some(callable) = forwarded_dispatch(
                 target,
                 forwarded,
                 &next_args,
                 self.sink,
                 &mut builder,
                 context,
-            )? {
-                builder.record_dependencies(&mut self.dependencies);
-                return Ok(std::ops::ControlFlow::Break(Some(callable)));
-            }
+            )?
+        {
+            builder.record_dependencies(&mut self.dependencies);
+            return Ok(std::ops::ControlFlow::Break(Some(callable)));
         }
         let Some(target_expr) = builder.expression(target)?.expression() else {
             return Ok(std::ops::ControlFlow::Break(None));

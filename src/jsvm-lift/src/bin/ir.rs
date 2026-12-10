@@ -70,7 +70,7 @@ struct PathIr {
     raw_ops: usize,
 }
 
-use jsvm_lift::semantic_ir::{classify_effect, IrOp};
+use jsvm_lift::semantic_ir::{IrOp, classify_effect};
 
 fn read_scan(path: &Path) -> Result<HashMap<String, OpcodeProvenance>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
