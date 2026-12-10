@@ -251,6 +251,50 @@ const BASES: &[(&str, &str)] = &[
         "expression_prefix_lowering",
         "let obj={x:0};(emit('prefix',choice),obj).x=emit('assigned',-0);",
     ),
+    (
+        "declaration_prefix_lowering",
+        "var declared=(emit('prefix',choice),-0);",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "let a=(emit('first',choice),1),b=(emit('second',a),-0);emit('result',b);",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "const f=(emit('prefix',choice),function(){return -0;});emit('name',f.name);f();",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "const C=(emit('prefix',choice),class{static recorded=this.name;});emit('name',C.name);C.recorded;",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "let [first,second]=(emit('prefix',choice),[1,-0]);emit('first',first);second;",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "let {value}=(emit('prefix',choice),{value:-0});value;",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "try{let early=(emit('prefix',choice),later),later=1;emit('unexpected',early);}catch(e){emit('tdz',e.name);}",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "var a=emit('first',choice),b=(emit('second',a),-0),c=emit('third',b);c;",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "if(choice)var single=(emit('prefix',choice),-0);42;",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "function f(){var x=(eval('var marker=17'),emit('prefix',choice),marker);return x;}f();",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "const obj=({yes:true,no:false})[(emit('key',choice),choice?'yes':'no')];obj;",
+    ),
 ];
 
 /// The same transform is observed in a direct statement list, through Empty

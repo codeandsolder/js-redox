@@ -1211,6 +1211,23 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         walk::walk_program(self, program);
     }
 
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        if self.allow_effect_statements
+            && let Statement::VariableDeclaration(declaration) = it
+            && !self.completion.needs_value(declaration.span)
+            && let Some(text) = effect_statements::lower_declaration_prefix(
+                declaration,
+                self.source,
+                self.comments,
+                self.statement_placement(declaration.span),
+            )
+        {
+            self.push(declaration.span, text, "declaration_prefix_lowering");
+            return;
+        }
+        walk::walk_statement(self, it);
+    }
+
     fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
         let enclosing_entry = self.list_entry;
         for statement in statements {

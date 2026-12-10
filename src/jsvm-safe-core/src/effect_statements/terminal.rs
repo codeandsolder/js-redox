@@ -16,8 +16,9 @@ use crate::{
     },
 };
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ChainElement, Comment, CommentPosition, Expression,
-    IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression,
+    Argument, ArrayExpressionElement, BindingPattern, ChainElement, Comment, CommentPosition,
+    Expression, IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use std::fmt::Write as _;
@@ -235,8 +236,8 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
 
 fn first_sequence<'a, 'e>(
     mut expr: &'e Expression<'a>,
+    mut consumer: Consumer,
 ) -> Option<(&'e SequenceExpression<'a>, Consumer, Span)> {
-    let mut consumer = Consumer::Value;
     for _ in 0..MAX_DEPTH {
         match expr.without_parentheses() {
             Expression::SequenceExpression(sequence) => {
@@ -255,14 +256,16 @@ fn may_recover(expr: &Expression<'_>, nested: bool) -> bool {
         Expression::SequenceExpression(_) => true,
         Expression::ConditionalExpression(conditional) => {
             nested
-                || first_sequence(&conditional.test).is_some()
+                || first_sequence(&conditional.test, Consumer::Value).is_some()
                 || may_recover(&conditional.consequent, true)
                 || may_recover(&conditional.alternate, true)
         }
         Expression::LogicalExpression(logical) => {
-            nested || first_sequence(&logical.left).is_some() || may_recover(&logical.right, true)
+            nested
+                || first_sequence(&logical.left, Consumer::Value).is_some()
+                || may_recover(&logical.right, true)
         }
-        _ => first_sequence(expr).is_some(),
+        _ => first_sequence(expr, Consumer::Value).is_some(),
     }
 }
 
@@ -342,10 +345,11 @@ impl Plan {
     fn lift_first_sequence(
         &mut self,
         expr: &Expression<'_>,
+        consumer: Consumer,
         source: &str,
         comments: &[Comment],
     ) -> Option<ResidualEdit> {
-        let (sequence, consumer, wrapper) = first_sequence(expr)?;
+        let (sequence, consumer, wrapper) = first_sequence(expr, consumer)?;
         let (last, prefixes) = sequence.expressions.split_last()?;
         let barrier = consumer.needs_barrier(last);
         // Keep annotations belonging to the original comma wrapper.
@@ -398,7 +402,7 @@ impl Plan {
         source: &str,
         comments: &[Comment],
     ) {
-        let residual = self.lift_first_sequence(expr, source, comments);
+        let residual = self.lift_first_sequence(expr, Consumer::Value, source, comments);
         self.start_exit(exit);
         self.residual(expr, residual, source);
         self.end_exit();
@@ -420,7 +424,7 @@ impl Plan {
             Expression::ConditionalExpression(conditional) => {
                 self.branches += 1;
                 let test = self.peel(&conditional.test, source, comments)?;
-                let residual = self.lift_first_sequence(test, source, comments);
+                let residual = self.lift_first_sequence(test, Consumer::Value, source, comments);
                 self.text.push_str("if (");
                 self.residual(test, residual, source);
                 self.text.push_str(") {\n");
@@ -440,7 +444,7 @@ impl Plan {
                 };
                 self.branches += 1;
                 let test = self.peel(&logical.left, source, comments)?;
-                let residual = self.lift_first_sequence(test, source, comments);
+                let residual = self.lift_first_sequence(test, Consumer::Value, source, comments);
                 self.text.push_str("if (");
                 if op == "&&" {
                     self.text.push_str("!(");
@@ -510,7 +514,7 @@ pub fn lower_guard(
 ) -> Option<String> {
     let mut plan = Plan::default();
     let test = plan.peel(&statement.test, source, comments)?;
-    let edit = plan.lift_first_sequence(test, source, comments);
+    let edit = plan.lift_first_sequence(test, Consumer::Value, source, comments);
     if plan.prefixes == 0 {
         return None;
     }
@@ -539,7 +543,7 @@ pub fn lower_expression_prefix(
 ) -> Option<String> {
     let mut plan = Plan::default();
     let expr = plan.peel(&statement.expression, source, comments)?;
-    let edit = plan.lift_first_sequence(expr, source, comments);
+    let edit = plan.lift_first_sequence(expr, Consumer::Value, source, comments);
     if plan.prefixes == 0 {
         return None;
     }
@@ -547,6 +551,65 @@ pub fn lower_expression_prefix(
     plan.residual(expr, edit, source);
     plan.text.push_str(");");
     if !plan.preserves_comments(statement.span, comments) {
+        return None;
+    }
+    Some(placement.render(plan.text))
+}
+
+/// Extract initial comma prefixes without introducing any new bindings.
+/// Declaration instantiation still precedes every initializer, including in
+/// a multi-declarator lexical declaration: splitting the list into consecutive
+/// same-scope declarations preserves TDZ and initialization order. Resource
+/// declarations are not handled here. The caller must prove Empty completion
+/// is unobservable and supply a genuine statement slot (not a for header).
+pub fn lower_declaration_prefix(
+    declaration: &VariableDeclaration<'_>,
+    source: &str,
+    comments: &[Comment],
+    placement: StatementPlacement,
+) -> Option<String> {
+    if !matches!(
+        declaration.kind,
+        VariableDeclarationKind::Var
+            | VariableDeclarationKind::Let
+            | VariableDeclarationKind::Const
+    ) || (matches!(placement, StatementPlacement::SingleBody)
+        && declaration.kind != VariableDeclarationKind::Var)
+    {
+        return None;
+    }
+    let consumer = |pattern: &BindingPattern<'_>| {
+        if matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+            Consumer::NameInferenceSensitive
+        } else {
+            Consumer::Value
+        }
+    };
+    if !declaration.declarations.iter().any(|declarator| {
+        declarator
+            .init
+            .as_ref()
+            .is_some_and(|init| first_sequence(init, consumer(&declarator.id)).is_some())
+    }) {
+        return None;
+    }
+    let mut plan = Plan::default();
+    for declarator in &declaration.declarations {
+        let edit = declarator.init.as_ref().and_then(|init| {
+            plan.lift_first_sequence(init, consumer(&declarator.id), source, comments)
+        });
+        plan.text.push_str(declaration.kind.as_str());
+        plan.text.push(' ');
+        if let (Some(init), Some(edit)) = (&declarator.init, edit) {
+            plan.original(source, Span::new(declarator.span.start, init.span().start));
+            plan.residual(init, Some(edit), source);
+            plan.original(source, Span::new(init.span().end, declarator.span.end));
+        } else {
+            plan.original(source, declarator.span);
+        }
+        plan.text.push_str(";\n");
+    }
+    if plan.prefixes == 0 || !plan.preserves_comments(declaration.span, comments) {
         return None;
     }
     Some(placement.render(plan.text))
@@ -1068,6 +1131,51 @@ mod tests {
                 .transforms
                 .contains_key("remove_empty_function_statement")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn declaration_prefix_requires_dead_empty_completion() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (source, recover) in [
+            ("17;var x=(emit('prefix',choice),7);", false),
+            ("17;let x=(emit('prefix',choice),7);", false),
+            ("17;const x=(emit('prefix',choice),7);42;", true),
+            (
+                "function f(){let x=(emit('prefix',choice),7);return x;}f()",
+                true,
+            ),
+            ("17;L:{let x=(emit('prefix',choice),7);break L;}", false),
+            ("17;try{42;}finally{let x=(emit('prefix',choice),7);}", true),
+            (
+                "17;L:{try{42;}finally{let x=(emit('prefix',choice),7);break L;}}",
+                false,
+            ),
+            ("if(choice)var x=(emit('prefix',choice),7);42;", true),
+            (
+                "17;while(choice){let x=(emit('prefix',choice),7);break;}",
+                false,
+            ),
+            ("for(let x=(emit('prefix',choice),7);x<0;x++){}42;", false),
+            (
+                "function f(){const x=(emit('prefix',choice),/* keep */ 7);return x;}",
+                false,
+            ),
+            (
+                "function f(){let a=1,/* keep */ b=(emit('prefix',choice),7);return b;}",
+                false,
+            ),
+        ] {
+            let result = deobfuscate(source, 32, &WorkBudget::unlimited("declaration-completion"))?
+                .ok_or("valid declaration fixture rejected")?;
+            assert_eq!(
+                result
+                    .transforms
+                    .contains_key("declaration_prefix_lowering"),
+                recover,
+                "{source} -> {result:?}"
+            );
+        }
         Ok(())
     }
 
