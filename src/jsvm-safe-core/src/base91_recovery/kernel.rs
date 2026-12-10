@@ -5,6 +5,7 @@
 //! establish compatible constant-table values, not reaching state.
 
 mod argument;
+mod assignment_witness;
 mod final_byte;
 mod initialization;
 mod input;

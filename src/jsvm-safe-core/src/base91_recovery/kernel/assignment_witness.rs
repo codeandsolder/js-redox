@@ -1,0 +1,242 @@
+//! Shared reaching-write witnesses for Base91 state and input cells.
+//!
+//! Direct loops require an established value after all observed prefix
+//! writes. A later possible conflicting write kills the witness, and a
+//! guaranteed matching assignment may restore it. Dispatcher witnesses
+//! remain conditional until their control paths are reconstructed.
+
+use super::{
+    Constants, EvidenceStrength, ResolvedPlace,
+    initialization::target_matches,
+    input::{declaration_place, update_place},
+    lookup::ReceiverAliases,
+};
+use crate::execution_regions::guaranteed_statement_expressions;
+use oxc_ast::ast::{
+    AssignmentExpression, Expression, Function, SimpleAssignmentTarget, Statement, UnaryExpression,
+    VariableDeclarator,
+};
+use oxc_ast_visit::{Visit, walk};
+use oxc_span::{GetSpan, Span};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WitnessPolicy {
+    AtEntry,
+    StableInput,
+}
+
+struct AssignmentWitness<'s, F> {
+    constants: Constants<'s>,
+    aliases: &'s ReceiverAliases,
+    target: &'s ResolvedPlace,
+    predicate: F,
+    loop_span: Span,
+    direct_loop: bool,
+    policy: WitnessPolicy,
+    guaranteed: HashSet<Span>,
+    matched: bool,
+    invalid_in_loop: bool,
+}
+
+impl<F> AssignmentWitness<'_, F>
+where
+    F: Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
+{
+    const fn outside_loop(&self, span: Span) -> bool {
+        span.end <= self.loop_span.start || (!self.direct_loop && span.start >= self.loop_span.end)
+    }
+
+    fn relevant(&self, span: Span) -> bool {
+        self.outside_loop(span)
+            || (self.direct_loop
+                && self.policy == WitnessPolicy::StableInput
+                && span.start >= self.loop_span.start
+                && span.end <= self.loop_span.end)
+    }
+
+    fn record(&mut self, span: Span, value_matches: bool, direct: bool) {
+        if self.direct_loop {
+            if span.start >= self.loop_span.start {
+                // Even matching writes can change the cached input if the
+                // source itself changes. Keep the loop's input cells stable.
+                self.invalid_in_loop = true;
+            } else if !value_matches {
+                self.matched = false;
+            } else if direct && self.guaranteed.contains(&span) {
+                self.matched = true;
+            }
+        } else if value_matches {
+            // Different dispatcher cases need a separate control proof.
+            self.matched = true;
+        }
+    }
+
+    fn observe(
+        &mut self,
+        span: Span,
+        value: &Expression<'_>,
+        mut constants: Constants<'_>,
+        direct: bool,
+    ) {
+        let matches = (self.predicate)(&mut constants, value) && constants.unique();
+        self.record(span, matches, direct);
+    }
+
+    fn matches_simple_target(&self, target: &SimpleAssignmentTarget<'_>) -> bool {
+        if let Some(place) = update_place(&self.constants, target) {
+            if place.binding != self.target.0 {
+                return false;
+            }
+            return self
+                .constants
+                .resolved_place(&place)
+                .is_none_or(|resolved| {
+                    resolved == *self.target || (resolved.1.is_none() && self.target.1.is_some())
+                });
+        }
+        let SimpleAssignmentTarget::ComputedMemberExpression(member) = target else {
+            return false;
+        };
+        // An unknown key on the same receiver may overwrite this cell.
+        self.target.1.is_some()
+            && matches!(member.object.without_parentheses(), Expression::Identifier(identifier)
+                if self.constants.binding(identifier).as_ref() == Some(&self.target.0))
+    }
+}
+
+impl<'a, F> Visit<'a> for AssignmentWitness<'_, F>
+where
+    F: Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
+{
+    super::local_scan!('a);
+
+    fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
+        walk::walk_variable_declarator(self, declaration);
+        if self.relevant(declaration.span)
+            && declaration_place(declaration)
+                .and_then(|place| self.constants.resolved_place(&place))
+                .as_ref()
+                == Some(self.target)
+            && let Some(value) = &declaration.init
+        {
+            self.observe(declaration.span, value, self.constants.clone(), true);
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        // PutValue of an ordinary assignment follows evaluation of its
+        // operands, including writes nested in the right-hand expression.
+        let ordinary_target = assignment.left.as_simple_assignment_target().is_some();
+        if let Some(target) = assignment.left.as_simple_assignment_target() {
+            walk::walk_simple_assignment_target(self, target);
+            self.visit_expression(&assignment.right);
+        } else {
+            // Destructuring evaluates the RHS before writing targets.
+            self.visit_expression(&assignment.right);
+            self.visit_assignment_target(&assignment.left);
+        }
+        if ordinary_target && self.relevant(assignment.span) {
+            let mut constants = self.constants.clone();
+            if let Some(strength) =
+                target_matches(&mut constants, self.aliases, &assignment.left, self.target)
+            {
+                if assignment.operator.as_str() == "=" {
+                    self.observe(
+                        assignment.span,
+                        &assignment.right,
+                        constants,
+                        strength == EvidenceStrength::Direct,
+                    );
+                } else {
+                    self.record(assignment.span, false, false);
+                }
+            } else if self.direct_loop
+                && assignment
+                    .left
+                    .as_simple_assignment_target()
+                    .is_some_and(|target| self.matches_simple_target(target))
+            {
+                self.record(assignment.span, false, false);
+            }
+        }
+    }
+
+    fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
+        // The assignment expression itself restores the matching value
+        // after operand evaluation if it is guaranteed. Updates, iteration
+        // targets and destructuring have no such restoration here.
+        if self.direct_loop && self.relevant(target.span()) && self.matches_simple_target(target) {
+            self.record(target.span(), false, false);
+        }
+        walk::walk_simple_assignment_target(self, target);
+    }
+
+    fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
+        walk::walk_unary_expression(self, expression);
+        if self.direct_loop
+            && expression.operator.as_str() == "delete"
+            && self.relevant(expression.span)
+            && self
+                .constants
+                .place(&expression.argument)
+                .and_then(|place| self.constants.resolved_place(&place))
+                .as_ref()
+                == Some(self.target)
+        {
+            self.record(expression.span, false, false);
+        }
+    }
+}
+
+/// Search only the executable body containing the loop, excluding nested
+/// callables and its own iteration. For dispatcher cases a later textual
+/// assignment can still be an earlier runtime assignment.
+pub(super) fn assignment_witness(
+    function: &Function<'_>,
+    constants: &Constants<'_>,
+    aliases: &ReceiverAliases,
+    target: &ResolvedPlace,
+    loop_span: Span,
+    policy: WitnessPolicy,
+    predicate: impl Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
+) -> Option<EvidenceStrength> {
+    let body = function.body.as_ref()?;
+    let mut scanner = AssignmentWitness {
+        constants: Constants::new(constants.scoping, constants.tables, constants.budget),
+        aliases,
+        target,
+        predicate,
+        loop_span,
+        direct_loop: body
+            .statements
+            .iter()
+            .any(|statement| statement.span() == loop_span),
+        policy,
+        guaranteed: HashSet::new(),
+        matched: false,
+        invalid_in_loop: false,
+    };
+    for statement in &body.statements {
+        if scanner.direct_loop && statement.span().end <= loop_span.start {
+            guaranteed_statement_expressions(statement, &mut |expression| {
+                scanner.guaranteed.insert(expression.span());
+            });
+            if let Statement::VariableDeclaration(declaration) = statement {
+                scanner.guaranteed.extend(
+                    declaration
+                        .declarations
+                        .iter()
+                        .map(|declarator| declarator.span),
+                );
+            }
+        }
+        scanner.visit_statement(statement);
+        scanner.guaranteed.clear();
+    }
+    (scanner.matched && !scanner.invalid_in_loop).then_some(if scanner.direct_loop {
+        EvidenceStrength::Direct
+    } else {
+        EvidenceStrength::Conditional
+    })
+}

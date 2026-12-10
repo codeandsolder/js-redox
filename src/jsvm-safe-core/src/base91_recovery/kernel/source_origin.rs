@@ -4,8 +4,11 @@
 //! values remain conditional; this is not an executable equivalence proof.
 
 use super::{
-    BindingIdentity, Constants, EvidenceStrength, ResolvedPlace, argument::FirstArgument, binary,
-    input::has_assignment_witness, lookup::ReceiverAliases,
+    BindingIdentity, Constants, EvidenceStrength, ResolvedPlace,
+    argument::FirstArgument,
+    assignment_witness::{WitnessPolicy, assignment_witness},
+    binary,
+    lookup::ReceiverAliases,
 };
 use oxc_ast::ast::{Expression, Function};
 use oxc_span::Span;
@@ -63,12 +66,13 @@ pub(super) fn recognize(
             FirstArgument::Rest(_) => EvidenceStrength::Conditional,
         });
     }
-    has_assignment_witness(
+    assignment_witness(
         function,
         constants,
         aliases,
         source,
         input_span,
+        WitnessPolicy::StableInput,
         |constants, value| from_argument(constants, value, &first_place),
     )?;
     Some(EvidenceStrength::Conditional)

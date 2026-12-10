@@ -1795,6 +1795,97 @@ mod tests {
     }
 
     #[test]
+    fn cached_input_witnesses_must_survive_conflicting_writes() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace(
+            "for (const ch of s)",
+            "let text=s, len=text.length; for (let i=0; i<len; i++)",
+        )
+        .replace("alphabet.indexOf(ch)", "alphabet.indexOf(text[i])");
+        let restored = source
+            .replace("len=text.length;", "len=0; len=text.length;")
+            .replace("let text=s,", "let text='bad'; text=s; let ");
+        for valid in [&source, &restored] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{}",
+                recovered.source
+            );
+        }
+        for invalid in [
+            source.replace("len=text.length;", "len=text.length; len=0;"),
+            source.replace("len=text.length;", "len=text.length; if(flag) len=0;"),
+            source.replace("len=text.length;", "len=text.length; flag && (len=0);"),
+            source.replace("len=text.length;", "len=text.length; len--;"),
+            source.replace("len=text.length;", "len=text.length; [len]=[0];"),
+            source.replace("len=text.length;", "len=text.length; text='AA';"),
+            source.replace(
+                "const c=alphabet.indexOf",
+                "len=0; const c=alphabet.indexOf",
+            ),
+            source.replace(
+                "const c=alphabet.indexOf",
+                "text='AA'; const c=alphabet.indexOf",
+            ),
+            source.replace("let text=s,", "let text; flag && (text=s); let "),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initialization_witnesses_must_survive_possible_prefix_writes() -> Result<(), BudgetExceeded>
+    {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        for prefix in [
+            "if(flag) b=7;",
+            "flag && (b=7);",
+            "b++;",
+            "[b]=[7];",
+            "b += 7;",
+        ] {
+            let invalid = source.replace(
+                "for (const ch of s)",
+                &format!("{prefix} for (const ch of s)"),
+            );
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+            let restored = source.replace(
+                "for (const ch of s)",
+                &format!("{prefix} b=0; for (const ch of s)"),
+            );
+            let recovered = recover_fixture(&restored)?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn final_byte_and_return_must_use_the_recognized_kernel_cells() -> Result<(), BudgetExceeded> {
         let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
         let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");

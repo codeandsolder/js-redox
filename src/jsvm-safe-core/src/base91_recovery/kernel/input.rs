@@ -3,15 +3,17 @@
 //! reaching cached length values, input origin, or absence of intervening writes.
 
 use super::{
-    BindingIdentity, Constants, ResolvedPlace, StatePlace, binary, final_byte::matches_place,
-    initialization::target_matches, lookup::ReceiverAliases,
+    BindingIdentity, Constants, ResolvedPlace, StatePlace,
+    assignment_witness::{WitnessPolicy, assignment_witness},
+    binary,
+    final_byte::matches_place,
+    lookup::ReceiverAliases,
 };
 use oxc_ast::ast::{
-    AssignmentExpression, Expression, ForOfStatement, ForStatement, ForStatementInit,
-    ForStatementLeft, Function, SimpleAssignmentTarget, Statement, VariableDeclarator,
+    Expression, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, Function,
+    SimpleAssignmentTarget, VariableDeclarator,
 };
-use oxc_ast_visit::{Visit, walk};
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvidence {
@@ -76,90 +78,6 @@ fn is_source_length(
     length && matches_place(constants, member.object(), source)
 }
 
-struct AssignmentWitness<'s, F> {
-    constants: Constants<'s>,
-    aliases: &'s ReceiverAliases,
-    target: &'s ResolvedPlace,
-    predicate: F,
-    loop_span: Span,
-    direct_loop: bool,
-    matched: bool,
-}
-
-impl<F> AssignmentWitness<'_, F>
-where
-    F: Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
-{
-    const fn outside_loop(&self, span: Span) -> bool {
-        span.end <= self.loop_span.start || (!self.direct_loop && span.start >= self.loop_span.end)
-    }
-
-    fn observe(&mut self, value: &Expression<'_>, mut constants: Constants<'_>) {
-        if (self.predicate)(&mut constants, value) && constants.unique() {
-            self.matched = true;
-        }
-    }
-}
-
-impl<'a, F> Visit<'a> for AssignmentWitness<'_, F>
-where
-    F: Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
-{
-    super::local_scan!('a);
-
-    fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
-        if self.outside_loop(declaration.span)
-            && declaration_place(declaration)
-                .and_then(|place| self.constants.resolved_place(&place))
-                .as_ref()
-                == Some(self.target)
-            && let Some(value) = &declaration.init
-        {
-            self.observe(value, self.constants.clone());
-        }
-        walk::walk_variable_declarator(self, declaration);
-    }
-
-    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if self.outside_loop(assignment.span) && assignment.operator.as_str() == "=" {
-            let mut constants = self.constants.clone();
-            if target_matches(&mut constants, self.aliases, &assignment.left, self.target).is_some()
-            {
-                self.observe(&assignment.right, constants);
-            }
-        }
-        walk::walk_assignment_expression(self, assignment);
-    }
-}
-
-/// Search only the executable body containing the loop, excluding nested
-/// callables and its own iteration. For dispatcher cases a later textual
-/// assignment can still be an earlier runtime assignment.
-pub(super) fn has_assignment_witness(
-    function: &Function<'_>,
-    constants: &Constants<'_>,
-    aliases: &ReceiverAliases,
-    target: &ResolvedPlace,
-    loop_span: Span,
-    predicate: impl Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
-) -> Option<()> {
-    let body = function.body.as_ref()?;
-    let mut scanner = AssignmentWitness {
-        constants: Constants::new(constants.scoping, constants.tables, constants.budget),
-        aliases,
-        target,
-        predicate,
-        loop_span,
-        direct_loop: body
-            .statements
-            .iter()
-            .any(|statement| statement.span() == loop_span),
-        matched: false,
-    };
-    scanner.visit_function_body(body);
-    scanner.matched.then_some(())
-}
-
 impl InputMatch {
     pub(super) fn validated(
         &self,
@@ -171,12 +89,13 @@ impl InputMatch {
         let Some(bound) = &self.length_cell else {
             return Some(self.evidence);
         };
-        has_assignment_witness(
+        assignment_witness(
             function,
             constants,
             aliases,
             bound,
             loop_span,
+            WitnessPolicy::StableInput,
             |constants, value| is_source_length(constants, value, &self.source),
         )?;
         // An observed cached-length assignment is not a reaching-value
@@ -211,7 +130,7 @@ impl LookupInput {
     }
 }
 
-fn declaration_place(declaration: &VariableDeclarator<'_>) -> Option<StatePlace> {
+pub(super) fn declaration_place(declaration: &VariableDeclarator<'_>) -> Option<StatePlace> {
     let symbol = declaration.id.get_binding_identifier()?.symbol_id.get()?;
     Some(StatePlace {
         binding: BindingIdentity::Lexical(symbol),
@@ -219,7 +138,7 @@ fn declaration_place(declaration: &VariableDeclarator<'_>) -> Option<StatePlace>
     })
 }
 
-fn update_place(
+pub(super) fn update_place(
     constants: &Constants<'_>,
     target: &SimpleAssignmentTarget<'_>,
 ) -> Option<StatePlace> {
