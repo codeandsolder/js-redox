@@ -311,7 +311,7 @@ fn nonlexical_for_init(init: Option<&ForStatementInit<'_>>, source: &str) -> Opt
     }
 }
 
-fn after_initializer(init: String, body: String) -> String {
+fn after_initializer(init: &str, body: String) -> String {
     if init.is_empty() {
         body
     } else {
@@ -429,7 +429,7 @@ pub fn bounded_for(
         } else {
             let init = nonlexical_for_init(it.init.as_ref(), source)?;
             let body = plan.before_statement(zero_iteration_completion(completion_live), source);
-            after_initializer(init, body)
+            after_initializer(&init, body)
         };
         return Some(("never_entered_loop", text));
     }
@@ -454,7 +454,7 @@ pub fn bounded_for(
     } else {
         let init = nonlexical_for_init(it.init.as_ref(), source)?;
         let body = plan.before_statement(body.render(completion_live), source);
-        after_initializer(init, body)
+        after_initializer(&init, body)
     };
     Some(("single_iteration_for", text))
 }

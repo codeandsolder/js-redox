@@ -161,7 +161,7 @@ impl Evaluation {
     }
 
     /// Render the evaluations needed when the result value is discarded.
-    /// Every retained expression is evaluated for GetValue in source order.
+    /// Every retained expression is evaluated for `GetValue` in source order.
     pub fn discarded_statements(self, source: &str) -> String {
         render_effect_statements(&self.discarded(), source)
     }
