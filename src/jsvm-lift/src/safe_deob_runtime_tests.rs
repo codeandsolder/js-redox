@@ -2972,6 +2972,51 @@ fn depythonify_safe_deob_rotation_effects_runtime_equivalence() -> Result<()> {
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_provider_only_rotation_runtime_equivalence() -> Result<()> {
+    let prefix = "function p(){var t=['11','22','33'];p=function(){return t;};return p();}function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}";
+    let rotation = "(function(provider){for(var alias=d,table=provider();;)try{if(22===parseInt(alias(0)))break;table.push(table.shift());}catch(err){table.push(table.shift());}})(p)";
+    let cases = [
+        (format!("{prefix}{rotation};[d(0),d(1)];"), true),
+        (
+            format!("{prefix}const result={rotation};[result,d(0),d(1)];"),
+            true,
+        ),
+        (format!("{prefix}42;!{rotation};"), true),
+        (format!("{prefix}({rotation},d(0));"), true),
+        (format!("{prefix}for({rotation};false;){{}}d(0);"), true),
+        (format!("{prefix}events.push(d(0));{rotation};d(0);"), false),
+        (format!("{prefix}if(events.length){rotation};d(0);"), false),
+        (format!("{prefix}events.length&&{rotation};d(0);"), false),
+        (
+            format!(
+                "{prefix}{};d(0);",
+                rotation.replace("(p)", "(p,events.push('argument'))")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "{prefix}{rotation};(function(provider){{events.push(provider().length);}})(p);d(0);"
+            ),
+            false,
+        ),
+    ];
+    let sources = cases
+        .iter()
+        .map(|(source, _)| source.as_str())
+        .collect::<Vec<_>>();
+    script_eval_runtime_equivalence_checked(&sources, "provider-only-rotation", |index, result| {
+        assert_eq!(
+            count(&result.report, "remove_decoder_rotation_iife") > 0,
+            cases[index].1,
+            "fixture {index}: {}",
+            result.source
+        );
+    })
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_fixed_rotation_runtime_equivalence() -> Result<()> {
     let prefix = "const table=['a','b','c'];";
     let rotation = "(function(a,n){const rotate=function(k){while(--k){a.push(a.shift());}};rotate(++n);})(table,4);";

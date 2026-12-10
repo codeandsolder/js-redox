@@ -31,7 +31,10 @@ use oxc_syntax::{
     symbol::SymbolId,
 };
 pub use rotation_proof::prove_returning_rotation;
-use rotation_proof::{ChecksumExpression, prove_checksum_rotation, prove_fixed_rotation};
+use rotation_proof::{
+    ChecksumExpression, ChecksumInvocation, RotationProof, prove_checksum_rotation,
+    prove_fixed_rotation,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
@@ -1803,15 +1806,17 @@ pub fn js_parse_int(text: &str, mut radix: u32) -> Option<f64> {
 
 #[derive(Debug, Clone)]
 enum RotationOperation {
-    Checksum(ChecksumExpression),
-    FixedCount,
+    Checksum {
+        target: i64,
+        expression: ChecksumExpression,
+    },
+    FixedCount(i64),
 }
 
 #[derive(Debug, Clone)]
 struct RotationIife {
     provider: SymbolId,
     provider_reference: ReferenceId,
-    target: i64,
     operation: Option<RotationOperation>,
     statement_span: Span,
     call_span: Span,
@@ -1918,85 +1923,101 @@ struct RotationIifeCollector<'c, 's> {
     out: Vec<RotationIife>,
 }
 
+impl RotationIifeCollector<'_, '_> {
+    fn record(
+        &mut self,
+        call: &CallExpression<'_>,
+        provider: SymbolId,
+        provider_reference: ReferenceId,
+        operation: Option<RotationOperation>,
+    ) {
+        let span = (call.span.start, call.span.end);
+        self.out.push(RotationIife {
+            provider,
+            provider_reference,
+            operation,
+            statement_span: self
+                .statement_spans
+                .spans
+                .get(&span)
+                .copied()
+                .unwrap_or(call.span),
+            call_span: call.span,
+            execution: self.statement_spans.executions.get(&span).copied(),
+        });
+    }
+
+    fn checksum_operation(proof: RotationProof) -> RotationOperation {
+        RotationOperation::Checksum {
+            target: proof.target,
+            expression: proof.checksum,
+        }
+    }
+
+    fn probe(&mut self, call: &CallExpression<'_>) -> Option<()> {
+        if call.optional {
+            return None;
+        }
+        let function = rotation_iife_function(&call.callee)?;
+        let Some(argument) = call.arguments.first() else {
+            let proof = prove_checksum_rotation(
+                function,
+                ChecksumInvocation::CapturedProvider,
+                self.scoping,
+                self.facts,
+            )?;
+            self.record(
+                call,
+                proof.provider,
+                proof.provider_reference,
+                Some(Self::checksum_operation(proof)),
+            );
+            return Some(());
+        };
+        let Expression::Identifier(provider) = unparenthesized(argument.as_expression()?) else {
+            return None;
+        };
+        let provider_reference = provider.reference_id.get()?;
+        let provider_symbol = self.scoping.get_reference(provider_reference).symbol_id()?;
+        // A provider passed to an unproved activation is an observation too.
+        // Retain the candidate even when its loop shape or target is unknown.
+        let operation = if self.facts.resolved_symbol(self.scoping, provider_reference)
+            == Some(provider_symbol)
+        {
+            match call.arguments.as_slice() {
+                [_] => prove_checksum_rotation(
+                    function,
+                    ChecksumInvocation::ProviderArgument,
+                    self.scoping,
+                    self.facts,
+                )
+                .map(Self::checksum_operation),
+                [_, target] => argument_integer(target).and_then(|target| {
+                    prove_checksum_rotation(
+                        function,
+                        ChecksumInvocation::ProviderAndTarget(target),
+                        self.scoping,
+                        self.facts,
+                    )
+                    .map(Self::checksum_operation)
+                    .or_else(|| {
+                        prove_fixed_rotation(function, target, self.scoping, self.facts)?;
+                        Some(RotationOperation::FixedCount(target))
+                    })
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.record(call, provider_symbol, provider_reference, operation);
+        Some(())
+    }
+}
+
 impl<'a> Visit<'a> for RotationIifeCollector<'_, '_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional
-            && call.arguments.is_empty()
-            && let Some(function) = rotation_iife_function(&call.callee)
-            && let Some(proof) = prove_checksum_rotation(function, None, self.scoping, self.facts)
-        {
-            self.out.push(RotationIife {
-                provider: proof.provider,
-                provider_reference: proof.provider_reference,
-                target: proof.target,
-                operation: Some(RotationOperation::Checksum(proof.checksum)),
-                statement_span: self
-                    .statement_spans
-                    .spans
-                    .get(&(call.span.start, call.span.end))
-                    .copied()
-                    .unwrap_or(call.span),
-                call_span: call.span,
-                execution: self
-                    .statement_spans
-                    .executions
-                    .get(&(call.span.start, call.span.end))
-                    .copied(),
-            });
-        }
-        if !call.optional && call.arguments.len() == 2 {
-            let provider = match &call.arguments[0] {
-                Argument::Identifier(identifier) => Some(identifier),
-                _ => None,
-            };
-            let target = argument_integer(&call.arguments[1]);
-            let function = rotation_iife_function(&call.callee);
-            if let (Some(provider), Some(target), Some(function)) = (provider, target, function)
-                && let Some(provider_reference) = provider.reference_id.get()
-            {
-                let Some(provider_symbol) =
-                    self.scoping.get_reference(provider_reference).symbol_id()
-                else {
-                    walk::walk_call_expression(self, call);
-                    return;
-                };
-                let operation = if self.facts.resolved_symbol(self.scoping, provider_reference)
-                    == Some(provider_symbol)
-                {
-                    if let Some(proof) =
-                        prove_checksum_rotation(function, Some(target), self.scoping, self.facts)
-                    {
-                        Some(RotationOperation::Checksum(proof.checksum))
-                    } else if prove_fixed_rotation(function, target, self.scoping, self.facts)
-                        .is_some()
-                    {
-                        Some(RotationOperation::FixedCount)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let standalone_statement = self
-                    .statement_spans
-                    .spans
-                    .get(&(call.span.start, call.span.end))
-                    .copied();
-                self.out.push(RotationIife {
-                    provider: provider_symbol,
-                    provider_reference,
-                    target,
-                    operation,
-                    statement_span: standalone_statement.unwrap_or(call.span),
-                    call_span: call.span,
-                    execution: self
-                        .statement_spans
-                        .executions
-                        .get(&(call.span.start, call.span.end))
-                        .copied(),
-                });
-            }
-        }
+        let _ = self.probe(call);
         walk::walk_call_expression(self, call);
     }
 }
@@ -2019,12 +2040,13 @@ fn collect_rotation_iifes(
 }
 
 fn fixed_count_rotation(iife: &RotationIife, table_len: usize) -> Option<usize> {
-    if !matches!(iife.operation, Some(RotationOperation::FixedCount)) || table_len == 0 {
+    let Some(RotationOperation::FixedCount(count)) = iife.operation else {
+        return None;
+    };
+    if table_len == 0 {
         return None;
     }
-    usize::try_from(iife.target)
-        .ok()
-        .map(|count| count % table_len)
+    usize::try_from(count).ok().map(|count| count % table_len)
 }
 
 const fn span_contains(outer: Span, inner: Span) -> bool {
@@ -2233,7 +2255,11 @@ fn prove_rotation_iife(
     decoders: &mut HashMap<SymbolId, Decoder>,
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
-    let Some(RotationOperation::Checksum(checksum)) = &iife.operation else {
+    let Some(RotationOperation::Checksum {
+        target,
+        expression: checksum,
+    }) = &iife.operation
+    else {
         return Ok(false);
     };
     let mut table: Option<&Decoder> = None;
@@ -2262,7 +2288,7 @@ fn prove_rotation_iife(
             return Ok(false);
         };
         if value.is_finite()
-            && (value - js_number_from_i64(iife.target)).abs() <= 0.0
+            && (value - js_number_from_i64(*target)).abs() <= 0.0
             && amount.replace(rotation).is_some()
         {
             return Ok(false);
@@ -3324,13 +3350,15 @@ mod tests {
         let iife = RotationIife {
             provider,
             provider_reference: ReferenceId::new(0),
-            target: 22,
-            operation: Some(RotationOperation::Checksum(ChecksumExpression::ParseInt {
-                decoder: first,
-                raw: 0,
-                key: None,
-                radix: 0,
-            })),
+            operation: Some(RotationOperation::Checksum {
+                target: 22,
+                expression: ChecksumExpression::ParseInt {
+                    decoder: first,
+                    raw: 0,
+                    key: None,
+                    radix: 0,
+                },
+            }),
             statement_span: Span::new(0, 10),
             call_span: Span::new(0, 10),
             execution: None,
