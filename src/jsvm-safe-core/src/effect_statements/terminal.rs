@@ -82,11 +82,13 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
 
 fn first_sequence<'a, 'e>(
     mut expr: &'e Expression<'a>,
-) -> Option<(&'e SequenceExpression<'a>, Consumer)> {
+) -> Option<(&'e SequenceExpression<'a>, Consumer, Span)> {
     let mut consumer = Consumer::Value;
     for _ in 0..MAX_DEPTH {
         match expr.without_parentheses() {
-            Expression::SequenceExpression(sequence) => return Some((sequence, consumer)),
+            Expression::SequenceExpression(sequence) => {
+                return Some((sequence, consumer, expr.span()))
+            }
             inner => (expr, consumer) = first_operand(inner)?,
         }
     }
@@ -181,14 +183,22 @@ impl Plan {
         source: &str,
         comments: &[Comment],
     ) -> Option<()> {
-        if let Some((sequence, consumer)) = first_sequence(expr) {
+        if let Some((sequence, consumer, wrapper)) = first_sequence(expr) {
             let (last, prefixes) = sequence.expressions.split_last()?;
             // A canonical (0, reference) value barrier must not generate
             // another identical barrier each fixed-point iteration.
-            if prefixes.iter().any(|prefix| {
-                has_comment(comments, prefix.span())
-                    || !(inert_literal_value(prefix) || eval(prefix).is_some())
-            }) {
+            // The parentheses surrounding a comma expression can carry
+            // annotations for that expression as a whole. Even if the
+            // annotation's token survives, peeling must not change its subject.
+            let annotated_wrapper =
+                has_comment(comments, Span::new(wrapper.start, sequence.span.start))
+                    || has_comment(comments, Span::new(sequence.span.end, wrapper.end));
+            if !annotated_wrapper
+                && prefixes.iter().any(|prefix| {
+                    has_comment(comments, prefix.span())
+                        || !(inert_literal_value(prefix) || eval(prefix).is_some())
+                })
+            {
                 for prefix in prefixes {
                     self.emit_prefix(prefix, source, comments);
                 }
