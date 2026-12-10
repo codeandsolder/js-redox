@@ -177,7 +177,7 @@ pub fn classify_source(
     let mut saw_with = false;
     for source_type in source_type_candidates(mode).into_iter().flatten() {
         budget.checkpoint()?;
-        let recovery = recover_browser_legacy_call_assignments(source, source_type);
+        let recovery = recover_browser_legacy_call_assignments(source, source_type, budget)?;
         budget.checkpoint()?;
         let Some(recovery) = recovery else {
             continue;

@@ -27,6 +27,7 @@ use std::{
 };
 
 use crate::structural_signals::{self as structures, apiish_name};
+use work_budget::WorkBudget;
 
 #[derive(Debug, Clone)]
 pub struct SusScanOptions {
@@ -1364,7 +1365,9 @@ fn analyze_program(
     options: &SusScanOptions,
     program: &oxc_ast::ast::Program<'_>,
     state: ParseAnalysisState,
-) -> SusFileReport {
+    budget: &WorkBudget,
+) -> Result<SusFileReport> {
+    budget.checkpoint()?;
     let ParseAnalysisState {
         diagnostics,
         parser_fatal_error,
@@ -1382,6 +1385,7 @@ fn analyze_program(
     };
     if !fatal_error {
         collector.visit_program(program);
+        budget.checkpoint()?;
         for signal in structures::semantic_structural_signals(
             program,
             &collector.decoder_candidates,
@@ -1402,6 +1406,7 @@ fn analyze_program(
             .retain(|signal| !overlaps_opaque_span(signal, &opaque_parse_spans));
     }
 
+    budget.checkpoint()?;
     let signals = normalize_signals(collector.signals);
     let mut signal_kinds = BTreeMap::new();
     for signal in &signals {
@@ -1409,6 +1414,7 @@ fn analyze_program(
     }
     let lines = SourceLineIndex::new(source);
     let clusters = cluster_signals(source, &signals, options, &lines);
+    budget.checkpoint()?;
     let top_score = clusters.first().map_or(0, |cluster| cluster.score);
     let actionable_signals = signals
         .iter()
@@ -1426,7 +1432,7 @@ fn analyze_program(
         .first()
         .map_or(0, |cluster| cluster.score);
 
-    SusFileReport {
+    let report = SusFileReport {
         input: input.display().to_string(),
         bytes: source.len(),
         decoding: DecodeProvenance {
@@ -1455,7 +1461,9 @@ fn analyze_program(
                 .map(|signal| materialize_signal(signal, &lines))
                 .collect()
         }),
-    }
+    };
+    budget.checkpoint()?;
+    Ok(report)
 }
 
 // This analysis-only recovery keeps the original source for reporting while
@@ -1466,14 +1474,20 @@ fn analyze_browser_legacy_recovery(
     input: &Path,
     options: &SusScanOptions,
     source_type: SourceType,
-) -> Option<SusFileReport> {
-    let recovery = recover_browser_legacy_call_assignments(source, source_type)?;
+    budget: &WorkBudget,
+) -> Result<Option<SusFileReport>> {
+    let Some(recovery) = recover_browser_legacy_call_assignments(source, source_type, budget)?
+    else {
+        return Ok(None);
+    };
+    budget.consume(1)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &recovery.source, source_type).parse();
+    budget.checkpoint()?;
     if parsed.fatal_error {
-        return None;
+        return Ok(None);
     }
-    Some(analyze_program(
+    analyze_program(
         source,
         input,
         options,
@@ -1494,25 +1508,30 @@ fn analyze_browser_legacy_recovery(
                 })
                 .collect(),
         },
-    ))
+        budget,
+    )
+    .map(Some)
 }
 
 /// Analyze decoded JavaScript source using the supplied scan options.
 ///
 /// # Errors
 ///
-/// Returns an error when `SusScanOptions::validate` rejects the scan window. Fatal JavaScript parse failures are recorded in `SusFileReport` rather than raised.
+/// Returns invalid scan options or budget exhaustion as errors. Fatal JavaScript parse failures are recorded in `SusFileReport` rather than raised.
 pub fn analyze_source(
     source: &str,
     input: &Path,
     options: &SusScanOptions,
+    budget: &WorkBudget,
 ) -> Result<SusFileReport> {
     options.validate()?;
+    budget.consume(1)?;
     let source_type = primary_source_type(input);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
+    budget.checkpoint()?;
     if !parsed.fatal_error {
-        return Ok(analyze_program(
+        return analyze_program(
             source,
             input,
             options,
@@ -1525,15 +1544,18 @@ pub fn analyze_source(
                 parse_recovery: None,
                 opaque_parse_spans: Vec::new(),
             },
-        ));
+            budget,
+        );
     }
 
     let initial_diagnostics = parsed.diagnostics.len();
     let recovery_type = if path_allows_classic_fallback(input) {
+        budget.consume(1)?;
         let classic_allocator = Allocator::default();
         let classic = Parser::new(&classic_allocator, source, SourceType::cjs()).parse();
+        budget.checkpoint()?;
         if !classic.fatal_error {
-            return Ok(analyze_program(
+            return analyze_program(
                 source,
                 input,
                 options,
@@ -1546,17 +1568,20 @@ pub fn analyze_source(
                     parse_recovery: Some("classic-script-fallback".to_string()),
                     opaque_parse_spans: Vec::new(),
                 },
-            ));
+                budget,
+            );
         }
         SourceType::cjs()
     } else {
         source_type
     };
-    if let Some(report) = analyze_browser_legacy_recovery(source, input, options, recovery_type) {
+    if let Some(report) =
+        analyze_browser_legacy_recovery(source, input, options, recovery_type, budget)?
+    {
         return Ok(report);
     }
 
-    Ok(analyze_program(
+    analyze_program(
         source,
         input,
         options,
@@ -1569,7 +1594,8 @@ pub fn analyze_source(
             parse_recovery: None,
             opaque_parse_spans: Vec::new(),
         },
-    ))
+        budget,
+    )
 }
 
 fn path_allows_classic_fallback(path: &Path) -> bool {
@@ -1584,18 +1610,20 @@ fn path_allows_classic_fallback(path: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Propagates invalid scan-window options from `analyze_source`. Non-UTF-8 input is decoded with explicit uncertainty flags rather than treated as an error.
+/// Propagates invalid scan-window options and budget exhaustion from `analyze_source`. Non-UTF-8 input is decoded with explicit uncertainty flags rather than treated as an error.
 pub fn analyze_bytes(
     bytes: &[u8],
     input: &Path,
     options: &SusScanOptions,
+    budget: &WorkBudget,
 ) -> Result<SusFileReport> {
+    budget.checkpoint()?;
     if let Ok(source) = std::str::from_utf8(bytes) {
-        return analyze_source(source, input, options);
+        return analyze_source(source, input, options, budget);
     }
 
     let decoded = decode_script(bytes, ScriptDecodeContext::classic_unknown());
-    let mut report = analyze_source(&decoded.source, input, options)?;
+    let mut report = analyze_source(&decoded.source, input, options, budget)?;
     report.bytes = bytes.len();
     report.decoding = DecodeProvenance {
         encoding: decoded.encoding,
@@ -1610,10 +1638,15 @@ pub fn analyze_bytes(
 ///
 /// # Errors
 ///
-/// Fails if the selected file cannot be read, or if the scanner rejects the configured window size. Parser failures and uncertain decoding are represented in the report.
-pub fn scan_file(path: &Path, options: &SusScanOptions) -> Result<SusFileReport> {
+/// Fails if the selected file cannot be read, if the scanner rejects the configured window size, or if the work budget is exhausted. Parser failures and uncertain decoding are represented in the report.
+pub fn scan_file(
+    path: &Path,
+    options: &SusScanOptions,
+    budget: &WorkBudget,
+) -> Result<SusFileReport> {
+    budget.checkpoint()?;
     let bytes = fs::read(path).with_context(|| format!("reading JavaScript {}", path.display()))?;
-    analyze_bytes(&bytes, path, options)
+    analyze_bytes(&bytes, path, options, budget)
 }
 
 fn is_js_file(path: &Path) -> bool {
@@ -1731,12 +1764,54 @@ pub fn build_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        SusFileReport, SusScanOptions, analyze_bytes, analyze_source, collect_input_paths,
-        scan_file,
-    };
+    use super::{SusFileReport, SusScanOptions, collect_input_paths};
     use anyhow::{Context, Result};
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+    use work_budget::{BudgetLimits, WorkBudget};
+
+    fn analyze_source(
+        source: &str,
+        path: &Path,
+        options: &SusScanOptions,
+    ) -> Result<SusFileReport> {
+        super::analyze_source(
+            source,
+            path,
+            options,
+            &WorkBudget::unlimited("scanner-fixture"),
+        )
+    }
+
+    fn analyze_bytes(bytes: &[u8], path: &Path, options: &SusScanOptions) -> Result<SusFileReport> {
+        super::analyze_bytes(
+            bytes,
+            path,
+            options,
+            &WorkBudget::unlimited("scanner-fixture"),
+        )
+    }
+
+    fn scan_file(path: &Path, options: &SusScanOptions) -> Result<SusFileReport> {
+        super::scan_file(path, options, &WorkBudget::unlimited("scanner-fixture"))
+    }
+
+    #[test]
+    fn legacy_parser_budget_exhaustion_is_not_a_fatal_syntax_report() {
+        let budget = WorkBudget::new("scanner-legacy-fuel", BudgetLimits::work(3));
+        let result = super::analyze_source(
+            "target() = 1; target() = 2;",
+            Path::new("fixture.mjs"),
+            &options(),
+            &budget,
+        );
+        let Err(error) = result else {
+            unreachable!("legacy recovery must consume the shared parser budget");
+        };
+        assert!(work_budget::find_budget_exceeded(error.as_ref()).is_some());
+    }
 
     #[test]
     fn repeated_subject_ties_have_deterministic_order() -> Result<()> {
