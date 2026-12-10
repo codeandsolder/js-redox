@@ -120,7 +120,7 @@ fn count(report: &SafeDeobReport, kind: &str) -> usize {
 }
 
 fn assert_invariants(label: &str, outcome: &SafeDeobOutcome) {
-    assert_eq!(outcome.report.schema, "js-safe-deobfuscate/v3", "{label}");
+    assert_eq!(outcome.report.schema, "js-safe-deobfuscate/v4", "{label}");
     assert!(outcome.report.guarantees.safe_static_only, "{label}");
     assert!(!outcome.report.guarantees.presentation_formatted, "{label}");
     assert!(
@@ -276,13 +276,20 @@ fn assert_state_and_alias_contract(file: &str, outcome: &SafeDeobOutcome) {
                 );
             }
         }
-        "static-alias-installer-calls.js" => {
-            assert_eq!(report.static_alias_installer_calls.len(), 2);
-            assert!(!report.static_alias_installer_calls[0].forwarding_installer_proven);
-        }
-        "static-alias-live-forwarding.js" => {
-            assert_eq!(report.static_alias_installer_calls.len(), 1);
-            assert!(report.static_alias_installer_calls[0].forwarding_installer_proven);
+        "static-alias-installer-calls.js" | "static-alias-live-forwarding.js" => {
+            let SafeDeobAnalysis::Validated {
+                static_alias_installer_calls,
+                ..
+            } = &report.analysis
+            else {
+                unreachable!("alias fixture must be validated");
+            };
+            let live = file == "static-alias-live-forwarding.js";
+            assert_eq!(static_alias_installer_calls.len(), if live { 1 } else { 2 });
+            assert_eq!(
+                static_alias_installer_calls[0].forwarding_installer_proven,
+                live
+            );
         }
         _ => assert_exception_state_contract(file, outcome),
     }

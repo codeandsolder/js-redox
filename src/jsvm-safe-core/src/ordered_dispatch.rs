@@ -565,7 +565,7 @@ mod tests {
     fn bounded_dispatch_requires_owned_exit_and_private_bindings() -> Result<(), BudgetExceeded> {
         let bounded = "for(let a=[1,'1',true,0],i=0;;){switch(a[i++]){case '1':work('B');continue;case 1:work('A');continue;case true:work('C');continue;case 0:work('D');break;}break;}";
         let result = deobfuscate(bounded, 32, &WorkBudget::unlimited("bounded-dispatch"))?
-            .unwrap_or_else(|| unreachable!());
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert_eq!(result.transforms.get("ordered_switch_unflatten"), Some(&1));
         let positions = ["work('A')", "work('B')", "work('C')", "work('D')"]
             .map(|text| result.source.find(text));
@@ -579,7 +579,7 @@ mod tests {
             "for(var a=[1,2],i=0;;){switch(a[i++]){case 1:work();continue;case 2:other();break;}break;}",
         ] {
             let result = deobfuscate(input, 32, &WorkBudget::unlimited("dynamic-dispatch"))?
-                .unwrap_or_else(|| unreachable!());
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert_eq!(
                 result.transforms.get("ordered_switch_unflatten"),
                 None,
@@ -617,7 +617,7 @@ mod tests {
                 32,
                 &WorkBudget::unlimited("private-dispatch-values"),
             )?
-            .unwrap_or_else(|| unreachable!());
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert_eq!(
                 result.transforms.get("ordered_switch_unflatten"),
                 Some(&1),
@@ -625,7 +625,7 @@ mod tests {
                 result.source
             );
             assert!(!result.source.contains("switch"), "{}", result.source);
-            assert!(result.analysis_complete);
+            assert!(result.outcome.is_fixed_point());
         }
         for source in [
             "for(let a=[1,2],i=0;i<a.length;effect()){switch(a[i++]){case 1:work();continue;case 2:other();continue;}break;}",
@@ -638,7 +638,7 @@ mod tests {
                 32,
                 &WorkBudget::unlimited("dynamic-dispatch-values"),
             )?
-            .unwrap_or_else(|| unreachable!());
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert!(
                 !result.transforms.contains_key("ordered_switch_unflatten"),
                 "{source} -> {}",
@@ -712,8 +712,7 @@ try {
                 source,
                 16,
                 &WorkBudget::unlimited("completion-dispatch-oracle"),
-            )?
-            .ok_or_else(|| std::io::Error::other("valid source must recover"))?;
+            )??;
             transformations += recovered
                 .transforms
                 .get("ordered_switch_unflatten")
@@ -746,7 +745,7 @@ TRANSFORMS: {:?}",
             "while(true){switch(next()){case 0:(eval)('work()');continue;case 1:other();break;}break;}",
         ] {
             let result = deobfuscate(source, 32, &WorkBudget::unlimited("dispatch-hazards"))?
-                .unwrap_or_else(|| unreachable!());
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert!(
                 !result.transforms.contains_key("dispatch_switch_structured"),
                 "{}",

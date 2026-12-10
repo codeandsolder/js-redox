@@ -844,54 +844,55 @@ fn collect_proof_normalized_handler_semantics(
     source: &str,
     budget: &WorkBudget,
 ) -> Result<Vec<WasmImportHandlerShape>, BudgetExceeded> {
-    let Some(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
+    let Ok(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
         return Ok(Vec::new());
     };
-    for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, &normalized.source, source_type);
-        if !parsed.is_clean() {
-            continue;
-        }
-        let semantic = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        if !semantic.diagnostics.is_empty() {
-            continue;
-        }
-        let scoping = semantic.semantic.scoping();
-        if has_dynamic_scope(&parsed.program, scoping) {
-            return Ok(Vec::new());
-        }
-        let global_aliases = collect_global_aliases(&parsed.program, scoping, budget)?;
-        let mut collector = NormalizedHandlerSemanticsCollector {
-            scoping,
-            global_aliases: &global_aliases,
-            shapes: Vec::new(),
-            assignment_counts: HashMap::new(),
-        };
-        collector.visit_program(&parsed.program);
-        collector.shapes.retain(|shape| {
-            collector
-                .assignment_counts
-                .iter()
-                .any(|((module, name), count)| {
-                    module.as_deref() == shape.import_module.as_deref()
-                        && name == &shape.import_name
-                        && *count == 1
-                })
-        });
-        collector.shapes.sort_by(|left, right| {
-            left.import_module
-                .cmp(&right.import_module)
-                .then_with(|| left.import_name.cmp(&right.import_name))
-                .then_with(|| left.assignment_start.cmp(&right.assignment_start))
-        });
-        collector.shapes.dedup();
-        budget.checkpoint()?;
-        return Ok(collector.shapes);
+    let jsvm_safe_core::SafeTransformOutcome::Validated { source_type, .. } = normalized.outcome
+    else {
+        return Ok(Vec::new());
+    };
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, &normalized.source, source_type);
+    if !parsed.is_clean() {
+        return Ok(Vec::new());
     }
-    Ok(Vec::new())
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    if !semantic.diagnostics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scoping = semantic.semantic.scoping();
+    if has_dynamic_scope(&parsed.program, scoping) {
+        return Ok(Vec::new());
+    }
+    let global_aliases = collect_global_aliases(&parsed.program, scoping, budget)?;
+    let mut collector = NormalizedHandlerSemanticsCollector {
+        scoping,
+        global_aliases: &global_aliases,
+        shapes: Vec::new(),
+        assignment_counts: HashMap::new(),
+    };
+    collector.visit_program(&parsed.program);
+    collector.shapes.retain(|shape| {
+        collector
+            .assignment_counts
+            .iter()
+            .any(|((module, name), count)| {
+                module.as_deref() == shape.import_module.as_deref()
+                    && name == &shape.import_name
+                    && *count == 1
+            })
+    });
+    collector.shapes.sort_by(|left, right| {
+        left.import_module
+            .cmp(&right.import_module)
+            .then_with(|| left.import_name.cmp(&right.import_name))
+            .then_with(|| left.assignment_start.cmp(&right.assignment_start))
+    });
+    collector.shapes.dedup();
+    budget.checkpoint()?;
+    Ok(collector.shapes)
 }
 
 fn analyze_source(

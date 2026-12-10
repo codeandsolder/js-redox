@@ -610,9 +610,9 @@ impl BindingFacts {
                 let Some(&span) = reference_spans.get(&reference) else {
                     return Ok(false);
                 };
-                if self.resolved_symbol(scoping, reference) != Some(function) {
-                    return Ok(false);
-                }
+                // An intercepted lexical read is a *possible* observation
+                // of this callable. Account for its earliest evaluation
+                // instead of demanding that every read be definite.
                 if !info.is_read() {
                     if info.is_write() {
                         continue;

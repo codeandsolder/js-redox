@@ -508,7 +508,7 @@ mod tests {
     fn rewritten(input: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(input, 12, &WorkBudget::unlimited("trivial-loops"))?
-                .map_or_else(|| input.to_owned(), |result| result.source),
+                .map_or_else(|_| input.to_owned(), |result| result.source),
         )
     }
 
@@ -595,7 +595,7 @@ mod tests {
             "function f(){again:do {if(check())continue again;break;}while(false);}",
         ] {
             let result = deobfuscate(input, 16, &WorkBudget::unlimited("single-iteration"))?
-                .unwrap_or_else(|| unreachable!());
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert!(
                 result
                     .transforms
@@ -604,7 +604,7 @@ mod tests {
                 "{input} -> {}",
                 result.source
             );
-            assert!(result.analysis_complete, "{}", result.source);
+            assert!(result.outcome.is_fixed_point(), "{}", result.source);
         }
         for input in [
             "function f(x){while(true){switch(x){case 1:continue;}break;}}",
@@ -612,7 +612,7 @@ mod tests {
             "function f(x){first:second:while(true){while(x){continue first;}break;}}",
         ] {
             let result = deobfuscate(input, 16, &WorkBudget::unlimited("single-iteration"))?
-                .unwrap_or_else(|| unreachable!());
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert!(
                 !result
                     .transforms

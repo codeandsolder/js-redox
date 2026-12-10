@@ -204,8 +204,8 @@ mod tests {
 
     fn rewritten(source: &str) -> Result<(String, usize), BudgetExceeded> {
         let result = deobfuscate(source, 20, &WorkBudget::unlimited("binary-rhs-reflow"))?;
-        assert!(result.is_some(), "unparsed fixture: {source}");
-        let Some(result) = result else {
+        assert!(result.is_ok(), "unparsed fixture: {source}");
+        let Ok(result) = result else {
             return Ok((source.to_owned(), 0));
         };
         let count = result

@@ -1127,8 +1127,7 @@ mod tests {
                 32,
                 crate::SafeSourceMode::CommonJs,
                 &WorkBudget::unlimited("effectful-control-completion"),
-            )?
-            .ok_or_else(|| std::io::Error::other(format!("valid source rejected: {source}")))?;
+            )??;
             if let Some(absent) = absent {
                 assert!(
                     !result.source.contains(absent),
@@ -1137,7 +1136,7 @@ mod tests {
                 );
             }
             assert!(
-                result.analysis_complete,
+                result.outcome.is_fixed_point(),
                 "{name}: analysis did not converge"
             );
             cases.push(serde_json::json!([name, source, result.source]));
@@ -1160,7 +1159,7 @@ mod tests {
     fn rewritten(source: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(source, 12, &WorkBudget::unlimited("effectful-constant"))?
-                .map_or_else(|| source.to_owned(), |result| result.source),
+                .map_or_else(|_| source.to_owned(), |result| result.source),
         )
     }
 

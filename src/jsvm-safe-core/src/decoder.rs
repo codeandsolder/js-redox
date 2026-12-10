@@ -6,6 +6,7 @@ mod fixed_base64_proof;
 mod rotation_proof;
 
 use crate::binding_facts::{BindingFacts, ReferenceIdentity};
+use crate::execution_regions::{CompletionRegion, guaranteed_statement_expressions};
 use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
@@ -29,6 +30,7 @@ use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
+pub use rotation_proof::prove_returning_rotation;
 use rotation_proof::{ChecksumExpression, prove_checksum_rotation, prove_fixed_rotation};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1813,7 +1815,7 @@ struct RotationIife {
     operation: Option<RotationOperation>,
     statement_span: Span,
     call_span: Span,
-    execution: Option<RotationExecution>,
+    execution: Option<CompletionRegion>,
 }
 
 fn rotation_iife_function<'a>(expr: &'a Expression<'a>) -> Option<&'a oxc_ast::ast::Function<'a>> {
@@ -1839,54 +1841,11 @@ fn rotation_iife_call<'a>(expr: &'a Expression<'a>) -> Option<&'a CallExpression
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RotationExecution {
-    owner: ScopeId,
-    after: Span,
-}
-
-/// Collect calls that execute once on the normal-completion path of a
-/// statement. In particular, do not descend into short-circuited arms,
-/// deferred function bodies, or repeating loop tests and updates.
-fn guaranteed_expression_calls(expression: &Expression<'_>, visit: &mut impl FnMut(Span)) {
-    match unparenthesized(expression) {
-        Expression::CallExpression(call) if !call.optional => {
-            guaranteed_expression_calls(&call.callee, visit);
-            for argument in &call.arguments {
-                if let Some(value) = argument.as_expression() {
-                    guaranteed_expression_calls(value, visit);
-                }
-            }
-            if rotation_iife_function(&call.callee).is_some() {
-                visit(call.span);
-            }
-        }
-        Expression::SequenceExpression(sequence) => {
-            for expression in &sequence.expressions {
-                guaranteed_expression_calls(expression, visit);
-            }
-        }
-        Expression::UnaryExpression(unary) => guaranteed_expression_calls(&unary.argument, visit),
-        Expression::BinaryExpression(binary) => {
-            guaranteed_expression_calls(&binary.left, visit);
-            guaranteed_expression_calls(&binary.right, visit);
-        }
-        Expression::LogicalExpression(logical) => guaranteed_expression_calls(&logical.left, visit),
-        Expression::ConditionalExpression(conditional) => {
-            guaranteed_expression_calls(&conditional.test, visit);
-        }
-        Expression::AssignmentExpression(assignment) if !assignment.operator.is_logical() => {
-            guaranteed_expression_calls(&assignment.right, visit);
-        }
-        _ => {}
-    }
-}
-
 #[derive(Default)]
 struct RotationStatementSpanCollector {
     scopes: Vec<Option<ScopeId>>,
     spans: HashMap<(u32, u32), Span>,
-    executions: HashMap<(u32, u32), RotationExecution>,
+    executions: HashMap<(u32, u32), CompletionRegion>,
 }
 
 impl<'a> Visit<'a> for RotationStatementSpanCollector {
@@ -1903,53 +1862,25 @@ impl<'a> Visit<'a> for RotationStatementSpanCollector {
             let owner = *owner;
             let end = last.span().end;
             for statement in statements {
-                let span = statement.span();
-                let mut record = |call: Span| {
-                    self.executions.insert(
-                        (call.start, call.end),
-                        RotationExecution {
-                            owner,
-                            after: Span::new(call.end, end),
-                        },
-                    );
-                };
-                match statement {
-                    Statement::ExpressionStatement(expression) => {
-                        guaranteed_expression_calls(&expression.expression, &mut record);
-                        if let Some(call) = rotation_iife_call(&expression.expression) {
-                            self.spans.insert((call.span.start, call.span.end), span);
-                        }
+                guaranteed_statement_expressions(statement, &mut |expression| {
+                    if let Expression::CallExpression(call) = expression
+                        && !call.optional
+                        && rotation_iife_function(&call.callee).is_some()
+                    {
+                        self.executions.insert(
+                            (call.span.start, call.span.end),
+                            CompletionRegion {
+                                owner,
+                                after: Span::new(call.span.end, end),
+                            },
+                        );
                     }
-                    Statement::VariableDeclaration(declaration) => {
-                        for declarator in &declaration.declarations {
-                            if let Some(init) = &declarator.init {
-                                guaranteed_expression_calls(init, &mut record);
-                            }
-                        }
-                    }
-                    Statement::ForStatement(statement) => {
-                        if let Some(init) = &statement.init {
-                            if let Some(expression) = init.as_expression() {
-                                guaranteed_expression_calls(expression, &mut record);
-                            } else if let oxc_ast::ast::ForStatementInit::VariableDeclaration(
-                                declaration,
-                            ) = init
-                            {
-                                for declarator in &declaration.declarations {
-                                    if let Some(value) = &declarator.init {
-                                        guaranteed_expression_calls(value, &mut record);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Statement::IfStatement(statement) => {
-                        guaranteed_expression_calls(&statement.test, &mut record);
-                    }
-                    Statement::SwitchStatement(statement) => {
-                        guaranteed_expression_calls(&statement.discriminant, &mut record);
-                    }
-                    _ => {}
+                });
+                if let Statement::ExpressionStatement(expression) = statement
+                    && let Some(call) = rotation_iife_call(&expression.expression)
+                {
+                    self.spans
+                        .insert((call.span.start, call.span.end), statement.span());
                 }
             }
         }

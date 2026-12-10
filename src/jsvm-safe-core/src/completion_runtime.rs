@@ -337,9 +337,7 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
                 SafeSourceMode::CommonJs,
                 &WorkBudget::unlimited("specialized-statement-completion-matrix"),
             )?
-            .ok_or_else(|| {
-                std::io::Error::other(format!("Valid synthetic source rejected: {source}"))
-            })?;
+            .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
             *count += result.transforms.get(family).copied().unwrap_or(0);
             cases.push(json!([family, source, result.source]));
         }
@@ -569,7 +567,7 @@ fn live_exception_cases() -> Result<Vec<Value>, Box<dyn std::error::Error>> {
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("live-exception-pruning"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         assert_eq!(
             recovered.transforms.contains_key("exception_case_pruned"),
             should_prune,
@@ -608,7 +606,7 @@ fn node_confirms_live_exception_pruning() -> Result<(), Box<dyn std::error::Erro
                 SafeSourceMode::CommonJs,
                 &WorkBudget::unlimited("composed-live-exception-pruning"),
             )?
-            .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+            .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
             additional_prunes += recovered
                 .transforms
                 .get("exception_case_pruned")
@@ -641,8 +639,7 @@ fn node_confirms_exception_state_write_liveness() -> Result<(), Box<dyn std::err
         16,
         SafeSourceMode::CommonJs,
         &WorkBudget::unlimited("exception-state-write-liveness"),
-    )?
-    .ok_or("Valid write-liveness fixture rejected")?;
+    )??;
     let capture = "const console={log(...values){emit('log',values);}};\n";
     verify_runtime_cases(&[json!([
         "exception-state-write-liveness",
@@ -677,7 +674,7 @@ fn node_confirms_certified_exception_completion() -> Result<(), Box<dyn std::err
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("certified-exception-completion"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         assert!(
             recovered
                 .transforms
@@ -790,7 +787,7 @@ fn node_confirms_exception_result_regions() -> Result<(), Box<dyn std::error::Er
                 SafeSourceMode::CommonJs,
                 &WorkBudget::unlimited("exception-result-regions"),
             )?
-            .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+            .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
             let count = recovered
                 .transforms
                 .get("exception_case_region")
@@ -839,7 +836,7 @@ fn node_confirms_exception_catch_parameter_effects() -> Result<(), Box<dyn std::
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("exception-catch-parameter-effects"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         assert!(
             recovered.transforms.contains_key("exception_state_pruned"),
             "{label}: {:?} -> {}",
@@ -897,7 +894,7 @@ fn node_confirms_deferred_state_observations() -> Result<(), Box<dyn std::error:
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("deferred-state-observations"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         let compact = recovered
             .source
             .chars()
@@ -959,7 +956,7 @@ fn node_confirms_bitwise_deferred_observations() -> Result<(), Box<dyn std::erro
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("bitwise-deferred-observations"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         cases.push(json!([label, source, recovered.source]));
     }
     verify_runtime_cases(&cases)
@@ -1014,7 +1011,7 @@ fn node_confirms_bitwise_exact_writes() -> Result<(), Box<dyn std::error::Error>
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("bitwise-exact-writes"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         cases.push(json!([label, source, recovered.source]));
     }
     verify_runtime_cases(&cases)
@@ -1124,7 +1121,7 @@ fn node_confirms_general_bitwise_synthesis() -> Result<(), Box<dyn std::error::E
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("general-bitwise-synthesis"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         assert_eq!(
             recovered.transforms.contains_key("bitwise_algebra"),
             should_rewrite,
@@ -1272,7 +1269,7 @@ fn node_confirms_bitwise_operand_flow() -> Result<(), Box<dyn std::error::Error>
             SafeSourceMode::CommonJs,
             &WorkBudget::unlimited("bitwise-operand-flow"),
         )?
-        .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+        .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
         assert_eq!(
             recovered.transforms.contains_key("bitwise_algebra"),
             should_rewrite,
@@ -1375,7 +1372,7 @@ for(const x of inputs){try{emit('value',probe(x,5));}catch(error){emit('error',e
                 SafeSourceMode::CommonJs,
                 &WorkBudget::unlimited("numeric-kind-matrix"),
             )?
-            .ok_or_else(|| std::io::Error::other(format!("Valid source rejected: {source}")))?;
+            .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
             let changed = recovered.transforms.contains_key("bitwise_algebra");
             let expected = if needs_int32 { int32 } else { number };
             assert_eq!(changed, expected, "{label}: {}", recovered.source);

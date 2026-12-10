@@ -14,6 +14,7 @@ use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
 use std::collections::HashSet;
+use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -989,22 +990,29 @@ pub(crate) fn semantic_structural_signals(
     program: &Program<'_>,
     decoders: &DecoderCandidates,
     selectors: &SelectorCandidates,
-) -> Vec<StructuralSignal> {
+    budget: &WorkBudget,
+) -> Result<Vec<StructuralSignal>, BudgetExceeded> {
+    budget.checkpoint()?;
     if decoders.functions.is_empty() && selectors.functions.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let built = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_cfg(decoders.needs_cfg)
         .with_check_syntax_error(true)
         .build(program);
+    budget.checkpoint()?;
     if !built.diagnostics.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let semantic = &built.semantic;
     let facts = BindingFacts::analyze(program, semantic.scoping());
     let mut signals = Vec::new();
+    let mut poller = BudgetPoller::new(budget, 256);
     for node in semantic.nodes().iter() {
+        if !poller.poll(1) {
+            break;
+        }
         match node.kind() {
             AstKind::Function(function) => {
                 if decoders.functions.contains(&function.span)
@@ -1053,7 +1061,8 @@ pub(crate) fn semantic_structural_signals(
             _ => {}
         }
     }
-    signals
+    poller.finish()?;
+    Ok(signals)
 }
 
 #[derive(Default)]

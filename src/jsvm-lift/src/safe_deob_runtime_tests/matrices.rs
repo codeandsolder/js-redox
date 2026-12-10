@@ -29,7 +29,7 @@ fn compare_sources(suite: &str, sources: Vec<String>) -> Result<()> {
             &budget(&label),
         )?;
         assert_invariants(&label, &result);
-        assert!(result.report.analysis_complete, "{label}");
+        assert!(result.report.analysis.is_fixed_point(), "{label}");
         changed += usize::from(result.report.changed);
         comparisons.push(Comparison {
             label,
