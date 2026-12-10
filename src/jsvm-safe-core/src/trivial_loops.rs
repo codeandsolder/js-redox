@@ -557,7 +557,7 @@ mod tests {
                 "{input} -> {}",
                 result.source
             );
-            assert!(result.analysis_complete, "{}", result.source);
+            assert!(result.outcome.is_fixed_point(), "{}", result.source);
         }
         for input in [
             "function f(x){while(true){switch(x){case 1:continue;}break;}}",

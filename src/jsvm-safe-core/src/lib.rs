@@ -2016,20 +2016,59 @@ pub fn recover_static_decoders_with_source_mode(
     recover_static_decoders_with_mode(source, max_iterations, source_mode, budget)
 }
 
+/// Why the bounded rewrite engine stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteCompletion {
+    FixedPoint,
+    IterationLimit,
+    Cycle(IterationCycle),
+}
+
+impl RewriteCompletion {
+    #[must_use = "Use convergence only after a validated no-op pass"]
+    pub const fn is_fixed_point(&self) -> bool {
+        matches!(self, Self::FixedPoint)
+    }
+
+    fn from_history(iterations: usize, limit: usize, cycle: Option<IterationCycle>) -> Self {
+        match cycle {
+            Some(cycle) => Self::Cycle(cycle),
+            None if iterations < limit => Self::FixedPoint,
+            None => Self::IterationLimit,
+        }
+    }
+}
+
+/// A semantically validated rewrite or exact preservation of opaque syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafeTransformOutcome {
+    Validated {
+        source_type: SourceType,
+        completion: RewriteCompletion,
+    },
+    Preserved(SafeSourceRecovery),
+}
+
+impl SafeTransformOutcome {
+    #[must_use = "Distinguish successful convergence from capped or preserved output"]
+    pub const fn is_fixed_point(&self) -> bool {
+        matches!(
+            self,
+            Self::Validated {
+                completion: RewriteCompletion::FixedPoint,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SafeTransformResult {
     pub source: String,
-    /// Exact validated parser mode; absent for unparseable browser-legacy recovery.
-    pub resolved_source_type: Option<SourceType>,
     pub iterations: usize,
     pub transforms: BTreeMap<String, usize>,
     pub arithmetic_state_proofs: Vec<ArithmeticStateProof>,
-    /// Both semantic and presentation passes reached a validated fixed point.
-    /// Exhausting the iteration cap, even with valid output, is incomplete.
-    pub analysis_complete: bool,
-    /// Exact repeat of a prior pass. Never claim a fixed point for a cycle.
-    pub iteration_cycle: Option<IterationCycle>,
-    pub source_recovery: Option<SafeSourceRecovery>,
+    pub outcome: SafeTransformOutcome,
 }
 
 fn deobfuscate_with_mode(
@@ -2052,13 +2091,10 @@ fn deobfuscate_with_mode(
             budget.checkpoint()?;
             return Ok(Some(SafeTransformResult {
                 source: source.to_string(),
-                resolved_source_type: None,
                 iterations: 0,
                 transforms: BTreeMap::new(),
                 arithmetic_state_proofs: Vec::new(),
-                analysis_complete: false,
-                iteration_cycle: None,
-                source_recovery: Some(recovery),
+                outcome: SafeTransformOutcome::Preserved(recovery),
             }));
         }
         Err(_) => return Ok(None),
@@ -2124,13 +2160,17 @@ fn deobfuscate_with_mode(
 
     Ok(Some(SafeTransformResult {
         source: current,
-        resolved_source_type: Some(source_type),
         iterations,
         transforms: counts.into_inner(),
         arithmetic_state_proofs,
-        analysis_complete: iteration_cycle.is_none() && iterations < max_iterations,
-        iteration_cycle,
-        source_recovery: None,
+        outcome: SafeTransformOutcome::Validated {
+            source_type,
+            completion: RewriteCompletion::from_history(
+                iterations,
+                max_iterations,
+                iteration_cycle,
+            ),
+        },
     }))
 }
 

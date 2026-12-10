@@ -1,4 +1,3 @@
-
 use super::{
     propagate_proven_origin_contexts, proven_origin_direct_call_preserves_exact_property,
     proven_origin_direct_call_preserves_own_field, proven_prototype_string_at_allocation,

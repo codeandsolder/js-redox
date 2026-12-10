@@ -4664,7 +4664,7 @@ fn distinguishes_empty_function_and_nested_block_statements() {
     let Some(output) = output else {
         unreachable!();
     };
-    assert!(output.analysis_complete);
+    assert!(output.outcome.is_fixed_point());
     assert_eq!(
         output.transforms.get("remove_empty_function_statement"),
         Some(&2),
@@ -4745,7 +4745,7 @@ fn flattens_deep_standalone_regions_without_per_layer_reparsing() {
         "/*close*/}".repeat(32),
     );
     let output = deobfuscate(&input, 8).unwrap_or_else(|| unreachable!());
-    assert!(output.analysis_complete, "{}", output.source);
+    assert!(output.outcome.is_fixed_point(), "{}", output.source);
     assert!(output.iterations <= 2, "{}", output.iterations);
     assert_eq!(output.transforms.get("flatten_redundant_block"), Some(&1));
     assert_eq!(output.source.matches("/*open*/").count(), 32);
@@ -7098,20 +7098,26 @@ fn completion_requires_an_observed_no_op_iteration() {
     let zero = deobfuscate(source, 0).unwrap_or_else(|| unreachable!());
     assert_eq!(zero.source, source);
     assert_eq!(zero.iterations, 0);
-    assert!(!zero.analysis_complete);
+    assert!(!zero.outcome.is_fixed_point());
 
     let capped = deobfuscate(source, 1).unwrap_or_else(|| unreachable!());
     assert_ne!(capped.source, source);
     assert_eq!(capped.iterations, 1);
-    assert!(!capped.analysis_complete);
-    assert!(capped.iteration_cycle.is_none());
+    assert!(!capped.outcome.is_fixed_point());
+    assert!(matches!(
+        capped.outcome,
+        crate::SafeTransformOutcome::Validated {
+            completion: crate::RewriteCompletion::IterationLimit,
+            ..
+        }
+    ));
 
     let complete = deobfuscate(source, 8).unwrap_or_else(|| unreachable!());
-    assert!(complete.analysis_complete);
+    assert!(complete.outcome.is_fixed_point());
     assert_eq!(complete.source, capped.source);
     let stable = deobfuscate(&complete.source, 1).unwrap_or_else(|| unreachable!());
     assert_eq!(stable.iterations, 0);
-    assert!(stable.analysis_complete);
+    assert!(stable.outcome.is_fixed_point());
 }
 
 #[test]
@@ -7159,10 +7165,10 @@ fn safe_source_rejection_distinguishes_dynamic_scope_from_parse_failure() {
     let result = result.unwrap_or_else(|| unreachable!());
     assert_eq!(result.source, legacy);
     assert_eq!(result.iterations, 0);
-    assert!(!result.analysis_complete);
+    assert!(!result.outcome.is_fixed_point());
     assert_eq!(
-        result.source_recovery,
-        Some(SafeSourceRecovery::BrowserLegacyCallAssignment)
+        result.outcome,
+        crate::SafeTransformOutcome::Preserved(SafeSourceRecovery::BrowserLegacyCallAssignment)
     );
 }
 

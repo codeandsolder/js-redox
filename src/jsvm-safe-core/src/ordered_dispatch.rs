@@ -625,7 +625,7 @@ mod tests {
                 result.source
             );
             assert!(!result.source.contains("switch"), "{}", result.source);
-            assert!(result.analysis_complete);
+            assert!(result.outcome.is_fixed_point());
         }
         for source in [
             "for(let a=[1,2],i=0;i<a.length;effect()){switch(a[i++]){case 1:work();continue;case 2:other();continue;}break;}",

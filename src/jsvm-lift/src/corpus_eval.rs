@@ -1,7 +1,7 @@
 use crate::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     js_format::format_source,
-    safe_deob::{SourceMode, SourceStructureComparison, deobfuscate_source},
+    safe_deob::{SafeDeobAnalysis, SourceMode, SourceStructureComparison, deobfuscate_source},
     scan_report::{EmbeddedScanReport, ScanReport, scan_source},
     sha256_hex,
 };
@@ -643,7 +643,10 @@ impl SampleEvaluation<'_> {
                 deob.report.arithmetic_state_proofs,
             )?),
             scanner: Some(metrics),
-            structure: deob.report.structure,
+            structure: match deob.report.analysis {
+                SafeDeobAnalysis::Validated { structure, .. } => Some(*structure),
+                SafeDeobAnalysis::Preserved { .. } => None,
+            },
             status: "ok".to_owned(),
         })
     }

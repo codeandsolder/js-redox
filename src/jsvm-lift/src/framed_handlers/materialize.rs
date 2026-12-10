@@ -181,7 +181,7 @@ fn recover_body(
         wrapper: wrapper_path,
         safe: safe_path,
         proof: proof_path,
-        analysis_complete: outcome.report.analysis_complete,
+        analysis_complete: outcome.report.analysis.is_fixed_point(),
         readable,
         readable_sha256,
         presentation,

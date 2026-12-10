@@ -613,7 +613,7 @@ fn materialize_full_lexical_context(
         true,
         &budget,
     )?;
-    if let Some(cycle) = &outcome.report.iteration_cycle {
+    if let Some(cycle) = outcome.report.analysis.cycle() {
         anyhow::bail!(
             "full lexical context entered a rewrite cycle: first seen at iteration {}, repeated at {}, period {}, SHA-256 {}",
             cycle.first_seen_iteration,
@@ -623,7 +623,7 @@ fn materialize_full_lexical_context(
         );
     }
     anyhow::ensure!(
-        outcome.report.analysis_complete,
+        outcome.report.analysis.is_fixed_point(),
         "full lexical context did not reach a validated fixed point within {iterations} iterations",
     );
     let alternate = reconstruct_context(&outcome.source, source_inputs)?;
@@ -2213,7 +2213,7 @@ fn run_source(args: &SourceArgs) -> Result<()> {
         args.format_output,
         &budget,
     )?;
-    if let Some(cycle) = &outcome.report.iteration_cycle {
+    if let Some(cycle) = outcome.report.analysis.cycle() {
         anyhow::bail!(
             "source rewrite entered a cycle: first seen at iteration {}, repeated at {}, period {}, SHA-256 {}",
             cycle.first_seen_iteration,
