@@ -387,9 +387,13 @@ fn node_confirms_specialized_statement_completion_matrix() -> Result<(), Box<dyn
             )?
             .map_err(|rejection| std::io::Error::other(format!("{rejection}: {source}")))?;
             if let Some(forbidden) = forbidden {
-                assert!(!result.transforms.contains_key(forbidden), "unsafe {forbidden}: {source}");
+                assert!(
+                    !result.transforms.contains_key(forbidden),
+                    "unsafe {forbidden}: {source}"
+                );
             } else {
-                *covered.entry(family).or_default() += result.transforms.get(family).copied().unwrap_or(0);
+                *covered.entry(family).or_default() +=
+                    result.transforms.get(family).copied().unwrap_or(0);
             }
             cases.push(json!([family, source, result.source]));
         }
