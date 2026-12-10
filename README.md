@@ -481,6 +481,16 @@ ambiguous comment boundaries and effects behind observable evaluation
 remain untouched. The `expression_prefix_lowering` counter records these
 semantic rewrites, distinct from whitespace-only navigation views.
 
+Variable declaration initializers use the same prefix proof, including
+multi-declarator lists. Extracted effects occur before the corresponding
+initializer, with all original lexical bindings instantiated in the same
+scope and TDZ/name-inference semantics preserved. This pass only runs
+where backward completion demand proves the original declaration's Empty
+completion is unobservable. Simple var initializers additionally require a certified
+declarative target reference, since their lookup precedes RHS evaluation.
+It never rewrites for-header or resource
+declarations. The counter is `declaration_prefix_lowering`.
+
 Nested property assignments use a separate
 `member_target_comma_reassociation` pass: `((prepare(), object).field = rhs)`
 becomes `(prepare(), (object).field = rhs)` **within the same expression**,
