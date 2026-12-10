@@ -665,7 +665,10 @@ impl<'ast> Analyzer<'_, 'ast> {
             );
         }
         let (callee, receiver) = self.evaluate_callee(&call.callee, environment);
-        self.invoke_captured_call(call, callee.fact.as_ref(), receiver.as_ref(), environment)
+        let mut result =
+            self.invoke_captured_call(call, callee.fact.as_ref(), receiver.as_ref(), environment);
+        result.inert &= callee.inert;
+        result
     }
 
     /// Used by optional chains once a preceding member/call evaluation

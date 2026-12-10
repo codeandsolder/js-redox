@@ -208,6 +208,7 @@ impl<T> ReachingObservations<T> {
 pub struct FreshDataReads {
     members: ReachingObservations<Value>,
     comparisons: ReachingObservations<Value>,
+    chain_values: ReachingObservations<Value>,
     dispatches: ReachingObservations<dispatch::DispatchTrace>,
     loop_completions: ReachingObservations<Value>,
     gaps: coverage::CoverageGaps,
@@ -234,6 +235,11 @@ impl FreshDataReads {
         self.comparisons.get(span)
     }
 
+    /// Whole-chain value or delete result, never an individual chain link.
+    pub fn chain_value(&self, span: Span) -> Option<&Value> {
+        self.chain_values.get(span)
+    }
+
     /// Common exact primitive normal completion across every analyzed execution.
     pub(crate) fn loop_completion(&self, span: Span) -> Option<&Value> {
         self.loop_completions.get(span)
@@ -252,6 +258,8 @@ impl FreshDataReads {
         self.members.merge(other.members, identical_primitive_value);
         self.comparisons
             .merge(other.comparisons, identical_primitive_value);
+        self.chain_values
+            .merge(other.chain_values, identical_primitive_value);
         self.dispatches.merge(other.dispatches, PartialEq::eq);
         self.loop_completions
             .merge(other.loop_completions, identical_primitive_value);
@@ -268,6 +276,7 @@ impl FreshDataReads {
             .values
             .capacity()
             .saturating_add(self.comparisons.values.capacity())
+            .saturating_add(self.chain_values.values.capacity())
             .saturating_add(self.dispatches.values.capacity())
             .saturating_add(self.loop_completions.values.capacity())
             .saturating_add(visited.capacity());
@@ -278,6 +287,9 @@ impl FreshDataReads {
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.comparisons
+            .values
+            .retain(|&key, _| !excluded.contains(key));
+        self.chain_values
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.dispatches
@@ -1404,7 +1416,11 @@ impl Analyzer<'_, '_> {
         let member = expression.is_member_expression();
         let comparison = matches!(expression, Expression::BinaryExpression(binary)
             if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"));
-        if member || comparison {
+        let chain = matches!(expression, Expression::ChainExpression(_))
+            || matches!(expression, Expression::UnaryExpression(unary)
+                if unary.operator.as_str() == "delete"
+                    && matches!(unary.argument.without_parentheses(), Expression::ChainExpression(_)));
+        if member || comparison || chain {
             if self.heap_result(self.budget.consume(1)).is_none() {
                 return self.barrier(environment);
             }
@@ -1419,8 +1435,10 @@ impl Analyzer<'_, '_> {
                 };
             let observations = if member {
                 &mut self.reads.members
-            } else {
+            } else if comparison {
                 &mut self.reads.comparisons
+            } else {
+                &mut self.reads.chain_values
             };
             let span = expression.span();
             observations.observe(
@@ -4082,6 +4100,59 @@ mod tests {
                 .map(|(source, value)| (source.to_owned(), value.to_owned()))
                 .collect::<Vec<_>>();
             assert_eq!(reads(source)?, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whole_chain_observations_require_inert_agreeing_completions() -> Result<(), BudgetExceeded> {
+        for (source, target, expected) in [
+            (
+                "let a={x:null};a?.x?.[effect()].y;",
+                "a?.x?.[effect()].y",
+                Some("void 0"),
+            ),
+            (
+                "let a={x:null};a?.x?.(effect());",
+                "a?.x?.(effect())",
+                Some("void 0"),
+            ),
+            ("let a={x:{y:7}};a?.x.y;", "a?.x.y", Some("7")),
+            (
+                "let a={x:null};delete a?.x?.[effect()];",
+                "delete a?.x?.[effect()]",
+                Some("true"),
+            ),
+            (
+                "let a={get x(){effect();return null}};a?.x?.y;",
+                "a?.x?.y",
+                None,
+            ),
+            ("let a={x:{y:7}};delete a?.x?.y;", "delete a?.x?.y", None),
+            (
+                "let a={x:null};for(let i=0;i<2;i++){a?.x?.y;a.x={y:7};}",
+                "a?.x?.y",
+                None,
+            ),
+            (
+                "let a={x:null};for(let i=0;i<2;i++){a?.x?.[effect()];}",
+                "a?.x?.[effect()]",
+                Some("void 0"),
+            ),
+        ] {
+            let start = source.find(target).unwrap_or_default();
+            let span = Span::new(
+                u32::try_from(start).unwrap_or_default(),
+                u32::try_from(start + target.len()).unwrap_or_default(),
+            );
+            let actual = with_analyzer(source, |program, mut analyzer| {
+                analyzer.visit_program(program);
+                analyzer.failure.map_or_else(
+                    || Ok(analyzer.reads.chain_value(span).and_then(Value::render)),
+                    Err,
+                )
+            })?;
+            assert_eq!(actual.as_deref(), expected, "{source}");
         }
         Ok(())
     }

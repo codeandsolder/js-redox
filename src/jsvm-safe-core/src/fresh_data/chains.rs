@@ -115,6 +115,22 @@ impl Analyzer<'_, '_> {
         }
     }
 
+    // A skipped link does not mean the enclosing chain went unobserved.
+    // Only its computed key or arguments were skipped. Retain the proven
+    // whole-chain result across repeated executions while invalidating
+    // contextual observations inside the unevaluated subexpressions.
+    fn skip_chain_member(&mut self, member: &MemberExpression<'_>) {
+        if let MemberExpression::ComputedMemberExpression(member) = member {
+            self.unobserved(member.expression.span());
+        }
+    }
+
+    fn skip_chain_call(&mut self, call: &CallExpression<'_>) {
+        for argument in &call.arguments {
+            self.unobserved(argument.span());
+        }
+    }
+
     fn chain_member(
         &mut self,
         member: &MemberExpression<'_>,
@@ -125,12 +141,12 @@ impl Analyzer<'_, '_> {
         let object = match state {
             ChainState::Reached { value, .. } => value,
             state @ ChainState::ShortCircuited { .. } => {
-                self.unobserved(member.span());
+                self.skip_chain_member(member);
                 return Some(state);
             }
         };
         if member.optional() && nullish(&object)? {
-            self.unobserved(member.span());
+            self.skip_chain_member(member);
             return Some(ChainState::ShortCircuited {
                 inert: object.inert,
             });
@@ -162,16 +178,17 @@ impl Analyzer<'_, '_> {
         let (value, receiver) = match state {
             ChainState::Reached { value, receiver } => (value, receiver),
             state @ ChainState::ShortCircuited { .. } => {
-                self.unobserved(call.span);
+                self.skip_chain_call(call);
                 return Some(state);
             }
         };
         if call.optional && nullish(&value)? {
-            self.unobserved(call.span);
+            self.skip_chain_call(call);
             return Some(ChainState::ShortCircuited { inert: value.inert });
         }
-        let result =
+        let mut result =
             self.invoke_captured_call(call, value.fact.as_ref(), receiver.as_ref(), environment);
+        result.inert &= value.inert;
         Some(ChainState::ordinary(result))
     }
 }

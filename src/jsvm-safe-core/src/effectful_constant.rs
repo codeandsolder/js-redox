@@ -630,6 +630,41 @@ mod tests {
             None,
         ),
         (
+            "heap-chain-later-nullish-member",
+            "let a={x:null};let r=a?.x?.[emit('dead-key',choice)].z;emit('result',r);",
+            Some("dead-key"),
+        ),
+        (
+            "heap-chain-later-nullish-call",
+            "let a={x:null};let r=a?.x?.(emit('dead-arg',choice));emit('result',r);",
+            Some("dead-arg"),
+        ),
+        (
+            "heap-chain-delete-later-nullish",
+            "let a={x:null};let r=delete a?.x?.[emit('dead-key',choice)];emit('result',r);",
+            Some("dead-key"),
+        ),
+        (
+            "heap-chain-effectful-getter",
+            "let a={get x(){emit('getter',choice);return null}};emit('result',a?.x?.[emit('skipped',choice)]);",
+            None,
+        ),
+        (
+            "heap-chain-real-delete",
+            "let a={x:{y:7}};emit('result',delete a?.x?.y);emit('still',a.x.y);",
+            None,
+        ),
+        (
+            "heap-chain-different-iterations",
+            "let a={x:null};for(let i=0;i<2;i++){let r=a?.x?.y;emit('result',r);a.x={y:7};}",
+            None,
+        ),
+        (
+            "heap-chain-grouped-receiver",
+            "let a={x:7,m(){return this.x}};emit('result',(a?.m)());",
+            None,
+        ),
+        (
             "optional-member-maybe-nullish",
             "let o=choice?null:{get x(){emit('getter',choice);return 1;}};emit('result',o?.x);",
             None,
