@@ -6,8 +6,14 @@
 //! bytes for collision-safe equality. At Knitsail size (~100 KiB, ~50 passes),
 //! the history uses only a few MiB and hashing is negligible versus parsing.
 
+use crate::source_validation::parse_as;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::Program;
+use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_span::SourceType;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use work_budget::{BudgetExceeded, WorkBudget};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IterationCycle {
@@ -15,6 +21,108 @@ pub struct IterationCycle {
     pub repeated_at_iteration: usize,
     pub period: usize,
     pub source_sha256: String,
+}
+
+/// Why a bounded, validated rewrite run stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteCompletion {
+    FixedPoint,
+    IterationLimit,
+    Cycle(IterationCycle),
+}
+
+impl RewriteCompletion {
+    #[must_use = "Use convergence only after a validated no-op pass"]
+    pub const fn is_fixed_point(&self) -> bool {
+        matches!(self, Self::FixedPoint)
+    }
+}
+
+pub struct RewriteRun {
+    pub source: String,
+    pub iterations: usize,
+    pub completion: RewriteCompletion,
+}
+
+/// A pass receives a semantically validated AST under the pinned source mode.
+/// Its output is never published without validation, even at the iteration cap.
+fn with_validated_program<T>(
+    source: &str,
+    source_type: SourceType,
+    budget: &WorkBudget,
+    operation: impl for<'a> FnOnce(&Program<'a>, &Scoping) -> Result<Option<T>, BudgetExceeded>,
+) -> Result<Option<T>, BudgetExceeded> {
+    budget.checkpoint()?;
+    let allocator = Allocator::default();
+    let program = parse_as(&allocator, source, source_type);
+    budget.checkpoint()?;
+    let Some(program) = program else {
+        return Ok(None);
+    };
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&program);
+    budget.checkpoint()?;
+    if !semantic.diagnostics.is_empty() {
+        return Ok(None);
+    }
+    let result = operation(&program, semantic.semantic.scoping())?;
+    budget.checkpoint()?;
+    Ok(result)
+}
+
+pub fn run_validated_rewrites(
+    source: &str,
+    source_type: SourceType,
+    limit: usize,
+    budget: &WorkBudget,
+    mut pass: impl for<'a> FnMut(
+        &Program<'a>,
+        &Scoping,
+        usize,
+    ) -> Result<Option<String>, BudgetExceeded>,
+) -> Result<Option<RewriteRun>, BudgetExceeded> {
+    budget.checkpoint()?;
+    let mut current = source.to_owned();
+    let mut history = IterationHistory::new(source);
+    for iteration in 1..=limit {
+        budget.consume(1)?;
+        let Some(next) =
+            with_validated_program(&current, source_type, budget, |program, scoping| {
+                pass(program, scoping, iteration)
+            })?
+        else {
+            return Ok(None);
+        };
+        if next == current {
+            return Ok(Some(RewriteRun {
+                source: current,
+                iterations: iteration - 1,
+                completion: RewriteCompletion::FixedPoint,
+            }));
+        }
+        // A collision-safe exact repeat is already validated: the previous
+        // occurrence was the input to an earlier pass under this same mode.
+        if let Some(cycle) = history.observe(iteration, &next) {
+            budget.checkpoint()?;
+            return Ok(Some(RewriteRun {
+                source: next,
+                iterations: iteration,
+                completion: RewriteCompletion::Cycle(cycle),
+            }));
+        }
+        current = next;
+    }
+    // Covers a changed final pass and a zero-iteration request. The latter
+    // must not claim valid output merely because the caller requested no work.
+    if with_validated_program(&current, source_type, budget, |_, _| Ok(Some(())))?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(RewriteRun {
+        source: current,
+        iterations: limit,
+        completion: RewriteCompletion::IterationLimit,
+    }))
 }
 
 #[derive(Default)]
@@ -67,6 +175,93 @@ impl IterationHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_rewrites_never_publish_invalid_final_candidates() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("final-candidate-validation");
+        for candidate in ["let = ;", "const duplicate=1; const duplicate=2;"] {
+            let result =
+                run_validated_rewrites("const x=1;", SourceType::cjs(), 1, &budget, |_, _, _| {
+                    Ok(Some(candidate.to_owned()))
+                })?;
+            assert!(
+                result.is_none(),
+                "invalid final candidate published: {candidate}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_iterations_validates_input_in_the_selected_mode() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("zero-iteration-validation");
+        let source = "return 0;";
+        let valid = run_validated_rewrites(source, SourceType::cjs(), 0, &budget, |_, _, _| {
+            unreachable!("zero iterations")
+        })?
+        .unwrap_or_else(|| unreachable!("valid CommonJS input"));
+        assert_eq!(valid.source, source);
+        assert_eq!(valid.iterations, 0);
+        assert_eq!(valid.completion, RewriteCompletion::IterationLimit);
+        let invalid = run_validated_rewrites(source, SourceType::mjs(), 0, &budget, |_, _, _| {
+            unreachable!("zero iterations")
+        })?;
+        assert!(invalid.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_driver_distinguishes_valid_cap_fixed_point_and_cycle() -> Result<(), BudgetExceeded>
+    {
+        let budget = WorkBudget::unlimited("rewrite-completion");
+        let source = "sink(1);";
+        let alternate = "sink(2);";
+        let capped = run_validated_rewrites(source, SourceType::cjs(), 1, &budget, |_, _, _| {
+            Ok(Some(alternate.to_owned()))
+        })?
+        .unwrap_or_else(|| unreachable!("valid capped rewrite"));
+        assert_eq!(capped.source, alternate);
+        assert_eq!(capped.iterations, 1);
+        assert_eq!(capped.completion, RewriteCompletion::IterationLimit);
+        let converged =
+            run_validated_rewrites(source, SourceType::cjs(), 3, &budget, |_, _, _| {
+                Ok(Some(alternate.to_owned()))
+            })?
+            .unwrap_or_else(|| unreachable!("valid converged rewrite"));
+        assert_eq!(converged.source, alternate);
+        assert_eq!(converged.iterations, 1);
+        assert_eq!(converged.completion, RewriteCompletion::FixedPoint);
+        let repeated =
+            run_validated_rewrites(source, SourceType::cjs(), 3, &budget, |program, _, _| {
+                Ok(Some(
+                    if program.source_text == source {
+                        alternate
+                    } else {
+                        source
+                    }
+                    .to_owned(),
+                ))
+            })?
+            .unwrap_or_else(|| unreachable!("valid cyclic rewrite"));
+        assert_eq!(repeated.source, source);
+        let RewriteCompletion::Cycle(cycle) = repeated.completion else {
+            unreachable!("cycle must not be reported as convergence");
+        };
+        assert_eq!(cycle.period, 2);
+        assert_eq!(cycle.repeated_at_iteration, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_during_final_pass_prevents_publication() {
+        let budget = WorkBudget::unlimited("cancel-final-pass");
+        let result =
+            run_validated_rewrites("sink(1);", SourceType::cjs(), 1, &budget, |_, _, _| {
+                budget.cancel();
+                Ok(Some("sink(2);".to_owned()))
+            });
+        assert!(result.is_err());
+    }
 
     #[test]
     fn detects_two_state_cycle_from_initial_input() {

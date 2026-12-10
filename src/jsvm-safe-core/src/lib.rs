@@ -43,17 +43,16 @@ pub use constant_environment::ProvenConstantEnvironment;
 use control_flow::collect_reference_spans;
 use decoder::{Decoder, analyze_decoders, decoder_call_rewrite, static_decoder_pass};
 pub use decoder_encoding::decode_standard_base64;
-pub use iteration_history::IterationCycle;
-use iteration_history::IterationHistory;
+use iteration_history::run_validated_rewrites;
+pub use iteration_history::{IterationCycle, RewriteCompletion};
 pub use numeric::{exact_i64, exact_u32, exact_u64, exact_usize, js_number_equal};
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ComputedMemberExpression,
-    Expression, ExpressionStatement, IfStatement, LogicalExpression, Statement,
+    Expression, ExpressionStatement, IfStatement, LogicalExpression, Program, Statement,
     StaticMemberExpression, UnaryExpression, WithStatement,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
+use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{
     identifier,
@@ -94,7 +93,7 @@ pub use value_eval::{
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub use base91_recovery::{
-    Base91DecoderProof, Base91Iteration, Base91RecoveryResult,
+    Base91Completion, Base91DecoderProof, Base91Iteration, Base91RecoveryResult,
     recover_base91_strings_with_source_mode,
 };
 
@@ -1800,37 +1799,22 @@ fn remove_unused_proven_helpers(
 /// Select a semantic rewrite first, falling back to presentation rewrites
 /// only for the exact same source snapshot after a semantic no-op.
 fn transform_once(
-    source: &str,
-    source_type: SourceType,
+    program: &Program<'_>,
+    scoping: &Scoping,
     counts: &mut Counts,
     arithmetic_state_proofs: &mut Vec<ArithmeticStateProof>,
     iteration: usize,
     budget: &WorkBudget,
 ) -> Result<Option<String>, BudgetExceeded> {
-    budget.checkpoint()?;
-    let allocator = Allocator::default();
-    let Some(program) = parse_as(&allocator, source, source_type) else {
-        return Ok(None);
-    };
-    budget.checkpoint()?;
-    let semantic_ret = SemanticBuilder::new()
-        .with_check_syntax_error(true)
-        .build(&program);
-    if !semantic_ret.diagnostics.is_empty() {
-        return Ok(None);
-    }
-    budget.checkpoint()?;
-    let semantic = semantic_ret.semantic;
-    let scoping = semantic.scoping();
-
-    let constants = ProvenConstantEnvironment::collect(&program, scoping, budget)?;
+    let source = program.source_text;
+    let constants = ProvenConstantEnvironment::collect(program, scoping, budget)?;
     let invocation_only_scopes =
-        callable_observation::CallableUses::collect(&program, scoping, &constants.initialization)
+        callable_observation::CallableUses::collect(program, scoping, &constants.initialization)
             .invocation_only_scopes(budget)?;
-    let arrays = static_readonly_arrays(&program, scoping, &constants.initialization);
-    let pure_functions = collect_pure_functions(&program, scoping, &constants.initialization);
+    let arrays = static_readonly_arrays(program, scoping, &constants.initialization);
+    let pure_functions = collect_pure_functions(program, scoping, &constants.initialization);
     let fresh_data = fresh_data::FreshDataReads::analyze(
-        &program,
+        program,
         scoping,
         &constants.initialization,
         &pure_functions,
@@ -1841,7 +1825,7 @@ fn transform_once(
     budget.checkpoint()?;
     let decoder_analysis = analyze_decoders(
         source,
-        &program,
+        program,
         scoping,
         &constants.initialization,
         reference_spans,
@@ -1852,30 +1836,30 @@ fn transform_once(
     let protected_spans = decoder_analysis.protected_spans;
     let mut initial_replacements = decoder_analysis.replacements;
     budget.checkpoint()?;
-    let shorthand_spans = collect_shorthand_spans(&program);
-    let proxies = collect_proxy_objects(&program, scoping, &constants.initialization);
+    let shorthand_spans = collect_shorthand_spans(program);
+    let proxies = collect_proxy_objects(program, scoping, &constants.initialization);
     budget.checkpoint()?;
     let from_char_code_aliases =
-        collect_from_char_code_aliases(&program, scoping, &constants.initialization);
+        collect_from_char_code_aliases(program, scoping, &constants.initialization);
     budget.checkpoint()?;
     let selector_dispatchers = collect_selector_dispatchers(
-        &program,
+        program,
         scoping,
         &constants.initialization,
         &constants.stable_var_numbers,
     );
     budget.checkpoint()?;
-    let numeric_state_risks = NumericStateAliasRisks::analyze(&program);
+    let numeric_state_risks = NumericStateAliasRisks::analyze(program);
     initial_replacements.extend(remove_unused_proven_helpers(
         scoping,
         &constants.initialization,
         &decoder_analysis.removable_helpers,
         &pure_functions,
-        has_direct_eval(&program),
+        has_direct_eval(program),
     ));
     budget.checkpoint()?;
 
-    let completion = completion::CompletionLiveness::analyze(&program);
+    let completion = completion::CompletionLiveness::analyze(program);
     let mut collector = Collector {
         source,
         budget,
@@ -1906,7 +1890,7 @@ fn transform_once(
         replacements: Vec::new(),
     };
     collector.select_rewrite(
-        &program,
+        program,
         initial_replacements,
         counts,
         arithmetic_state_proofs,
@@ -1920,8 +1904,7 @@ pub struct StaticDecoderRecoveryResult {
     pub iterations: usize,
     pub transforms: BTreeMap<String, usize>,
     pub decoder_candidates: usize,
-    /// Repeated source detected before exhausting the iteration limit.
-    pub iteration_cycle: Option<IterationCycle>,
+    pub completion: RewriteCompletion,
 }
 
 fn recover_static_decoders_with_mode(
@@ -1935,63 +1918,44 @@ fn recover_static_decoders_with_mode(
         return Ok(None);
     };
     budget.checkpoint()?;
-    let mut current = source.to_string();
     let mut counts = Counts::default();
-    let mut iterations = 0usize;
     let mut decoder_candidates = 0usize;
-    let mut history = IterationHistory::new(&current);
-    let mut iteration_cycle = None;
-
-    for iteration in 1..=max_iterations {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &current, source_type) else {
-            return Ok(None);
-        };
-        budget.checkpoint()?;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if !semantic_ret.diagnostics.is_empty() {
-            return Ok(None);
-        }
-        budget.checkpoint()?;
-        let scoping = semantic_ret.semantic.scoping();
-        let reference_spans = collect_reference_spans(&program);
-        let pass = static_decoder_pass(&current, &program, scoping, &reference_spans, budget)?;
-        budget.checkpoint()?;
-        decoder_candidates = decoder_candidates.max(pass.decoder_count);
-        if pass.replacements.is_empty() {
-            break;
-        }
-        let Some(next) = apply(
-            &program,
-            pass.replacements,
-            &mut counts,
-            &mut Vec::new(),
-            iteration,
-            budget,
-        )?
-        else {
-            return Ok(None);
-        };
-        if next == current {
-            break;
-        }
-        iterations += 1;
-        iteration_cycle = history.observe(iterations, &next);
-        current = next;
-        if iteration_cycle.is_some() {
-            break;
-        }
-    }
+    let Some(run) = run_validated_rewrites(
+        source,
+        source_type,
+        max_iterations,
+        budget,
+        |program, scoping, iteration| {
+            let reference_spans = collect_reference_spans(program);
+            let pass = static_decoder_pass(
+                program.source_text,
+                program,
+                scoping,
+                &reference_spans,
+                budget,
+            )?;
+            budget.checkpoint()?;
+            decoder_candidates = decoder_candidates.max(pass.decoder_count);
+            apply(
+                program,
+                pass.replacements,
+                &mut counts,
+                &mut Vec::new(),
+                iteration,
+                budget,
+            )
+        },
+    )?
+    else {
+        return Ok(None);
+    };
 
     Ok(Some(StaticDecoderRecoveryResult {
-        source: current,
-        iterations,
+        source: run.source,
+        iterations: run.iterations,
         transforms: counts.into_inner(),
         decoder_candidates,
-        iteration_cycle,
+        completion: run.completion,
     }))
 }
 
@@ -2014,29 +1978,6 @@ pub fn recover_static_decoders_with_source_mode(
     budget: &WorkBudget,
 ) -> Result<Option<StaticDecoderRecoveryResult>, BudgetExceeded> {
     recover_static_decoders_with_mode(source, max_iterations, source_mode, budget)
-}
-
-/// Why the bounded rewrite engine stopped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RewriteCompletion {
-    FixedPoint,
-    IterationLimit,
-    Cycle(IterationCycle),
-}
-
-impl RewriteCompletion {
-    #[must_use = "Use convergence only after a validated no-op pass"]
-    pub const fn is_fixed_point(&self) -> bool {
-        matches!(self, Self::FixedPoint)
-    }
-
-    fn from_history(iterations: usize, limit: usize, cycle: Option<IterationCycle>) -> Self {
-        match cycle {
-            Some(cycle) => Self::Cycle(cycle),
-            None if iterations < limit => Self::FixedPoint,
-            None => Self::IterationLimit,
-        }
-    }
 }
 
 /// A semantically validated rewrite or exact preservation of opaque syntax.
@@ -2101,75 +2042,38 @@ fn deobfuscate_with_mode(
     };
     budget.checkpoint()?;
 
-    let mut current = source.to_string();
     let mut counts = Counts::default();
-    let mut iterations = 0usize;
     let mut arithmetic_state_proofs = Vec::new();
-    let mut history = IterationHistory::new(&current);
-    let mut iteration_cycle = None;
-
-    for iteration in 1..=max_iterations {
-        budget.consume(1)?;
-        // Semantic recovery (decoder calls, constant folding, control-flow
-        // reconstruction, and pure-function evaluation) always gets the
-        // original AST first. Only once that work reaches a fixed point do
-        // we normalize the remaining discarded expressions for readability.
-        // An eager presentation rewrite can hide source shapes required by
-        // other analyzers (notably the decoder and WASM import recognizers).
-        let Some(next) = transform_once(
-            &current,
-            source_type,
-            &mut counts,
-            &mut arithmetic_state_proofs,
-            iteration,
-            budget,
-        )?
-        else {
-            return Ok(None);
-        };
-        if next == current {
-            break;
-        }
-        iterations += 1;
-        iteration_cycle = history.observe(iterations, &next);
-        current = next;
-        if iteration_cycle.is_some() {
-            break;
-        }
-    }
-
-    // Every ordinary fixed-point exit has already validated `current` at the
-    // start of its final no-op iteration. If every allowed iteration changed
-    // the source, however, there is no next iteration to validate the final
-    // rewrite. Revalidate only that iteration-budget-exhaustion case so callers
-    // can never receive syntactically or semantically invalid transformed source.
-    if iteration_cycle.is_none() && max_iterations > 0 && iterations == max_iterations {
-        budget.checkpoint()?;
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &current, source_type) else {
-            return Ok(None);
-        };
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if !semantic_ret.diagnostics.is_empty() {
-            return Ok(None);
-        }
-        budget.checkpoint()?;
-    }
+    let Some(run) = run_validated_rewrites(
+        source,
+        source_type,
+        max_iterations,
+        budget,
+        |program, scoping, iteration| {
+            // Semantic recovery must see the original AST before presentation
+            // normalizations can hide source shapes required by other analyzers.
+            transform_once(
+                program,
+                scoping,
+                &mut counts,
+                &mut arithmetic_state_proofs,
+                iteration,
+                budget,
+            )
+        },
+    )?
+    else {
+        return Ok(None);
+    };
 
     Ok(Some(SafeTransformResult {
-        source: current,
-        iterations,
+        source: run.source,
+        iterations: run.iterations,
         transforms: counts.into_inner(),
         arithmetic_state_proofs,
         outcome: SafeTransformOutcome::Validated {
             source_type,
-            completion: RewriteCompletion::from_history(
-                iterations,
-                max_iterations,
-                iteration_cycle,
-            ),
+            completion: run.completion,
         },
     }))
 }

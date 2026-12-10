@@ -1,16 +1,22 @@
 use crate::binding_facts::BindingFacts;
 use crate::fresh_data::FreshDataReads;
+use crate::iteration_history::{RewriteCompletion, run_validated_rewrites};
+#[cfg(test)]
+use crate::parse_as;
 use crate::rewrite::{Counts, Replacement, apply};
 use crate::value_eval::{Value, canonical_array_index, eval, eval_binary};
 use crate::{
-    SafeSourceMode, array_element, parse_as, reference_is_statically_resolved_read,
+    SafeSourceMode, array_element, reference_is_statically_resolved_read,
     semantically_valid_source_type,
 };
+#[cfg(test)]
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{BindingPattern, ComputedMemberExpression, Expression, VariableDeclarationKind};
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
-use oxc_span::Span;
+#[cfg(test)]
+use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{ReferenceId, Scoping};
+use oxc_span::{SourceType, Span};
 use oxc_syntax::symbol::SymbolId;
 use std::collections::{BTreeMap, HashMap};
 
@@ -212,6 +218,7 @@ pub struct StaticStringExposureResult {
     pub source: String,
     pub iterations: usize,
     pub transforms: BTreeMap<String, usize>,
+    pub completion: RewriteCompletion,
 }
 
 fn expose_static_strings_with_mode(
@@ -225,52 +232,44 @@ fn expose_static_strings_with_mode(
         return Ok(None);
     };
     budget.checkpoint()?;
-    let mut current = source.to_string();
+    expose_static_strings_validated(source, source_type, max_iterations, budget)
+}
+
+/// Run the shared local string proof in an already selected source mode.
+/// The caller owns the dynamic-scope policy; the proof itself is with-aware.
+pub fn expose_static_strings_validated(
+    source: &str,
+    source_type: SourceType,
+    max_iterations: usize,
+    budget: &WorkBudget,
+) -> Result<Option<StaticStringExposureResult>, BudgetExceeded> {
     let mut counts = Counts::default();
-    let mut iterations = 0usize;
-
-    for iteration in 1..=max_iterations {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &current, source_type) else {
-            return Ok(None);
-        };
-        budget.checkpoint()?;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if !semantic_ret.diagnostics.is_empty() {
-            return Ok(None);
-        }
-        budget.checkpoint()?;
-        let scoping = semantic_ret.semantic.scoping();
-        let replacements = static_string_exposure_pass(&program, scoping, budget)?;
-        budget.checkpoint()?;
-        if replacements.is_empty() {
-            break;
-        }
-        let Some(next) = apply(
-            &program,
-            replacements,
-            &mut counts,
-            &mut Vec::new(),
-            iteration,
-            budget,
-        )?
-        else {
-            return Ok(None);
-        };
-        if next == current {
-            break;
-        }
-        iterations += 1;
-        current = next;
-    }
-
+    let Some(run) = run_validated_rewrites(
+        source,
+        source_type,
+        max_iterations,
+        budget,
+        |program, scoping, iteration| {
+            let replacements = static_string_exposure_pass(program, scoping, budget)?;
+            budget.checkpoint()?;
+            apply(
+                program,
+                replacements,
+                &mut counts,
+                &mut Vec::new(),
+                iteration,
+                budget,
+            )
+        },
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(Some(StaticStringExposureResult {
-        source: current,
-        iterations,
+        source: run.source,
+        iterations: run.iterations,
         transforms: counts.into_inner(),
+        completion: run.completion,
     }))
 }
 

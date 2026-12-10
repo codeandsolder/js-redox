@@ -1,6 +1,7 @@
+use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
 use crate::rewrite::{Counts, Replacement, apply};
 use crate::source_validation::source_type_candidates;
-use crate::string_exposure::static_string_exposure_pass;
+use crate::string_exposure::expose_static_strings_validated;
 use crate::value_eval::{Value, string_literal_value};
 use crate::{
     SafeSourceMode, array_element, decode_base91_ascii, parse_as, statically_resolved_symbol,
@@ -53,6 +54,16 @@ pub struct Base91Iteration {
     pub literal_concat_folds: usize,
 }
 
+/// Convergence of the Base91 pipeline, including its nested exposure run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base91Completion {
+    Rewrite(RewriteCompletion),
+    ExposureCycle {
+        outer_iteration: usize,
+        cycle: IterationCycle,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct Base91RecoveryResult {
     pub source: String,
@@ -60,6 +71,7 @@ pub struct Base91RecoveryResult {
     pub iterations: Vec<Base91Iteration>,
     pub replacements: usize,
     pub transforms: BTreeMap<String, usize>,
+    pub completion: Base91Completion,
 }
 
 fn owning_function_scope(scoping: &Scoping, mut scope: ScopeId) -> ScopeId {
@@ -866,59 +878,6 @@ impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
     }
 }
 
-type StaticExposure = (String, BTreeMap<String, usize>);
-
-fn expose_static_strings_allow_with(
-    source: &str,
-    source_type: SourceType,
-    budget: &WorkBudget,
-) -> Result<Option<StaticExposure>, BudgetExceeded> {
-    budget.checkpoint()?;
-    let mut current = source.to_string();
-    let mut total = BTreeMap::<String, usize>::new();
-    for iteration in 1..=8 {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &current, source_type) else {
-            return Ok(None);
-        };
-        budget.checkpoint()?;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if !semantic_ret.diagnostics.is_empty() {
-            return Ok(None);
-        }
-        budget.checkpoint()?;
-        let replacements =
-            static_string_exposure_pass(&program, semantic_ret.semantic.scoping(), budget)?;
-        budget.checkpoint()?;
-        if replacements.is_empty() {
-            break;
-        }
-        let mut counts = Counts::default();
-        let Some(next) = apply(
-            &program,
-            replacements,
-            &mut counts,
-            &mut Vec::new(),
-            iteration,
-            budget,
-        )?
-        else {
-            return Ok(None);
-        };
-        for (kind, count) in counts.into_inner() {
-            *total.entry(kind).or_default() += count;
-        }
-        if next == current {
-            break;
-        }
-        current = next;
-    }
-    Ok(Some((current, total)))
-}
-
 /// # Errors
 /// Returns `BudgetExceeded` if the configured work budget is exhausted.
 /// Resolve the unique lexical decoder/provider association and only
@@ -1051,100 +1010,104 @@ pub fn recover_base91_strings_with_source_mode(
         return Ok(None);
     };
     budget.checkpoint()?;
-    let mut current = source.to_string();
     let mut proofs = Vec::new();
     let mut iterations = Vec::new();
     let mut transforms = BTreeMap::<String, usize>::new();
     let mut total_replacements = 0usize;
+    let mut exposure_cycle = None;
 
-    for iteration in 1..=max_iterations.min(4) {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &current, source_type) else {
-            return Ok(None);
-        };
-        budget.checkpoint()?;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if !semantic_ret.diagnostics.is_empty() {
-            return Ok(None);
-        }
-        budget.checkpoint()?;
-        let mut string_collector = StringValueCollector::default();
-        string_collector.visit_program(&program);
-        let preflight = string_collector.values.iter().any(|literal| {
-            literal.value.chars().count() == 91
-                && literal.value.chars().collect::<HashSet<_>>().len() == 91
-        });
-        if !preflight {
-            iterations.push(Base91Iteration {
-                iteration,
-                preflight_skipped: true,
-                decoder_calls: 0,
-                immutable_string_table_replacements: 0,
-                literal_concat_folds: 0,
+    let Some(run) = run_validated_rewrites(
+        source,
+        source_type,
+        max_iterations.min(4),
+        budget,
+        |program, scoping, iteration| {
+            let current = program.source_text;
+            let mut string_collector = StringValueCollector::default();
+            string_collector.visit_program(program);
+            let preflight = string_collector.values.iter().any(|literal| {
+                literal.value.chars().count() == 91
+                    && literal.value.chars().collect::<HashSet<_>>().len() == 91
             });
-            break;
-        }
-        budget.checkpoint()?;
-        let (replacements, iteration_proofs) = base91_collect_iteration_proofs(
-            &current,
-            &program,
-            semantic_ret.semantic.scoping(),
-            &string_collector,
-            iteration,
-            budget,
-        )?;
-        let mut counts = Counts::default();
-        let next = if replacements.is_empty() {
-            current.clone()
-        } else {
-            let Some(next) = apply(
-                &program,
-                replacements,
-                &mut counts,
-                &mut Vec::new(),
+            if !preflight {
+                iterations.push(Base91Iteration {
+                    iteration,
+                    preflight_skipped: true,
+                    decoder_calls: 0,
+                    immutable_string_table_replacements: 0,
+                    literal_concat_folds: 0,
+                });
+                return Ok(Some(current.to_owned()));
+            }
+            budget.checkpoint()?;
+            let (replacements, iteration_proofs) = base91_collect_iteration_proofs(
+                current,
+                program,
+                scoping,
+                &string_collector,
                 iteration,
                 budget,
-            )?
+            )?;
+            let mut counts = Counts::default();
+            let next = if replacements.is_empty() {
+                current.to_owned()
+            } else {
+                let Some(next) = apply(
+                    program,
+                    replacements,
+                    &mut counts,
+                    &mut Vec::new(),
+                    iteration,
+                    budget,
+                )?
+                else {
+                    return Ok(None);
+                };
+                next
+            };
+            let decoder_calls = counts
+                .into_inner()
+                .get("base91_decoder_call")
+                .copied()
+                .unwrap_or(0);
+            let Some(exposure) = expose_static_strings_validated(&next, source_type, 8, budget)?
             else {
                 return Ok(None);
             };
-            next
-        };
-        let decoder_calls = counts
-            .into_inner()
-            .get("base91_decoder_call")
-            .copied()
-            .unwrap_or(0);
-        let Some((next, exposure)) = expose_static_strings_allow_with(&next, source_type, budget)?
-        else {
-            return Ok(None);
-        };
-        let (table_reads, concat_folds) =
-            base91_record_exposure(exposure, decoder_calls, &mut transforms);
-        total_replacements += decoder_calls + table_reads + concat_folds;
-        proofs.extend(iteration_proofs);
-        iterations.push(Base91Iteration {
-            iteration,
-            preflight_skipped: false,
-            decoder_calls,
-            immutable_string_table_replacements: table_reads,
-            literal_concat_folds: concat_folds,
-        });
-        if next == current {
-            break;
-        }
-        current = next;
-    }
+            if let RewriteCompletion::Cycle(cycle) = exposure.completion {
+                // Do not publish counters from a cyclic nested pass as a
+                // successful fixed point of the outer pipeline.
+                exposure_cycle = Some(Base91Completion::ExposureCycle {
+                    outer_iteration: iteration,
+                    cycle,
+                });
+                return Ok(Some(current.to_owned()));
+            }
+            let (table_reads, concat_folds) =
+                base91_record_exposure(exposure.transforms, decoder_calls, &mut transforms);
+            total_replacements += decoder_calls + table_reads + concat_folds;
+            proofs.extend(iteration_proofs);
+            iterations.push(Base91Iteration {
+                iteration,
+                preflight_skipped: false,
+                decoder_calls,
+                immutable_string_table_replacements: table_reads,
+                literal_concat_folds: concat_folds,
+            });
+            Ok(Some(exposure.source))
+        },
+    )?
+    else {
+        return Ok(None);
+    };
 
     Ok(Some(Base91RecoveryResult {
-        source: current,
+        source: run.source,
         decoders: proofs,
         iterations,
         replacements: total_replacements,
         transforms,
+        completion: exposure_cycle.unwrap_or(Base91Completion::Rewrite(run.completion)),
     }))
 }
 

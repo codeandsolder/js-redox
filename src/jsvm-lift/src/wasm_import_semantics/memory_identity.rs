@@ -1751,6 +1751,34 @@ mod flow_tests {
     }
 
     #[test]
+    fn normalized_initializer_proof_respects_authoritative_parser_mode() -> TestResult {
+        let source = "var exports_binding; function init(instance){exports_binding=instance.exports;return exports_binding;} return 0;";
+        let budget = work_budget::WorkBudget::unlimited("normalized-initializer-source-mode");
+        let script = super::normalized_initializer_proof_from_source(
+            source,
+            SourceType::cjs(),
+            "init",
+            "exports_binding",
+            0,
+            &budget,
+        )
+        .test_value("CommonJS normalized initializer analysis")?
+        .test_value("CommonJS normalized initializer proof")?;
+        assert!(script.write_dominates_normal_exit);
+        let module = super::normalized_initializer_proof_from_source(
+            source,
+            SourceType::mjs(),
+            "init",
+            "exports_binding",
+            0,
+            &budget,
+        )
+        .test_value("module normalized initializer analysis")?;
+        assert!(module.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn combines_assigned_and_unassigned_paths_without_treating_them_as_proven() -> TestResult {
         let cases = [
             (
