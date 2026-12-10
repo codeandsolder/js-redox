@@ -221,7 +221,7 @@ fn summarize_function_body<T: WasmModuleResources>(
             .context("validate function locals")?;
     }
     let mut reader = locals.get_binary_reader();
-    reader.set_features(validator.features());
+    reader.set_features(*validator.features());
     let mut operators =
         OperatorsReader::new_with_allocs(reader, std::mem::take(reader_allocations));
     let mut direct_calls = BTreeSet::new();
