@@ -11,13 +11,13 @@ use crate::{
     effectful_constant, fragment,
     trivial_loops::inherently_value,
     value_eval::{
-        eval, inert_array_element, inert_literal_value, inert_object_property,
-        inert_primitive_string_conversion,
+        eval, inert_array_element, inert_literal_facts, inert_literal_value, inert_object_property,
+        inert_primitive_string_conversion, logical_evaluates_right,
     },
 };
 use oxc_ast::ast::{
-    ArrayExpressionElement, ChainElement, Comment, CommentPosition, Expression, IfStatement,
-    ObjectPropertyKind, SequenceExpression,
+    Argument, ArrayExpressionElement, ChainElement, Comment, CommentPosition, Expression,
+    IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression,
 };
 use oxc_span::{GetSpan, Span};
 use std::fmt::Write as _;
@@ -58,6 +58,51 @@ impl Consumer {
 
 type Operand<'a, 'e> = (&'e Expression<'a>, Consumer);
 
+/// Earlier ordinary arguments are evaluated for value only. A spread
+/// starts an observable iterator protocol, so do not cross it.
+fn first_argument<'a, 'e>(arguments: &'e [Argument<'a>]) -> Option<Operand<'a, 'e>> {
+    for argument in arguments {
+        let expression = match argument {
+            Argument::SpreadElement(spread) => return Some((&spread.argument, Consumer::Value)),
+            argument => argument.as_expression()?,
+        };
+        if !inert_literal_value(expression) {
+            return Some((expression, Consumer::Value));
+        }
+    }
+    None
+}
+
+/// An inert callee is already a value (not a Reference). Argument
+/// evaluation precedes the callability/constructibility check. Optional
+/// calls can cross this edge only when the nullish test cannot skip it.
+fn first_call_operand<'a, 'e>(
+    callee: &'e Expression<'a>,
+    arguments: &'e [Argument<'a>],
+    optional: bool,
+    consumer: Consumer,
+) -> Option<Operand<'a, 'e>> {
+    if inert_literal_facts(callee).is_some_and(|facts| !optional || facts.nullish() == Some(false))
+    {
+        first_argument(arguments)
+    } else {
+        Some((callee, consumer))
+    }
+}
+
+/// A computed key is evaluated before the ordinary property access
+/// can fail on a nullish base; an optional access instead skips it.
+fn first_member_operand<'a, 'e>(member: &'e MemberExpression<'a>) -> Option<Operand<'a, 'e>> {
+    if let MemberExpression::ComputedMemberExpression(computed) = member
+        && inert_literal_facts(&computed.object)
+            .is_some_and(|facts| !computed.optional || facts.nullish() == Some(false))
+    {
+        Some((&computed.expression, Consumer::Value))
+    } else {
+        Some((member.object(), Consumer::Value))
+    }
+}
+
 /// Follow the first potentially observable evaluation edge. Inert prefix
 /// evaluations may be crossed, but not a reference acquisition, iterator
 /// operation, user-defined coercion, or conditionally evaluated operand.
@@ -65,7 +110,7 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
     let value = |expr| Some((expr, Consumer::Value));
     let reference = |expr| Some((expr, Consumer::ReferenceSensitive));
     if let Some(member) = expr.as_member_expression() {
-        return value(member.object());
+        return first_member_operand(member);
     }
     match expr {
         Expression::BinaryExpression(binary) => value(if inert_literal_value(&binary.left) {
@@ -73,8 +118,26 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
         } else {
             &binary.left
         }),
-        Expression::LogicalExpression(logical) => value(&logical.left),
-        Expression::ConditionalExpression(conditional) => value(&conditional.test),
+        Expression::LogicalExpression(logical) => value(
+            if inert_literal_facts(&logical.left).is_some_and(|facts| {
+                logical_evaluates_right(
+                    logical.operator.as_str(),
+                    facts.truthiness,
+                    facts.nullish(),
+                ) == Some(true)
+            }) {
+                &logical.right
+            } else {
+                &logical.left
+            },
+        ),
+        Expression::ConditionalExpression(conditional) => value(
+            match inert_literal_facts(&conditional.test).and_then(|facts| facts.truthiness) {
+                Some(true) => &conditional.consequent,
+                Some(false) => &conditional.alternate,
+                None => &conditional.test,
+            },
+        ),
         Expression::UnaryExpression(unary) => {
             if matches!(unary.operator.as_str(), "delete" | "typeof") {
                 reference(&unary.argument)
@@ -82,21 +145,48 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
                 value(&unary.argument)
             }
         }
-        Expression::CallExpression(call) => reference(&call.callee),
-        Expression::TaggedTemplateExpression(template) => reference(&template.tag),
-        Expression::NewExpression(new) => value(&new.callee),
+        Expression::CallExpression(call) => first_call_operand(
+            &call.callee,
+            &call.arguments,
+            call.optional,
+            Consumer::ReferenceSensitive,
+        ),
+        // Tagged substitutions pass values directly, without ToString.
+        // GetTemplateObject only creates or retrieves the site's immutable
+        // template object; it does not call user code.
+        Expression::TaggedTemplateExpression(template) => {
+            if inert_literal_value(&template.tag) {
+                value(
+                    template
+                        .quasi
+                        .expressions
+                        .iter()
+                        .find(|expression| !inert_literal_value(expression))?,
+                )
+            } else {
+                reference(&template.tag)
+            }
+        }
+        Expression::NewExpression(new) => {
+            first_call_operand(&new.callee, &new.arguments, false, Consumer::Value)
+        }
         Expression::AwaitExpression(awaited) => value(&awaited.argument),
         Expression::YieldExpression(yielded) => value(yielded.argument.as_ref()?),
         Expression::PrivateInExpression(private) => value(&private.right),
         Expression::ChainExpression(chain) => match &chain.expression {
-            ChainElement::CallExpression(call) => reference(&call.callee),
-            member => value(member.as_member_expression()?.object()),
+            ChainElement::CallExpression(call) => first_call_operand(
+                &call.callee,
+                &call.arguments,
+                call.optional,
+                Consumer::ReferenceSensitive,
+            ),
+            member => first_member_operand(member.as_member_expression()?),
         },
         Expression::AssignmentExpression(assignment) => {
-            value(assignment.left.as_member_expression()?.object())
+            first_member_operand(assignment.left.as_member_expression()?)
         }
         Expression::UpdateExpression(update) => {
-            value(update.argument.as_member_expression()?.object())
+            first_member_operand(update.argument.as_member_expression()?)
         }
         Expression::ArrayExpression(array) => {
             match array
