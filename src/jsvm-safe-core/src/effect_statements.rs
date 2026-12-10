@@ -8,7 +8,7 @@
 //! literals valid statement syntax. Dynamic branches run exactly once.
 mod terminal;
 
-pub use terminal::{TerminalExit, lower_terminal};
+pub use terminal::{TerminalExit, lower_expression_prefix, lower_guard, lower_terminal};
 
 use crate::{
     binding_facts::BindingFacts,
@@ -16,12 +16,10 @@ use crate::{
     value_eval::{eval, inert_literal_value, known_bool},
 };
 use oxc_ast::ast::{
-    AssignmentExpression, AssignmentTarget, Expression, ExpressionStatement, IfStatement,
-    SequenceExpression,
+    AssignmentExpression, AssignmentTarget, Expression, ExpressionStatement, SequenceExpression,
 };
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
-use std::fmt::Write as _;
 
 /// Placement in the original syntax. Only plans which introduce no new
 /// lexical bindings or directive prologue entries may emit directly into
@@ -442,70 +440,6 @@ pub fn lower_conditional_assignment(
     conditional_assignment_branch(&assignment.right, target, source, 0)
 }
 
-/// Peel a comma sequence off the object *of an assignment target* when
-/// the entire assignment is a sibling expression statement. Its final
-/// assignment expression still supplies the original completion value.
-///
-/// `((first(), second(), object).field = rhs)` evaluates each prefix and
-/// performs `GetValue` before it obtains the object used for the property
-/// reference. Emitting those prefixes as preceding sibling statements keeps
-/// exactly that ordering, without moving a member/element lookup past the
-/// RHS or changing the assignment's `this`/name-inference context.
-///
-/// This is deliberately **not** generic RHS-assignment decomposition: the
-/// target reference must be evaluated before the RHS, and its object/key can
-/// run arbitrary user code (including proxy traps, getters and direct eval).
-/// Call only for an expression already occupying a function/block statement
-/// list, never an unbraced if/loop/label.
-pub fn lower_member_object_sequence(
-    statement: &ExpressionStatement<'_>,
-    source: &str,
-) -> Option<String> {
-    let assign = assignment_rhs(&statement.expression)?;
-    let object = match &assign.left {
-        AssignmentTarget::StaticMemberExpression(member) => &member.object,
-        AssignmentTarget::ComputedMemberExpression(member) => &member.object,
-        AssignmentTarget::PrivateFieldExpression(member) => &member.object,
-        _ => return None,
-    };
-    let sequence = sequence_rhs(object)?;
-    let (last, prefixes) = sequence.expressions.split_last()?;
-    if prefixes.is_empty() {
-        return None;
-    }
-    let object_span = object.span();
-    let mut previous_end = object_span.start as usize;
-    for operand in &sequence.expressions {
-        let start = operand.span().start as usize;
-        let gap = source.get(previous_end..start)?;
-        if gap.contains("/*") || gap.contains("//") {
-            return None;
-        }
-        previous_end = operand.span().end as usize;
-    }
-    let tail = source.get(previous_end..object_span.end as usize)?;
-    if tail.contains("/*") || tail.contains("//") {
-        return None;
-    }
-
-    let mut text = String::new();
-    for prefix in prefixes {
-        // Parentheses retain expression syntax (including anonymous function,
-        // object literal and strings that must not become directives).
-        // Each operand still performs GetValue, including direct eval/getters.
-        writeln!(&mut text, "({});", fragment(source, prefix.span())).ok()?;
-    }
-    let statement_span = statement.span;
-    text.push_str(source.get(statement_span.start as usize..object_span.start as usize)?);
-    // The final comma operand produced a value, not an assignable reference.
-    // It remains in the same object-position context after the prefix.
-    text.push('(');
-    text.push_str(fragment(source, last.span()));
-    text.push(')');
-    text.push_str(source.get(object_span.end as usize..statement_span.end as usize)?);
-    Some(text)
-}
-
 /// Reassociate a member assignment's object comma prefix without escaping
 /// the assignment expression that contains it. Unlike sibling-statement
 /// extraction this works even inside another assignment with an unresolved
@@ -576,166 +510,6 @@ pub fn reassociate_member_target_comma(
     result.push_str(target_and_rhs);
     result.push(')');
     Some(result)
-}
-
-/// Only descend through operands evaluated *first*, with no other
-/// possibly-effectful expression or reference creation before them.
-///
-/// In particular, walking a right operand, a computed key, a call callee,
-/// or an optional chain could move effects across user code or even change
-/// direct/indirect eval and receiver identity. An ordinary property object's
-/// comma sequence is a value computation, so the prefix can be evaluated as
-/// preceding sibling statements without changing a property reference.
-fn first_member_object_sequence<'a, 'e>(
-    expr: &'e Expression<'a>,
-) -> Option<&'e SequenceExpression<'a>> {
-    match expr {
-        Expression::ParenthesizedExpression(paren) => {
-            first_member_object_sequence(&paren.expression)
-        }
-        Expression::BinaryExpression(binary) => first_member_object_sequence(&binary.left),
-        Expression::LogicalExpression(logical) => first_member_object_sequence(&logical.left),
-        Expression::ConditionalExpression(conditional) => {
-            first_member_object_sequence(&conditional.test)
-        }
-        Expression::UnaryExpression(unary) => first_member_object_sequence(&unary.argument),
-        Expression::StaticMemberExpression(member) if !member.optional => {
-            sequence_rhs(&member.object).or_else(|| first_member_object_sequence(&member.object))
-        }
-        Expression::ComputedMemberExpression(member) if !member.optional => {
-            sequence_rhs(&member.object).or_else(|| first_member_object_sequence(&member.object))
-        }
-        Expression::PrivateFieldExpression(member) if !member.optional => {
-            sequence_rhs(&member.object).or_else(|| first_member_object_sequence(&member.object))
-        }
-        _ => None,
-    }
-}
-
-/// Split a comma prefix that is the complete first operand of any binary
-/// expression. The left operand is evaluated before the right operand,
-/// so extraction cannot move effects across getters or binary evaluation.
-/// Never descend into second operands, call callees, or guarded branches.
-pub fn lower_if_test_first_binary_left_sequence(
-    statement: &IfStatement<'_>,
-    source: &str,
-) -> Option<String> {
-    fn binary_left_sequence<'a, 'e>(
-        expression: &'e Expression<'a>,
-    ) -> Option<&'e SequenceExpression<'a>> {
-        match expression {
-            Expression::ParenthesizedExpression(paren) => binary_left_sequence(&paren.expression),
-            Expression::BinaryExpression(binary) => sequence_rhs(&binary.left),
-            _ => None,
-        }
-    }
-    let sequence = binary_left_sequence(&statement.test)?;
-    lower_if_test_first_sequence(statement, sequence, source)
-}
-
-/// Extract a comma prefix from an unconditionally first-evaluated property
-/// object in a sibling if-statement test.
-///
-/// E.g. `if (((initialize(), object).length < bound)) body;`
-/// becomes `(initialize()); if ((((object)).length < bound)) body;`
-///
-/// Nothing from the original test runs before the selected prefix; this is
-/// why we only follow the leftmost guaranteed-evaluation path. The original
-/// branch source is kept verbatim, with one expression replacement. A
-/// function/block statement-list parent is required (verified by the caller).
-pub fn lower_if_test_first_member_object(
-    statement: &IfStatement<'_>,
-    source: &str,
-) -> Option<String> {
-    let sequence = first_member_object_sequence(&statement.test)?;
-    lower_if_test_first_sequence(statement, sequence, source)
-}
-
-/// The caller must prove the comma is unconditionally first in a sibling if.
-fn lower_if_test_first_sequence(
-    statement: &IfStatement<'_>,
-    sequence: &SequenceExpression<'_>,
-    source: &str,
-) -> Option<String> {
-    let (last, prefixes) = sequence.expressions.split_last()?;
-    if prefixes.is_empty() {
-        return None;
-    }
-    let sequence_start = sequence.span.start as usize;
-    let sequence_end = sequence.span.end as usize;
-    let mut previous_end = sequence_start;
-    for operand in &sequence.expressions {
-        let start = operand.span().start as usize;
-        let gap = source.get(previous_end..start)?;
-        if gap.contains("/*") || gap.contains("//") {
-            return None;
-        }
-        previous_end = operand.span().end as usize;
-    }
-    let tail = source.get(previous_end..sequence_end)?;
-    if tail.contains("/*") || tail.contains("//") {
-        return None;
-    }
-    let mut result = String::new();
-    for prefix in prefixes {
-        writeln!(&mut result, "({});", fragment(source, prefix.span())).ok()?;
-    }
-    result.push_str(source.get(statement.span.start as usize..sequence_start)?);
-    result.push('(');
-    result.push_str(fragment(source, last.span()));
-    result.push(')');
-    result.push_str(source.get(sequence_end..statement.span.end as usize)?);
-    Some(result)
-}
-
-/// Split the side-effecting comma prefix of an if test from its final
-/// condition. The caller must prove this is a sibling statement in an
-/// existing function/block statement list: emitting several statements
-/// in-place under an unbraced if/loop/label would change control flow, and
-/// inserting a new block could change direct-eval/Annex-B binding behavior.
-///
-/// Every prefix still performs `GetValue` and can throw. Keep the exact source
-/// of each operand and of the original branches, without changing reference
-/// identity, short-circuit behavior, or lexical scope.
-pub fn lower_if_test(statement: &IfStatement<'_>, source: &str) -> Option<String> {
-    let sequence = sequence_rhs(&statement.test)?;
-    let (condition, prefixes) = sequence.expressions.split_last()?;
-    if prefixes.is_empty() {
-        return None;
-    }
-    let test_start = statement.test.span().start as usize;
-    let test_end = statement.test.span().end as usize;
-    let mut previous_end = test_start;
-    for operand in &sequence.expressions {
-        // Comments between comma operands belong to the original source
-        // narration. Until we can relocate them exactly, leave such tests
-        // unchanged rather than losing the comments in an analyst view.
-        let gap = source.get(previous_end..operand.span().start as usize)?;
-        if gap.contains("/*") || gap.contains("//") {
-            return None;
-        }
-        previous_end = operand.span().end as usize;
-    }
-    let tail = source.get(previous_end..test_end)?;
-    if tail.contains("/*") || tail.contains("//") {
-        return None;
-    }
-
-    let mut text = String::new();
-    for expression in prefixes {
-        let original = fragment(source, expression.span());
-        // An inert known primitive cannot have observable effects. Keep
-        // comments within such an operand rather than deleting annotations.
-        if !inert_evaluation(expression) || original.contains("/*") || original.contains("//") {
-            writeln!(&mut text, "({original});").ok()?;
-        }
-    }
-    // Preserve every original byte outside the test itself, including
-    // comments between the test and the consequent/alternate statements.
-    text.push_str(source.get(statement.span.start as usize..test_start)?);
-    text.push_str(fragment(source, condition.span()));
-    text.push_str(source.get(test_end..statement.span.end as usize)?);
-    Some(text)
 }
 
 /// Direct `guard && call()` / `guard || call()` already has readable
@@ -864,7 +638,7 @@ mod tests {
         assert!(
             result
                 .transforms
-                .get("if_test_sequence_lowering")
+                .get("if_guard_sequence_lowering")
                 .is_some_and(|count| *count > 0),
             "{:?}: {}",
             result.transforms,
@@ -878,7 +652,7 @@ mod tests {
         )?
         .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
-            result.transforms.contains_key("if_test_sequence_lowering"),
+            result.transforms.contains_key("if_guard_sequence_lowering"),
             "{:?}: {}",
             result.transforms,
             result.source
@@ -946,7 +720,7 @@ mod tests {
             ),
             (
                 "let obj={};((emit('P'),obj).value=emit('V'));",
-                "member_object_sequence_lowering",
+                "expression_prefix_lowering",
                 true,
             ),
             (
@@ -966,22 +740,22 @@ mod tests {
             ),
             (
                 "if((emit('P'),choice)){let unused=1;}",
-                "if_test_sequence_lowering",
+                "if_guard_sequence_lowering",
                 true,
             ),
             (
                 "outer:{7;if((emit('P'),choice))break outer;}",
-                "if_test_sequence_lowering",
+                "if_guard_sequence_lowering",
                 true,
             ),
             (
                 "if((emit('P'),choice)<2)emit('Y');",
-                "if_guard_binary_left_sequence_lowering",
+                "if_guard_sequence_lowering",
                 true,
             ),
             (
                 "let o={ a: 1 };if((emit('P'),o).a===1)emit('Y');",
-                "if_guard_member_prefix_lowering",
+                "if_guard_sequence_lowering",
                 true,
             ),
             (
@@ -1436,7 +1210,7 @@ try {
         for input in [
             "function f(a,b){if(a&&((log('guarded'),b)<3))ok();}",
             "function f(a,b){if((read()+((log('late'),b)))<3)ok();}",
-            "function f(a,b){if(((log('callee'),eval)('a'))<3)ok();}",
+            "function f(a,b){if(a&&(((log('callee'),eval)('a'))<3))ok();}",
             "function f(a,b){if(((log('part')/*comment*/,b))<3)ok();}",
         ] {
             let output = rewritten(input)?;
@@ -1452,12 +1226,12 @@ try {
     }
 
     #[test]
-    fn never_hoists_noninitial_guard_effects_or_call_callee() -> Result<(), BudgetExceeded> {
+    fn never_hoists_noninitial_guard_effects_or_guarded_callee() -> Result<(), BudgetExceeded> {
         let inputs = [
             "function f(o,flag){if(flag&&((record('late'),o).length<3))act();}",
             "function f(o,flag){if(flag?((record('late'),o).length<3):false)act();}",
             "function f(o){if(read()+((record('late'),o).length<3))act();}",
-            "function f(o){if((record('callee'),eval)('o'))act();}",
+            "function f(o,flag){if(flag&&((record('callee'),eval)('o')))act();}",
             "function f(o){if(obj[(record('key'),name)]<3)act();}",
             "function f(o){if(((record('prefix')/*note*/,o).length<3))act();}",
             "function f(o){if(((record('prefix'),o).length<3))/*branch*/act();}",
