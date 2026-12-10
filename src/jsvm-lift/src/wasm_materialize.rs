@@ -88,16 +88,17 @@ fn analyze_module(
 ) -> Result<()> {
     budget.checkpoint()?;
     let bytes = fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
-    let report = wasm_redox::analyze(&bytes, budget)?;
+    let module = wasm_redox::analyze(&bytes, budget)?;
+    let report = module.report();
     budget.checkpoint()?;
-    let wat = wasm_redox::folded_wat(&bytes, budget)?;
+    let wat = module.folded_wat(budget)?;
     budget.checkpoint()?;
-    let deep = wasm_redox::deep_analyze(&bytes, &report, budget)?;
+    let deep = module.deep_analyze(budget)?;
     budget.checkpoint()?;
 
     fs::create_dir_all(output_dir).with_context(|| format!("creating {}", output_dir.display()))?;
     let reports = [
-        crate::report_file::stage_json(&output_dir.join("module.report.json"), &report)?,
+        crate::report_file::stage_json(&output_dir.join("module.report.json"), report)?,
         crate::report_file::stage_text(&output_dir.join("module.readable.wat"), &wat)?,
         crate::report_file::stage_json(&output_dir.join("module.deep.json"), &deep)?,
     ];

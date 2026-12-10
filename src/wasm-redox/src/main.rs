@@ -29,20 +29,21 @@ fn main() -> Result<()> {
         format!("wasm-redox:{}", args.input.display()),
         BudgetLimits::wall_time(Duration::from_secs(180)),
     );
-    let report = wasm_redox::analyze(&bytes, &budget)?;
-    let wat = wasm_redox::folded_wat(&bytes, &budget)?;
+    let module = wasm_redox::analyze(&bytes, &budget)?;
+    let report = module.report();
+    let wat = module.folded_wat(&budget)?;
 
     fs::create_dir_all(&args.output_dir)
         .with_context(|| format!("create {}", args.output_dir.display()))?;
     let report_path = args.output_dir.join("module.report.json");
     let wat_path = args.output_dir.join("module.readable.wat");
 
-    fs::write(&report_path, serde_json::to_vec_pretty(&report)?)
+    fs::write(&report_path, serde_json::to_vec_pretty(report)?)
         .with_context(|| format!("write {}", report_path.display()))?;
     fs::write(&wat_path, wat).with_context(|| format!("write {}", wat_path.display()))?;
 
     if !args.skip_deep {
-        let deep = wasm_redox::deep_analyze(&bytes, &report, &budget)?;
+        let deep = module.deep_analyze(&budget)?;
         let deep_path = args.output_dir.join("module.deep.json");
         fs::write(&deep_path, serde_json::to_vec_pretty(&deep)?)
             .with_context(|| format!("write {}", deep_path.display()))?;
