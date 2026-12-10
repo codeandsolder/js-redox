@@ -679,6 +679,9 @@ where
                     truthiness: facts.truthiness.map(|value| !value),
                 })),
                 "void" => of_type(ResultTypes::UNDEFINED),
+                "delete" if crate::trivial_loops::inherently_value(&unary.argument) => {
+                    with_truthiness(ResultTypes::BOOLEAN, true)
+                }
                 "typeof" => with_truthiness(ResultTypes::STRING, true),
                 "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
                     of_type(ResultTypes::NUMBER)
@@ -901,6 +904,14 @@ where
     F: Fn(&Expression<'a>) -> Option<Value>,
 {
     let op = v.operator.as_str();
+    if op == "delete" {
+        // DeleteBinding and DeleteProperty consume References, not values.
+        // A non-Reference operand always yields true after normal evaluation.
+        return (crate::trivial_loops::inherently_value(&v.argument)
+            && (inert_literal_value(&v.argument)
+                || eval_with_resolver(&v.argument, resolve).is_some()))
+        .then_some(Value::Bool(true));
+    }
     if op == "!" {
         return known_bool_with_resolver(&v.argument, resolve).map(|x| Value::Bool(!x));
     }
@@ -1310,6 +1321,15 @@ mod tests {
             ("typeof ([], 2 ** 1.5)", Some(r#""number""#)),
             ("void (2 ** 1.5)", Some("void 0")),
             ("void (1n)", Some("void 0")),
+            ("delete (2 ** 1.5)", Some("true")),
+            ("delete (true ? {} : effect())", Some("true")),
+            ("delete (0, /x/)", Some("true")),
+            ("typeof (delete ({}))", Some(r#""boolean""#)),
+            ("delete (1n / 0n)", None),
+            ("delete (0, missing)", None),
+            ("delete (obj.x)", None),
+            ("delete (obj?.x)", None),
+            ("delete missing", None),
             ("void `value=${1n}`", Some("void 0")),
             ("void [2 ** 1.5]", Some("void 0")),
             ("!(/x/)", Some("false")),

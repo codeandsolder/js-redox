@@ -233,8 +233,13 @@ fn evaluate_conditional(
 
 fn evaluate_unary(expr: &Expression<'_>, unary: &oxc_ast::ast::UnaryExpression<'_>) -> Evaluation {
     let op = unary.operator.as_str();
-    // delete consumes a Reference rather than only its GetValue.
     if op == "delete" {
+        // A Reference may trigger DeleteBinding, a proxy trap or a property
+        // deletion. A value operand performs its original evaluation, then
+        // delete returns true; preserve every effect and abrupt completion.
+        if crate::trivial_loops::inherently_value(&unary.argument) {
+            return Evaluation::exact(Value::Bool(true), evaluate(&unary.argument).discarded());
+        }
         return Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::BOOLEAN));
     }
     let argument = evaluate(&unary.argument);
@@ -546,6 +551,36 @@ mod tests {
             "delete-value",
             "let o={x:1};emit('result',delete (void emit('prefix', choice)?emit('dead-branch',0):o.x));emit('still',o.x);",
             Some("dead-branch"),
+        ),
+        (
+            "delete-value-guard",
+            "let o={get x(){emit('getter',choice);if(choice)throw -0;return 1;}};emit('result',delete (0,o.x)?emit('selected',7):emit('dead-branch',0));",
+            Some("dead-branch"),
+        ),
+        (
+            "delete-optional-call",
+            "let o=choice?{m(){emit('call',choice);return 1;}}:null;emit('result',delete o?.m()?emit('selected',7):emit('dead-branch',0));",
+            Some("dead-branch"),
+        ),
+        (
+            "delete-unbound-value",
+            "try{emit('result',delete (0,missingBinding)?7:emit('dead-branch',0));}catch(e){emit('caught',e.name);}",
+            Some("dead-branch"),
+        ),
+        (
+            "delete-optional-member",
+            "let o=choice?{x:1}:null;emit('result',delete o?.x?emit('yes',1):emit('no',0));emit('still',o?.x);",
+            None,
+        ),
+        (
+            "delete-proxy-reference",
+            "let o=new Proxy({x:1},{deleteProperty(t,k){emit('trap',k);return choice;}});emit('result',delete (o.x)?emit('yes',1):emit('no',0));emit('still',o.x);",
+            None,
+        ),
+        (
+            "delete-binding",
+            "function f(){let x=1;emit('result',delete (x)?emit('yes',1):emit('no',0));emit('still',x);}f();",
+            None,
         ),
         (
             "anonymous-function-name",
