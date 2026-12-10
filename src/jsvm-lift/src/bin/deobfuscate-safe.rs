@@ -3563,8 +3563,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn source_tree_layouts_long_original_helper_without_deep_calls() -> Result<()> {
+    fn long_original_helper_fixture(nested: bool) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("source");
         let output = temp.path().join("readable");
@@ -3575,8 +3574,13 @@ mod tests {
             .map(|(index, name)| format!("U.{name}={index}"))
             .collect::<Vec<_>>()
             .join(",");
+        let expression = if nested {
+            format!("U.result=({assignments})")
+        } else {
+            format!("({assignments})")
+        };
         let original_source =
-            format!("function root(){{const init=function(U){{return ({assignments});}};}}");
+            format!("function root(){{const init=function(U){{return {expression};}};}}");
         fs::write(&original, &original_source)?;
         fs::write(
             input.join("handler.js"),
@@ -3606,9 +3610,38 @@ mod tests {
             .file_stem()
             .and_then(|value| value.to_str())
             .ok_or_else(|| anyhow::anyhow!("missing helper stem"))?;
-        let layout = fs::read_to_string(folder.join(format!("expression-layouts/{stem}.js")))?;
-        assert!(layout.lines().count() > 10, "{layout}");
-        assert!(fs::read_to_string(folder.join("expression-layouts/README.md"))?.contains(stem));
+        let helper_source = fs::read_to_string(folder.join(helper))?;
+        let layout_path = folder.join(format!("expression-layouts/{stem}.js"));
+        let readable = if nested {
+            let layout = fs::read_to_string(&layout_path)?;
+            assert!(
+                fs::read_to_string(folder.join("expression-layouts/README.md"))?.contains(stem)
+            );
+            layout
+        } else {
+            // Terminal recovery has already made this helper readable.
+            // A duplicate, unchanged presentation artifact is unnecessary.
+            assert!(!layout_path.exists());
+            let compact: String = helper_source
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            assert!(
+                compact.contains("return(U.z=25)") || compact.contains("returnU.z=25"),
+                "{helper_source}"
+            );
+            helper_source
+        };
+        assert!(readable.lines().count() > 10, "{readable}");
+        let compact: String = readable.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let mut remaining = compact.as_str();
+        for (index, name) in ('a'..='z').enumerate() {
+            let assignment = format!("U.{name}={index}");
+            let (_, tail) = remaining.split_once(&assignment).ok_or_else(|| {
+                anyhow::anyhow!("missing ordered assignment {assignment}: {readable}")
+            })?;
+            remaining = tail;
+        }
         assert!(!folder.join(format!("call-spines/{stem}.md")).exists());
         assert_eq!(
             fs::read_to_string(folder.join("original.js"))?,
@@ -3616,6 +3649,16 @@ mod tests {
         );
         assert!(fs::read_to_string(output.join("handler.js"))?.contains("init(U)"));
         Ok(())
+    }
+
+    #[test]
+    fn source_tree_layouts_long_original_helper_without_deep_calls() -> Result<()> {
+        long_original_helper_fixture(true)
+    }
+
+    #[test]
+    fn source_tree_recovers_long_terminal_helper_without_duplicate_layout() -> Result<()> {
+        long_original_helper_fixture(false)
     }
 
     #[test]
