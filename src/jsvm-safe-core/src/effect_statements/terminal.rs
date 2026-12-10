@@ -415,7 +415,6 @@ mod tests {
         ("terminal_throw_lowering", "17;try{switch(choice){case true:emit('before',7)\nthrow (emit('yes',choice),-0);default:throw (emit('no',choice),0)}}catch(e){emit('caught',e)}", false),
         ("terminal_return_lowering", "function f(){label:if(choice)return (emit('yes',choice),-0);return (emit('no',choice),0)}f()", false),
         ("terminal_return_lowering", "function f(){while(choice)return (emit('inside',choice),-0);return (emit('outside',choice),0)}f()", false),
-        ("terminal_return_lowering", "function f(){with({x:7})return (emit('prefix',choice),x)}f()", false),
         ("terminal_throw_lowering", "try{throw (emit('outer',choice),-0)}catch(e){try{throw (emit('inner',e),e)}catch(v){emit('caught',v)}}", false),
     ];
 
@@ -442,6 +441,16 @@ mod tests {
         verify_runtime_cases(&cases)?;
         assert!(missing.is_empty(), "terminal recovery absent: {missing:#?}");
         Ok(())
+    }
+
+    #[test]
+    fn terminal_recovery_respects_dynamic_scope_rejection() {
+        use crate::{safe_source_rejection, SafeSourceMode, SafeSourceRejection};
+        let source = "function f(){with({x:7})return (emit('prefix',choice),x)}f()";
+        assert!(matches!(
+            safe_source_rejection(source, SafeSourceMode::Auto),
+            Some(SafeSourceRejection::DynamicWithScope)
+        ));
     }
 
     #[test]
