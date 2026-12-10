@@ -399,6 +399,33 @@ impl<'a> Visit<'a> for WrapperLinkCollector<'_> {
     }
 }
 
+fn index_wrapper_links(
+    program: &oxc_ast::ast::Program<'_>,
+    scoping: &Scoping,
+    origins: &kernel::ArgumentOrigins<'_>,
+    budget: &kernel::RecognitionBudget,
+) -> Result<HashMap<ScopeId, Vec<WrapperLink>>, BudgetExceeded> {
+    let mut wrapper_collector = WrapperLinkCollector {
+        scoping,
+        origins,
+        links: Vec::new(),
+    };
+    wrapper_collector.visit_program(program);
+    budget.finish()?;
+    let mut wrapper_links = HashMap::<_, Vec<_>>::new();
+    for link in wrapper_collector.links {
+        if !budget.poll(1) {
+            break;
+        }
+        wrapper_links
+            .entry(owning_function_scope(scoping, link.scope))
+            .or_default()
+            .push(link);
+    }
+    budget.finish()?;
+    Ok(wrapper_links)
+}
+
 #[derive(Debug, Clone)]
 struct DecoderCandidate {
     decoder: String,
@@ -832,29 +859,12 @@ fn base91_collect_iteration_proofs(
         &recognition_budget,
     );
     recognition_budget.finish()?;
-    let mut wrapper_collector = WrapperLinkCollector {
-        scoping,
-        origins: &origins,
-        links: Vec::new(),
-    };
-    wrapper_collector.visit_program(program);
-    recognition_budget.finish()?;
+    let wrapper_links = index_wrapper_links(program, scoping, &origins, &recognition_budget)?;
     let functions_by_symbol = function_collector
         .functions
         .iter()
         .map(|function| (function.symbol, function))
         .collect();
-    let mut wrapper_links = HashMap::<_, Vec<_>>::new();
-    for link in wrapper_collector.links {
-        if !recognition_budget.poll(1) {
-            break;
-        }
-        wrapper_links
-            .entry(owning_function_scope(scoping, link.scope))
-            .or_default()
-            .push(link);
-    }
-    recognition_budget.finish()?;
     let discovery = DecoderDiscoveryContext {
         source,
         scoping,

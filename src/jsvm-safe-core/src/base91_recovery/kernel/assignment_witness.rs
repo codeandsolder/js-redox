@@ -31,6 +31,36 @@ pub(super) enum WitnessPolicy<'s> {
     },
 }
 
+/// Must-value fact: a possible different write kills the fact, while
+/// a guaranteed matching write can establish it again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReachingValue {
+    Unknown,
+    Expected,
+}
+
+impl ReachingValue {
+    const fn from_match(matches: bool) -> Self {
+        if matches {
+            Self::Expected
+        } else {
+            Self::Unknown
+        }
+    }
+
+    const fn observe(&mut self, matches: bool, guaranteed: bool) {
+        if !matches {
+            *self = Self::Unknown;
+        } else if guaranteed {
+            *self = Self::Expected;
+        }
+    }
+
+    const fn is_expected(self) -> bool {
+        matches!(self, Self::Expected)
+    }
+}
+
 struct AssignmentWitness<'s, F> {
     constants: Constants<'s>,
     aliases: &'s ReceiverAliases,
@@ -40,8 +70,8 @@ struct AssignmentWitness<'s, F> {
     direct_loop: bool,
     policy: WitnessPolicy<'s>,
     guaranteed: HashSet<Span>,
-    matched: bool,
-    dependency_matches: bool,
+    value: ReachingValue,
+    dependency_value: ReachingValue,
     invalid_in_loop: bool,
 }
 
@@ -67,8 +97,10 @@ where
             direct_loop,
             policy,
             guaranteed: HashSet::new(),
-            matched: false,
-            dependency_matches: matches!(policy, WitnessPolicy::StableDependentInput { source, argument } if source == argument),
+            value: ReachingValue::Unknown,
+            dependency_value: ReachingValue::from_match(
+                matches!(policy, WitnessPolicy::StableDependentInput { source, argument } if source == argument),
+            ),
             invalid_in_loop: false,
         }
     }
@@ -91,14 +123,13 @@ where
                 // Even matching writes can change the cached input if the
                 // source itself changes. Keep the loop's input cells stable.
                 self.invalid_in_loop = true;
-            } else if !value_matches {
-                self.matched = false;
-            } else if direct && self.guaranteed.contains(&span) {
-                self.matched = true;
+            } else {
+                self.value
+                    .observe(value_matches, direct && self.guaranteed.contains(&span));
             }
         } else if value_matches {
             // Different dispatcher cases need a separate control proof.
-            self.matched = true;
+            self.value = ReachingValue::Expected;
         }
     }
 
@@ -109,7 +140,7 @@ where
         mut constants: Constants<'_>,
         direct: bool,
     ) {
-        let matches = (self.dependency().is_none() || self.dependency_matches)
+        let matches = (self.dependency().is_none() || self.dependency_value.is_expected())
             && (self.predicate)(&mut constants, value)
             && constants.unique();
         self.record(span, matches, direct);
@@ -154,10 +185,9 @@ where
     fn record_dependency(&mut self, span: Span, value_matches: bool, direct: bool) {
         if span.start >= self.loop_span.start {
             self.invalid_in_loop = true;
-        } else if !value_matches {
-            self.dependency_matches = false;
-        } else if direct && self.guaranteed.contains(&span) {
-            self.dependency_matches = true;
+        } else {
+            self.dependency_value
+                .observe(value_matches, direct && self.guaranteed.contains(&span));
         }
         // A length known to describe the original argument stays valid
         // even while its source cell temporarily holds another value.
@@ -169,7 +199,7 @@ where
             return false;
         };
         from_argument(constants, value, argument)
-            || (self.dependency_matches
+            || (self.dependency_value.is_expected()
                 && super::final_byte::matches_place(constants, value, source))
     }
 
@@ -351,14 +381,14 @@ pub(super) fn assignment_witness(
         scanner.visit_statement(statement);
         scanner.guaranteed.clear();
     }
-    (scanner.matched
+    (scanner.value.is_expected()
         && !scanner.invalid_in_loop
-        && (scanner.dependency().is_none() || scanner.dependency_matches))
-        .then_some(if scanner.direct_loop {
-            EvidenceStrength::Direct
-        } else {
-            EvidenceStrength::Conditional
-        })
+        && (scanner.dependency().is_none() || scanner.dependency_value.is_expected()))
+    .then_some(if scanner.direct_loop {
+        EvidenceStrength::Direct
+    } else {
+        EvidenceStrength::Conditional
+    })
 }
 
 /// Check that the input iteration body does not explicitly change any of
