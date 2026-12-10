@@ -143,6 +143,7 @@ impl Base91Recovery {
                     "iteration": decoder.iteration,
                     "status": "conditional",
                     "index_evidence": decoder.index_evidence.name(),
+                    "lookup_evidence": decoder.lookup_evidence.name(),
                     "assumptions": ["ordinary_array_intrinsics_and_prototype_reads", "recognized_base91_transform_semantics"],
                 })
             })

@@ -1,5 +1,5 @@
 mod kernel;
-pub use kernel::IndexEvidence as Base91IndexEvidence;
+pub use kernel::{IndexEvidence as Base91IndexEvidence, LookupEvidence as Base91LookupEvidence};
 
 use crate::base91::Base91Alphabet;
 use crate::binding_facts::BindingFacts;
@@ -37,6 +37,7 @@ pub struct Base91DecoderProof {
     pub replacements: usize,
     pub iteration: usize,
     pub index_evidence: Base91IndexEvidence,
+    pub lookup_evidence: Base91LookupEvidence,
 }
 
 /// Per-pass accounting: preflight-skipped passes cannot claim rewrites.
@@ -406,6 +407,7 @@ struct DecoderCandidate {
     scope_start: usize,
     scope_end: usize,
     index_evidence: kernel::IndexEvidence,
+    lookup_evidence: kernel::LookupEvidence,
 }
 
 struct DecoderDiscoveryContext<'a> {
@@ -460,7 +462,7 @@ fn discover_decoder_candidate(
             && context
                 .recognition
                 .transforms
-                .contains(&link.transform_symbol)
+                .contains_key(&link.transform_symbol)
     });
     let link = links.next()?;
     if link.provider_symbol != Some(provider.provider_symbol) {
@@ -485,13 +487,7 @@ fn discover_decoder_candidate(
                 .facts
                 .binding_has_stable_value(context.scoping, function.symbol)
     })?;
-    if !context
-        .recognition
-        .transforms
-        .contains(&transform_fn.symbol)
-    {
-        return None;
-    }
+    let lookup_evidence = *context.recognition.transforms.get(&transform_fn.symbol)?;
     let mut alphabets = context
         .string_values
         .iter()
@@ -521,6 +517,7 @@ fn discover_decoder_candidate(
         scope_start,
         scope_end,
         index_evidence,
+        lookup_evidence,
     })
 }
 
@@ -711,6 +708,7 @@ impl Base91IterationPlan {
                     replacements: count,
                     iteration,
                     index_evidence: decoder.index_evidence,
+                    lookup_evidence: decoder.lookup_evidence,
                 })
             })
             .collect();
@@ -1448,6 +1446,51 @@ mod tests {
             assert!(
                 !recovered.transforms.contains_key("base91_decoder_call"),
                 "{declaration}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_requires_lookup_result_to_supply_the_digit() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "const other=alphabet.indexOf(ch); const c=0;",
+            ),
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "alphabet.indexOf(ch); const c=0;",
+            ),
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "const c=alphabet.indexOf(ch,1);",
+            ),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        for source in [
+            original.clone(),
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "let c; c=alphabet.indexOf(ch);",
+            ),
+        ] {
+            let recovered = recover_fixture(&source)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.lookup_evidence == Base91LookupEvidence::AssignedDigit)
             );
         }
         Ok(())

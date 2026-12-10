@@ -5,7 +5,10 @@
 //! establish compatible constant-table values, not reaching state.
 
 mod argument;
+mod lookup;
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
+pub use lookup::LookupEvidence;
+use lookup::{LookupAssignments, ReceiverAliases};
 
 use crate::numeric::exact_i64;
 use crate::value_eval::{Value, canonical_array_index, eval_with_resolver};
@@ -13,7 +16,7 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BinaryExpression,
     CallExpression, ComputedMemberExpression, ConditionalExpression, DoWhileStatement, Expression,
     ForOfStatement, ForStatement, Function, IdentifierReference, IfStatement, ReturnStatement,
-    Statement, StaticMemberExpression, UnaryExpression, WhileStatement,
+    Statement, StaticMemberExpression, UnaryExpression, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -426,7 +429,6 @@ fn target_witness(
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Operation {
-    Lookup,
     InvalidDigitGuard,
     FirstDigit,
     Pair,
@@ -443,6 +445,7 @@ struct Kernel<'s> {
     constants: Constants<'s>,
     operations: HashSet<Operation>,
     witnesses: Vec<Witness>,
+    lookups: LookupAssignments,
 }
 
 impl Kernel<'_> {
@@ -474,28 +477,27 @@ impl Kernel<'_> {
         }
     }
 
-    fn consistent_state(&self) -> bool {
+    fn digit_identity(&self) -> Option<(BindingIdentity, Option<String>)> {
         let mut roles = HashMap::new();
         for (role, witness) in &self.witnesses {
-            let Some(place) = self.constants.resolved_place(witness) else {
-                return false;
-            };
+            let place = self.constants.resolved_place(witness)?;
             if let Some(previous) = roles.insert(*role, place.clone())
                 && previous != place
             {
-                return false;
+                return None;
             }
         }
         // The digit and three independent state cells cannot share a
         // property or variable, even if the operations look plausible.
-        roles.len() == 4 && roles.values().collect::<HashSet<_>>().len() == roles.len()
+        if roles.len() != 4 || roles.values().collect::<HashSet<_>>().len() != roles.len() {
+            return None;
+        }
+        roles.remove(&StateRole::Digit)
     }
 
-    fn recognized(&self) -> bool {
-        self.constants.unique()
-            && self.consistent_state()
-            && [
-                Operation::Lookup,
+    fn evidence(&self, aliases: &ReceiverAliases) -> Option<LookupEvidence> {
+        if !self.constants.unique()
+            || ![
                 Operation::InvalidDigitGuard,
                 Operation::FirstDigit,
                 Operation::Pair,
@@ -509,6 +511,11 @@ impl Kernel<'_> {
             ]
             .iter()
             .all(|operation| self.operations.contains(operation))
+        {
+            return None;
+        }
+        self.lookups
+            .evidence(&self.constants, aliases, &self.digit_identity()?)
     }
 }
 
@@ -521,9 +528,6 @@ impl<'a> Visit<'a> for Kernel<'_> {
         if let [argument] = call.arguments.as_slice()
             && let Some(argument) = argument.as_expression()
         {
-            if method(call, "indexOf") {
-                self.operations.insert(Operation::Lookup);
-            }
             if method(call, "push") {
                 self.observe(Operation::Emit, |constants| {
                     Some(vec![(
@@ -575,12 +579,20 @@ impl<'a> Visit<'a> for Kernel<'_> {
             "-=" => self.observe(Operation::Decrement, |constants| {
                 target_witness(constants, assignment, 8, StateRole::BitCount)
             }),
-            "=" => self.observe(Operation::Reset, |constants| {
-                target_witness(constants, assignment, -1, StateRole::Pending)
-            }),
+            "=" => {
+                self.lookups.assignment(&self.constants, assignment);
+                self.observe(Operation::Reset, |constants| {
+                    target_witness(constants, assignment, -1, StateRole::Pending)
+                });
+            }
             _ => {}
         }
         walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        self.lookups.declaration(declarator);
+        walk::walk_variable_declarator(self, declarator);
     }
 
     fn visit_if_statement(&mut self, statement: &IfStatement<'a>) {
@@ -606,7 +618,6 @@ impl<'a> Visit<'a> for Kernel<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum FunctionWitness {
-    Kernel,
     FinalCheck,
     Typeof,
     Return,
@@ -615,17 +626,19 @@ enum FunctionWitness {
 #[derive(Default)]
 struct FunctionEvidence {
     symbol: Option<SymbolId>,
+    kernel: Option<LookupEvidence>,
     witnesses: HashSet<FunctionWitness>,
 }
 
 #[derive(Default)]
 pub(super) struct Recognition {
-    pub(super) transforms: HashSet<SymbolId>,
+    pub(super) transforms: HashMap<SymbolId, LookupEvidence>,
     pub(super) wrappers: HashSet<SymbolId>,
 }
 
 struct Collector<'s> {
     constants: Constants<'s>,
+    aliases: ReceiverAliases,
     frames: Vec<FunctionEvidence>,
     recognition: Recognition,
 }
@@ -635,7 +648,7 @@ impl Collector<'_> {
         if self
             .frames
             .last()
-            .is_none_or(|frame| frame.witnesses.contains(&FunctionWitness::Kernel))
+            .is_none_or(|frame| frame.kernel.is_some())
         {
             return;
         }
@@ -643,12 +656,13 @@ impl Collector<'_> {
             constants: self.constants.clone(),
             operations: HashSet::new(),
             witnesses: Vec::new(),
+            lookups: LookupAssignments::default(),
         };
         kernel.visit_statement(body);
-        if kernel.recognized()
+        if let Some(evidence) = kernel.evidence(&self.aliases)
             && let Some(frame) = self.frames.last_mut()
         {
-            frame.witnesses.insert(FunctionWitness::Kernel);
+            frame.kernel = Some(evidence);
         }
     }
 
@@ -656,15 +670,22 @@ impl Collector<'_> {
         let Some(frame) = self.frames.pop() else {
             return;
         };
-        if frame.witnesses.contains(&FunctionWitness::Kernel)
+        if let Some(evidence) = frame.kernel
             && frame.witnesses.contains(&FunctionWitness::FinalCheck)
         {
-            self.recognition.transforms.extend(frame.symbol);
             // Flattened transforms may delegate the loop to a nested
             // generator. Keep this as recognition, not reachability proof.
-            self.recognition
-                .transforms
-                .extend(self.frames.iter().filter_map(|frame| frame.symbol));
+            for symbol in frame
+                .symbol
+                .into_iter()
+                .chain(self.frames.iter().filter_map(|frame| frame.symbol))
+            {
+                self.recognition
+                    .transforms
+                    .entry(symbol)
+                    .and_modify(|previous| *previous = previous.combine(evidence))
+                    .or_insert(evidence);
+            }
         }
         if frame.witnesses.contains(&FunctionWitness::Typeof)
             && frame.witnesses.contains(&FunctionWitness::Return)
@@ -746,8 +767,10 @@ pub(super) fn recognize(
     scoping: &Scoping,
     tables: &Tables,
 ) -> Recognition {
+    let constants = Constants::new(scoping, tables);
     let mut collector = Collector {
-        constants: Constants::new(scoping, tables),
+        aliases: ReceiverAliases::analyze(program, &constants),
+        constants,
         frames: Vec::new(),
         recognition: Recognition::default(),
     };
