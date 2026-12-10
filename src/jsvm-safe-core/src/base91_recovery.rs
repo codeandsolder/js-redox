@@ -1,3 +1,5 @@
+mod kernel;
+
 use crate::base91::Base91Alphabet;
 use crate::binding_facts::BindingFacts;
 use crate::control_flow::collect_reference_spans;
@@ -8,33 +10,18 @@ use crate::execution_regions::{
 use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
 use crate::rewrite::{Counts, Replacement, prepare_validated};
 use crate::string_exposure::{
-    ArrayUseInventory, confined_array_read_values, expose_static_strings_validated,
+    ArrayUseInventory, conditional_constant_tables, confined_array_read_values,
+    expose_static_strings_validated,
 };
 use crate::value_eval::{Value, string_literal_value};
 use crate::{array_element, statically_resolved_symbol};
-use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
+use oxc_ast::ast::{Argument, AssignmentTarget, Expression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{SourceType, Span};
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
-use regex::{Captures, Regex};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
-
-const IDENT: &str = r"[A-Za-z_$][A-Za-z0-9_$]*";
-const NUM: &str = r"(?:0[xX][0-9A-Fa-f]+|\d+)";
-const SIGNATURE: [&str; 10] = [
-    ".indexOf(",
-    ".push(",
-    "*91",
-    "&8191",
-    ">88?13:14",
-    "&255",
-    ">>=8",
-    "-=8",
-    "=-1",
-    ">-1",
-];
 
 #[derive(Debug, Clone)]
 pub struct Base91DecoderProof {
@@ -305,53 +292,6 @@ impl<'a> Visit<'a> for ProviderCollector<'_> {
     }
 }
 
-#[derive(Default)]
-struct SimpleArrayCollector {
-    arrays: HashMap<String, Vec<Value>>,
-}
-
-impl<'a> Visit<'a> for SimpleArrayCollector {
-    fn visit_variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'a>) {
-        for item in &declaration.declarations {
-            let BindingPattern::BindingIdentifier(id) = &item.id else {
-                continue;
-            };
-            let Some(Expression::ArrayExpression(array)) = &item.init else {
-                continue;
-            };
-            let Some(values) = array
-                .elements
-                .iter()
-                .map(array_element)
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            if !values.is_empty() {
-                self.arrays.insert(id.name.to_string(), values);
-            }
-        }
-        walk::walk_variable_declaration(self, declaration);
-    }
-}
-
-fn fragment(source: &str, span: Span) -> &str {
-    source
-        .get(span.start as usize..(span.end as usize).min(source.len()))
-        .unwrap_or_default()
-}
-
-fn function_body<'a>(source: &'a str, function: &FunctionInfo) -> &'a str {
-    let text = fragment(source, function.span);
-    let Some(start) = text.find('{') else {
-        return text;
-    };
-    let Some(end) = text.rfind('}') else {
-        return text;
-    };
-    text.get(start + 1..end).unwrap_or(text)
-}
-
 fn function_scope_span(
     scoping: &Scoping,
     scope_spans: &HashMap<ScopeId, Span>,
@@ -364,221 +304,6 @@ fn function_scope_span(
     scope_spans
         .get(&scope)
         .map(|span| (span.start as usize, span.end as usize))
-}
-
-fn parse_number(text: &str) -> Option<i64> {
-    let text = text.trim();
-    text.strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .map_or_else(
-            || text.parse().ok(),
-            |value| i64::from_str_radix(value, 16).ok(),
-        )
-}
-
-fn value_text(value: &Value) -> Option<String> {
-    value.render()
-}
-
-fn substitute_simple_array_literals(text: &str, arrays: &HashMap<String, Vec<Value>>) -> String {
-    let mut out = text.to_string();
-    for (name, values) in arrays {
-        let Ok(pattern) = Regex::new(&format!(r"\b{}\s*\[\s*({NUM})\s*\]", regex::escape(name)))
-        else {
-            continue;
-        };
-        out = pattern
-            .replace_all(&out, |captures: &Captures<'_>| {
-                let Some(index) = captures
-                    .get(1)
-                    .and_then(|value| parse_number(value.as_str()))
-                else {
-                    return captures[0].to_string();
-                };
-                let Ok(index) = usize::try_from(index) else {
-                    return captures[0].to_string();
-                };
-                values
-                    .get(index)
-                    .and_then(value_text)
-                    .unwrap_or_else(|| captures[0].to_string())
-            })
-            .into_owned();
-    }
-    out
-}
-
-fn base91_signature_matches(text: &str) -> bool {
-    let compact = text
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect::<String>();
-    SIGNATURE.iter().all(|fragment| compact.contains(fragment))
-}
-
-fn normalize_affine_signs(text: &str) -> String {
-    let plus_minus = Regex::new(&format!(r"\+\s*-\s*({NUM})")).ok();
-    let minus_minus = Regex::new(&format!(r"-\s*-\s*({NUM})")).ok();
-    let out = plus_minus.as_ref().map_or_else(
-        || text.to_string(),
-        |re| re.replace_all(text, "-$1").into_owned(),
-    );
-    minus_minus.as_ref().map_or_else(
-        || out.clone(),
-        |re| re.replace_all(&out, "+$1").into_owned(),
-    )
-}
-
-fn parse_affine_ref(text: &str) -> Option<(String, String, i64)> {
-    let pattern = Regex::new(&format!(
-        r"^\s*({IDENT})\s*\[\s*({IDENT})\s*(?:([+-])\s*({NUM}))?\s*\]\s*$"
-    ))
-    .ok()?;
-    let captures = pattern.captures(text)?;
-    let mut offset = captures
-        .get(4)
-        .and_then(|value| parse_number(value.as_str()))
-        .unwrap_or(0);
-    if captures.get(3).is_some_and(|value| value.as_str() == "-") {
-        offset = -offset;
-    }
-    Some((captures[1].to_string(), captures[2].to_string(), offset))
-}
-
-fn substitute_affine_array_state(
-    text: &str,
-    array_name: &str,
-    state_name: &str,
-    base: i64,
-    values: &[Value],
-) -> String {
-    let Ok(pattern) = Regex::new(&format!(
-        r"\b{}\s*\[\s*{}\s*(?:([+-])\s*({NUM}))?\s*\]",
-        regex::escape(array_name),
-        regex::escape(state_name),
-    )) else {
-        return text.to_string();
-    };
-    pattern
-        .replace_all(text, |captures: &Captures<'_>| {
-            let mut offset = captures
-                .get(2)
-                .and_then(|value| parse_number(value.as_str()))
-                .unwrap_or(0);
-            if captures.get(1).is_some_and(|value| value.as_str() == "-") {
-                offset = -offset;
-            }
-            let Some(index) = base
-                .checked_add(offset)
-                .and_then(|value| usize::try_from(value).ok())
-            else {
-                return captures[0].to_string();
-            };
-            values
-                .get(index)
-                .and_then(value_text)
-                .unwrap_or_else(|| captures[0].to_string())
-        })
-        .into_owned()
-}
-
-fn semantic_affine_base91_signature_matches(
-    text: &str,
-    arrays: &HashMap<String, Vec<Value>>,
-) -> bool {
-    let normalized = normalize_affine_signs(text);
-    let partial = substitute_simple_array_literals(&normalized, arrays);
-    let affine = format!(r"{IDENT}\s*\[\s*{IDENT}\s*(?:[+-]\s*{NUM})?\s*\]");
-    let mut constraints: HashMap<(String, String), HashSet<i64>> = HashMap::new();
-
-    let mut constrain = |reference: &str, expected: i64| -> bool {
-        let Some((array, state, offset)) = parse_affine_ref(reference) else {
-            return false;
-        };
-        let Some(values) = arrays.get(&array) else {
-            return false;
-        };
-        let candidates = values
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| {
-                let expected = u32::try_from(expected).ok().map(f64::from);
-                let matches = expected.is_some_and(|expected| {
-                    crate::numeric::js_number_equal(value.number(), expected)
-                });
-                matches
-                    .then(|| i64::try_from(index).ok()?.checked_sub(offset))
-                    .flatten()
-            })
-            .collect::<HashSet<_>>();
-        if candidates.is_empty() {
-            return false;
-        }
-        let key = (array, state);
-        let entry = constraints.entry(key).or_insert_with(|| candidates.clone());
-        entry.retain(|candidate| candidates.contains(candidate));
-        !entry.is_empty()
-    };
-
-    if let Ok(pattern) = Regex::new(&format!(
-        r"&\s*({affine})\s*\)\s*>\s*88\s*\?\s*({affine})\s*:\s*14"
-    )) && let Some(captures) = pattern.captures(&partial)
-        && (!constrain(&captures[1], 8191) || !constrain(&captures[2], 13))
-    {
-        return false;
-    }
-    if let Ok(pattern) = Regex::new(&format!(r"\.push\s*\([^()]*&\s*({affine})\s*\)")) {
-        for captures in pattern.captures_iter(&partial) {
-            if !constrain(&captures[1], 255) {
-                return false;
-            }
-        }
-    }
-    if let Ok(pattern) = Regex::new(&format!(r">>=\s*({affine})")) {
-        for captures in pattern.captures_iter(&partial) {
-            if !constrain(&captures[1], 8) {
-                return false;
-            }
-        }
-    }
-    if let Ok(pattern) = Regex::new(&format!(r"while\s*\([^)]*>\s*({affine})\s*\)")) {
-        for captures in pattern.captures_iter(&partial) {
-            if !constrain(&captures[1], 7) {
-                return false;
-            }
-        }
-    }
-    if constraints.is_empty() || constraints.values().any(|values| values.len() != 1) {
-        return false;
-    }
-    let mut resolved = normalized;
-    for ((array, state), candidates) in constraints {
-        let Some(base) = candidates.iter().next().copied() else {
-            return false;
-        };
-        let Some(values) = arrays.get(&array) else {
-            return false;
-        };
-        resolved = substitute_affine_array_state(&resolved, &array, &state, base, values);
-    }
-    base91_signature_matches(&substitute_simple_array_literals(&resolved, arrays))
-}
-
-fn affine_base91_signature_matches(body: &str, arrays: &HashMap<String, Vec<Value>>) -> bool {
-    let Some(index_of) = body.find(".indexOf") else {
-        return false;
-    };
-    let start = index_of.saturating_sub(900);
-    let end = (index_of + 1800).min(body.len());
-    let Some(window) = body.get(start..end) else {
-        return false;
-    };
-    semantic_affine_base91_signature_matches(window, arrays)
-}
-
-fn looks_like_base91_decoder(body: &str, arrays: &HashMap<String, Vec<Value>>) -> bool {
-    let resolved = substitute_simple_array_literals(body, arrays);
-    base91_signature_matches(&resolved) || affine_base91_signature_matches(body, arrays)
 }
 
 #[derive(Debug, Clone)]
@@ -670,7 +395,7 @@ struct DecoderDiscoveryContext<'a> {
     calls: &'a HashMap<ScopeId, HashSet<SymbolId>>,
     wrapper_links: &'a [WrapperLink],
     string_values: &'a [StringValue],
-    arrays: &'a HashMap<String, Vec<Value>>,
+    recognition: &'a kernel::Recognition,
 }
 
 /// Associate a confined provider with a lexical decoder and its reachable transform.
@@ -694,8 +419,9 @@ fn discover_decoder_candidate(
     {
         return None;
     }
-    let body = function_body(context.source, decoder);
-    if body.len() > 4096 || !body.contains("typeof") || !body.contains("return") {
+    if decoder.span.end.saturating_sub(decoder.span.start) > 4096
+        || !context.recognition.wrappers.contains(&decoder.symbol)
+    {
         return None;
     }
     let implementation_scopes = reachable_nested_function_scopes(
@@ -726,8 +452,11 @@ fn discover_decoder_candidate(
                 .facts
                 .binding_has_stable_value(context.scoping, function.symbol)
     })?;
-    let transform_body = function_body(context.source, transform_fn);
-    if !looks_like_base91_decoder(transform_body, context.arrays) {
+    if !context
+        .recognition
+        .transforms
+        .contains(&transform_fn.symbol)
+    {
         return None;
     }
     let mut alphabets = context
@@ -992,8 +721,8 @@ fn base91_collect_iteration_proofs(
     };
     provider_collector.visit_program(program);
     budget.checkpoint()?;
-    let mut array_collector = SimpleArrayCollector::default();
-    array_collector.visit_program(program);
+    let arrays = conditional_constant_tables(program, scoping, &facts);
+    let recognition = kernel::recognize(program, scoping, &arrays);
     let mut wrapper_collector = WrapperLinkCollector {
         scoping,
         links: Vec::new(),
@@ -1010,7 +739,7 @@ fn base91_collect_iteration_proofs(
         calls: &call_collector.calls,
         wrapper_links: &wrapper_collector.links,
         string_values: &strings.values,
-        arrays: &array_collector.arrays,
+        recognition: &recognition,
     };
     let assignments = provider_collector
         .providers
@@ -1545,25 +1274,58 @@ mod tests {
     }
 
     #[test]
-    fn affine_signature_requires_unique_expected_constants() {
-        let mut values = vec![Value::Undefined; 24];
-        for (index, value) in [
-            (2, 8.0),
-            (3, 255.0),
-            (14, 7.0),
-            (17, 91.0),
-            (18, 8191.0),
-            (19, 88.0),
-            (20, 13.0),
-            (21, 14.0),
+    fn arithmetic_kernel_requires_consistent_numeric_affine_constants() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let affine = original
+            .replace(
+                "let v=-1, b=0, n=0, out=[];",
+                "const table=[8,255,7,8191,13]; let offset=0; let v=-1, b=0, n=0, out=[];",
+            )
+            .replace("v&8191", "v&table[offset+3]")
+            .replace("?13:14", "?table[offset+4]:14")
+            .replace("b&255", "b&table[offset+1]")
+            .replace("b>>=8", "b>>=table[offset]")
+            .replace("n>7", "n>table[offset+2]");
+        let recovered = recover_fixture(&affine)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        for broken in [
+            affine.replace("8191,13", "8190,13"),
+            affine.replace("8191,13", "8191,'13'"),
+            affine.replace("v&table[offset+3]", "v&table[offset+2]"),
+            affine.replace("let offset=0;", "let offset=0; table[3]=8190;"),
+            affine
+                .replace("v&table[offset+3]", "v&table[offset+3]")
+                .replace("else {", "else { const table=[8,255,7,8190,13];"),
         ] {
-            values[index] = Value::Number(value);
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
         }
-        let arrays = HashMap::from([("c".to_string(), values.clone())]);
-        let window = "alphabet.indexOf(ch); pending += index * 91; bits += (pending & c[s0 + 18]) > 88 ? c[s0 + 20] : 14; out.push(acc & c[s1 + 3]); acc >>= c[s2 + 2]; bits -= 8; pending = -1; while (bits > c[s2 + 14]); if (pending > -1) out.push(acc & 255);";
-        assert!(semantic_affine_base91_signature_matches(window, &arrays));
-        values[18] = Value::Number(8190.0);
-        let broken = HashMap::from([("c".to_string(), values)]);
-        assert!(!semantic_affine_base91_signature_matches(window, &broken));
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_does_not_match_comments_or_strings() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("v+=c*91;", "/* v+=c*91; */ v+=c*90;"),
+            original.replace("b|=v<<n;", "'b|=v<<n;';"),
+            original.replace("b>>=8;", "function unrelated(){b>>=8;}"),
+            original.replace("n-=8;", "/* n-=8; */ n-=7;"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
     }
 }

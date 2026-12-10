@@ -227,6 +227,18 @@ pub fn static_readonly_arrays(
     StaticArraySnapshot::analyze(program, scoping, facts, ArrayReadPolicy::OwnElementsOnly).arrays
 }
 
+/// Candidate constant tables for conditional Base91 recognition. The
+/// recognizer must not mistake the lexical initializer for a reaching
+/// value; runtime array/prototype and dynamic-scope assumptions remain explicit.
+pub(super) fn conditional_constant_tables(
+    program: &oxc_ast::ast::Program<'_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+) -> HashMap<SymbolId, Vec<Value>> {
+    StaticArraySnapshot::analyze(program, scoping, facts, ArrayReadPolicy::OrdinaryArrayReads)
+        .arrays
+}
+
 /// Prove exact own-element values at specific read sites, under the Base91
 /// stage's ordinary array/prototype assumption. Unknown keys participate in
 /// confinement only; dynamic lookup, initialization, out-of-bounds indices,
