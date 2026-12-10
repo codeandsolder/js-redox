@@ -3139,13 +3139,22 @@ mod tests {
             serde_json::from_slice(&fs::read(context_dir.join("context.json"))?)?;
         let original_helper = &context["helpers"][0];
         assert_eq!(original_helper["name"], "modeHandler");
-        assert_eq!(original_helper["single_trip_loops_reflowed"], 1);
+        let original_view = fs::read_to_string(
+            context_dir.join(
+                original_helper["path"]
+                    .as_str()
+                    .context("missing original helper path")?,
+            ),
+        )?;
+        assert!(!original_view.contains("for ("), "{original_view}");
+        assert!(original_view.contains("touch(x)"), "{original_view}");
+        assert!(original_view.contains("return x;"), "{original_view}");
         assert!(original_helper["post_reflow_error"].is_null());
         assert_eq!(original_helper["adjacent_return_values"], 1);
         assert!(original_helper["post_return_error"].is_null());
         let specialization = &context["specializations"][0];
         assert_eq!(specialization["helper"], "modeHandler");
-        assert_eq!(specialization["single_trip_loops_reflowed"], 1);
+
         assert!(specialization["post_reflow_error"].is_null());
         assert_eq!(specialization["adjacent_return_values"], 1);
         assert!(specialization["post_return_error"].is_null());
@@ -3197,7 +3206,7 @@ mod tests {
             serde_json::from_slice(&fs::read(lexical.join("context.json"))?)?;
         let row = &context["helpers"][0];
         assert_eq!(row["name"], "guardedLoop");
-        assert_eq!(row["single_trip_loops_reflowed"], 1, "{row}");
+
         assert!(row["post_reflow_error"].is_null(), "{row}");
         let path = row["path"]
             .as_str()
@@ -3325,7 +3334,12 @@ mod tests {
         Ok(())
     }
 
-    fn whole_context_fixture(root: &std::path::Path, full: &str, handler: &str) -> Result<PathBuf> {
+    fn context_fixture(
+        root: &std::path::Path,
+        full: &str,
+        handler: &str,
+        context_full_iterations: Option<usize>,
+    ) -> Result<PathBuf> {
         let input = root.join("source");
         let output = root.join("readable");
         let original = root.join("original.js");
@@ -3338,7 +3352,7 @@ mod tests {
             max_iterations: 12,
             format_output: true,
             context_source: Some(original),
-            context_full_iterations: Some(48),
+            context_full_iterations,
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
@@ -3347,6 +3361,20 @@ mod tests {
             observed_direct_bundle: Vec::new(),
         })?;
         Ok(output)
+    }
+
+    fn whole_context_fixture(root: &std::path::Path, full: &str, handler: &str) -> Result<PathBuf> {
+        context_fixture(root, full, handler, Some(48))
+    }
+
+    fn original_helper_path(output: &std::path::Path) -> Result<(PathBuf, String)> {
+        let folder = output.join("lexical-context");
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(folder.join("context.json"))?)?;
+        let helper = metadata["helpers"][0]["path"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing helper path"))?;
+        Ok((folder, helper.to_owned()))
     }
 
     #[test]
@@ -3401,12 +3429,6 @@ mod tests {
             .as_array()
             .and_then(|helpers| helpers.iter().find(|helper| helper["name"] == "oU"))
             .ok_or_else(|| anyhow::anyhow!("missing per-helper polish report"))?;
-        assert!(
-            o_u["single_trip_loops_reflowed"]
-                .as_u64()
-                .is_some_and(|n| n >= 1),
-            "{o_u}"
-        );
         assert_eq!(o_u["post_reflow_error"], serde_json::Value::Null, "{o_u}");
         assert_eq!(o_u["post_return_error"], serde_json::Value::Null, "{o_u}");
         let exact = fs::read_to_string(
@@ -3417,22 +3439,15 @@ mod tests {
             ),
         )?;
         assert!(
-            exact.contains("while"),
-            "missing unmodified original extract: {exact}"
+            full_view.contains(&exact),
+            "helper extract must be byte-exact in the recovered whole program: {exact}"
         );
         assert!(exact.contains("log.push(\"loop\")"), "{exact}");
         assert_eq!(sha256_hex(exact.as_bytes()), o_u["source_sha256"]);
         assert_eq!(sha256_hex(derived_code.as_bytes()), o_u["polished_sha256"]);
-        assert!(
-            whole["helper_polished_count"]
-                .as_u64()
-                .is_some_and(|n| n >= 1)
-        );
-        assert!(
-            whole["helper_loop_reflows"]
-                .as_u64()
-                .is_some_and(|n| n >= 1)
-        );
+        assert_eq!(o_u["polished"], exact != derived_code);
+        assert!(whole["helper_polished_count"].as_u64().is_some());
+        assert!(whole["helper_loop_reflows"].as_u64().is_some());
         assert!(fs::read_to_string(whole_path.join("README.md"))?.contains("helpers.json"));
         assert!(fs::read_to_string(output.join("README.md"))?.contains("whole-program/README.md"));
         Ok(())
@@ -3504,10 +3519,6 @@ mod tests {
     #[test]
     fn source_tree_links_guarded_assignment_structure_without_changing_original() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let input = temp.path().join("source");
-        let output = temp.path().join("readable");
-        let original = temp.path().join("original.js");
-        fs::create_dir_all(&input)?;
         let writes = ('c'..='z')
             .enumerate()
             .map(|(index, name)| format!("U.{name}={index}"))
@@ -3516,32 +3527,14 @@ mod tests {
         let original_source = format!(
             "function root(){{const init=function(U,flag){{Hm=(U.a=1,flag&&(U.b=2),U.c=(U.d=3),{writes});return Hm;}};}}"
         );
-        fs::write(&original, &original_source)?;
-        fs::write(
-            input.join("handler.js"),
+        let output = context_fixture(
+            temp.path(),
+            &original_source,
             "const capturedHandler=function(U,flag){return init(U,flag);};",
+            None,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let folder = output.join("lexical-context");
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&fs::read(folder.join("context.json"))?)?;
-        let helper = metadata["helpers"][0]["path"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing helper path"))?;
-        let stem = std::path::Path::new(helper)
+        let (folder, helper) = original_helper_path(&output)?;
+        let stem = std::path::Path::new(&helper)
             .file_stem()
             .and_then(|value| value.to_str())
             .ok_or_else(|| anyhow::anyhow!("missing helper stem"))?;
@@ -3567,52 +3560,63 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn source_tree_layouts_long_original_helper_without_deep_calls() -> Result<()> {
+    fn long_original_helper_fixture(nested: bool) -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let input = temp.path().join("source");
-        let output = temp.path().join("readable");
-        let original = temp.path().join("original.js");
-        fs::create_dir_all(&input)?;
         let assignments = ('a'..='z')
             .enumerate()
             .map(|(index, name)| format!("U.{name}={index}"))
             .collect::<Vec<_>>()
             .join(",");
+        let expression = if nested {
+            format!("U.result=({assignments})")
+        } else {
+            format!("({assignments})")
+        };
         let original_source =
-            format!("function root(){{const init=function(U){{return ({assignments});}};}}");
-        fs::write(&original, &original_source)?;
-        fs::write(
-            input.join("handler.js"),
+            format!("function root(){{const init=function(U){{return {expression};}};}}");
+        let output = context_fixture(
+            temp.path(),
+            &original_source,
             "const capturedHandler=function(U){return init(U);};",
+            None,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let folder = output.join("lexical-context");
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&fs::read(folder.join("context.json"))?)?;
-        let helper = metadata["helpers"][0]["path"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing helper path"))?;
-        let stem = std::path::Path::new(helper)
+        let (folder, helper) = original_helper_path(&output)?;
+        let stem = std::path::Path::new(&helper)
             .file_stem()
             .and_then(|value| value.to_str())
             .ok_or_else(|| anyhow::anyhow!("missing helper stem"))?;
-        let layout = fs::read_to_string(folder.join(format!("expression-layouts/{stem}.js")))?;
-        assert!(layout.lines().count() > 10, "{layout}");
-        assert!(fs::read_to_string(folder.join("expression-layouts/README.md"))?.contains(stem));
+        let helper_source = fs::read_to_string(folder.join(&helper))?;
+        let layout_path = folder.join(format!("expression-layouts/{stem}.js"));
+        let readable = if nested {
+            let layout = fs::read_to_string(&layout_path)?;
+            assert!(
+                fs::read_to_string(folder.join("expression-layouts/README.md"))?.contains(stem)
+            );
+            layout
+        } else {
+            // Terminal recovery has already made this helper readable.
+            // A duplicate, unchanged presentation artifact is unnecessary.
+            assert!(!layout_path.exists());
+            let compact: String = helper_source
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            assert!(
+                compact.contains("return(U.z=25)") || compact.contains("returnU.z=25"),
+                "{helper_source}"
+            );
+            helper_source
+        };
+        assert!(readable.lines().count() > 10, "{readable}");
+        let compact: String = readable.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let mut remaining = compact.as_str();
+        for (index, name) in ('a'..='z').enumerate() {
+            let assignment = format!("U.{name}={index}");
+            let (_, tail) = remaining.split_once(&assignment).ok_or_else(|| {
+                anyhow::anyhow!("missing ordered assignment {assignment}: {readable}")
+            })?;
+            remaining = tail;
+        }
         assert!(!folder.join(format!("call-spines/{stem}.md")).exists());
         assert_eq!(
             fs::read_to_string(folder.join("original.js"))?,
@@ -3620,6 +3624,16 @@ mod tests {
         );
         assert!(fs::read_to_string(output.join("handler.js"))?.contains("init(U)"));
         Ok(())
+    }
+
+    #[test]
+    fn source_tree_layouts_long_original_helper_without_deep_calls() -> Result<()> {
+        long_original_helper_fixture(true)
+    }
+
+    #[test]
+    fn source_tree_recovers_long_terminal_helper_without_duplicate_layout() -> Result<()> {
+        long_original_helper_fixture(false)
     }
 
     #[test]

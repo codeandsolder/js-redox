@@ -794,12 +794,26 @@ fn depythonify_safe_deob_reaching_heap_dispatch_runtime_equivalence() -> Result<
         "let a=[[],[]];for(let state=a[0];true;){switch(state){case (events.push('label'),a[0]):7;break;}break;}",
     ];
     script_eval_runtime_equivalence_checked(&sources, "reaching-heap-dispatch", |index, result| {
-        assert_eq!(
-            count(&result.report, "reaching_heap_dispatch") > 0,
-            index < sources.len() - 3,
-            "fixture {index}: {}",
-            result.source
-        );
+        if index < sources.len() - 3 {
+            // A proof may eliminate the switch before the dispatch-specific pass.
+            assert!(
+                !result.source.contains("switch"),
+                "fixture {index}: {}",
+                result.source
+            );
+        } else {
+            assert_eq!(
+                count(&result.report, "reaching_heap_dispatch"),
+                0,
+                "fixture {index}: {}",
+                result.source
+            );
+            assert!(
+                result.source.contains("switch"),
+                "fixture {index}: {}",
+                result.source
+            );
+        }
     })
 }
 
@@ -836,12 +850,26 @@ fn depythonify_safe_deob_dynamic_dispatch_completion_runtime_equivalence() -> Re
         &sources,
         "dynamic-dispatch-completion",
         |index, result| {
-            assert_eq!(
-                count(&result.report, "dispatch_switch_structured") > 0,
-                index < sources.len() - 3,
-                "fixture {index}: {}",
-                result.source
-            );
+            if index < sources.len() - 3 {
+                // A proof may eliminate the switch before the dispatch-specific pass.
+                assert!(
+                    !result.source.contains("switch"),
+                    "fixture {index}: {}",
+                    result.source
+                );
+            } else {
+                assert_eq!(
+                    count(&result.report, "dispatch_switch_structured"),
+                    0,
+                    "fixture {index}: {}",
+                    result.source
+                );
+                assert!(
+                    result.source.contains("switch"),
+                    "fixture {index}: {}",
+                    result.source
+                );
+            }
         },
     )
 }

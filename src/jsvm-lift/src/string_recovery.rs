@@ -97,7 +97,7 @@ struct Base91Recovery {
 }
 
 impl Base91Recovery {
-    fn identity(source: String, analysis: RecoveryAnalysis) -> Self {
+    const fn identity(source: String, analysis: RecoveryAnalysis) -> Self {
         Self {
             source,
             decoders: Vec::new(),
@@ -153,7 +153,7 @@ impl Base91Recovery {
             .into_iter()
             .map(|iteration| {
                 let (preflight_skipped, transforms) = match iteration.analysis {
-                    Base91IterationAnalysis::PreflightSkipped => (true, Default::default()),
+                    Base91IterationAnalysis::PreflightSkipped => (true, std::collections::BTreeMap::new()),
                     Base91IterationAnalysis::Analyzed(transforms) => (false, transforms),
                 };
                 json!({
@@ -420,6 +420,22 @@ mod tests {
                 "{label}: no generated child with Base91 family ({expected_rotation}, {expected_table_entries})"
             )
         })?;
+        assert_base91_report_contract(
+            &report,
+            label,
+            expected_rotation,
+            expected_table_entries,
+            expected_decoder,
+        )
+    }
+
+    fn assert_base91_report_contract(
+        report: &serde_json::Value,
+        label: &str,
+        expected_rotation: u64,
+        expected_table_entries: u64,
+        expected_decoder: Option<&str>,
+    ) -> Result<()> {
         assert_eq!(report["changed"], true, "{label}");
         assert!(
             report["replacements"].as_u64().unwrap_or_default() >= 100,
@@ -462,14 +478,17 @@ mod tests {
         let committed_calls = base91
             .iter()
             .filter(|decoder| {
-                if let Some(name) = expected_decoder {
-                    decoder["decoder"].as_str() == Some(name)
-                        && decoder["scope_start"].as_u64() == Some(0)
-                } else {
-                    decoder["scope_start"]
-                        .as_u64()
-                        .is_some_and(|start| start > 0)
-                }
+                expected_decoder.map_or_else(
+                    || {
+                        decoder["scope_start"]
+                            .as_u64()
+                            .is_some_and(|start| start > 0)
+                    },
+                    |name| {
+                        decoder["decoder"].as_str() == Some(name)
+                            && decoder["scope_start"].as_u64() == Some(0)
+                    },
+                )
             })
             .map(|decoder| decoder["replacements"].as_u64().unwrap_or_default())
             .sum::<u64>();

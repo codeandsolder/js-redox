@@ -2,10 +2,14 @@
 //! expression's completion value. No temporary identifiers or special helper
 //! names: only move operations between expression, block and if statements.
 //!
-//! The returned source is a block to avoid accidentally introducing a string
-//! directive prologue (and to preserve dangling-else grammar). Atomically
-//! retained expressions remain wrapped so object/function literals are valid
-//! statement syntax. Dynamic branches are evaluated exactly once.
+//! Emit directly in an existing statement list, otherwise preserve the
+//! single-body grammar with a block. Atomically retained expressions remain
+//! parenthesized to prevent directive promotion and keep object/function
+//! literals valid statement syntax. Dynamic branches run exactly once.
+mod terminal;
+
+pub use terminal::{TerminalExit, lower_terminal};
+
 use crate::{
     binding_facts::BindingFacts,
     fragment,
@@ -18,6 +22,24 @@ use oxc_ast::ast::{
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
 use std::fmt::Write as _;
+
+/// Placement in the original syntax. Only plans which introduce no new
+/// lexical bindings or directive prologue entries may emit directly into
+/// a statement list. Single bodies must also preserve dangling-else grammar.
+#[derive(Clone, Copy)]
+pub enum StatementPlacement {
+    StatementList,
+    SingleBody,
+}
+
+impl StatementPlacement {
+    pub fn render(self, body: String) -> String {
+        match self {
+            Self::StatementList => body,
+            Self::SingleBody => format!("{{\n{}\n}}", body.trim_end_matches('\n')),
+        }
+    }
+}
 
 /// Parentheses are value-neutral here, but the original call syntax is
 /// preserved in all emitted fragments so they cannot change direct eval.
@@ -742,6 +764,7 @@ pub fn lower(
     scoping: &Scoping,
     bindings: &BindingFacts,
     completion_live: bool,
+    placement: StatementPlacement,
 ) -> Option<String> {
     if simple_guarded_call(&statement.expression) {
         return None;
@@ -758,7 +781,7 @@ pub fn lower(
     if !lowered.structured {
         return None;
     }
-    Some(format!("{{\n{}\n}}", lowered.statements.join("\n")))
+    Some(placement.render(lowered.statements.join("\n")))
 }
 
 #[cfg(test)]
@@ -771,6 +794,20 @@ mod tests {
             deobfuscate(input, 12, &WorkBudget::unlimited("statement-lowering"))?
                 .map_or_else(|_| input.to_owned(), |result| result.source),
         )
+    }
+
+    #[test]
+    fn statement_list_recovery_has_no_synthetic_block_cleanup() -> Result<(), BudgetExceeded> {
+        let input = "function f(x){(x?(first(),second()):(third(),fourth()));}";
+        let result = deobfuscate(input, 8, &WorkBudget::unlimited("direct-statement-list"))?
+            .unwrap_or_else(|| unreachable!("valid program"));
+        assert!(result.analysis_complete);
+        assert!(result.source.contains("if ("));
+        assert!(result.source.contains("(first());"));
+        assert!(result.source.contains("(fourth());"));
+        assert_eq!(result.iterations, 1, "{result:?}");
+        assert!(!result.transforms.contains_key("flatten_redundant_block"));
+        Ok(())
     }
 
     #[test]

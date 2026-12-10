@@ -1,11 +1,8 @@
 //! Evaluate constant JavaScript switch dispatch with exact strict-equality
 //! selection, fallthrough and lexical/var-hoisting constraints.
 
-use crate::{
-    fragment,
-    value_eval::{eval, identical_primitive_value, strict_primitive_equal},
-};
-use oxc_ast::ast::{Expression, Statement, SwitchStatement};
+use crate::{effectful_constant, fragment, value_eval::eval};
+use oxc_ast::ast::{Statement, SwitchStatement};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
@@ -53,18 +50,25 @@ impl<'a> Visit<'a> for SwitchBreakHazard {
     fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {}
 }
 
-pub fn select_constant_switch(node: &SwitchStatement<'_>, source: &str) -> Option<String> {
-    // eval() only admits pure, statically modeled primitives; an expression
-    // that can invoke user JS or observe mutable state isn't folded.
-    let discriminant = eval(&node.discriminant)?;
+fn select_case(
+    node: &SwitchStatement<'_>,
+    discriminant: &effectful_constant::Evaluation,
+    source: &str,
+) -> Option<(Option<usize>, Vec<String>)> {
     let mut default = None;
     let mut matched = None;
+    let mut label_effects = Vec::new();
     for (index, case) in node.cases.iter().enumerate() {
         if let Some(test) = &case.test {
-            // Case expressions after a match are never evaluated, so don't
-            // demand they be analyzable (or side-effect free).
-            let test = eval(test)?;
-            if strict_primitive_equal(&discriminant, &test) {
+            // Case labels after a match are never evaluated. Earlier labels
+            // may have arbitrary effects even when their result is known.
+            let outcome = effectful_constant::evaluate(test);
+            let equal = discriminant.strict_match(&outcome)?;
+            let effects = outcome.discarded_statements(source);
+            if !effects.is_empty() {
+                label_effects.push(effects);
+            }
+            if equal {
                 matched = Some(index);
                 break;
             }
@@ -72,7 +76,16 @@ pub fn select_constant_switch(node: &SwitchStatement<'_>, source: &str) -> Optio
             default = Some(index);
         }
     }
-    let selected = matched.or(default);
+    Some((matched.or(default), label_effects))
+}
+
+pub fn select_constant_switch(
+    node: &SwitchStatement<'_>,
+    source: &str,
+    completion_live: bool,
+) -> Option<String> {
+    let discriminant = effectful_constant::evaluate(&node.discriminant);
+    let (selected, mut label_effects) = select_case(node, &discriminant, source)?;
 
     // All switch cases share one lexical environment, including the cases
     // whose bodies are never entered. Do not remove declarations that could
@@ -104,33 +117,19 @@ pub fn select_constant_switch(node: &SwitchStatement<'_>, source: &str) -> Optio
             retained.push(fragment(source, statement.span()));
         }
     }
-    // Retain switch lexical scoping and run-time block position, but discard
-    // the already-evaluated discriminant and structurally unreachable arms.
-    Some(format!("{{\n{}\n}}", retained.join("\n;\n")))
-}
-
-/// A JavaScript switch with a provably boolean discriminant and pure boolean
-/// labels is ordinary two-way control flow. Preserve the original case-body
-/// execution (including fallthrough) rather than re-evaluating the selector.
-fn is_boolean_valued(expr: &Expression<'_>) -> bool {
-    match expr {
-        Expression::BooleanLiteral(_) => true,
-        Expression::ParenthesizedExpression(group) => is_boolean_valued(&group.expression),
-        Expression::UnaryExpression(unary) => unary.operator.as_str() == "!",
-        Expression::BinaryExpression(binary) => matches!(
-            binary.operator.as_str(),
-            "==" | "===" | "!=" | "!==" | "<" | "<=" | ">" | ">=" | "in" | "instanceof"
-        ),
-        Expression::LogicalExpression(logical) => {
-            is_boolean_valued(&logical.left) && is_boolean_valued(&logical.right)
-        }
-        Expression::ConditionalExpression(conditional) => {
-            is_boolean_valued(&conditional.consequent) && is_boolean_valued(&conditional.alternate)
-        }
-        Expression::SequenceExpression(sequence) => {
-            sequence.expressions.last().is_some_and(is_boolean_valued)
-        }
-        _ => false,
+    // The discriminant is evaluated outside the switch's lexical scope;
+    // case labels and retained bodies share the original switch scope.
+    // Label values do not contribute to the switch's completion.
+    if completion_live {
+        label_effects.push("void 0;".to_owned());
+    }
+    label_effects.push(retained.join("\n;\n"));
+    let body = format!("{{\n{}\n}}", label_effects.join("\n"));
+    let effects = discriminant.discarded_statements(source);
+    if effects.is_empty() {
+        Some(body)
+    } else {
+        Some(format!("{{\n{effects}\n{body}\n}}"))
     }
 }
 
@@ -198,115 +197,31 @@ fn boolean_switch_branch(
     Some(statements.join("\n;\n"))
 }
 
-/// Proof of the *result after evaluation*, not proof that the expression is pure.
-///
-/// This intentionally does not feed into the ordinary constant folder:
-/// array/object literal evaluation can execute spreads, getters, computed keys,
-/// or throw on a TDZ reference, even though the resulting object is truthy.
-fn value_after_evaluation(expr: &Expression<'_>) -> Option<crate::value_eval::Value> {
-    use crate::value_eval::{Value, eval_binary};
-
-    if let Some(value) = eval(expr) {
-        return Some(value);
-    }
-    match expr {
-        Expression::ParenthesizedExpression(paren) => value_after_evaluation(&paren.expression),
-        Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
-            let argument = &unary.argument;
-            match argument {
-                Expression::ArrayExpression(_)
-                | Expression::ObjectExpression(_)
-                | Expression::FunctionExpression(_)
-                | Expression::ArrowFunctionExpression(_)
-                | Expression::ClassExpression(_) => Some(Value::Bool(false)),
-                _ => Some(Value::Bool(!value_after_evaluation(argument)?.truthy())),
-            }
-        }
-        Expression::BinaryExpression(binary) => eval_binary(
-            binary.operator.as_str(),
-            &value_after_evaluation(&binary.left)?,
-            &value_after_evaluation(&binary.right)?,
-        ),
-        Expression::SequenceExpression(sequence) => {
-            value_after_evaluation(sequence.expressions.last()?)
-        }
-        Expression::ConditionalExpression(conditional) => {
-            let yes = value_after_evaluation(&conditional.consequent)?;
-            let no = value_after_evaluation(&conditional.alternate)?;
-            if identical_primitive_value(&yes, &no) {
-                Some(yes)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Reconstruct a boolean switch even when a label's value is known only after
-/// running its original expression. Each selected path evaluates precisely
-/// the labels encountered in the original switch, then executes the matching
-/// case body. This avoids repeating a large case body across branches.
-fn structure_boolean_switch_with_effectful_known_labels(
+/// Resolve both boolean partitions with the same strict-equality proof.
+fn structure_known_boolean_switch(
     node: &SwitchStatement<'_>,
     source: &str,
     completion_live: bool,
 ) -> Option<String> {
-    use crate::value_eval::Value;
-
-    let mut labels = Vec::with_capacity(node.cases.len());
-    let mut requires_effect_preservation = false;
-    let mut default = None;
-    for (index, case) in node.cases.iter().enumerate() {
-        let label = if let Some(test) = &case.test {
-            let Value::Bool(value) = value_after_evaluation(test)? else {
-                return None;
-            };
-            requires_effect_preservation |= eval(test).is_none();
-            Some(value)
-        } else {
-            default = Some(index);
-            None
-        };
-        labels.push(label);
-        for statement in &case.consequent {
-            let mut hazard = BooleanSwitchBindingHazard::default();
-            hazard.visit_statement(statement);
-            if hazard.0 {
-                return None;
-            }
+    let when = |value| {
+        let (selected, mut effects) = select_case(
+            node,
+            &effectful_constant::Evaluation::boolean(value),
+            source,
+        )?;
+        // Pure labels don't introduce a completion value. The enclosing if
+        // already performs UpdateEmpty(undefined).
+        if completion_live && !effects.is_empty() {
+            effects.push("void 0;".to_owned());
         }
-    }
-    if !requires_effect_preservation {
-        return None;
-    }
-    let mut bodies = Vec::new();
-    for discriminant in [true, false] {
-        let matched = labels.iter().position(|label| *label == Some(discriminant));
-        let selected = matched.or(default);
-        // When there is no match, the switch evaluates every non-default
-        // label, including those after an earlier default position.
-        let tested = matched.map_or(node.cases.len(), |index| index + 1);
-        let evaluated_labels = node.cases.iter().take(tested).filter_map(|case| {
-            case.test.as_ref().map(|test| {
-                // Parenthesized expression statement: even an object or
-                // function expression cannot become a declaration here.
-                format!("({});", fragment(source, test.span()))
-            })
-        });
-        let mut instructions = evaluated_labels.collect::<Vec<_>>();
-        if completion_live {
-            // Case-label evaluation is not part of the switch's value. Reset
-            // after evaluating the labels and before executing the case body.
-            instructions.push("void 0;".to_owned());
-        }
-        instructions.push(boolean_switch_branch(node, selected, source)?);
-        bodies.push(instructions.join("\n"));
-    }
-    let [when_true, when_false] = <[String; 2]>::try_from(bodies).ok()?;
+        effects.push(boolean_switch_branch(node, selected, source)?);
+        Some(effects.join("\n"))
+    };
     Some(format!(
-        "{{\nif ({}) {{\n{when_true}\n}} else {{\n{when_false}\n}}\n}}",
-        fragment(source, node.discriminant.span())
+        "{{\nif ({}) {{\n{}\n}} else {{\n{}\n}}\n}}",
+        fragment(source, node.discriminant.span()),
+        when(true)?,
+        when(false)?
     ))
 }
 
@@ -326,15 +241,6 @@ fn structure_boolean_switch_with_dynamic_suffix(
     let crate::value_eval::Value::Bool(first_value) = eval(first)? else {
         return None;
     };
-    for case in &node.cases {
-        for statement in &case.consequent {
-            let mut hazard = BooleanSwitchBindingHazard::default();
-            hazard.visit_statement(statement);
-            if hazard.0 {
-                return None;
-            }
-        }
-    }
     let opposite = !first_value;
     let first_body = boolean_switch_branch(node, Some(0), source)?;
     let mut choices = Vec::new();
@@ -388,34 +294,10 @@ pub fn structure_boolean_switch(
     source: &str,
     completion_live: bool,
 ) -> Option<String> {
-    if !is_boolean_valued(&node.discriminant) || node.cases.is_empty() {
+    if !effectful_constant::evaluate(&node.discriminant).is_boolean() || node.cases.is_empty() {
         return None;
     }
-    if let Some(recovered) =
-        structure_boolean_switch_with_effectful_known_labels(node, source, completion_live)
-    {
-        return Some(recovered);
-    }
-    if node.cases.iter().any(|case| {
-        case.test
-            .as_ref()
-            .is_some_and(|expr| !matches!(eval(expr), Some(crate::value_eval::Value::Bool(_))))
-    }) {
-        return structure_boolean_switch_with_dynamic_suffix(node, source);
-    }
-    let mut labels = Vec::with_capacity(node.cases.len());
-    let mut default_index = None;
-    for (index, case) in node.cases.iter().enumerate() {
-        let value = if let Some(expr) = &case.test {
-            match eval(expr)? {
-                crate::value_eval::Value::Bool(value) => Some(value),
-                _ => return None,
-            }
-        } else {
-            default_index = Some(index);
-            None
-        };
-        labels.push(value);
+    for case in &node.cases {
         for statement in &case.consequent {
             let mut hazard = BooleanSwitchBindingHazard::default();
             hazard.visit_statement(statement);
@@ -424,19 +306,8 @@ pub fn structure_boolean_switch(
             }
         }
     }
-
-    let selected = |value: bool| {
-        labels
-            .iter()
-            .position(|label| *label == Some(value))
-            .or(default_index)
-    };
-    let when_true = boolean_switch_branch(node, selected(true), source)?;
-    let when_false = boolean_switch_branch(node, selected(false), source)?;
-    Some(format!(
-        "{{\nif ({}) {{\n{when_true}\n}} else {{\n{when_false}\n}}\n}}",
-        fragment(source, node.discriminant.span())
-    ))
+    structure_known_boolean_switch(node, source, completion_live)
+        .or_else(|| structure_boolean_switch_with_dynamic_suffix(node, source))
 }
 
 #[cfg(test)]

@@ -374,15 +374,20 @@ fn folds_inert_nonempty_array_truthiness_without_skipping_evaluation() {
 
 #[test]
 fn non_inert_array_truthiness_keeps_observable_effects_and_tdz_reads() {
-    for source in [
-        "function f(log){let n=0;while(![log.push('tick')]==0){if(++n==2)break;}return log;}",
-        "function f(iter){while(![...iter]==0){break;}}",
-        "function f(){try{while(![later]==0){break;}}catch(e){return e.name;}let later=1;}",
+    for (source, required) in [
+        (
+            "function f(log){let n=0;while(![log.push('tick')]==0){if(++n==2)break;}return log;}",
+            "log.push('tick')",
+        ),
+        ("function f(iter){while(![...iter]==0){break;}}", "...iter"),
+        (
+            "function f(){try{while(![later]==0){break;}}catch(e){return e.name;}let later=1;}",
+            "[later]",
+        ),
     ] {
         let result = deobfuscate(source, 12);
         let output = result.map_or_else(|| source.to_owned(), |result| result.source);
-        let compact: String = output.chars().filter(|ch| !ch.is_whitespace()).collect();
-        assert!(compact.contains("while(!["), "{source} -> {output}");
+        assert!(output.contains(required), "{source} -> {output}");
     }
 }
 

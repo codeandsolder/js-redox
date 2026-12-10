@@ -392,6 +392,7 @@ struct FunctionContext {
 
 struct Collector<'s, 'c> {
     source: &'s str,
+    comments: &'c [oxc_ast::ast::Comment],
     budget: &'c WorkBudget,
     completion: &'c completion::CompletionLiveness,
     scoping: &'c Scoping,
@@ -413,6 +414,7 @@ struct Collector<'s, 'c> {
     function_context: FunctionContext,
     active_labels: Vec<(Span, String)>,
     allow_effect_statements: bool,
+    list_entry: Option<Span>,
     flattened_blocks: HashSet<Span>,
     replacements: Vec<Replacement>,
 }
@@ -485,6 +487,14 @@ impl Collector<'_, '_> {
         visit(self);
         self.function_context = previous_context;
         self.may_remove_dead_numeric_writes = enclosing_safe;
+    }
+
+    fn statement_placement(&self, span: Span) -> effect_statements::StatementPlacement {
+        if self.list_entry == Some(span) {
+            effect_statements::StatementPlacement::StatementList
+        } else {
+            effect_statements::StatementPlacement::SingleBody
+        }
     }
 
     fn lower_if_test_statements(&mut self, statements: &[Statement<'_>]) {
@@ -1243,6 +1253,15 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         walk::walk_program(self, program);
     }
 
+    fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        let enclosing_entry = self.list_entry;
+        for statement in statements {
+            self.list_entry = Some(statement.span());
+            self.visit_statement(statement);
+        }
+        self.list_entry = enclosing_entry;
+    }
+
     fn visit_function(&mut self, it: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
         self.within_function(it.span, it.scope_id.get(), |visitor| {
             walk::walk_function(visitor, it, flags);
@@ -1251,6 +1270,19 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_arrow_function_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
         self.within_function(it.span, it.scope_id.get(), |visitor| {
+            if visitor.allow_effect_statements
+                && let Some(expr) = it.get_expression()
+                && let Some(text) = effect_statements::lower_terminal(
+                    expr,
+                    expr.span(),
+                    effect_statements::TerminalExit::Return,
+                    visitor.source,
+                    visitor.comments,
+                    effect_statements::StatementPlacement::SingleBody,
+                )
+            {
+                visitor.push(expr.span(), text, "terminal_arrow_lowering");
+            }
             walk::walk_arrow_function_expression(visitor, it);
         });
     }
@@ -1343,6 +1375,20 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_return_statement(&mut self, it: &oxc_ast::ast::ReturnStatement<'a>) {
+        if self.allow_effect_statements
+            && let Some(expr) = &it.argument
+            && let Some(text) = effect_statements::lower_terminal(
+                expr,
+                it.span,
+                effect_statements::TerminalExit::Return,
+                self.source,
+                self.comments,
+                self.statement_placement(it.span),
+            )
+        {
+            self.push(it.span, text, "terminal_return_lowering");
+            return;
+        }
         if let Some(Expression::SequenceExpression(sequence)) = it.argument.as_ref()
             && let Some((last, preceding)) = sequence.expressions.split_last()
             && !preceding.is_empty()
@@ -1363,14 +1409,31 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         walk::walk_return_statement(self, it);
     }
 
+    fn visit_throw_statement(&mut self, it: &oxc_ast::ast::ThrowStatement<'a>) {
+        if self.allow_effect_statements
+            && let Some(text) = effect_statements::lower_terminal(
+                &it.argument,
+                it.span,
+                effect_statements::TerminalExit::Throw,
+                self.source,
+                self.comments,
+                self.statement_placement(it.span),
+            )
+        {
+            self.push(it.span, text, "terminal_throw_lowering");
+            return;
+        }
+        walk::walk_throw_statement(self, it);
+    }
+
     fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
         let live = self.completion.needs_value(it.span);
         if let Some(replacement) = trivial_loops::normalize_empty_if(it, self.source, live) {
             self.push(it.span, replacement, "normalize_empty_if");
             return;
         }
-        if let Some(test) = known_bool(&it.test) {
-            let (selected, discarded) = if test {
+        if let Some(plan) = effectful_constant::condition_plan(&it.test) {
+            let (selected, discarded) = if plan.truthiness {
                 (Some(&it.consequent), it.alternate.as_ref())
             } else {
                 (it.alternate.as_ref(), Some(&it.consequent))
@@ -1379,7 +1442,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 .is_some_and(|stmt| statement_hazards::DeclarationHazard::Discard.present(&[stmt]))
             {
                 let replacement = completion::selected_if_branch(selected, self.source, live);
-                self.push(it.span, replacement, "dead_branch");
+                self.push(
+                    it.span,
+                    plan.before_statement(replacement, self.source),
+                    "dead_branch",
+                );
             }
         }
         walk::walk_if_statement(self, it);
@@ -1387,12 +1454,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_switch_statement(&mut self, it: &oxc_ast::ast::SwitchStatement<'a>) {
         let live = self.completion.needs_value(it.span);
-        if let Some(text) = switch_constant::select_constant_switch(it, self.source) {
-            let text = if live {
-                completion::seed_undefined(&text)
-            } else {
-                text
-            };
+        if let Some(text) = switch_constant::select_constant_switch(it, self.source, live) {
             self.push(it.span, text, "constant_switch");
             return;
         }
@@ -1416,10 +1478,10 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_for_statement(&mut self, it: &oxc_ast::ast::ForStatement<'a>) {
         let live = self.completion.needs_value(it.span);
-        if let Some(text) =
-            trivial_loops::single_iteration_for(it, self.source, live, &self.active_labels)
+        if let Some((kind, text)) =
+            trivial_loops::bounded_for(it, self.source, live, &self.active_labels)
         {
-            self.push(it.span, text, "single_iteration_for");
+            self.push(it.span, text, kind);
             return;
         }
         if let Some(text) = self.bounded_dispatch_replacement(it) {
@@ -1454,15 +1516,10 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_while_statement(&mut self, it: &oxc_ast::ast::WhileStatement<'a>) {
         let live = self.completion.needs_value(it.span);
-        if let Some(text) = trivial_loops::never_entered_while(it) {
-            let text = if live { "void 0;".to_owned() } else { text };
-            self.push(it.span, text, "never_entered_loop");
-            return;
-        }
-        if let Some(text) =
-            trivial_loops::single_iteration_while(it, self.source, live, &self.active_labels)
+        if let Some((kind, text)) =
+            trivial_loops::bounded_while(it, self.source, live, &self.active_labels)
         {
-            self.push(it.span, text, "single_iteration_while");
+            self.push(it.span, text, kind);
             return;
         }
         if self.allow_effect_statements
@@ -1523,7 +1580,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             return;
         }
         // Preserve the demanded terminal value while lowering discarded
-        // prefixes. The lowered block introduces no bindings.
+        // prefixes. The plan introduces no bindings or directives.
         if self.allow_effect_statements
             && effectful_constant::fold(&it.expression, self.source).is_none()
         {
@@ -1537,6 +1594,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 self.scoping,
                 &self.constants.initialization,
                 live,
+                self.statement_placement(it.span),
             ) {
                 self.push(it.span, replacement, "effect_statement_lowering");
                 return;
@@ -1563,7 +1621,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 .map(|expr| format!("({});", fragment(self.source, expr.span())))
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.push(it.span, format!("{{\n{text}\n}}"), "split_sequence");
+            self.push(
+                it.span,
+                self.statement_placement(it.span).render(text),
+                "split_sequence",
+            );
         }
         walk::walk_expression_statement(self, it);
     }
@@ -1824,19 +1886,15 @@ fn transform_once(
         budget,
     )?;
     budget.checkpoint()?;
-    let reference_spans = &constants.reference_spans;
-    budget.checkpoint()?;
     let decoder_analysis = analyze_decoders(
         source,
         program,
         scoping,
         &constants.initialization,
-        reference_spans,
+        &constants.reference_spans,
         budget,
     )?;
     budget.checkpoint()?;
-    let decoders = decoder_analysis.decoders;
-    let protected_spans = decoder_analysis.protected_spans;
     let mut initial_replacements = decoder_analysis.replacements;
     budget.checkpoint()?;
     let shorthand_spans = collect_shorthand_spans(program);
@@ -1865,12 +1923,13 @@ fn transform_once(
     let completion = completion::CompletionLiveness::analyze(program);
     let mut collector = Collector {
         source,
+        comments: &program.comments,
         budget,
         completion: &completion,
         scoping,
         arrays: &arrays,
         fresh_data: &fresh_data,
-        decoders: &decoders,
+        decoders: &decoder_analysis.decoders,
         constants: &constants,
         invocation_only_scopes: &invocation_only_scopes,
         shorthand_spans: &shorthand_spans,
@@ -1879,8 +1938,8 @@ fn transform_once(
         from_char_code_aliases: &from_char_code_aliases,
         selector_dispatchers: &selector_dispatchers,
         external_arithmetic_entries: HashMap::new(),
-        reference_spans,
-        protected_spans: &protected_spans,
+        reference_spans: &constants.reference_spans,
+        protected_spans: &decoder_analysis.protected_spans,
         // Only dynamic scopes or arguments aliases in the *relevant lexical
         // function* can expose otherwise dead local state writes. Nonlocal
         // script syntax, including string contents, is not such a hazard.
@@ -1889,6 +1948,7 @@ fn transform_once(
         function_context: FunctionContext::default(),
         active_labels: Vec::new(),
         allow_effect_statements: false,
+        list_entry: None,
         flattened_blocks: HashSet::new(),
         replacements: Vec::new(),
     };

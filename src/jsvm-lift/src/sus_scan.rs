@@ -318,7 +318,7 @@ impl Collector<'_> {
     // A maximal direct plus tree already includes every directly nested
     // plus expression in its statistics. Other operands may contain new
     // plus trees (for example arguments or parenthesized expressions).
-    fn visit_plus_operand<'a>(&mut self, operand: &Expression<'a>) {
+    fn visit_plus_operand(&mut self, operand: &Expression<'_>) {
         let direct = matches!(operand, Expression::BinaryExpression(binary) if binary.operator.as_str() == "+");
         let previous = std::mem::replace(&mut self.direct_plus_operand, direct);
         self.visit_expression(operand);
