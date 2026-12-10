@@ -13,14 +13,14 @@ use crate::{
     rewrite::comments::{has_comment, preserves_comments},
     trivial_loops::inherently_value,
     value_eval::{
-        eval, inert_array_element, inert_literal_facts, inert_literal_value, inert_object_property,
-        inert_primitive_string_conversion, logical_evaluates_right,
+        ResultFacts, eval, inert_array_element, inert_facts_with_resolver, inert_object_property,
+        inert_primitive_string_conversion, inert_property_key_conversion, logical_evaluates_right,
     },
 };
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, ChainElement, Comment,
-    Expression, IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression,
-    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    Expression, IdentifierReference, IfStatement, MemberExpression, ObjectPropertyKind,
+    SequenceExpression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -63,8 +63,9 @@ impl Consumer {
 type Operand<'a, 'e> = (&'e Expression<'a>, Consumer);
 
 /// The same immutable semantic snapshot used by declaration and assignment
-/// recovery. Reading an initialized stable lexical cell may commute with
-/// later effects; an ordinary mutable/global/import read cannot.
+/// recovery. Initialized invariant reads commute with later effects.
+/// Reinitializable var cells require the owning activation's own read;
+/// mutable/global/import reads cannot cross this edge.
 #[derive(Clone, Copy)]
 pub struct OperandOrder<'s> {
     pub scoping: &'s Scoping,
@@ -72,25 +73,27 @@ pub struct OperandOrder<'s> {
 }
 
 impl OperandOrder<'_> {
-    fn stable_read(self, expression: &Expression<'_>) -> bool {
+    fn read_facts(self, identifier: &IdentifierReference<'_>) -> Option<ResultFacts> {
         self.bindings
-            .initialized_read(self.scoping, expression.without_parentheses())
-            .is_some_and(|symbol| {
-                self.bindings.has_declarative_storage(self.scoping, symbol)
-                    && self
-                        .bindings
-                        .binding_has_stable_cell_value(self.scoping, symbol)
-            })
+            .commuting_read(
+                self.scoping,
+                identifier.reference_id.get()?,
+                identifier.span,
+            )
+            .map(|_| ResultFacts::default())
+    }
+
+    fn inert_facts(self, expression: &Expression<'_>) -> Option<ResultFacts> {
+        inert_facts_with_resolver(expression, &|identifier| self.read_facts(identifier))
     }
 
     fn inert_value(self, expression: &Expression<'_>) -> bool {
-        inert_literal_value(expression) || self.stable_read(expression)
+        self.inert_facts(expression).is_some()
     }
 
     fn may_cross_base(self, expression: &Expression<'_>, optional: bool) -> bool {
-        inert_literal_facts(expression)
+        self.inert_facts(expression)
             .is_some_and(|facts| !optional || facts.nullish() == Some(false))
-            || (!optional && self.stable_read(expression))
     }
 }
 
@@ -149,14 +152,15 @@ fn first_member_operand<'a, 'e>(
 /// then the value. Anonymous definitions retain their original naming context.
 fn first_object_operand<'a, 'e>(
     properties: &'e [ObjectPropertyKind<'a>],
+    order: OperandOrder<'_>,
 ) -> Option<Operand<'a, 'e>> {
-    let property = properties
-        .iter()
-        .find(|property| !inert_object_property(property))?;
+    let property = properties.iter().find(|property| {
+        !inert_object_property(property, &|identifier| order.read_facts(identifier))
+    })?;
     if let Some(key) = property
         .key()
         .and_then(oxc_ast::ast::PropertyKey::as_expression)
-        && !inert_primitive_string_conversion(key)
+        && !inert_property_key_conversion(key, &|identifier| order.read_facts(identifier))
     {
         return Some((key, Consumer::Value));
     }
@@ -223,7 +227,7 @@ fn first_operand<'a, 'e>(
             &binary.left
         }),
         Expression::LogicalExpression(logical) => value(
-            if inert_literal_facts(&logical.left).is_some_and(|facts| {
+            if order.inert_facts(&logical.left).is_some_and(|facts| {
                 logical_evaluates_right(
                     logical.operator.as_str(),
                     facts.truthiness,
@@ -236,7 +240,10 @@ fn first_operand<'a, 'e>(
             },
         ),
         Expression::ConditionalExpression(conditional) => value(
-            match inert_literal_facts(&conditional.test).and_then(|facts| facts.truthiness) {
+            match order
+                .inert_facts(&conditional.test)
+                .and_then(|facts| facts.truthiness)
+            {
                 Some(true) => &conditional.consequent,
                 Some(false) => &conditional.alternate,
                 None => &conditional.test,
@@ -294,22 +301,21 @@ fn first_operand<'a, 'e>(
             order,
         )),
         Expression::ArrayExpression(array) => {
-            match array
-                .elements
-                .iter()
-                .find(|element| !inert_array_element(element))?
-            {
+            match array.elements.iter().find(|element| {
+                !inert_array_element(element, &|identifier| order.read_facts(identifier))
+            })? {
                 ArrayExpressionElement::SpreadElement(spread) => value(&spread.argument),
                 element => value(element.as_expression()?),
             }
         }
-        Expression::ObjectExpression(object) => first_object_operand(&object.properties),
-        Expression::TemplateLiteral(template) => value(
-            template
-                .expressions
-                .iter()
-                .find(|expression| !inert_primitive_string_conversion(expression))?,
-        ),
+        Expression::ObjectExpression(object) => first_object_operand(&object.properties, order),
+        Expression::TemplateLiteral(template) => {
+            value(template.expressions.iter().find(|expression| {
+                !inert_primitive_string_conversion(expression, &|identifier| {
+                    order.read_facts(identifier)
+                })
+            })?)
+        }
         _ => None,
     }
 }
@@ -408,7 +414,7 @@ impl<'s> Plan<'s> {
                 }
                 return;
             }
-            if inert_literal_value(prefix) || eval(prefix).is_some() {
+            if self.order.inert_value(prefix) || eval(prefix).is_some() {
                 return;
             }
         }
@@ -476,7 +482,7 @@ impl<'s> Plan<'s> {
                 // identical rewrite in every fixed-point iteration.
                 || (barrier && prefixes.iter().all(|prefix| {
                     !has_comment(comments, prefix.span())
-                        && (inert_literal_value(prefix) || eval(prefix).is_some())
+                        && (self.order.inert_value(prefix) || eval(prefix).is_some())
                 }))
             {
                 break;
@@ -1299,6 +1305,91 @@ mod tests {
             "function f(){const x=emit('stable',choice?7:9);if(x+(emit('prefix',choice),4)>12)emit('yes',-0);else emit('no',0);}f()",
             false,
         ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',choice?7:9);return [x,(emit('prefix',choice),-0)][1];}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',choice?7:9);return ({a:x,b:(emit('prefix',choice),-0)}).b;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',choice?7:9);return ({[typeof x]:x,b:(emit('prefix',choice),-0)}).b;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',choice?7:9);return typeof x+(emit('prefix',choice),'!');}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',choice?7:9);return [x]&&(emit('prefix',choice),-0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',{});return [x]?.[(emit('key',choice),0)]===x;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',{});return (x===x)+(emit('prefix',choice),7);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',{});return (([x]===x)?emit('never',1):(emit('prefix',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',{});return ((a,b)=>b)([x],(emit('prefix',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',{});return `a${typeof x}b${(emit('prefix',choice),-0)}`;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){var x=emit('initial',choice?7:9);return x+(emit('prefix',choice),4);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return x+(emit('prefix',choice),4);var x=emit('unreached',7);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){var call=emit;return call('last',(emit('prefix',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){var o=emit('object',{x:7});return o[(emit('key',choice),'x')]++;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){var o=emit('object',{});return o[(emit('key',choice),'x')]=emit('rhs',-0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(n){var x=n;return n===0?x:x+(emit('inner',f(n-1)),4);}f(2)",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function* f(){var x=emit('initial',choice?7:9);return x+(yield emit('yield',choice),4);}const it=f();emit('first',it.next().value);emit('last',it.next(2).value)",
+            false,
+        ),
     ];
 
     #[test]
@@ -1524,7 +1615,7 @@ mod tests {
 
     #[test]
     fn semantic_order_distinguishes_stable_values_and_reference_acquisition() {
-        for (source, recover) in [
+        assert_semantic_order(&[
             (
                 "function f(){const a=emit('initial',1);throw a+(emit('prefix',0),7);}",
                 true,
@@ -1556,7 +1647,7 @@ mod tests {
             ("function f(x){throw x+(arguments[0]=2,7);}", false),
             (
                 "function f(){var x=emit('initial',1);throw x+(emit('prefix',0),7);}",
-                false,
+                true,
             ),
             ("function f(){throw x+(emit('prefix',0),7);let x=1;}", false),
             (
@@ -1579,7 +1670,68 @@ mod tests {
                 "function f(){const x=emit('initial',null);throw x?.((emit('prefix',0),7));}",
                 false,
             ),
-        ] {
+        ]);
+    }
+
+    #[test]
+    fn semantic_order_composes_inert_allocations_and_coercion_barriers() {
+        assert_semantic_order(&[
+            (
+                "function f(){const x=emit('stable',{});throw [x,(emit('prefix',0),7)];}",
+                true,
+            ),
+            (
+                "function f(){const x=emit('stable',{});throw ({a:x,b:(emit('prefix',0),7)});}",
+                true,
+            ),
+            (
+                "function f(){const x=emit('stable',{});throw ({[typeof x]:x,b:(emit('prefix',0),7)});}",
+                true,
+            ),
+            (
+                "function f(){const x=emit('stable',{});throw [x]?.[(emit('prefix',0),0)];}",
+                true,
+            ),
+            (
+                "function f(){const x=emit('stable',{});throw ({[x]:0,b:(emit('prefix',0),7)});}",
+                false,
+            ),
+            (
+                "function f(){const x=emit('stable',{});throw [...x,(emit('prefix',0),7)];}",
+                false,
+            ),
+            (
+                "function f(){const x=emit('stable',{});throw `a${x}b${(emit('prefix',0),7)}`;}",
+                false,
+            ),
+            (
+                "function f(){const x=emit('stable',{});throw x+1+(emit('prefix',0),7);}",
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn semantic_order_distinguishes_activation_local_reinitialization() {
+        assert_semantic_order(&[
+            ("function f(){throw x+(emit('prefix',0),7);var x;}", true),
+            (
+                "function f(){var x=emit('initial',1);throw x+(x=2,7);}",
+                false,
+            ),
+            (
+                "function f(){var x=emit('initial',1);throw x+(eval('x=2'),7);}",
+                false,
+            ),
+            (
+                "function f(){var o=emit('object',{});throw o[(emit('prefix',0),'x')]=7;}",
+                true,
+            ),
+        ]);
+    }
+
+    fn assert_semantic_order(cases: &[(&str, bool)]) {
+        for &(source, recover) in cases {
             let allocator = Allocator::default();
             let program = parse_as(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid semantic operand fixture"));
