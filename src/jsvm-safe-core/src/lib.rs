@@ -1211,6 +1211,25 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         walk::walk_program(self, program);
     }
 
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        if self.allow_effect_statements
+            && let Statement::VariableDeclaration(declaration) = it
+            && !self.completion.needs_value(declaration.span)
+            && let Some(text) = effect_statements::lower_declaration_prefix(
+                declaration,
+                self.source,
+                self.comments,
+                self.scoping,
+                &self.constants.initialization,
+                self.statement_placement(declaration.span),
+            )
+        {
+            self.push(declaration.span, text, "declaration_prefix_lowering");
+            return;
+        }
+        walk::walk_statement(self, it);
+    }
+
     fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
         let enclosing_entry = self.list_entry;
         for statement in statements {
@@ -1246,7 +1265,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        if let Some(replacement) = effectful_constant::fold(it, self.source) {
+        if let Some(replacement) = effectful_constant::fold(it, self.source, self.comments) {
             self.push(it.span(), replacement, "effectful_constant_fold");
             return;
         }
@@ -1550,7 +1569,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         // Preserve the demanded terminal value while lowering discarded
         // prefixes. The plan introduces no bindings or directives.
         if self.allow_effect_statements
-            && effectful_constant::fold(&it.expression, self.source).is_none()
+            && effectful_constant::fold(&it.expression, self.source, self.comments).is_none()
         {
             // A known-result effectful expression can eliminate enormous
             // dead RHS subtrees. Give it precedence over presentation-only
