@@ -966,7 +966,7 @@ try {
         let source =
             "function f(){let assigned;assigned=(sideEffect(),function(){});return assigned.name;}";
         let result = deobfuscate(source, 12, &WorkBudget::unlimited("assignment-prefix-name"))?
-            .unwrap_or_else(|| unreachable!("valid assignment fixture"));
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         // The shared prefix proof can recover this assignment: a retained
         // comma-value barrier suppresses anonymous function name inference.
         // Observe the actual name and side effects in the runtime matrix.
@@ -976,7 +976,7 @@ try {
         );
         let source = "function f(o){o.prop=(sideEffect(),value());}";
         let result = deobfuscate(source, 12, &WorkBudget::unlimited("member-reference-order"))?
-            .unwrap_or_else(|| unreachable!("valid member assignment fixture"));
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             !result.transforms.contains_key("expression_prefix_lowering"),
             "{result:?}"
