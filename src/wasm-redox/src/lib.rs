@@ -447,7 +447,7 @@ pub fn analyze<'a>(bytes: &'a [u8], budget: &WorkBudget) -> Result<AnalyzedModul
                 continue;
             }
             ValidPayload::End(types) => {
-                inventory.sections.types = types.as_ref().core_type_count_in_module()
+                inventory.sections.types = types.as_ref().core_type_count_in_module();
             }
             ValidPayload::Parser(_) => anyhow::bail!("unexpected nested WebAssembly parser"),
             ValidPayload::Ok => {}
