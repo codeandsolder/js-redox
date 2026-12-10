@@ -1846,6 +1846,43 @@ mod tests {
     }
 
     #[test]
+    fn cached_length_must_reach_the_same_source_version() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace("for (const ch of s)", "PREFIX for (let i=0; i<len; i++)")
+        .replace("alphabet.indexOf(ch)", "alphabet.indexOf(text[i])");
+        for prefix in [
+            "let text=s, len=text.length;",
+            "let text='', len=text.length; text=s; len=text.length;",
+            "let text=s, len=text.length; text=''; text=s; len=text.length;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{prefix}: {}",
+                recovered.source
+            );
+        }
+        for prefix in [
+            "let text='', len=text.length; text=s;",
+            "let text='', len=text.length; [text]=[s];",
+            "let text='', len=text.length; text=s; if(flag) len=text.length;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{prefix}: {}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn initialization_witnesses_must_survive_possible_prefix_writes() -> Result<(), BudgetExceeded>
     {
         let source = decoder_fixture(

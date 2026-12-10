@@ -95,7 +95,7 @@ impl InputMatch {
             aliases,
             bound,
             loop_span,
-            WitnessPolicy::StableInput,
+            WitnessPolicy::StableDependentInput(&self.source),
             |constants, value| is_source_length(constants, value, &self.source),
         )?;
         // An observed cached-length assignment is not a reaching-value

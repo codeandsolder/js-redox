@@ -21,9 +21,10 @@ use oxc_span::{GetSpan, Span};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum WitnessPolicy {
+pub(super) enum WitnessPolicy<'s> {
     AtEntry,
     StableInput,
+    StableDependentInput(&'s ResolvedPlace),
 }
 
 struct AssignmentWitness<'s, F> {
@@ -33,7 +34,7 @@ struct AssignmentWitness<'s, F> {
     predicate: F,
     loop_span: Span,
     direct_loop: bool,
-    policy: WitnessPolicy,
+    policy: WitnessPolicy<'s>,
     guaranteed: HashSet<Span>,
     matched: bool,
     invalid_in_loop: bool,
@@ -50,7 +51,7 @@ where
     fn relevant(&self, span: Span) -> bool {
         self.outside_loop(span)
             || (self.direct_loop
-                && self.policy == WitnessPolicy::StableInput
+                && self.policy != WitnessPolicy::AtEntry
                 && span.start >= self.loop_span.start
                 && span.end <= self.loop_span.end)
     }
@@ -83,25 +84,53 @@ where
         self.record(span, matches, direct);
     }
 
-    fn matches_simple_target(&self, target: &SimpleAssignmentTarget<'_>) -> bool {
+    fn matches_simple_target(
+        &self,
+        target: &SimpleAssignmentTarget<'_>,
+        expected: &ResolvedPlace,
+    ) -> bool {
         if let Some(place) = update_place(&self.constants, target) {
-            if place.binding != self.target.0 {
+            if place.binding != expected.0 {
                 return false;
             }
             return self
                 .constants
                 .resolved_place(&place)
                 .is_none_or(|resolved| {
-                    resolved == *self.target || (resolved.1.is_none() && self.target.1.is_some())
+                    resolved == *expected || (resolved.1.is_none() && expected.1.is_some())
                 });
         }
         let SimpleAssignmentTarget::ComputedMemberExpression(member) = target else {
             return false;
         };
         // An unknown key on the same receiver may overwrite this cell.
-        self.target.1.is_some()
+        expected.1.is_some()
             && matches!(member.object.without_parentheses(), Expression::Identifier(identifier)
-                if self.constants.binding(identifier).as_ref() == Some(&self.target.0))
+                if self.constants.binding(identifier).as_ref() == Some(&expected.0))
+    }
+
+    fn dependency(&self) -> Option<&ResolvedPlace> {
+        match self.policy {
+            WitnessPolicy::StableDependentInput(place) if self.direct_loop => Some(place),
+            _ => None,
+        }
+    }
+
+    fn may_rebind(place: &ResolvedPlace, expected: &ResolvedPlace) -> bool {
+        place.0 == expected.0 && (place.1.is_none() || place.1 == expected.1)
+    }
+
+    fn dependency_write(&mut self, span: Span, target: &SimpleAssignmentTarget<'_>) {
+        if self.relevant(span)
+            && self
+                .dependency()
+                .is_some_and(|place| self.matches_simple_target(target, place))
+        {
+            // A length witness belongs to the source version at the time
+            // of computation, not just its syntactic binding. A later
+            // write requires another guaranteed length computation.
+            self.record(span, false, false);
+        }
     }
 }
 
@@ -114,13 +143,21 @@ where
     fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
         walk::walk_variable_declarator(self, declaration);
         if self.relevant(declaration.span)
-            && declaration_place(declaration)
+            && let Some(place) = declaration_place(declaration)
                 .and_then(|place| self.constants.resolved_place(&place))
-                .as_ref()
-                == Some(self.target)
             && let Some(value) = &declaration.init
         {
-            self.observe(declaration.span, value, self.constants.clone(), true);
+            if self
+                .dependency()
+                .is_some_and(|dependency| Self::may_rebind(&place, dependency))
+            {
+                self.record(declaration.span, false, false);
+            }
+            if &place == self.target {
+                self.observe(declaration.span, value, self.constants.clone(), true);
+            } else if self.direct_loop && Self::may_rebind(&place, self.target) {
+                self.record(declaration.span, false, false);
+            }
         }
     }
 
@@ -135,6 +172,9 @@ where
             // Destructuring evaluates the RHS before writing targets.
             self.visit_expression(&assignment.right);
             self.visit_assignment_target(&assignment.left);
+        }
+        if let Some(target) = assignment.left.as_simple_assignment_target() {
+            self.dependency_write(assignment.span, target);
         }
         if ordinary_target && self.relevant(assignment.span) {
             let mut constants = self.constants.clone();
@@ -155,7 +195,7 @@ where
                 && assignment
                     .left
                     .as_simple_assignment_target()
-                    .is_some_and(|target| self.matches_simple_target(target))
+                    .is_some_and(|target| self.matches_simple_target(target, self.target))
             {
                 self.record(assignment.span, false, false);
             }
@@ -166,7 +206,11 @@ where
         // The assignment expression itself restores the matching value
         // after operand evaluation if it is guaranteed. Updates, iteration
         // targets and destructuring have no such restoration here.
-        if self.direct_loop && self.relevant(target.span()) && self.matches_simple_target(target) {
+        self.dependency_write(target.span(), target);
+        if self.direct_loop
+            && self.relevant(target.span())
+            && self.matches_simple_target(target, self.target)
+        {
             self.record(target.span(), false, false);
         }
         walk::walk_simple_assignment_target(self, target);
@@ -182,7 +226,12 @@ where
                 .place(&expression.argument)
                 .and_then(|place| self.constants.resolved_place(&place))
                 .as_ref()
-                == Some(self.target)
+                .is_some_and(|place| {
+                    Self::may_rebind(place, self.target)
+                        || self
+                            .dependency()
+                            .is_some_and(|dependency| Self::may_rebind(place, dependency))
+                })
         {
             self.record(expression.span, false, false);
         }
@@ -198,7 +247,7 @@ pub(super) fn assignment_witness(
     aliases: &ReceiverAliases,
     target: &ResolvedPlace,
     loop_span: Span,
-    policy: WitnessPolicy,
+    policy: WitnessPolicy<'_>,
     predicate: impl Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
 ) -> Option<EvidenceStrength> {
     let body = function.body.as_ref()?;
