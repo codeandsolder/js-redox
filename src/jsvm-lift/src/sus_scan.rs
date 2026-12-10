@@ -1916,7 +1916,8 @@ mod tests {
     #[test]
     fn explicit_filename_mode_survives_case_variants() -> Result<()> {
         let options = options();
-        let classic = "<!-- legacy comment\nconst value = 1;";
+        let classic =
+            "<!--\n$(document).ready(function() { $('#slideshow0').nivoSlider(); });\n-->";
         for path in ["a.mjs", "a.MJS", "a.MjS"] {
             let report = analyze_source(classic, Path::new(path), &options)?;
             assert!(report.fatal_error, "{path}");

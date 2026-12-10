@@ -456,24 +456,35 @@ mod tests {
                 .any(|decoder| decoder["replacements"].as_u64().unwrap_or_default() > 0),
             "{label}"
         );
-        if let Some(expected_decoder) = expected_decoder {
-            assert!(
-                base91.iter().any(|decoder| {
-                    decoder["decoder"].as_str() == Some(expected_decoder)
+        let committed_calls = base91
+            .iter()
+            .filter(|decoder| {
+                if let Some(name) = expected_decoder {
+                    decoder["decoder"].as_str() == Some(name)
                         && decoder["scope_start"].as_u64() == Some(0)
-                        && decoder["replacements"].as_u64().unwrap_or_default() >= 400
-                }),
-                "{label}"
-            );
-        } else {
-            assert!(
-                base91.iter().any(|decoder| {
-                    decoder["scope_start"].as_u64().unwrap_or_default() > 0
-                        && decoder["replacements"].as_u64().unwrap_or_default() >= 10
-                }),
-                "{label}"
-            );
-        }
+                } else {
+                    decoder["scope_start"]
+                        .as_u64()
+                        .is_some_and(|start| start > 0)
+                }
+            })
+            .map(|decoder| decoder["replacements"].as_u64().unwrap_or_default())
+            .sum::<u64>();
+        let minimum = if expected_decoder.is_some() { 400 } else { 10 };
+        assert!(
+            committed_calls >= minimum,
+            "{label}: expected at least {minimum} scoped calls, found {committed_calls}; rows={base91:?}"
+        );
+        assert_eq!(
+            base91
+                .iter()
+                .map(|decoder| decoder["replacements"].as_u64().unwrap_or_default())
+                .sum::<u64>(),
+            report["base91_transforms"]["base91_decoder_call"]
+                .as_u64()
+                .unwrap_or_default(),
+            "{label}: proof rows must account for all committed decoder calls"
+        );
         Ok(())
     }
 
