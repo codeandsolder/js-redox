@@ -1935,11 +1935,11 @@ impl BoundaryCorrelation<'_> {
                 .filter(|imported| string_field(imported, "kind") == Some("function"))
                 .cloned()
                 .collect::<Vec<_>>();
-            if string_field(&deep, "schema") != Some("wasm-redox/deep-v14") {
+            if string_field(&deep, "schema") != Some(wasm_redox::DEEP_REPORT_SCHEMA) {
                 skipped_modules.push(json!({
                     "sha256": module.get("sha256").cloned().unwrap_or(Value::Null),
                     "schema": deep.get("schema").cloned().unwrap_or(Value::Null),
-                    "reason": "host-effect/read proof requires wasm-redox/deep-v14",
+                    "reason": format!("host-effect/read proof requires {}", wasm_redox::DEEP_REPORT_SCHEMA),
                 }));
                 return Ok(());
             }
@@ -1961,7 +1961,26 @@ impl BoundaryCorrelation<'_> {
         };
         for export in array_field(&deep, "exports") {
             self.stage_budget.checkpoint()?;
-            let analysis = export.get("analysis").unwrap_or(&Value::Null);
+            let analysis = match string_field(export, "status") {
+                Some("analyzed") => {
+                    anyhow::ensure!(
+                        export.get("error").is_none(),
+                        "analyzed export has an error"
+                    );
+                    export
+                        .get("analysis")
+                        .filter(|value| value.is_object())
+                        .context("missing export analysis")?
+                }
+                Some("failed") => {
+                    anyhow::ensure!(
+                        export.get("analysis").is_none() && string_field(export, "error").is_some(),
+                        "invalid failed export"
+                    );
+                    continue;
+                }
+                _ => anyhow::bail!("invalid deep export status"),
+            };
             let scope = BoundaryExport {
                 module,
                 export,
@@ -2548,7 +2567,7 @@ impl BoundaryCorrelation<'_> {
         });
         let document = json!({
             "schema": WASM_JS_BOUNDARY.schema,
-            "wasm_schema_required": "wasm-redox/deep-v14",
+            "wasm_schema_required": wasm_redox::DEEP_REPORT_SCHEMA,
             "js_schema": "jsvm-wasm-import-semantics/v9",
             "safe_static_only": true,
             "bounded_wasm_ir_interpretation": true,
