@@ -296,7 +296,7 @@ pub fn inert_literal_value(expr: &Expression<'_>) -> bool {
 
 /// Share the result properties of an independently proven inert expression
 /// with the effect-aware evaluator, without exposing the internal type lattice.
-pub(super) fn inert_result_properties(
+pub fn inert_result_properties(
     expr: &Expression<'_>,
 ) -> Option<(Option<bool>, Option<bool>, Option<&'static str>)> {
     let facts = inert_literal_facts(expr)?;
@@ -841,7 +841,7 @@ pub enum LogicalStep {
 }
 
 // Exact values and partial literal facts share the same operator selection.
-pub(super) fn logical_evaluates_right(
+pub fn logical_evaluates_right(
     op: &str,
     truthiness: Option<bool>,
     nullish: Option<bool>,

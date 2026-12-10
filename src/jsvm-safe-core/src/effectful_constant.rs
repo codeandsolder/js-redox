@@ -6,7 +6,7 @@ use crate::{
     fragment,
     value_eval::{
         eval, eval_binary, eval_unary_value, identical_primitive_value, inert_result_properties,
-        logical_evaluates_right, template_element_value, Value,
+        logical_evaluates_right, strict_primitive_equal, template_element_value, Value,
     },
 };
 use oxc_ast::ast::Expression;
@@ -43,7 +43,7 @@ impl ResultFacts {
     }
 
     fn join(self, other: Self) -> Self {
-        fn agree<T: PartialEq>(left: Option<T>, right: Option<T>) -> Option<T> {
+        fn agree<T: Copy + PartialEq>(left: Option<T>, right: Option<T>) -> Option<T> {
             if left == right {
                 left
             } else {
@@ -94,13 +94,13 @@ enum ResultValue {
 // Spans refer to original expressions, never source synthesized during
 // analysis. The effect list is evaluated for GetValue in source order;
 // residual expressions retain their value when the enclosing context needs it.
-struct Evaluation {
+pub struct Evaluation {
     effects: Vec<Span>,
     value: ResultValue,
 }
 
 impl Evaluation {
-    fn exact(value: Value, effects: Vec<Span>) -> Self {
+    const fn exact(value: Value, effects: Vec<Span>) -> Self {
         Self {
             effects,
             value: ResultValue::Exact(value),
@@ -136,11 +136,34 @@ impl Evaluation {
         }
     }
 
-    fn exact_value(&self) -> Option<&Value> {
+    pub const fn exact_value(&self) -> Option<&Value> {
         match &self.value {
             ResultValue::Exact(value) => Some(value),
             ResultValue::Residual { .. } => None,
         }
+    }
+
+    pub const fn boolean(value: bool) -> Self {
+        Self::exact(Value::Bool(value), Vec::new())
+    }
+
+    /// Strict equality is decidable for exact values or disjoint result facts.
+    /// This does not imply that either evaluation can be omitted.
+    pub fn strict_match(&self, other: &Self) -> Option<bool> {
+        if let Some((left, right)) = self.exact_value().zip(other.exact_value()) {
+            return Some(strict_primitive_equal(left, right));
+        }
+        self.facts().disjoint(other.facts()).then_some(false)
+    }
+
+    pub fn is_boolean(&self) -> bool {
+        self.facts().typeof_name == Some("boolean")
+    }
+
+    /// Render the evaluations needed when the result value is discarded.
+    /// Every retained expression is evaluated for GetValue in source order.
+    pub fn discarded_statements(self, source: &str) -> String {
+        render_effect_statements(&self.discarded(), source)
     }
 
     fn discard_into(self, effects: &mut Vec<Span>) {
@@ -166,7 +189,153 @@ impl Evaluation {
     }
 }
 
-fn evaluate(expr: &Expression<'_>) -> Evaluation {
+fn render_effect_statements(effects: &[Span], source: &str) -> String {
+    effects
+        .iter()
+        .map(|span| format!("({});", fragment(source, *span)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn evaluate_binary(
+    expr: &Expression<'_>,
+    binary: &oxc_ast::ast::BinaryExpression<'_>,
+) -> Evaluation {
+    let op = binary.operator.as_str();
+    let left = evaluate(&binary.left);
+    let right = evaluate(&binary.right);
+    let exact = left
+        .exact_value()
+        .zip(right.exact_value())
+        .and_then(|(left, right)| eval_binary(op, left, right))
+        .or_else(|| {
+            // Different result properties imply strict inequality,
+            // but do not imply abstract inequality (which coerces).
+            if matches!(op, "===" | "!==") {
+                left.strict_match(&right)
+                    .map(|equal| Value::Bool(equal == (op == "===")))
+            } else {
+                None
+            }
+        });
+    if let Some(value) = exact {
+        let mut effects = left.discarded();
+        right.discard_into(&mut effects);
+        return Evaluation::exact(value, effects);
+    }
+    let typeof_name = match op {
+        "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "instanceof" => {
+            Some("boolean")
+        }
+        ">>>" => Some("number"),
+        _ => None,
+    };
+    Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, None))
+}
+
+fn evaluate_logical(
+    expr: &Expression<'_>,
+    logical: &oxc_ast::ast::LogicalExpression<'_>,
+) -> Evaluation {
+    let op = logical.operator.as_str();
+    let left = evaluate(&logical.left);
+    let facts = left.facts();
+    match logical_evaluates_right(op, facts.truthiness, facts.nullish) {
+        Some(true) => evaluate(&logical.right).after(left.discarded()),
+        Some(false) => left,
+        None => {
+            let right = evaluate(&logical.right);
+            Evaluation::opaque(expr, facts.short_circuit_left(op).join(right.facts()))
+        }
+    }
+}
+
+fn evaluate_conditional(
+    expr: &Expression<'_>,
+    conditional: &oxc_ast::ast::ConditionalExpression<'_>,
+) -> Evaluation {
+    let condition = evaluate(&conditional.test);
+    if let Some(truthiness) = condition.facts().truthiness {
+        let selected = if truthiness {
+            &conditional.consequent
+        } else {
+            &conditional.alternate
+        };
+        return evaluate(selected).after(condition.discarded());
+    }
+    let consequent = evaluate(&conditional.consequent);
+    let alternate = evaluate(&conditional.alternate);
+    if let Some((left, right)) = consequent.exact_value().zip(alternate.exact_value()) {
+        if identical_primitive_value(left, right) {
+            // Only discard the arms themselves if both are inert.
+            // Otherwise retain the original branch-dependent effects.
+            let effects = if consequent.effects.is_empty() && alternate.effects.is_empty() {
+                condition.discarded()
+            } else {
+                vec![expr.span()]
+            };
+            return Evaluation::exact(left.clone(), effects);
+        }
+    }
+    Evaluation::opaque(expr, consequent.facts().join(alternate.facts()))
+}
+
+fn evaluate_unary(expr: &Expression<'_>, unary: &oxc_ast::ast::UnaryExpression<'_>) -> Evaluation {
+    let op = unary.operator.as_str();
+    // delete consumes a Reference rather than only its GetValue.
+    if op == "delete" {
+        return Evaluation::opaque(expr, ResultFacts::non_nullish(Some("boolean"), None));
+    }
+    let argument = evaluate(&unary.argument);
+    let facts = argument.facts();
+    let value = match op {
+        "void" => Some(Value::Undefined),
+        "!" => facts.truthiness.map(|truthy| Value::Bool(!truthy)),
+        "typeof" => facts.typeof_name.map(|name| Value::String(name.into())),
+        _ => argument
+            .exact_value()
+            .and_then(|value| eval_unary_value(op, value)),
+    };
+    if let Some(value) = value {
+        return Evaluation::exact(value, argument.discarded());
+    }
+    // In particular, keep the complete unresolved typeof expression:
+    // evaluating just its operand would introduce ReferenceError.
+    let (typeof_name, truthiness) = match op {
+        "typeof" => (Some("string"), Some(true)),
+        "!" => (Some("boolean"), None),
+        "+" => (Some("number"), None),
+        _ => (None, None),
+    };
+    Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, truthiness))
+}
+
+fn evaluate_assignment(
+    expr: &Expression<'_>,
+    assignment: &oxc_ast::ast::AssignmentExpression<'_>,
+) -> Evaluation {
+    let op = assignment.operator.as_str();
+    if op == "=" {
+        let right = evaluate(&assignment.right);
+        if let Some(value) = right.exact_value() {
+            return Evaluation::exact(value.clone(), vec![expr.span()]);
+        }
+        Evaluation::opaque(expr, right.facts())
+    } else if assignment.operator.is_logical() {
+        let right = evaluate(&assignment.right);
+        let op = op.trim_end_matches('=');
+        Evaluation::opaque(
+            expr,
+            ResultFacts::default()
+                .short_circuit_left(op)
+                .join(right.facts()),
+        )
+    } else {
+        Evaluation::opaque(expr, ResultFacts::non_nullish(None, None))
+    }
+}
+
+pub fn evaluate(expr: &Expression<'_>) -> Evaluation {
     if let Some(value) = eval(expr) {
         return Evaluation::exact(value, Vec::new());
     }
@@ -183,102 +352,10 @@ fn evaluate(expr: &Expression<'_>) -> Evaluation {
             }
             evaluate(last).after(effects)
         }
-        Expression::BinaryExpression(binary) => {
-            let op = binary.operator.as_str();
-            let left = evaluate(&binary.left);
-            let right = evaluate(&binary.right);
-            let exact = left
-                .exact_value()
-                .zip(right.exact_value())
-                .and_then(|(left, right)| eval_binary(op, left, right))
-                .or_else(|| {
-                    // Different result properties imply strict inequality,
-                    // but do not imply abstract inequality (which coerces).
-                    (matches!(op, "===" | "!==") && left.facts().disjoint(right.facts()))
-                        .then(|| Value::Bool(op == "!=="))
-                });
-            if let Some(value) = exact {
-                let mut effects = left.discarded();
-                right.discard_into(&mut effects);
-                return Evaluation::exact(value, effects);
-            }
-            let typeof_name = match op {
-                "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "instanceof" => {
-                    Some("boolean")
-                }
-                ">>>" => Some("number"),
-                _ => None,
-            };
-            Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, None))
-        }
-        Expression::LogicalExpression(logical) => {
-            let op = logical.operator.as_str();
-            let left = evaluate(&logical.left);
-            let facts = left.facts();
-            match logical_evaluates_right(op, facts.truthiness, facts.nullish) {
-                Some(true) => evaluate(&logical.right).after(left.discarded()),
-                Some(false) => left,
-                None => {
-                    let right = evaluate(&logical.right);
-                    Evaluation::opaque(expr, facts.short_circuit_left(op).join(right.facts()))
-                }
-            }
-        }
-        Expression::ConditionalExpression(conditional) => {
-            let condition = evaluate(&conditional.test);
-            if let Some(truthiness) = condition.facts().truthiness {
-                let selected = if truthiness {
-                    &conditional.consequent
-                } else {
-                    &conditional.alternate
-                };
-                return evaluate(selected).after(condition.discarded());
-            }
-            let consequent = evaluate(&conditional.consequent);
-            let alternate = evaluate(&conditional.alternate);
-            if let Some((left, right)) = consequent.exact_value().zip(alternate.exact_value()) {
-                if identical_primitive_value(left, right) {
-                    // Only discard the arms themselves if both are inert.
-                    // Otherwise retain the original branch-dependent effects.
-                    let effects = if consequent.effects.is_empty() && alternate.effects.is_empty() {
-                        condition.discarded()
-                    } else {
-                        vec![expr.span()]
-                    };
-                    return Evaluation::exact(left.clone(), effects);
-                }
-            }
-            Evaluation::opaque(expr, consequent.facts().join(alternate.facts()))
-        }
-        Expression::UnaryExpression(unary) => {
-            let op = unary.operator.as_str();
-            // delete consumes a Reference rather than only its GetValue.
-            if op == "delete" {
-                return Evaluation::opaque(expr, ResultFacts::non_nullish(Some("boolean"), None));
-            }
-            let argument = evaluate(&unary.argument);
-            let facts = argument.facts();
-            let value = match op {
-                "void" => Some(Value::Undefined),
-                "!" => facts.truthiness.map(|truthy| Value::Bool(!truthy)),
-                "typeof" => facts.typeof_name.map(|name| Value::String(name.into())),
-                _ => argument
-                    .exact_value()
-                    .and_then(|value| eval_unary_value(op, value)),
-            };
-            if let Some(value) = value {
-                return Evaluation::exact(value, argument.discarded());
-            }
-            // In particular, keep the complete unresolved typeof expression:
-            // evaluating just its operand would introduce ReferenceError.
-            let (typeof_name, truthiness) = match op {
-                "typeof" => (Some("string"), Some(true)),
-                "!" => (Some("boolean"), None),
-                "+" => (Some("number"), None),
-                _ => (None, None),
-            };
-            Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, truthiness))
-        }
+        Expression::BinaryExpression(binary) => evaluate_binary(expr, binary),
+        Expression::LogicalExpression(logical) => evaluate_logical(expr, logical),
+        Expression::ConditionalExpression(conditional) => evaluate_conditional(expr, conditional),
+        Expression::UnaryExpression(unary) => evaluate_unary(expr, unary),
         Expression::ArrayExpression(_)
         | Expression::ObjectExpression(_)
         | Expression::RegExpLiteral(_) => {
@@ -297,27 +374,7 @@ fn evaluate(expr: &Expression<'_>) -> Evaluation {
                 .then_some(true);
             Evaluation::opaque(expr, ResultFacts::non_nullish(Some("string"), truthiness))
         }
-        Expression::AssignmentExpression(assignment) => {
-            let op = assignment.operator.as_str();
-            if op == "=" {
-                let right = evaluate(&assignment.right);
-                if let Some(value) = right.exact_value() {
-                    return Evaluation::exact(value.clone(), vec![expr.span()]);
-                }
-                Evaluation::opaque(expr, right.facts())
-            } else if assignment.operator.is_logical() {
-                let right = evaluate(&assignment.right);
-                let op = op.trim_end_matches('=');
-                Evaluation::opaque(
-                    expr,
-                    ResultFacts::default()
-                        .short_circuit_left(op)
-                        .join(right.facts()),
-                )
-            } else {
-                Evaluation::opaque(expr, ResultFacts::non_nullish(None, None))
-            }
-        }
+        Expression::AssignmentExpression(assignment) => evaluate_assignment(expr, assignment),
         Expression::UpdateExpression(_) => {
             Evaluation::opaque(expr, ResultFacts::non_nullish(None, None))
         }
@@ -327,30 +384,36 @@ fn evaluate(expr: &Expression<'_>) -> Evaluation {
 
 /// A normal-completion condition proof, with the original evaluations that
 /// must still take place before the selected statement or zero-iteration exit.
-pub(super) struct ConditionPlan {
-    pub(super) truthiness: bool,
+pub struct ConditionPlan {
+    pub truthiness: bool,
     effects: Vec<Span>,
 }
 
 impl ConditionPlan {
-    pub(super) fn before_statement(self, body: String, source: &str) -> String {
+    pub const fn always_true() -> Self {
+        Self {
+            truthiness: true,
+            effects: Vec::new(),
+        }
+    }
+
+    pub const fn is_inert(&self) -> bool {
+        self.effects.is_empty()
+    }
+
+    pub fn before_statement(&self, body: String, source: &str) -> String {
         if self.effects.is_empty() {
             return body;
         }
         // An expression statement performs GetValue, just as a test does.
         // Parenthesize each effect to avoid declaration/directive ambiguity.
         // The caller supplies the original statement's completion semantics.
-        let effects = self
-            .effects
-            .iter()
-            .map(|span| format!("({});", fragment(source, *span)))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let effects = render_effect_statements(&self.effects, source);
         format!("{{\n{effects}\n{body}\n}}")
     }
 }
 
-pub(super) fn condition_plan(expr: &Expression<'_>) -> Option<ConditionPlan> {
+pub fn condition_plan(expr: &Expression<'_>) -> Option<ConditionPlan> {
     let evaluation = evaluate(expr);
     Some(ConditionPlan {
         truthiness: evaluation.facts().truthiness?,
@@ -479,6 +542,48 @@ mod tests {
         ("statement-while-label", "17;OUT:while(void emit('test',choice)){continue OUT;emit('dead-branch',0);}", Some("dead-branch")),
         ("statement-while-abrupt", "17;try{while(void (()=>{emit('test',choice);if(choice)throw -0;})()){emit('dead-branch',0);}}catch(e){emit('caught',e);}", Some("dead-branch")),
         ("statement-while-var-hoisting", "function f(){while(void emit('test',choice)){var hoisted=emit('dead-branch',0);}return hoisted;}emit('result',f());", None),
+        ("for-zero-effects", "17;for(emit('init',choice);void emit('test',-0);emit('dead-branch',1)){emit('dead-branch',2);}", Some("dead-branch")),
+        ("for-zero-var", "17;for(var q=emit('init',choice);(emit('test',q),false);emit('dead-branch',1)){emit('dead-branch',2);}", Some("dead-branch")),
+        ("for-zero-lexical-clone", "17;for(let x=0,get=()=>x;(x=2,emit('original',get()),emit('iteration',x),false);emit('dead-branch',1)){emit('dead-branch',2);}", Some("dead-branch")),
+        ("for-zero-lexical-const", "17;for(const x=emit('init',choice);void emit('test',x);emit('dead-branch',1)){emit('dead-branch',2);}", Some("dead-branch")),
+        ("for-zero-throwing-init", "17;try{for(var {x}=choice?null:{x:1};void emit('test',x);emit('dead-branch',1)){emit('dead-branch',2);}}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("for-zero-throwing-test", "17;try{for(emit('init',choice);void (()=>{if(choice)throw -0;emit('test',0);})();emit('dead-branch',1)){emit('dead-branch',2);}}catch(e){emit('caught',e);}", Some("dead-branch")),
+        ("for-zero-hoisted-var", "function f(){for(emit('init',choice);void emit('test',choice);emit('update',0)){var x=emit('dead',7);}return x;}f();", None),
+        ("for-zero-hoisted-function", "function f(){for(;void emit('test',choice);){function x(){return 7;}}return typeof x;}f();", None),
+        ("for-zero-nested-label", "17;OUT:for(emit('init',choice);void emit('test',choice);emit('dead-branch',0)){continue OUT;emit('dead-branch',0);}", Some("dead-branch")),
+        ("for-zero-direct-eval", "function f(){for(eval('var z=7');void eval('z+=2');emit('dead-branch',0)){emit('dead-branch',1);}return z;}f();", Some("dead-branch")),
+        ("for-one-effects", "17;for(emit('init',choice);typeof emit('test',choice);emit('dead-branch',0)){emit('body',-0);break;}", Some("dead-branch")),
+        ("for-one-var-break", "17;for(var x=emit('init',choice);(emit('test',x),true);emit('dead-branch',0)){if(choice)break;emit('body',-0);break;}", Some("dead-branch")),
+        ("for-one-lexical-clone", "17;for(let x=0,get=()=>x;(x=2,emit('original',get()),true);emit('dead-branch',0)){emit('iteration',x);x++;emit('original-after',get());break;}", Some("dead-branch")),
+        ("for-one-finally", "17;for(emit('init',choice);typeof emit('test',choice);emit('dead-branch',0)){try{if(choice)break;emit('body',-0);}finally{emit('finally',7);}break;}", Some("dead-branch")),
+        ("while-one-effects", "17;while(typeof emit('test',choice)){emit('body',-0);break;} ", None),
+        ("while-one-label", "17;OUT:while(typeof emit('test',choice)){if(choice)break OUT;emit('body',-0);break;} ", None),
+        ("while-one-throwing", "17;try{while(typeof (()=>{if(choice)throw -0;return emit('test',0);})()){emit('body',-0);break;}}catch(e){emit('caught',e);} ", None),
+        ("while-repeated-continue", "let i=0;OUT:while(typeof emit('test',i)){if(i++===0)continue OUT;emit('body',i);break;} ", None),
+        ("for-repeated-continue", "let i=0;for(;typeof emit('test',i);emit('update',i)){if(i++===0)continue;emit('body',i);break;} ", None),
+        ("for-zero-script-completion", "17;for(emit('init',-0);(emit('test',NaN),false);){}", None),
+        ("while-repeated-array-test", "let n=0;while(![emit('tick',n)]==0){if(++n==2)break;}emit('count',n);", None),
+        ("while-single-spread", "let iter={*[Symbol.iterator](){emit('iterator',choice);if(choice)throw -0;yield 1;}};try{while(![...iter]==0){break;}}catch(e){emit('caught',e);}", None),
+        ("while-single-tdz", "function f(){try{while(![later]==0){break;}}catch(e){return e.name;}let later=1;}emit('result',f());", None),
+        ("switch-effectful-discriminant", "17;switch((emit('selector',choice),2)){case 1:emit('dead-branch',1);break;case 2:emit('chosen',-0);break;case emit('dead-branch',3):emit('dead-branch',4);}", Some("dead-branch")),
+        ("switch-effectful-labels", "17;switch((emit('selector',choice),2)){case (emit('label1',1),1):emit('dead-branch',1);break;default:emit('dead-branch',2);break;case (emit('label2',2),2):emit('chosen',-0);break;case emit('dead-branch',3):emit('dead-branch',4);}", Some("dead-branch")),
+        ("switch-default-no-match", "17;switch((emit('selector',choice),3)){case (emit('label1',1),1):emit('dead-branch',0);break;default:emit('default',-0);case (emit('label2',2),2):emit('fallthrough',7);break;}", Some("dead-branch")),
+        ("switch-disjoint-label", "17;switch(3){case typeof emit('label',choice):emit('dead-branch',0);break;case (emit('next',3),3):emit('chosen',-0);break;}", Some("dead-branch")),
+        ("switch-disjoint-selector", "17;switch(typeof emit('selector',choice)){case (emit('number',1),1):emit('dead-branch',0);break;case (emit('bool',true),true):emit('dead-branch',1);break;default:emit('fallback',-0);}", Some("dead-branch")),
+        ("switch-throwing-label", "17;try{switch(1){case (void (()=>{emit('label',choice);if(choice)throw -0;})(),1):emit('chosen',7);break;case emit('dead-branch',1):emit('dead-branch',0);}}catch(e){emit('caught',e);}", Some("dead-branch")),
+        ("switch-outer-discriminant-scope", "let x=7;switch((emit('outer',x),1)){case (emit('label',choice),1):let x=9;emit('inner',x);break;case 2:emit('dead-branch',0);}", Some("dead-branch")),
+        ("switch-label-tdz", "let x=7;try{switch((emit('outer',x),1)){case (emit('label',typeof x),1):let x=9;emit('inner',x);break;case 2:emit('dead-branch',0);}}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("switch-eval-scope", "function f(){let x=7;switch((eval('var y=x'),1)){case (eval('y+=2'),1):let x=9;emit('inner',x);break;case 2:emit('dead-branch',0);}return y;}emit('result',f());", Some("dead-branch")),
+        ("switch-discarded-var", "function f(){switch((emit('test',choice),1)){case 1:break;case 2:var x=7;}return x;}emit('result',f());", None),
+        ("switch-discarded-tdz", "let x=9;try{switch(1){case (emit('label',x),1):emit('chosen',x);break;case 2:let x=7;}}catch(e){emit('caught',e.name);}", None),
+        ("switch-empty-completion", "17;switch((emit('selector',-0),2)){case (emit('label',NaN),1):emit('dead-branch',0);break;}", Some("dead-branch")),
+        ("switch-break-completion", "17;switch((emit('selector',-0),2)){case (emit('label',NaN),2):break;case 3:emit('dead-branch',0);}", Some("dead-branch")),
+        ("switch-negative-zero", "17;switch((emit('selector',choice),-0)){case (emit('label',0),0):emit('chosen',-0);break;case 1:emit('dead-branch',0);}", Some("dead-branch")),
+        ("switch-boolean-assignment", "let x;switch(x=!choice){case typeof emit('label',choice):emit('dead-branch',0);break;case (emit('true-label',1),true):emit('yes',-0);break;case (emit('false-label',2),false):emit('no',0);break;}emit('x',x);", Some("dead-branch")),
+        ("switch-boolean-disjoint-default", "17;switch(!choice){default:emit('fallback',-0);break;case typeof emit('label',choice):emit('dead-branch',0);break;case (emit('yes-label',choice),true):emit('yes',7);break;}", Some("dead-branch")),
+        ("switch-boolean-suffix-unreachable", "17;switch(!choice){case (emit('label1',0),true):emit('yes',-0);break;case (emit('label2',0),false):emit('no',0);break;case emit('dead-branch',0):emit('dead-branch',0);}", Some("dead-branch")),
+        ("switch-dynamic-first", "17;switch(1){case emit('label',choice?1:2):emit('yes',-0);break;case 1:emit('no',0);break;}", None),
+        ("switch-nested-break", "17;switch((emit('test',choice),1)){case 1:if(choice)break;emit('body',-0);break;case 2:emit('skip',0);}", None),
     ];
 
     fn completion_cases() -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {

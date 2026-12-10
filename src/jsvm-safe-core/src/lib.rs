@@ -1383,12 +1383,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_switch_statement(&mut self, it: &oxc_ast::ast::SwitchStatement<'a>) {
         let live = self.completion.needs_value(it.span);
-        if let Some(text) = switch_constant::select_constant_switch(it, self.source) {
-            let text = if live {
-                completion::seed_undefined(&text)
-            } else {
-                text
-            };
+        if let Some(text) = switch_constant::select_constant_switch(it, self.source, live) {
             self.push(it.span, text, "constant_switch");
             return;
         }
@@ -1412,10 +1407,10 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_for_statement(&mut self, it: &oxc_ast::ast::ForStatement<'a>) {
         let live = self.completion.needs_value(it.span);
-        if let Some(text) =
-            trivial_loops::single_iteration_for(it, self.source, live, &self.active_labels)
+        if let Some((kind, text)) =
+            trivial_loops::bounded_for(it, self.source, live, &self.active_labels)
         {
-            self.push(it.span, text, "single_iteration_for");
+            self.push(it.span, text, kind);
             return;
         }
         if let Some(text) = self.bounded_dispatch_replacement(it) {
@@ -1450,14 +1445,10 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_while_statement(&mut self, it: &oxc_ast::ast::WhileStatement<'a>) {
         let live = self.completion.needs_value(it.span);
-        if let Some(text) = trivial_loops::never_entered_while(it, self.source, live) {
-            self.push(it.span, text, "never_entered_loop");
-            return;
-        }
-        if let Some(text) =
-            trivial_loops::single_iteration_while(it, self.source, live, &self.active_labels)
+        if let Some((kind, text)) =
+            trivial_loops::bounded_while(it, self.source, live, &self.active_labels)
         {
-            self.push(it.span, text, "single_iteration_while");
+            self.push(it.span, text, kind);
             return;
         }
         if self.allow_effect_statements
@@ -2688,15 +2679,14 @@ mod tests {
 
     #[test]
     fn non_inert_array_truthiness_keeps_observable_effects_and_tdz_reads() {
-        for source in [
-            "function f(log){let n=0;while(![log.push('tick')]==0){if(++n==2)break;}return log;}",
-            "function f(iter){while(![...iter]==0){break;}}",
-            "function f(){try{while(![later]==0){break;}}catch(e){return e.name;}let later=1;}",
+        for (source, required) in [
+            ("function f(log){let n=0;while(![log.push('tick')]==0){if(++n==2)break;}return log;}", "log.push('tick')"),
+            ("function f(iter){while(![...iter]==0){break;}}", "...iter"),
+            ("function f(){try{while(![later]==0){break;}}catch(e){return e.name;}let later=1;}", "[later]"),
         ] {
             let result = deobfuscate(source, 12);
             let output = result.map_or_else(|| source.to_owned(), |result| result.source);
-            let compact: String = output.chars().filter(|ch| !ch.is_whitespace()).collect();
-            assert!(compact.contains("while(!["), "{source} -> {output}");
+            assert!(output.contains(required), "{source} -> {output}");
         }
     }
 
