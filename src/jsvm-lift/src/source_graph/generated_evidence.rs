@@ -58,8 +58,8 @@ impl GeneratedSources {
                     "child_scan_id":field(dynamic,"child_scan_id"),
                 }),
             )?;
-            let mut analysis_parent = node_id.clone();
-            if let Some(analysis_path) = nonempty_string_field(dynamic, "analysis_path")
+            let analysis_parent = if let Some(analysis_path) =
+                nonempty_string_field(dynamic, "analysis_path")
                 && string_field(dynamic, "raw_dump") != Some(analysis_path)
             {
                 let recovery_node = format!("generated-recovery:{parent_scan_id}:{ordinal}");
@@ -81,8 +81,10 @@ impl GeneratedSources {
                     "generated_safe_recovery",
                     json!({"recovery_stage":field(dynamic,"analysis_stage")}),
                 )?;
-                analysis_parent = recovery_node;
-            }
+                recovery_node
+            } else {
+                node_id
+            };
             let child_scan_id = u64_field(dynamic, "child_scan_id");
             if let Some(child_scan_id) = child_scan_id {
                 anyhow::ensure!(
