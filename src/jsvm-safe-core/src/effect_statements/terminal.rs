@@ -9,6 +9,7 @@
 use super::{StatementPlacement, name_inference_hazard};
 use crate::{
     effectful_constant, fragment,
+    rewrite::comments::{has_comment, preserves_comments},
     trivial_loops::inherently_value,
     value_eval::{
         eval, inert_array_element, inert_literal_facts, inert_literal_value, inert_object_property,
@@ -16,9 +17,9 @@ use crate::{
     },
 };
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BindingPattern, ChainElement, Comment, CommentPosition,
-    Expression, IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression,
-    VariableDeclaration, VariableDeclarationKind,
+    Argument, ArrayExpressionElement, BindingPattern, ChainElement, Comment, Expression,
+    IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use std::fmt::Write as _;
@@ -269,13 +270,6 @@ fn may_recover(expr: &Expression<'_>, nested: bool) -> bool {
     }
 }
 
-fn has_comment(comments: &[Comment], span: Span) -> bool {
-    let index = comments.partition_point(|comment| comment.span.end <= span.start);
-    comments
-        .get(index)
-        .is_some_and(|comment| comment.span.start < span.end)
-}
-
 #[derive(Clone, Copy)]
 struct ResidualEdit {
     sequence: Span,
@@ -471,36 +465,7 @@ impl Plan {
     }
 
     fn preserves_comments(&mut self, span: Span, comments: &[Comment]) -> bool {
-        // Original fragments are copied verbatim. Reject comments in removed
-        // punctuation/keyword/parenthesis gaps rather than reattaching them
-        // to a different expression. Strings and regexps are not comments.
-        self.retained
-            .sort_unstable_by_key(|fragment| fragment.start);
-        let index = comments.partition_point(|comment| comment.span.end <= span.start);
-        let mut fragments = self.retained.iter().peekable();
-        comments[index..]
-            .iter()
-            .take_while(|comment| comment.span.start < span.end)
-            .all(|comment| {
-                while fragments
-                    .peek()
-                    .is_some_and(|part| part.end <= comment.span.start)
-                {
-                    fragments.next();
-                }
-                fragments.peek().is_some_and(|part| {
-                    part.start <= comment.span.start
-                        && part.end >= comment.span.end
-                        && match comment.position {
-                            CommentPosition::Leading => {
-                                part.start <= comment.attached_to && comment.attached_to < part.end
-                            }
-                            CommentPosition::Trailing => {
-                                part.start < comment.attached_to && comment.attached_to <= part.end
-                            }
-                        }
-                })
-            })
+        preserves_comments(span, comments, &mut self.retained)
     }
 }
 
