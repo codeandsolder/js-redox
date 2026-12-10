@@ -1092,6 +1092,7 @@ fn is_actionable_signal(kind: &str) -> bool {
             | "concat_call"
             | "template_assembly"
             | "bitwise_mix"
+            | "numeric_helper"
             | "identifier_string_table"
             | "byte_array"
             | "charcode_decode_call"
@@ -1713,7 +1714,7 @@ pub fn build_report(
         .sum();
     let total_actionable_signals = files.iter().map(|file| file.actionable_signal_count).sum();
     Ok(SusScanReport {
-        schema: "js-sus-scan/v10",
+        schema: "js-sus-scan/v11",
         window_bytes: options.window_bytes,
         min_score: options.min_score,
         min_signals: options.min_signals,
@@ -2109,6 +2110,27 @@ mod tests {
             &options,
         )?;
         assert!(actionable_kind_count(&direct, "direct_table_decoder") >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_helper_discovery_distinguishes_linear_boolean_arithmetic() -> Result<()> {
+        for (expression, linear) in [
+            ("((0xff00ff00&a)+(0xff00ff00&b)>>>0&0xff00ff00)+((0xff00ff&a)+(0xff00ff&b)>>>0&0xff00ff)>>>0", false),
+            ("(-16777216&a)>>>24|(0xff0000&a)>>>8|(65280&a)<<8|(255&a)<<24", false),
+            ("(a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b)", true),
+            ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))>>>0", true),
+            ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))*(a^b)", true),
+            ("(a&b)*(a|b)+(a^b)*(a&~b)+(a|~b)*(a^b)+~a", false),
+            ("~((a&b)+(a|b))^(a&~b)^(a|~b)^((a^b)&(a|b))", false),
+        ] {
+            let source = format!("function f(a,b){{return {expression};}}");
+            let report = analyze_source(&source, std::path::Path::new("numeric.js"), &options())?;
+            assert_eq!(kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
+            assert_eq!(kind_count(&report, "numeric_helper"), usize::from(!linear), "{expression}");
+            assert_eq!(actionable_kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
+            assert_eq!(actionable_kind_count(&report, "numeric_helper"), 0, "{expression}");
+        }
         Ok(())
     }
 
