@@ -1,10 +1,10 @@
 use crate::numeric::exact_u64;
 use oxc_allocator::Allocator;
 use oxc_ast::{
-    ast::{Argument, AssignmentTarget, Expression},
     AstKind,
+    ast::{Argument, AssignmentTarget, Expression},
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 use std::collections::BTreeSet;

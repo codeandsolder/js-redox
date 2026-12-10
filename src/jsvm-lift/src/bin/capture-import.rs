@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use jsvm_lift::{
     analysis_budget::AnalysisBudgets,
-    capture_import::{import_capture_project, CaptureImportOptions},
+    capture_import::{CaptureImportOptions, import_capture_project},
 };
 use std::path::PathBuf;
 

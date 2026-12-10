@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
-use jsvm_lift::effect_shape::{analyze_program, PropertyMode};
+use jsvm_lift::effect_shape::{PropertyMode, analyze_program};
 use jsvm_lift::table_vm::TableVmAnalysis;
 use oxc_allocator::Allocator;
 use oxc_span::SourceType;

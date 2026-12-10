@@ -4,31 +4,31 @@ use crate::{
     forwarding_semantics::ProvenLazyRegistryReadCall,
     numeric::{eval_js_bitwise_i64, exact_i64},
     receiver_identity::{
-        proven_exact_own_data_field_at_direct_call, proven_origin_direct_call_event_unreachable,
+        ProvenExactOwnDataFieldAtDirectCall, ProvenOriginDirectCall,
+        ProvenPrototypeStringAtDirectCall, proven_exact_own_data_field_at_direct_call,
+        proven_origin_direct_call_event_unreachable,
         proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call,
         proven_origin_direct_call_preserves_exact_property, proven_prototype_string_at_allocation,
-        proven_prototype_string_at_direct_calls, ProvenExactOwnDataFieldAtDirectCall,
-        ProvenOriginDirectCall, ProvenPrototypeStringAtDirectCall,
+        proven_prototype_string_at_direct_calls,
     },
     state_flatten::{
-        prove_function_if_ladder_event_before_barriers,
+        CallArgumentEvent, IntegerParameterEvent, prove_function_if_ladder_event_before_barriers,
         prove_function_if_ladder_event_unreachable_with_integer_parameters,
         prove_function_if_ladder_states_before_event_with_integer_parameters,
         prove_function_protected_if_ladder_event_unreachable_with_call_arguments,
         prove_function_structured_branch_event_unreachable_with_integer_parameters,
-        prove_function_switch_event_unreachable_with_integer_parameters, CallArgumentEvent,
-        IntegerParameterEvent,
+        prove_function_switch_event_unreachable_with_integer_parameters,
     },
-    symbolic_integer::{normalize_integer_polynomial, IntegerPolynomial},
+    symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial},
 };
 use oxc_ast::{
+    AstKind,
     ast::{
         ArrayExpressionElement, AssignmentTarget, BindingPattern, Expression, FormalParameter,
         Function, ObjectPropertyKind, Program, Statement,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -691,20 +691,19 @@ impl FastLazyCellCandidateCollector<'_, '_> {
             if let Some(target) = assignment_symbol(self.scoping, &assignment.left) {
                 if let Expression::CallExpression(call) =
                     last_sequence_expression(&assignment.right)
+                    && !call.optional
+                    && call.arguments.len() == 1
                 {
-                    if !call.optional && call.arguments.len() == 1 {
-                        if let Some(cell) = self.cell_construction(target, assignment, call) {
-                            evidence.cell = Some(cell);
-                        }
-                        continue;
+                    if let Some(cell) = self.cell_construction(target, assignment, call) {
+                        evidence.cell = Some(cell);
                     }
+                    continue;
                 }
-                if target == self.returned_symbol {
-                    if let Some(cell) = evidence.cell.as_ref() {
-                        if reference_symbol(self.scoping, &assignment.right) == Some(cell.symbol) {
-                            evidence.returned_cell_assignment = Some(assignment.span);
-                        }
-                    }
+                if target == self.returned_symbol
+                    && let Some(cell) = evidence.cell.as_ref()
+                    && reference_symbol(self.scoping, &assignment.right) == Some(cell.symbol)
+                {
+                    evidence.returned_cell_assignment = Some(assignment.span);
                 }
             } else {
                 self.record_member_assignment(&mut evidence, assignment);
@@ -928,8 +927,8 @@ pub fn proven_fast_lazy_cell_factory_call(
     {
         return None;
     }
-    if let Some(condition) = shape.getter_entry_condition {
-        if crate::state_flatten::proven_function_boolean_expression_with_integer_parameters(
+    if let Some(condition) = shape.getter_entry_condition
+        && crate::state_flatten::proven_function_boolean_expression_with_integer_parameters(
             program,
             semantic.scoping(),
             shape.getter_function_start,
@@ -937,9 +936,8 @@ pub fn proven_fast_lazy_cell_factory_call(
             condition,
             &BTreeMap::new(),
         ) != Some(true)
-        {
-            return None;
-        }
+    {
+        return None;
     }
     for barrier in &shape.post_construction_cell_reference_barriers {
         if !prove_function_structured_branch_event_unreachable_with_integer_parameters(
@@ -1010,20 +1008,18 @@ impl SlowCellEvidence {
         assignment: &oxc_ast::ast::AssignmentExpression<'_>,
     ) -> Option<()> {
         let scoping = scope.scoping;
-        if let Expression::ArrayExpression(array) = last_sequence_expression(&assignment.right) {
-            if let Some(parameter_index) = scope
+        if let Expression::ArrayExpression(array) = last_sequence_expression(&assignment.right)
+            && let Some(parameter_index) = scope
                 .parameters
                 .iter()
                 .position(|parameter| *parameter == target_symbol)
-            {
-                if let Some(slot) = direct_identifier_array_slot(scoping, array, target_symbol) {
-                    return self
-                        .handler
-                        .replace((parameter_index, slot, assignment.span))
-                        .is_none()
-                        .then_some(());
-                }
-            }
+            && let Some(slot) = direct_identifier_array_slot(scoping, array, target_symbol)
+        {
+            return self
+                .handler
+                .replace((parameter_index, slot, assignment.span))
+                .is_none()
+                .then_some(());
         }
         if let Some(rhs_symbol) = reference_symbol(scoping, &assignment.right) {
             let rhs_declaration = scoping.symbol_span(rhs_symbol);
@@ -1048,43 +1044,43 @@ impl SlowCellEvidence {
                 .is_none()
                 .then_some(());
         }
-        if let Expression::CallExpression(call) = last_sequence_expression(&assignment.right) {
-            if !call.optional && call.arguments.len() == 1 {
-                let argument = call.arguments[0].as_expression()?;
-                let (state_parameter_index, prototype_field) =
-                    parameter_member(scoping, argument, scope.parameters)?;
-                let Expression::ComputedMemberExpression(callee) =
-                    last_sequence_expression(&call.callee)
-                else {
-                    return Some(());
-                };
-                if callee.optional {
-                    return Some(());
-                }
-                let (method_state_index, method_key_field) =
-                    parameter_member(scoping, &callee.expression, scope.parameters)?;
-                if state_parameter_index != method_state_index {
-                    return None;
-                }
-                return self
-                    .cell
-                    .replace(SlowCellConstruction {
-                        symbol: target_symbol,
-                        state_parameter_index,
-                        prototype_field,
-                        method_key_field,
-                        assignment: assignment.span,
-                    })
-                    .is_none()
-                    .then_some(());
+        if let Expression::CallExpression(call) = last_sequence_expression(&assignment.right)
+            && !call.optional
+            && call.arguments.len() == 1
+        {
+            let argument = call.arguments[0].as_expression()?;
+            let (state_parameter_index, prototype_field) =
+                parameter_member(scoping, argument, scope.parameters)?;
+            let Expression::ComputedMemberExpression(callee) =
+                last_sequence_expression(&call.callee)
+            else {
+                return Some(());
+            };
+            if callee.optional {
+                return Some(());
             }
+            let (method_state_index, method_key_field) =
+                parameter_member(scoping, &callee.expression, scope.parameters)?;
+            if state_parameter_index != method_state_index {
+                return None;
+            }
+            return self
+                .cell
+                .replace(SlowCellConstruction {
+                    symbol: target_symbol,
+                    state_parameter_index,
+                    prototype_field,
+                    method_key_field,
+                    assignment: assignment.span,
+                })
+                .is_none()
+                .then_some(());
         }
-        if scope.returned_symbol == target_symbol {
-            if let Some(cell) = self.cell.as_ref() {
-                if reference_symbol(scoping, &assignment.right) == Some(cell.symbol) {
-                    self.returned_alias = true;
-                }
-            }
+        if scope.returned_symbol == target_symbol
+            && let Some(cell) = self.cell.as_ref()
+            && reference_symbol(scoping, &assignment.right) == Some(cell.symbol)
+        {
+            self.returned_alias = true;
         }
         Some(())
     }
@@ -1699,10 +1695,9 @@ fn update_selector_capture_symbol(
         ) {
             if assignment.operator.is_assign()
                 && reference_symbol(self.scoping, &assignment.right) == Some(self.update_parameter)
+                && let Some(target) = assignment_symbol(self.scoping, &assignment.left)
             {
-                if let Some(target) = assignment_symbol(self.scoping, &assignment.left) {
-                    self.targets.push(target);
-                }
+                self.targets.push(target);
             }
             walk::walk_assignment_expression(self, assignment);
         }
@@ -3132,36 +3127,34 @@ impl<'a> Visit<'a> for ResolverIndexAssignmentProbe<'_, 'a, 'a, '_> {
         &mut self,
         member: &oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
-        if reference_symbol(self.semantic.scoping(), &member.object) == Some(self.handler_symbol) {
-            if let Some(index_symbol) =
+        if reference_symbol(self.semantic.scoping(), &member.object) == Some(self.handler_symbol)
+            && let Some(index_symbol) =
                 reference_symbol(self.semantic.scoping(), &member.expression)
-            {
-                let mut object_items = Vec::new();
-                flatten_top_level_sequence(&member.object, &mut object_items);
-                let mut assignments = object_items.into_iter().filter_map(|expression| {
-                    let assignment = assignment_expression(expression)?;
-                    (assignment_symbol(self.semantic.scoping(), &assignment.left)
-                        == Some(index_symbol))
+        {
+            let mut object_items = Vec::new();
+            flatten_top_level_sequence(&member.object, &mut object_items);
+            let mut assignments = object_items.into_iter().filter_map(|expression| {
+                let assignment = assignment_expression(expression)?;
+                (assignment_symbol(self.semantic.scoping(), &assignment.left) == Some(index_symbol))
                     .then_some(assignment)
-                });
-                if let Some(assignment) = assignments.next() {
-                    if assignments.next().is_none() {
-                        let mut evaluator = ExactSafeIntegerEvaluator {
-                            scoping: self.semantic.scoping(),
-                            bindings: self.bindings.clone(),
-                            local_assignment_span: Some(self.resolver.span),
-                            handler_symbol: Some(self.handler_symbol),
-                            handler_array: Some(self.handler_array),
-                            phase_symbol: Some(self.phase_symbol),
-                            phase_value: Some(self.phase_value),
-                            phase_calls: 0,
-                        };
-                        if let Some(value) = evaluator.eval(&assignment.right) {
-                            if evaluator.phase_calls == 1 {
-                                self.matches.push((assignment.span, value));
-                            }
-                        }
-                    }
+            });
+            if let Some(assignment) = assignments.next()
+                && assignments.next().is_none()
+            {
+                let mut evaluator = ExactSafeIntegerEvaluator {
+                    scoping: self.semantic.scoping(),
+                    bindings: self.bindings.clone(),
+                    local_assignment_span: Some(self.resolver.span),
+                    handler_symbol: Some(self.handler_symbol),
+                    handler_array: Some(self.handler_array),
+                    phase_symbol: Some(self.phase_symbol),
+                    phase_value: Some(self.phase_value),
+                    phase_calls: 0,
+                };
+                if let Some(value) = evaluator.eval(&assignment.right)
+                    && evaluator.phase_calls == 1
+                {
+                    self.matches.push((assignment.span, value));
                 }
             }
         }
@@ -3883,19 +3876,16 @@ fn carrier_initializer_shape(
                 }
                 if let Expression::StaticMemberExpression(member) =
                     last_sequence_expression(expression)
+                    && !member.optional
+                    && member.property.name.as_str() == self.method_key_field
+                    && same_direct_receiver(self.scoping, receiver, &member.object)
                 {
-                    if !member.optional
-                        && member.property.name.as_str() == self.method_key_field
-                        && same_direct_receiver(self.scoping, receiver, &member.object)
-                    {
-                        method_keys.push(index);
-                    }
+                    method_keys.push(index);
                 }
-                if let Expression::ObjectExpression(object) = last_sequence_expression(expression) {
-                    if let Some(getter) = getter_descriptor_delegate(object, self.resolver_property)
-                    {
-                        getters.push((index, getter));
-                    }
+                if let Expression::ObjectExpression(object) = last_sequence_expression(expression)
+                    && let Some(getter) = getter_descriptor_delegate(object, self.resolver_property)
+                {
+                    getters.push((index, getter));
                 }
             }
             let [method_key_argument_index] = method_keys.as_slice() else {
@@ -3991,20 +3981,18 @@ impl<'a> Visit<'a> for CarrierGuardStateProbe<'_> {
         if expression.operator.as_str() == "&&"
             && expression.right.span().start <= self.event.start
             && self.event.end <= expression.right.span().end
+            && let Some(state) = carrier_guard_equality_state(&expression.left, self.state_var)
         {
-            if let Some(state) = carrier_guard_equality_state(&expression.left, self.state_var) {
-                self.states.push(state);
-            }
+            self.states.push(state);
         }
         walk::walk_logical_expression(self, expression);
     }
     fn visit_if_statement(&mut self, statement: &oxc_ast::ast::IfStatement<'a>) {
         if statement.consequent.span().start <= self.event.start
             && self.event.end <= statement.consequent.span().end
+            && let Some(state) = carrier_guard_equality_state(&statement.test, self.state_var)
         {
-            if let Some(state) = carrier_guard_equality_state(&statement.test, self.state_var) {
-                self.states.push(state);
-            }
+            self.states.push(state);
         }
         walk::walk_if_statement(self, statement);
     }
@@ -4101,26 +4089,24 @@ struct CarrierHelperBodyProbe<'c, 'p, 'o> {
 }
 impl<'a> Visit<'a> for CarrierHelperBodyProbe<'_, '_, '_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let Some(target) = assignment_symbol(self.scoping, &assignment.left) {
-                if let Expression::CallExpression(call) =
-                    last_sequence_expression(&assignment.right)
-                {
-                    if !call.optional && call.arguments.len() == 2 {
-                        if let Expression::ComputedMemberExpression(callee) =
-                            last_sequence_expression(&call.callee)
-                        {
-                            if !callee.optional {
-                                if let (Some(constructor), Some(key_symbol)) = (
-                                    reference_symbol(self.scoping, &callee.object),
-                                    reference_symbol(self.scoping, &callee.expression),
-                                ) {
-                                    if let Some(key_index) = self
-                                        .parameters
-                                        .iter()
-                                        .position(|symbol| *symbol == key_symbol)
-                                    {
-                                        let base_ok = call
+        if assignment.operator.is_assign()
+            && let Some(target) = assignment_symbol(self.scoping, &assignment.left)
+            && let Expression::CallExpression(call) = last_sequence_expression(&assignment.right)
+            && !call.optional
+            && call.arguments.len() == 2
+            && let Expression::ComputedMemberExpression(callee) =
+                last_sequence_expression(&call.callee)
+            && !callee.optional
+            && let (Some(constructor), Some(key_symbol)) = (
+                reference_symbol(self.scoping, &callee.object),
+                reference_symbol(self.scoping, &callee.expression),
+            )
+            && let Some(key_index) = self
+                .parameters
+                .iter()
+                .position(|symbol| *symbol == key_symbol)
+        {
+            let base_ok = call
                                             .arguments
                                             .first()
                                             .and_then(|argument| argument.as_expression())
@@ -4133,40 +4119,27 @@ impl<'a> Visit<'a> for CarrierHelperBodyProbe<'_, '_, '_> {
                                                             && reference_symbol(self.scoping, &member.object) == Some(constructor)
                                                 )
                                             });
-                                        let descriptor_index = call
-                                            .arguments
-                                            .get(1)
-                                            .and_then(|argument| argument.as_expression())
-                                            .and_then(|argument| {
-                                                match last_sequence_expression(argument) {
-                                                    Expression::ObjectExpression(object) => {
-                                                        descriptor_parameter_for_projection(
-                                                            object,
-                                                            self.scoping,
-                                                            self.parameters,
-                                                            self.projection_property,
-                                                        )
-                                                    }
-                                                    _ => None,
-                                                }
-                                            });
-                                        if base_ok {
-                                            if let Some(descriptor_index) = descriptor_index {
-                                                self.creates.push((
-                                                    assignment.span,
-                                                    target,
-                                                    constructor,
-                                                    key_index,
-                                                    descriptor_index,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let descriptor_index = call
+                .arguments
+                .get(1)
+                .and_then(|argument| argument.as_expression())
+                .and_then(|argument| match last_sequence_expression(argument) {
+                    Expression::ObjectExpression(object) => descriptor_parameter_for_projection(
+                        object,
+                        self.scoping,
+                        self.parameters,
+                        self.projection_property,
+                    ),
+                    _ => None,
+                });
+            if base_ok && let Some(descriptor_index) = descriptor_index {
+                self.creates.push((
+                    assignment.span,
+                    target,
+                    constructor,
+                    key_index,
+                    descriptor_index,
+                ));
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -4306,16 +4279,14 @@ struct CellConstructorSymbolProbe<'c, 'o> {
 }
 impl<'a> Visit<'a> for CellConstructorSymbolProbe<'_, '_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.span == self.span && assignment.operator.is_assign() {
-            if let Expression::CallExpression(call) = last_sequence_expression(&assignment.right) {
-                if let Expression::ComputedMemberExpression(callee) =
-                    last_sequence_expression(&call.callee)
-                {
-                    if let Some(symbol) = reference_symbol(self.scoping, &callee.object) {
-                        self.matches.push(symbol);
-                    }
-                }
-            }
+        if assignment.span == self.span
+            && assignment.operator.is_assign()
+            && let Expression::CallExpression(call) = last_sequence_expression(&assignment.right)
+            && let Expression::ComputedMemberExpression(callee) =
+                last_sequence_expression(&call.callee)
+            && let Some(symbol) = reference_symbol(self.scoping, &callee.object)
+        {
+            self.matches.push(symbol);
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -4505,7 +4476,8 @@ pub fn structurally_proven_slow_lazy_cell_factory_shapes(
 #[cfg(test)]
 mod tests {
     use super::{
-        proven_fast_lazy_cell_factory_call, proven_slow_lazy_cell_captured_handler_from_value,
+        ForwardedSymbolQuery, SlowLazyCellResolverIndexFacts, proven_fast_lazy_cell_factory_call,
+        proven_slow_lazy_cell_captured_handler_from_value,
         proven_slow_lazy_cell_captured_handler_install,
         proven_slow_lazy_cell_captured_value_install,
         proven_slow_lazy_cell_exact_registry_assignments, proven_slow_lazy_cell_factory_call,
@@ -4514,11 +4486,10 @@ mod tests {
         proven_slow_lazy_cell_state_fields,
         proven_slow_lazy_cell_state_fields_for_exact_assignment,
         proven_slow_lazy_cell_update_state, structurally_compatible_slow_lazy_cell_read,
-        structurally_proven_slow_lazy_cell_factory_shapes, ForwardedSymbolQuery,
-        SlowLazyCellResolverIndexFacts,
+        structurally_proven_slow_lazy_cell_factory_shapes,
     };
     use crate::test_support::{
-        source_offset, source_rfind, source_slice, source_span, TestFailure, TestResult, TestValue,
+        TestFailure, TestResult, TestValue, source_offset, source_rfind, source_slice, source_span,
     };
     use crate::{
         forwarding_semantics::structurally_proven_lazy_registry_read_calls,
@@ -5035,13 +5006,10 @@ mod tests {
                     .is_ok_and(|call_source| call_source.starts_with("make("))
             })
             .test_value("make call")?;
-        assert!(proven_fast_lazy_cell_factory_call(
-            source,
-            &parsed.program,
-            &semantic.semantic,
-            call
-        )
-        .is_none());
+        assert!(
+            proven_fast_lazy_cell_factory_call(source, &parsed.program, &semantic.semantic, call)
+                .is_none()
+        );
 
         Ok(())
     }
@@ -5463,32 +5431,36 @@ mod tests {
             let resolved = proven_slow_lazy_cell_resolved_handler(&proof, &captured_handler)
                 .test_value("resolved original handler")?;
             assert_eq!(resolved.captured_handler.install.exact_key, 7);
-            assert!(proven_slow_lazy_cell_resolver_index(
-                source,
-                program,
-                semantic,
-                &update,
-                SlowLazyCellResolverIndexFacts {
-                    selector: selector_span,
-                    selector_key_symbol,
-                    exact_assignment: exact_seven,
-                    phase_value: 50,
-                },
-            )
-            .is_none());
-            assert!(proven_slow_lazy_cell_resolver_index(
-                source,
-                program,
-                semantic,
-                &update,
-                SlowLazyCellResolverIndexFacts {
-                    selector: selector_span,
-                    selector_key_symbol,
-                    exact_assignment: exact_large,
-                    phase_value: 23,
-                },
-            )
-            .is_none());
+            assert!(
+                proven_slow_lazy_cell_resolver_index(
+                    source,
+                    program,
+                    semantic,
+                    &update,
+                    SlowLazyCellResolverIndexFacts {
+                        selector: selector_span,
+                        selector_key_symbol,
+                        exact_assignment: exact_seven,
+                        phase_value: 50,
+                    },
+                )
+                .is_none()
+            );
+            assert!(
+                proven_slow_lazy_cell_resolver_index(
+                    source,
+                    program,
+                    semantic,
+                    &update,
+                    SlowLazyCellResolverIndexFacts {
+                        selector: selector_span,
+                        selector_key_symbol,
+                        exact_assignment: exact_large,
+                        phase_value: 23,
+                    },
+                )
+                .is_none()
+            );
 
             Ok(())
         })

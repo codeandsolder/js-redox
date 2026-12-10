@@ -6,8 +6,8 @@ use crate::cfg_order::{
 use crate::forwarding_semantics::{ProvenLazyRegistryReadCall, ProvenRegistryReadCall};
 use crate::registry_identity::ProvenOriginRegistryReadCall;
 use oxc_ast::{
-    ast::{AssignmentTarget, BindingPattern, Expression},
     AstKind,
+    ast::{AssignmentTarget, BindingPattern, Expression},
 };
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
@@ -226,7 +226,7 @@ fn has_dynamic_scope(
         match n.kind() {
             AstKind::WithStatement(_) => return Ok(true),
             AstKind::CallExpression(c) if jsvm_safe_core::is_potential_direct_eval(c) => {
-                return Ok(true)
+                return Ok(true);
             }
             _ => {}
         }
@@ -561,12 +561,12 @@ mod tests {
     #[test]
     fn nested_dynamic_scope_is_not_a_definite_source() -> TestResult {
         let e = inspect(
-            "function run(s,k){ let h=read(s,k); function change(){eval('h=other')} change(); h(); }"
+            "function run(s,k){ let h=read(s,k); function change(){eval('h=other')} change(); h(); }",
         )?;
         assert_eq!(e.len(), 1);
         assert!(!e[0].definite_accessor_result);
         let e = inspect(
-            "function run(s,k){ let h=read(s,k); function change(){(eval)('h=other')} change(); h(); }"
+            "function run(s,k){ let h=read(s,k); function change(){(eval)('h=other')} change(); h(); }",
         )?;
         assert_eq!(e.len(), 1);
         assert!(!e[0].definite_accessor_result);
@@ -806,12 +806,14 @@ mod tests {
                 .test_value("duplicate same proof")?;
         assert_eq!(duplicate.len(), 1);
         let empty_budget = WorkBudget::new("exhausted", BudgetLimits::work(0));
-        assert!(join_exact_origin_lazy_accessor_results(
-            std::slice::from_ref(&duplicate[0].lazy),
-            &[],
-            &empty_budget,
-        )
-        .is_err());
+        assert!(
+            join_exact_origin_lazy_accessor_results(
+                std::slice::from_ref(&duplicate[0].lazy),
+                &[],
+                &empty_budget,
+            )
+            .is_err()
+        );
         Ok(())
     }
 

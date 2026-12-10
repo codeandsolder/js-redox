@@ -1,10 +1,10 @@
 //! Source-map references, independent chain map/code identities and recovered sources.
 
 use super::{
-    array_field, field, nonempty_string_field, required_u64, string_field, u64_field, GraphBuilder,
+    GraphBuilder, array_field, field, nonempty_string_field, required_u64, string_field, u64_field,
 };
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use work_budget::WorkBudget;
 
@@ -437,10 +437,12 @@ mod tests {
         let candidate_resources =
             edges_from("source_map_resource_candidate", "sourcemap-reference:7");
         assert_eq!(candidate_resources.len(), 2);
-        assert!(candidate_resources
-            .iter()
-            .all(|edge| edge["candidate_count"] == 2
-                && edge["identity_basis"] == "shared_verified_bytes"));
+        assert!(
+            candidate_resources
+                .iter()
+                .all(|edge| edge["candidate_count"] == 2
+                    && edge["identity_basis"] == "shared_verified_bytes")
+        );
         assert_eq!(edges_from("source_map_reference", "resource:7").len(), 1);
         assert_eq!(
             edges_from("source_map_source", "sourcemap-reference:7").len(),
@@ -464,16 +466,20 @@ mod tests {
         let map_candidates =
             edges_from("source_map_chain_resource_candidate", "sourcemap-chain:7:0");
         assert_eq!(map_candidates.len(), 2);
-        assert!(map_candidates
-            .iter()
-            .all(|edge| edge["candidate_count"] == 2
-                && edge["identity_basis"] == "shared_verified_bytes"));
+        assert!(
+            map_candidates
+                .iter()
+                .all(|edge| edge["candidate_count"] == 2
+                    && edge["identity_basis"] == "shared_verified_bytes")
+        );
         let code_candidates = edges_from("source_map_chain_code_candidate", "sourcemap-chain:7:0");
         assert_eq!(code_candidates.len(), 2);
-        assert!(code_candidates
-            .iter()
-            .all(|edge| edge["candidate_count"] == 2
-                && edge["identity_basis"] == "source_url_verified_common_bytes_or_ambiguous"));
+        assert!(
+            code_candidates
+                .iter()
+                .all(|edge| edge["candidate_count"] == 2
+                    && edge["identity_basis"] == "source_url_verified_common_bytes_or_ambiguous")
+        );
         assert_eq!(
             edges_from("source_map_chain_code", "sourcemap-chain:7:0").len(),
             0
@@ -489,9 +495,11 @@ mod tests {
         let url_candidates =
             edges_from("source_map_chain_resource_candidate", "sourcemap-chain:7:2");
         assert_eq!(url_candidates.len(), 2);
-        assert!(url_candidates
-            .iter()
-            .all(|edge| edge["candidate_count"] == 2 && edge["identity_basis"] == "url_only"));
+        assert!(
+            url_candidates
+                .iter()
+                .all(|edge| edge["candidate_count"] == 2 && edge["identity_basis"] == "url_only")
+        );
         Ok(())
     }
 
@@ -618,12 +626,14 @@ mod tests {
             targets("sourcemap-chain:7:1", "source_map_chain_code"),
             BTreeSet::from(["resource:14"])
         );
-        assert!(graph
-            .edges()
-            .values()
-            .filter(|edge| edge["kind"] == "source_map_chain_resource_candidate"
-                || edge["kind"] == "source_map_resource_candidate")
-            .all(|edge| edge["identity_basis"] == "conflicting_resource_ids"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .filter(|edge| edge["kind"] == "source_map_chain_resource_candidate"
+                    || edge["kind"] == "source_map_resource_candidate")
+                .all(|edge| edge["identity_basis"] == "conflicting_resource_ids")
+        );
         Ok(())
     }
 
@@ -644,8 +654,10 @@ mod tests {
         let budget = WorkBudget::unlimited("duplicate-map-source");
         let artifact = json!({"source_maps":[{"resource_id":7,"recovered":[{"status":"recovered","ordinal":0},{"status":"recovered","ordinal":0}]}]});
         let result = seed_sourcemap_evidence(&mut GraphBuilder::default(), &artifact, &budget);
-        assert!(result.err().is_some_and(|error| error
-            .to_string()
-            .contains("duplicate recovered source identity")));
+        assert!(result.err().is_some_and(|error| {
+            error
+                .to_string()
+                .contains("duplicate recovered source identity")
+        }));
     }
 }

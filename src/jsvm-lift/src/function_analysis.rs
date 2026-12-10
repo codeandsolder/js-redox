@@ -1,13 +1,13 @@
 use crate::{
     bytecode::PushBuilderCandidate,
     decoder::{
-        annotate_bitfield_selectors, complete_selector_masks, derive_candidates, link_candidates,
-        observed_opcodes, BuilderSite, DecoderCandidate, IndexedAccess,
+        BuilderSite, DecoderCandidate, IndexedAccess, annotate_bitfield_selectors,
+        complete_selector_masks, derive_candidates, link_candidates, observed_opcodes,
     },
     source_text::{collapsed_whitespace, collect_byte_prefix},
     state_flatten::DecoderControlInfo,
 };
-use oxc_ast::{ast::Expression, AstKind};
+use oxc_ast::{AstKind, ast::Expression};
 use oxc_ast_visit::Visit;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -99,10 +99,10 @@ fn evidence_reaches_computed_inner(
         if !seen.insert(name.clone()) {
             continue;
         }
-        if let Some(next) = vars.get(name) {
-            if evidence_reaches_computed_inner(next, vars, seen) {
-                return true;
-            }
+        if let Some(next) = vars.get(name)
+            && evidence_reaches_computed_inner(next, vars, seen)
+        {
+            return true;
         }
     }
     false
@@ -488,10 +488,12 @@ mod tests {
         assert!(function.m.confirmed_dispatch);
         assert!(function.m.score >= 20);
         assert_eq!(function.m.indexed_read_chain, vec!["code[ip]"]);
-        assert!(function
-            .m
-            .dispatch_reasons
-            .iter()
-            .any(|reason| reason.contains("indexed state")));
+        assert!(
+            function
+                .m
+                .dispatch_reasons
+                .iter()
+                .any(|reason| reason.contains("indexed state"))
+        );
     }
 }

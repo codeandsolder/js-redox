@@ -1,8 +1,7 @@
 //! Explicit argument-origin context inventory for recovered generated bodies.
 use super::{
-    argument_origin, closure_flow,
+    PropertyStats, argument_origin, closure_flow,
     handler_ast::{EvidenceContext, HandlerIndex},
-    PropertyStats,
 };
 use anyhow::{Context, Result};
 use jsvm_safe_core::BindingFacts;
@@ -100,7 +99,7 @@ pub(super) fn with_isolated_context<T>(
         match argument_origin::analyze(semantic, &facts, scope, function.span, index, budget)? {
             argument_origin::ArgumentOrigin::ReadOnly(reads) => reads,
             argument_origin::ArgumentOrigin::Unavailable(reason) => {
-                return Ok(Observation::Unavailable { reason })
+                return Ok(Observation::Unavailable { reason });
             }
         };
     let handlers = HandlerIndex::new(semantic, budget)?;
@@ -139,16 +138,31 @@ pub fn analyze_isolated_context(
     source: &str,
     index: u32,
     budget: &WorkBudget,
-) -> Result<impl Serialize> {
+) -> Result<impl Serialize + use<>> {
     Ok(ContextReport {
         schema: "js-handler-context/v2",
         source_sha256: crate::sha256_hex(source.as_bytes()),
         argument_index: index,
         interpretation: "source-site observations; assumes supplied argument exists; callable origins follow initialized stable lexical aliases; member paths identify source loads and stores, not reaching heap values; deferred functions and explicit lexical captures do not contribute to immediate effects or prove execution",
-        outcome: with_isolated_context(source, index, budget, false, |semantic, facts, function, observation| {
-            let callable_flow = closure_flow::analyze(semantic, facts, function, &observation.argument_reads, budget)?;
-            Ok(ExtendedObservation { context: observation, callable_flow })
-        })?,
+        outcome: with_isolated_context(
+            source,
+            index,
+            budget,
+            false,
+            |semantic, facts, function, observation| {
+                let callable_flow = closure_flow::analyze(
+                    semantic,
+                    facts,
+                    function,
+                    &observation.argument_reads,
+                    budget,
+                )?;
+                Ok(ExtendedObservation {
+                    context: observation,
+                    callable_flow,
+                })
+            },
+        )?,
     })
 }
 

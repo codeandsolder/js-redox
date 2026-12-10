@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::{fs, path::PathBuf, time::Duration};
-use wasm_redox::wax_view::{write_wax_view, WaxViewOrigin};
+use wasm_redox::wax_view::{WaxViewOrigin, write_wax_view};
 use work_budget::{BudgetLimits, WorkBudget};
 
 #[derive(Debug, Parser)]

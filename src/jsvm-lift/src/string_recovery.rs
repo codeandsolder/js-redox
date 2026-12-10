@@ -1,6 +1,6 @@
 use crate::{safe_deob::SourceMode, sha256_hex};
 use jsvm_safe_core::{Base91RecoveryResult, StaticDecoderRecoveryResult};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use work_budget::{BudgetExceeded, WorkBudget};
 
 #[derive(Debug, Clone)]
@@ -224,7 +224,7 @@ pub fn recover_static_strings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan_report::{scan_source, EmbeddedScanReport};
+    use crate::scan_report::{EmbeddedScanReport, scan_source};
     use anyhow::{Context, Result};
     use std::{collections::BTreeSet, fs};
     use tempfile::TempDir;

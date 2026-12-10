@@ -10,14 +10,14 @@ use std::{
     error::Error,
     fmt,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 mod command;
-pub use command::{run_command, CommandRunError};
+pub use command::{CommandRunError, run_command};
 
 const ACTIVE: u8 = 0;
 const DEADLINE_EXCEEDED: u8 = 1;

@@ -1,10 +1,17 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
     forwarding_semantics::{
-        structurally_proven_lazy_registry_read_calls, ProvenLazyRegistryReadCall,
+        ProvenLazyRegistryReadCall, structurally_proven_lazy_registry_read_calls,
     },
     lazy_cell::{
-        proven_fast_lazy_cell_factory_call, proven_slow_lazy_cell_captured_handler_from_value,
+        FastLazyCellFactoryShape, ProvenSlowLazyCellCapturedHandlerInstall,
+        ProvenSlowLazyCellCapturedValueInstall, ProvenSlowLazyCellExactRegistryAssignment,
+        ProvenSlowLazyCellExactStateFields, ProvenSlowLazyCellPrototypeCarrier,
+        ProvenSlowLazyCellRegistryAssignment, ProvenSlowLazyCellResolvedHandler,
+        ProvenSlowLazyCellResolverIndex, ProvenSlowLazyCellStateFields,
+        ProvenSlowLazyCellUpdateState, SlowLazyCellFactoryShape, SlowLazyCellReadCompatibility,
+        SlowLazyCellResolverIndexFacts, proven_fast_lazy_cell_factory_call,
+        proven_slow_lazy_cell_captured_handler_from_value,
         proven_slow_lazy_cell_captured_value_install,
         proven_slow_lazy_cell_exact_registry_assignments, proven_slow_lazy_cell_factory_call,
         proven_slow_lazy_cell_prototype_carrier, proven_slow_lazy_cell_registry_assignment,
@@ -13,20 +20,14 @@ use jsvm_lift::{
         proven_slow_lazy_cell_state_fields_for_exact_assignment,
         proven_slow_lazy_cell_update_state, structurally_compatible_slow_lazy_cell_read,
         structurally_proven_fast_lazy_cell_factory_shapes,
-        structurally_proven_slow_lazy_cell_factory_shapes, FastLazyCellFactoryShape,
-        ProvenSlowLazyCellCapturedHandlerInstall, ProvenSlowLazyCellCapturedValueInstall,
-        ProvenSlowLazyCellExactRegistryAssignment, ProvenSlowLazyCellExactStateFields,
-        ProvenSlowLazyCellPrototypeCarrier, ProvenSlowLazyCellRegistryAssignment,
-        ProvenSlowLazyCellResolvedHandler, ProvenSlowLazyCellResolverIndex,
-        ProvenSlowLazyCellStateFields, ProvenSlowLazyCellUpdateState, SlowLazyCellFactoryShape,
-        SlowLazyCellReadCompatibility, SlowLazyCellResolverIndexFacts,
+        structurally_proven_slow_lazy_cell_factory_shapes,
     },
     receiver_identity::{
-        structurally_proven_origin_flow, ProvenOriginDirectCall, ProvenOriginFlow,
+        ProvenOriginDirectCall, ProvenOriginFlow, structurally_proven_origin_flow,
     },
     registry_identity::{
-        proven_origin_registry_handler_installs, proven_origin_registry_value_installs,
         ProvenOriginRegistryHandlerInstall, ProvenOriginRegistryValueInstall,
+        proven_origin_registry_handler_installs, proven_origin_registry_value_installs,
     },
 };
 use oxc_allocator::Allocator;
@@ -34,7 +35,7 @@ use oxc_ast::ast::Program;
 use oxc_semantic::{Scoping, Semantic, SemanticBuilder};
 use oxc_span::{SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf};
 use work_budget::{BudgetExceeded, WorkBudget};
 

@@ -1,7 +1,7 @@
 use crate::{
     readable_aliases::inline_readable_intrinsic_aliases, readable_names::recover_readable_names,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use oxc_allocator::Allocator;
 use oxc_codegen::Codegen;
 use oxc_span::SourceType;

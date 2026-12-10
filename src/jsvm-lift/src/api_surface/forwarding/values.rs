@@ -1,8 +1,9 @@
 //! Materialized value origins and bounded positional argument construction.
 use super::super::{
+    Expression, GetSpan, ObjectPropertyKind, ProvenConstantEnvironment, Result, Scoping, Span,
+    StaticPrimitiveValue, SymbolId, WorkBudget,
     callables::{ForwardedValue, PositionalArguments},
-    expression_symbol, literal_data_key, unparenthesized, Expression, GetSpan, ObjectPropertyKind,
-    ProvenConstantEnvironment, Result, Scoping, Span, StaticPrimitiveValue, SymbolId, WorkBudget,
+    expression_symbol, literal_data_key, unparenthesized,
 };
 use jsvm_safe_core::eval_static_primitive_with_resolver;
 use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement};
@@ -91,12 +92,11 @@ impl<'s, 'a> ValueBuilder<'s, 'a> {
         expr: &'a Expression<'a>,
     ) -> Result<ForwardedValue<'a, 'a>> {
         self.budget.consume(1)?;
-        if let Some(frame) = &self.frame {
-            if let Some(value) =
+        if let Some(frame) = &self.frame
+            && let Some(value) =
                 expression_symbol(self.scoping, expr).and_then(|symbol| frame.get(&symbol))
-            {
-                return Ok(value.clone());
-            }
+        {
+            return Ok(value.clone());
         }
         if let Some(value) = self.primitive(expr) {
             if let StaticPrimitiveValue::String(text) = &value {

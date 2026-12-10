@@ -1,7 +1,7 @@
 //! Declaration hazards for statement removal and relocation. Only descend
 //! through the current execution region, never a nested function or class.
 use oxc_ast::ast::{Statement, VariableDeclaration, VariableDeclarationKind};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 
 #[derive(Clone, Copy)]
 pub enum DeclarationHazard {

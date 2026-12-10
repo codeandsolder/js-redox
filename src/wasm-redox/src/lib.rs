@@ -11,7 +11,7 @@ use wasmparser::{
     OperatorsReaderAllocations, Parser, Payload, TypeRef, ValidPayload, Validator, WasmFeatures,
     WasmModuleResources,
 };
-use work_budget::{find_budget_exceeded, WorkBudget};
+use work_budget::{WorkBudget, find_budget_exceeded};
 
 fn lowercase_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

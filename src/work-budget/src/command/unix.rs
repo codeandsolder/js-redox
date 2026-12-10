@@ -1,12 +1,12 @@
 //! Nonblocking pipe capture on Unix.
 
 use super::{
-    append_output, collect_snapshot, ChildGuard, CommandRunError, CHECK_INTERVAL, READ_CHUNK,
+    CHECK_INTERVAL, ChildGuard, CommandRunError, READ_CHUNK, append_output, collect_snapshot,
 };
 use crate::WorkBudget;
 use rustix::{
-    event::{poll, PollFd, PollFlags, Timespec},
-    io::{ioctl_fionbio, ioctl_fionread, Errno},
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::{Errno, ioctl_fionbio, ioctl_fionread},
 };
 use std::{
     fs::File,

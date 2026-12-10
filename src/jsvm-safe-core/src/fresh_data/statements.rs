@@ -1,7 +1,7 @@
 //! Ordered statement evaluation with explicit normal and abrupt completions.
 use super::{
-    flow::{CompletionValue, Flow, Transfer},
     Analyzer, Environment,
+    flow::{CompletionValue, Flow, Transfer},
 };
 use oxc_ast::ast::{
     BlockStatement, Declaration, Expression, ForStatementLeft, IfStatement, Statement,
@@ -430,7 +430,7 @@ impl Analyzer<'_, '_> {
             | Statement::DoWhileStatement(_)
             | Statement::ForInStatement(_)
             | Statement::ForOfStatement(_) => {
-                return self.bounded_loop(statement, &[], environment)
+                return self.bounded_loop(statement, &[], environment);
             }
             Statement::IfStatement(branch) => return self.if_statement(branch, environment),
             Statement::SwitchStatement(switch) => {
@@ -440,7 +440,7 @@ impl Analyzer<'_, '_> {
                 );
             }
             Statement::LabeledStatement(_) => {
-                return self.labelled_statement(statement, environment)
+                return self.labelled_statement(statement, environment);
             }
             Statement::TryStatement(try_statement) => {
                 return Some(
@@ -460,7 +460,7 @@ impl Analyzer<'_, '_> {
                 };
             }
             Statement::ThrowStatement(throw) => {
-                return self.expression_transfer(&throw.argument, Transfer::Throw, environment)
+                return self.expression_transfer(&throw.argument, Transfer::Throw, environment);
             }
             Statement::BreakStatement(jump) => {
                 let label = jump.label.as_ref().map(|label| label.name.to_string());

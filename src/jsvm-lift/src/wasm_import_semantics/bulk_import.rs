@@ -10,7 +10,7 @@ use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, CallExpression, Expression, Function, Statement,
     VariableDeclaration,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_syntax::symbol::SymbolId;
 use serde::Serialize;
@@ -538,21 +538,17 @@ impl<'a> Visit<'a> for TableExportBindingCollector<'_, '_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
         if assignment.operator.as_str() == "="
             && expression_property_name(&assignment.right) == Some("__wbindgen_export_0")
+            && let AssignmentTarget::AssignmentTargetIdentifier(left) = &assignment.left
+            && let Some((object, _)) = static_member_parts(&assignment.right)
+            && let (Some(receiver), Some(exports)) = (
+                left.reference_id
+                    .get()
+                    .and_then(|id| self.scoping.get_reference(id).symbol_id()),
+                symbol_of(self.scoping, object),
+            )
+            && self.locals.contains(&receiver)
         {
-            if let AssignmentTarget::AssignmentTargetIdentifier(left) = &assignment.left {
-                if let Some((object, _)) = static_member_parts(&assignment.right) {
-                    if let (Some(receiver), Some(exports)) = (
-                        left.reference_id
-                            .get()
-                            .and_then(|id| self.scoping.get_reference(id).symbol_id()),
-                        symbol_of(self.scoping, object),
-                    ) {
-                        if self.locals.contains(&receiver) {
-                            self.candidates.push((receiver, exports));
-                        }
-                    }
-                }
-            }
+            self.candidates.push((receiver, exports));
         }
         walk::walk_assignment_expression(self, assignment);
     }

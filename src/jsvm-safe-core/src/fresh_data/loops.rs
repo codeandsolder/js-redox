@@ -1,9 +1,9 @@
 //! Shared bounded loop execution and target-aware completion accumulation.
 use super::{
+    Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::EnumerationPlan,
     iterators::{IteratorPath, IteratorRecord},
-    Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
 };
 use oxc_ast::ast::{
     DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,

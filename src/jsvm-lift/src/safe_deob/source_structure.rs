@@ -1,13 +1,13 @@
 //! Comparable syntax inventories, deliberately independent of rewrite counts.
 //! These describe parser structure, not proof coverage or functional equivalence.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use oxc_allocator::Allocator;
 use oxc_ast::{
-    ast::{Expression, Statement},
     AstKind,
+    ast::{Expression, Statement},
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;

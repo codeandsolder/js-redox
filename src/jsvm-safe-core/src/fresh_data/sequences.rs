@@ -1,8 +1,8 @@
 //! Ordered expression sequences retain their iterator paths until the
 //! consumer constructs an array or invokes the already resolved callee.
 use super::{
-    iterators::IteratorCollection, AllocationKind, Analyzer, Environment, Evaluation, Fact,
-    OwnData, Value,
+    AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Value,
+    iterators::IteratorCollection,
 };
 use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement, Expression};
 use work_budget::{BudgetExceeded, WorkBudget};
@@ -54,11 +54,11 @@ impl SequenceBuilder {
     }
 
     fn push(&mut self, element: Element, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
-        if self.complete {
-            if let Some(elements) = &mut self.elements {
-                budget.consume(1)?;
-                elements.push(element);
-            }
+        if self.complete
+            && let Some(elements) = &mut self.elements
+        {
+            budget.consume(1)?;
+            elements.push(element);
         }
         Ok(())
     }

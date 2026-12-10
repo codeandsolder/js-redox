@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
     analysis_budget::AnalysisBudgets,
-    capture_import::{import_capture_project, CaptureImportOptions},
+    capture_import::{CaptureImportOptions, import_capture_project},
     capture_project::{validate_manifest_value, write_manifest},
     document_entrypoints::captured_document_entrypoints,
     project_js_refs::scan_project_references,
@@ -11,7 +11,7 @@ use jsvm_lift::{
     source_materialize::materialize_capture_source,
     static_module_graph::link_static_modules,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, path::Path};
 use work_budget::WorkBudget;
 
@@ -213,9 +213,10 @@ fn assert_project(
         })
         .collect::<Vec<_>>();
     assert_eq!(mapped_imports.len(), 4);
-    assert!(mapped_imports.iter().all(|edge| edge
-        .get("document_resource_id")
-        .is_some_and(|value| !value.is_null())));
+    assert!(mapped_imports.iter().all(|edge| {
+        edge.get("document_resource_id")
+            .is_some_and(|value| !value.is_null())
+    }));
     Ok(())
 }
 
@@ -663,8 +664,10 @@ fn html_base_is_shared_by_har_scripts_import_maps_and_module_graph() -> Result<(
     assert!(entrypoints.contains("assets/dynamic.js"));
     assert!(entrypoints.contains("`import_static` `pkg/logic.js`"));
     assert!(entrypoints.contains("`import_dynamic` `./dynamic.js`"));
-    assert!(fs::read_to_string(project.join("README.md"))?
-        .contains("[src/ENTRYPOINTS.md](src/ENTRYPOINTS.md)"));
+    assert!(
+        fs::read_to_string(project.join("README.md"))?
+            .contains("[src/ENTRYPOINTS.md](src/ENTRYPOINTS.md)")
+    );
     Ok(())
 }
 
@@ -957,9 +960,11 @@ fn assert_alias_source_inventory(project: &Path) -> Result<()> {
         );
         assert_ne!(aliases[0]["source_path"], aliases[1]["source_path"]);
         for (id, origin) in origins {
-            assert!(aliases
-                .iter()
-                .any(|unit| unit["resource_id"] == id && unit["origin"] == origin));
+            assert!(
+                aliases
+                    .iter()
+                    .any(|unit| unit["resource_id"] == id && unit["origin"] == origin)
+            );
         }
     }
     for (raw, resource_id, expected_url, document_id) in [

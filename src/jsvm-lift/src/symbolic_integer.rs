@@ -255,10 +255,10 @@ pub fn normalize_integer_polynomial(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_integer_polynomial, IntegerPolynomial};
+    use super::{IntegerPolynomial, normalize_integer_polynomial};
     use crate::test_support::{TestResult, TestValue};
     use oxc_allocator::Allocator;
-    use oxc_ast::{ast::Statement, AstKind};
+    use oxc_ast::{AstKind, ast::Statement};
     use oxc_ast_visit::Visit;
     use oxc_semantic::SemanticBuilder;
     use oxc_span::{GetSpan, SourceType};

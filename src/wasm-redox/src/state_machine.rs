@@ -16,15 +16,15 @@ mod semantic_render;
 mod transition;
 mod value_flow;
 
-pub use analysis::{analyze_export_semantics, ExportSemanticAnalysis};
+pub use analysis::{ExportSemanticAnalysis, analyze_export_semantics};
 pub use copied_input::{ExternrefBulkCopyCandidateReport, StructuralInputCopyLoadReport};
 #[cfg(test)]
 use helper_recognition::normalize_import_name;
 pub use host_effect::OpaqueHostEffectMemoryReadReport;
 pub use reporting::{
-    compose_machine_pipelines, root_machine_indices, NestedMachineEntryReport,
-    SemanticBindingReport, StateCaseReport, StateMachinePipelineReport,
+    NestedMachineEntryReport, SemanticBindingReport, StateCaseReport, StateMachinePipelineReport,
     StateMachinePipelineStageReport, StateMachineReport, StateTransitionReport,
+    compose_machine_pipelines, root_machine_indices,
 };
 #[cfg(test)]
 use scalar::{
@@ -115,10 +115,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0, 4]
         );
-        assert!(candidate
-            .destination_loads
-            .iter()
-            .all(|load| load.copied_bytes_unmodified_since_set));
+        assert!(
+            candidate
+                .destination_loads
+                .iter()
+                .all(|load| load.copied_bytes_unmodified_since_set)
+        );
         Ok(())
     }
 
@@ -761,11 +763,13 @@ mod tests {
         let analysis = analyze_export_semantics(&bytes, "run", &test_budget())?;
         assert_eq!(analysis.state_machines.len(), 1);
         assert_eq!(analysis.state_machine_pipelines.len(), 1);
-        assert!(analysis
-            .terminal_bindings
-            .iter()
-            .filter(|binding| !binding.state_parameter)
-            .any(|binding| binding.expression == "0x0000005b"));
+        assert!(
+            analysis
+                .terminal_bindings
+                .iter()
+                .filter(|binding| !binding.state_parameter)
+                .any(|binding| binding.expression == "0x0000005b")
+        );
         Ok(())
     }
 
@@ -896,10 +900,12 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(children.len(), 1);
         let child = *children.iter().next().context("nested child")?;
-        assert!(machines[child]
-            .cases
-            .iter()
-            .all(|case| case.direct_nested_machines.is_empty()));
+        assert!(
+            machines[child]
+                .cases
+                .iter()
+                .all(|case| case.direct_nested_machines.is_empty())
+        );
         assert!(machines[root].graph.len() >= 5);
         assert!(machines[child].graph.len() >= 5);
         let pipelines = compose_machine_pipelines(machines);
@@ -960,10 +966,12 @@ mod tests {
 
         let analysis = analyze_export_semantics(&bytes, "run", &test_budget())?;
         assert_eq!(return_expressions(&analysis).len(), 1);
-        assert!(analysis
-            .runtime_bindings
-            .iter()
-            .all(|binding| !binding.expression.contains("wbindgen.externref_length")));
+        assert!(
+            analysis
+                .runtime_bindings
+                .iter()
+                .all(|binding| !binding.expression.contains("wbindgen.externref_length"))
+        );
         Ok(())
     }
 
@@ -1356,9 +1364,11 @@ mod tests {
         let analysis = analyze_export_semantics(&bytes, "run", &test_budget())?;
         assert_eq!(return_expressions(&analysis), ["$runtime0"]);
         assert_eq!(analysis.runtime_bindings.len(), 1);
-        assert!(!analysis.runtime_bindings[0]
-            .expression
-            .contains("wasm.heap_alloc"));
+        assert!(
+            !analysis.runtime_bindings[0]
+                .expression
+                .contains("wasm.heap_alloc")
+        );
         Ok(())
     }
 
@@ -1538,10 +1548,12 @@ mod tests {
         let relation = &analysis.opaque_host_effect_memory_reads[0];
         assert_eq!(relation.offset, 3536);
         assert_eq!(relation.host_import, "host.opaque_signal");
-        assert!(relation
-            .runtime_binding
-            .as_deref()
-            .is_some_and(|name| name.starts_with("$runtime")));
+        assert!(
+            relation
+                .runtime_binding
+                .as_deref()
+                .is_some_and(|name| name.starts_with("$runtime"))
+        );
         Ok(())
     }
 

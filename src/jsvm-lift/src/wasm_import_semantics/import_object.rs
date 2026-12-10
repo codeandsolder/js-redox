@@ -5,7 +5,7 @@ use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, BlockStatement, CallExpression, Expression,
     Function, Program, Statement, SwitchCase,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_syntax::symbol::SymbolId;
 use serde::Serialize;
@@ -158,30 +158,28 @@ struct InstantiationSiteCollector<'c, 'g, 'm> {
 
 impl<'a> Visit<'a> for InstantiationSiteCollector<'_, '_, '_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Some((member, global_object)) = namespace_member_name(
+        if !call.optional
+            && let Some((member, global_object)) = namespace_member_name(
                 self.scoping,
                 self.global_aliases,
                 &call.callee,
                 "WebAssembly",
-            ) {
-                if matches!(member, "instantiate" | "instantiateStreaming") {
-                    if let Some(symbol) = second_argument_symbol(self.scoping, &call.arguments) {
-                        self.sites.entry(symbol).or_default().push(site_record(
-                            call.span.start,
-                            call.span.end,
-                            if member == "instantiate" {
-                                "WebAssembly.instantiate"
-                            } else {
-                                "WebAssembly.instantiateStreaming"
-                            },
-                            global_object,
-                            "same_binding",
-                            self.exact_sites,
-                        ));
-                    }
-                }
-            }
+            )
+            && matches!(member, "instantiate" | "instantiateStreaming")
+            && let Some(symbol) = second_argument_symbol(self.scoping, &call.arguments)
+        {
+            self.sites.entry(symbol).or_default().push(site_record(
+                call.span.start,
+                call.span.end,
+                if member == "instantiate" {
+                    "WebAssembly.instantiate"
+                } else {
+                    "WebAssembly.instantiateStreaming"
+                },
+                global_object,
+                "same_binding",
+                self.exact_sites,
+            ));
         }
         walk::walk_call_expression(self, call);
     }
@@ -192,19 +190,17 @@ impl<'a> Visit<'a> for InstantiationSiteCollector<'_, '_, '_> {
             self.global_aliases,
             &expression.callee,
             "WebAssembly",
-        ) {
-            if member == "Instance" {
-                if let Some(symbol) = second_argument_symbol(self.scoping, &expression.arguments) {
-                    self.sites.entry(symbol).or_default().push(site_record(
-                        expression.span.start,
-                        expression.span.end,
-                        "new WebAssembly.Instance",
-                        global_object,
-                        "same_binding",
-                        self.exact_sites,
-                    ));
-                }
-            }
+        ) && member == "Instance"
+            && let Some(symbol) = second_argument_symbol(self.scoping, &expression.arguments)
+        {
+            self.sites.entry(symbol).or_default().push(site_record(
+                expression.span.start,
+                expression.span.end,
+                "new WebAssembly.Instance",
+                global_object,
+                "same_binding",
+                self.exact_sites,
+            ));
         }
         walk::walk_new_expression(self, expression);
     }
@@ -323,18 +319,15 @@ struct ReturnedObjectFunctionCollector<'c> {
 
 impl<'a> Visit<'a> for ReturnedObjectFunctionCollector<'_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
-        if function.r#type == oxc_ast::ast::FunctionType::FunctionDeclaration {
-            if let Some(function_symbol) = function
+        if function.r#type == oxc_ast::ast::FunctionType::FunctionDeclaration
+            && let Some(function_symbol) = function
                 .id
                 .as_ref()
                 .and_then(|identifier| identifier.symbol_id.get())
-            {
-                if super::symbol_binding_is_stable(self.scoping, function_symbol) {
-                    if let Some(object) = fresh_returned_object(function, self.scoping) {
-                        self.functions.insert(function_symbol, object);
-                    }
-                }
-            }
+            && super::symbol_binding_is_stable(self.scoping, function_symbol)
+            && let Some(object) = fresh_returned_object(function, self.scoping)
+        {
+            self.functions.insert(function_symbol, object);
         }
         walk::walk_function(self, function, flags);
     }

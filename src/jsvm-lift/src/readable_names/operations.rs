@@ -7,8 +7,8 @@ use super::{
     exact_member_key, meaningful_property_name, member_path, minified_binding, name_from_path,
 };
 use jsvm_safe_core::{
-    eval_static_primitive, statically_resolved_symbol, statically_unresolved_global_reference,
-    StaticPrimitiveValue,
+    StaticPrimitiveValue, eval_static_primitive, statically_resolved_symbol,
+    statically_unresolved_global_reference,
 };
 use oxc_ast::ast::{Argument, ChainElement, Expression, IdentifierReference};
 use oxc_semantic::Scoping;

@@ -2,14 +2,15 @@
 //! Assignment references are prepared before the source property is read,
 //! unlike binding initialization.
 use super::{
+    AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Reference, Value,
     heap::charge,
     iterators::{IteratorPath, IteratorRecord},
-    AllocationKind, Analyzer, Environment, Evaluation, Fact, OwnData, Reference, Value,
 };
 use crate::value_eval::literal_property_key;
 use oxc_ast::ast::{
-    ArrayAssignmentTarget, AssignmentExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
-    AssignmentTargetProperty, Expression, ObjectAssignmentTarget, PropertyKey,
+    ArrayAssignmentTarget, ArrayAssignmentTargetElement, AssignmentExpression, AssignmentTarget,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, Expression, ObjectAssignmentTarget,
+    PropertyKey,
 };
 use std::collections::HashSet;
 
@@ -300,7 +301,10 @@ impl Analyzer<'_, '_> {
     ) -> Option<()> {
         self.iterator_pattern(
             source,
-            pattern.elements.iter(),
+            pattern
+                .elements
+                .iter()
+                .map(ArrayAssignmentTargetElement::as_assignment_target_maybe_default),
             environment,
             |analyzer, element, path| {
                 if let Some(element) = element {

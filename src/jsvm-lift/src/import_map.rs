@@ -132,10 +132,10 @@ pub fn parse_import_map(base_url: &str, payload: &Value, warnings: &mut Vec<Stri
     let mut integrity = BTreeMap::new();
     if let Some(raw) = object.get("integrity").and_then(Value::as_object) {
         for (raw_url, metadata) in raw {
-            if let Some(metadata) = metadata.as_str() {
-                if let Some(resolved) = url_like(Some(base_url), raw_url) {
-                    integrity.insert(resolved, metadata.to_owned());
-                }
+            if let Some(metadata) = metadata.as_str()
+                && let Some(resolved) = url_like(Some(base_url), raw_url)
+            {
+                integrity.insert(resolved, metadata.to_owned());
             }
         }
     }
