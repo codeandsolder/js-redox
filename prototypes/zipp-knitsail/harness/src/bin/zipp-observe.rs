@@ -1,11 +1,11 @@
 //! Observes native ZIPP dynamic-code input without rewriting JavaScript.
 //! The source digest identifies the exact host-supplied initial script, not
 //! necessarily the origin of every function subsequently installed at runtime.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, fs, io, path::PathBuf};
 use zipp_vm::embed::{
-    compile_script, DynamicCallerOrigin, DynamicSourceKind, DynamicSourceOutcome,
+    DynamicCallerOrigin, DynamicSourceKind, DynamicSourceOutcome, compile_script,
 };
 
 fn hex(bytes: &[u8]) -> String {
