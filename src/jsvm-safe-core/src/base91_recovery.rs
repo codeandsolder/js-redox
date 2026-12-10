@@ -961,7 +961,7 @@ fn base91_collect_iteration_proofs(
     };
     let decoders = discover_decoders(&discovery, &provider_collector.providers);
     budget.checkpoint()?;
-    let decoder_map = decoders
+    let decoder_map: HashMap<_, _> = decoders
         .iter()
         .map(|decoder| (decoder.decoder_symbol, decoder))
         .collect();
