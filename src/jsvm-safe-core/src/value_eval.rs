@@ -10,8 +10,8 @@
 mod literal_class;
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, BinaryExpression, Expression, LogicalExpression, ObjectPropertyKind,
-    PropertyKey, StringLiteral, TemplateElement, UnaryExpression,
+    ArrayExpressionElement, BinaryExpression, Expression, IdentifierReference, LogicalExpression,
+    ObjectPropertyKind, PropertyKey, StringLiteral, TemplateElement, UnaryExpression,
 };
 use oxc_ecmascript::{StringToNumber, ToInt32, ToUint32};
 use oxc_syntax::number::ToJsString;
@@ -560,10 +560,70 @@ impl ResultFacts {
     }
 }
 
+/// Independent evidence that all reference outcomes are fresh allocations.
+/// An invariant binding read can instead return an existing object.
+#[derive(Clone, Copy)]
+struct InertResult {
+    facts: ResultFacts,
+    fresh_reference: bool,
+}
+
+impl InertResult {
+    const fn literal(facts: ResultFacts) -> Self {
+        Self {
+            facts,
+            fresh_reference: true,
+        }
+    }
+
+    const fn resolved(facts: ResultFacts) -> Self {
+        Self {
+            facts,
+            fresh_reference: !facts.types.includes(ResultTypes::REFERENCE),
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            facts: self.facts.join(other.facts),
+            fresh_reference: self.fresh_reference && other.fresh_reference,
+        }
+    }
+
+    fn short_circuit_left(self, op: &str) -> Option<Self> {
+        let facts = self.facts.short_circuit_left(op)?;
+        Some(Self {
+            facts,
+            fresh_reference: self.fresh_reference || !facts.types.includes(ResultTypes::REFERENCE),
+        })
+    }
+}
+
+/// The resolver certifies normal, effect-free, invariant identifier reads.
+/// The type domain itself never implies fresh reference identity.
+pub fn inert_facts_with_resolver<'a, F>(expr: &Expression<'a>, resolve: &F) -> Option<ResultFacts>
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    inert_evaluation(expr, resolve).map(|result| result.facts)
+}
+
 pub fn inert_literal_facts(expr: &Expression<'_>) -> Option<ResultFacts> {
-    let of_type = |types| Some(ResultFacts::of_type(types));
-    let with_truthiness = |types, truthiness| Some(ResultFacts::with_truthiness(types, truthiness));
+    inert_facts_with_resolver(expr, &|_| None)
+}
+
+fn inert_evaluation<'a, F>(expr: &Expression<'a>, resolve: &F) -> Option<InertResult>
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    let of_type = |types| Some(InertResult::literal(ResultFacts::of_type(types)));
+    let with_truthiness = |types, truthiness| {
+        Some(InertResult::literal(ResultFacts::with_truthiness(
+            types, truthiness,
+        )))
+    };
     match expr {
+        Expression::Identifier(identifier) => resolve(identifier).map(InertResult::resolved),
         Expression::StringLiteral(value) => {
             with_truthiness(ResultTypes::STRING, !value.value.is_empty())
         }
@@ -572,17 +632,15 @@ pub fn inert_literal_facts(expr: &Expression<'_>) -> Option<ResultFacts> {
         }
         Expression::NullLiteral(_) => of_type(ResultTypes::NULL),
         Expression::BooleanLiteral(value) => with_truthiness(ResultTypes::BOOLEAN, value.value),
-        Expression::BigIntLiteral(value) => {
-            // Oxc stores the unsigned literal magnitude in decimal.
-            with_truthiness(
-                ResultTypes::BIGINT,
-                value.value.as_str().bytes().any(|byte| byte != b'0'),
-            )
-        }
+        Expression::BigIntLiteral(value) => with_truthiness(
+            ResultTypes::BIGINT,
+            value.value.as_str().bytes().any(|byte| byte != b'0'),
+        ),
         Expression::RegExpLiteral(_) => of_type(ResultTypes::OBJECT),
         Expression::ClassExpression(class) => literal_class::inert_class_definition(class)
-            .then_some(ResultFacts::of_type(ResultTypes::CONSTRUCTOR)),
-        // Creating a function does not execute its parameters or body.
+            .then_some(InertResult::literal(ResultFacts::of_type(
+                ResultTypes::CONSTRUCTOR,
+            ))),
         Expression::FunctionExpression(function) => of_type(
             if function.generator || function.r#async || function.declare {
                 ResultTypes::OTHER_FUNCTION
@@ -594,26 +652,32 @@ pub fn inert_literal_facts(expr: &Expression<'_>) -> Option<ResultFacts> {
         Expression::TemplateLiteral(template) => template
             .expressions
             .iter()
-            .all(inert_primitive_string_conversion)
-            .then_some(ResultFacts::of_type(ResultTypes::STRING)),
+            .all(|expression| inert_primitive_string_conversion(expression, resolve))
+            .then_some(InertResult::literal(ResultFacts::of_type(
+                ResultTypes::STRING,
+            ))),
         Expression::ArrayExpression(array) => array
             .elements
             .iter()
-            .all(inert_array_element)
-            .then_some(ResultFacts::of_type(ResultTypes::OBJECT)),
+            .all(|element| inert_array_element(element, resolve))
+            .then_some(InertResult::literal(ResultFacts::of_type(
+                ResultTypes::OBJECT,
+            ))),
         Expression::ObjectExpression(object) => object
             .properties
             .iter()
-            .all(inert_object_property)
-            .then_some(ResultFacts::of_type(ResultTypes::OBJECT)),
-        Expression::ParenthesizedExpression(paren) => inert_literal_facts(&paren.expression),
+            .all(|property| inert_object_property(property, resolve))
+            .then_some(InertResult::literal(ResultFacts::of_type(
+                ResultTypes::OBJECT,
+            ))),
+        Expression::ParenthesizedExpression(paren) => inert_evaluation(&paren.expression, resolve),
         Expression::UnaryExpression(unary) => {
-            let facts = inert_literal_facts(&unary.argument)?;
+            let facts = inert_evaluation(&unary.argument, resolve)?.facts;
             match unary.operator.as_str() {
-                "!" => Some(ResultFacts {
+                "!" => Some(InertResult::literal(ResultFacts {
                     types: ResultTypes::BOOLEAN,
                     truthiness: facts.truthiness.map(|value| !value),
-                }),
+                })),
                 "void" => of_type(ResultTypes::UNDEFINED),
                 "typeof" => with_truthiness(ResultTypes::STRING, true),
                 "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
@@ -622,132 +686,178 @@ pub fn inert_literal_facts(expr: &Expression<'_>) -> Option<ResultFacts> {
                 _ => None,
             }
         }
-        Expression::BinaryExpression(binary) => binary_literal_facts(binary),
-        Expression::LogicalExpression(logical) => logical_literal_facts(logical),
+        Expression::BinaryExpression(binary) => binary_inert_facts(binary, resolve),
+        Expression::LogicalExpression(logical) => logical_inert_facts(logical, resolve),
         Expression::ConditionalExpression(conditional) => {
-            let test = inert_literal_facts(&conditional.test)?;
+            let test = inert_evaluation(&conditional.test, resolve)?.facts;
             match test.truthiness {
-                Some(true) => inert_literal_facts(&conditional.consequent),
-                Some(false) => inert_literal_facts(&conditional.alternate),
+                Some(true) => inert_evaluation(&conditional.consequent, resolve),
+                Some(false) => inert_evaluation(&conditional.alternate, resolve),
                 None => Some(
-                    inert_literal_facts(&conditional.consequent)?
-                        .join(inert_literal_facts(&conditional.alternate)?),
+                    inert_evaluation(&conditional.consequent, resolve)?
+                        .join(inert_evaluation(&conditional.alternate, resolve)?),
                 ),
             }
         }
         Expression::SequenceExpression(sequence) => {
             let mut expressions = sequence.expressions.iter();
-            let first = inert_literal_facts(expressions.next()?)?;
-            expressions.try_fold(first, |_, expression| inert_literal_facts(expression))
+            let first = inert_evaluation(expressions.next()?, resolve)?;
+            expressions.try_fold(first, |_, expression| inert_evaluation(expression, resolve))
         }
         _ => None,
     }
 }
 
-/// Equality of independently evaluated inert literal expressions.
-///
-/// Distinct fresh references can never alias each other. Strict equality
-/// does not coerce types. Abstract equality also never coerces two objects,
-/// or compares a nullish value equal to an ordinary non-nullish value.
-/// This domain has no binding reads and cannot produce an `HTMLDDA` object.
-fn literal_equality(op: &str, left: ResultFacts, right: ResultFacts) -> Option<bool> {
+/// Equality of independently evaluated inert operands. Type disjointness
+/// and allocation freshness are independent proofs. Existing references
+/// may alias, and HTMLDDA participates in abstract nullish equality.
+fn inert_equality(op: &str, left: InertResult, right: InertResult) -> Option<bool> {
     let strict = matches!(op, "===" | "!==");
     let negated = matches!(op, "!=" | "!==");
     if !strict && !matches!(op, "==" | "!=") {
         return None;
     }
-    let lt = left.types;
-    let rt = right.types;
-    let equal = if lt.union(rt).subset_of(ResultTypes::ORDINARY_REFERENCE)
-        || (strict && !lt.includes(rt))
-    {
-        false
-    } else if !strict && lt.union(rt).subset_of(ResultTypes::NULLISH) {
-        true
-    } else if !strict
-        && ((lt.subset_of(ResultTypes::NULLISH) && !rt.includes(ResultTypes::NULLISH))
-            || (rt.subset_of(ResultTypes::NULLISH) && !lt.includes(ResultTypes::NULLISH)))
-    {
-        false
-    } else if lt == ResultTypes::BOOLEAN && rt == ResultTypes::BOOLEAN {
-        left.truthiness? == right.truthiness?
-    } else {
-        return None;
-    };
+    let lt = left.facts.types;
+    let rt = right.facts.types;
+    let nullish_equal = ResultTypes::NULLISH.union(ResultTypes::HTMLDDA);
+    let fresh_pair = (left.fresh_reference || right.fresh_reference)
+        && lt.union(rt).subset_of(ResultTypes::REFERENCE);
+    let fresh_strict = strict
+        && ((left.fresh_reference && lt.subset_of(ResultTypes::REFERENCE))
+            || (right.fresh_reference && rt.subset_of(ResultTypes::REFERENCE)));
+    let reference_types_disjoint =
+        lt.union(rt).subset_of(ResultTypes::REFERENCE) && !lt.includes(rt);
+    let equal =
+        if fresh_pair || fresh_strict || reference_types_disjoint || (strict && !lt.includes(rt)) {
+            false
+        } else if !strict
+            && ((lt.subset_of(ResultTypes::NULLISH) && rt.subset_of(nullish_equal))
+                || (rt.subset_of(ResultTypes::NULLISH) && lt.subset_of(nullish_equal)))
+        {
+            true
+        } else if !strict
+            && ((lt.subset_of(ResultTypes::NULLISH) && !rt.includes(nullish_equal))
+                || (rt.subset_of(ResultTypes::NULLISH) && !lt.includes(nullish_equal)))
+        {
+            false
+        } else if lt == ResultTypes::BOOLEAN && rt == ResultTypes::BOOLEAN {
+            left.facts.truthiness? == right.facts.truthiness?
+        } else {
+            return None;
+        };
     Some(equal != negated)
 }
 
-fn binary_literal_facts(binary: &BinaryExpression<'_>) -> Option<ResultFacts> {
-    let left_facts = inert_literal_facts(&binary.left)?;
-    let right_facts = inert_literal_facts(&binary.right)?;
-    if let Some(equal) = literal_equality(binary.operator.as_str(), left_facts, right_facts) {
-        return Some(ResultFacts::with_truthiness(ResultTypes::BOOLEAN, equal));
+fn binary_inert_facts<'a, F>(binary: &BinaryExpression<'a>, resolve: &F) -> Option<InertResult>
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    let left_facts = inert_evaluation(&binary.left, resolve)?;
+    let right_facts = inert_evaluation(&binary.right, resolve)?;
+    if let Some(equal) = inert_equality(binary.operator.as_str(), left_facts, right_facts) {
+        return Some(InertResult::literal(ResultFacts::with_truthiness(
+            ResultTypes::BOOLEAN,
+            equal,
+        )));
     }
-    let left = left_facts.types;
-    let right = right_facts.types;
+    let left = left_facts.facts.types;
+    let right = right_facts.facts.types;
     let ordinary = left.union(right).subset_of(ResultTypes::ORDINARY_PRIMITIVE);
     let types = match binary.operator.as_str() {
         "===" | "!==" => ResultTypes::BOOLEAN,
-        // Ordinary primitive coercion cannot invoke user callbacks
-        // or cause language-level arithmetic errors.
         "+" if ordinary => left.addition(right),
         "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" if ordinary => {
             ResultTypes::NUMBER
         }
-        "==" | "!=" | "<" | "<=" | ">" | ">=" if ordinary => ResultTypes::BOOLEAN,
+        // Abstract equality between two primitives or two references
+        // does not invoke object conversion. Nullish comparisons likewise
+        // never call user code, even when the other operand is HTMLDDA.
+        "==" | "!="
+            if left.union(right).subset_of(ResultTypes::ALL_PRIMITIVE)
+                || left.union(right).subset_of(ResultTypes::REFERENCE)
+                || left.subset_of(ResultTypes::NULLISH)
+                || right.subset_of(ResultTypes::NULLISH) =>
+        {
+            ResultTypes::BOOLEAN
+        }
+        "<" | "<=" | ">" | ">=" if ordinary => ResultTypes::BOOLEAN,
         _ => return None,
     };
-    Some(ResultFacts::of_type(types))
+    Some(InertResult::literal(ResultFacts::of_type(types)))
 }
 
-fn logical_literal_facts(logical: &LogicalExpression<'_>) -> Option<ResultFacts> {
+fn logical_inert_facts<'a, F>(logical: &LogicalExpression<'a>, resolve: &F) -> Option<InertResult>
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
     let op = logical.operator.as_str();
-    let left = inert_literal_facts(&logical.left)?;
-    match logical_evaluates_right(op, left.truthiness, left.nullish()) {
+    let left = inert_evaluation(&logical.left, resolve)?;
+    match logical_evaluates_right(op, left.facts.truthiness, left.facts.nullish()) {
         Some(false) => Some(left),
-        Some(true) => inert_literal_facts(&logical.right),
+        Some(true) => inert_evaluation(&logical.right, resolve),
         None => {
-            let right = inert_literal_facts(&logical.right)?;
+            let right = inert_evaluation(&logical.right, resolve)?;
             Some(left.short_circuit_left(op)?.join(right))
         }
     }
 }
 
 /// No observable evaluation or user-defined primitive/string coercion.
-pub fn inert_primitive_string_conversion(expression: &Expression<'_>) -> bool {
-    inert_literal_facts(expression).is_some_and(|facts| {
-        facts
+/// ToString throws for Symbol, unlike ToPropertyKey.
+pub fn inert_primitive_string_conversion<'a, F>(expression: &Expression<'a>, resolve: &F) -> bool
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    inert_evaluation(expression, resolve).is_some_and(|result| {
+        result
+            .facts
             .types
             .subset_of(ResultTypes::ORDINARY_PRIMITIVE.union(ResultTypes::BIGINT))
     })
 }
 
-/// Constructing a property of a fresh ordinary object does not invoke
-/// inherited setters. Computed keys must be primitive to avoid user-defined
-/// `ToPrimitive`; spread can invoke arbitrary getters and is not covered.
-pub fn inert_object_property(property: &ObjectPropertyKind<'_>) -> bool {
+pub fn inert_property_key_conversion<'a, F>(expression: &Expression<'a>, resolve: &F) -> bool
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    inert_evaluation(expression, resolve)
+        .is_some_and(|result| result.facts.types.subset_of(ResultTypes::ALL_PRIMITIVE))
+}
+
+/// Fresh ordinary property creation invokes no inherited setter. Computed
+/// key conversion must be inert; spread can invoke arbitrary getters.
+pub fn inert_object_property<'a, F>(property: &ObjectPropertyKind<'a>, resolve: &F) -> bool
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
     let Some(key) = property.key() else {
         return false;
     };
     if key
         .as_expression()
-        .is_some_and(|expression| !inert_primitive_string_conversion(expression))
+        .is_some_and(|expression| !inert_property_key_conversion(expression, resolve))
     {
         return false;
     }
     match property {
-        ObjectPropertyKind::ObjectProperty(property) => inert_literal_value(&property.value),
-        // Method/accessor creation does not execute the function body.
+        ObjectPropertyKind::ObjectProperty(property) => {
+            inert_evaluation(&property.value, resolve).is_some()
+        }
         ObjectPropertyKind::MethodProperty(_) => true,
         ObjectPropertyKind::SpreadProperty(_) => false,
     }
 }
 
-pub fn inert_array_element(element: &ArrayExpressionElement<'_>) -> bool {
+pub fn inert_array_element<'a, F>(element: &ArrayExpressionElement<'a>, resolve: &F) -> bool
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
     match element {
         ArrayExpressionElement::Elision(_) => true,
         ArrayExpressionElement::SpreadElement(_) => false,
-        _ => element.as_expression().is_some_and(inert_literal_value),
+        _ => element
+            .as_expression()
+            .is_some_and(|expression| inert_evaluation(expression, resolve).is_some()),
     }
 }
 
@@ -854,10 +964,10 @@ where
     ) {
         return eval_binary(op, &left, &right);
     }
-    literal_equality(
+    inert_equality(
         op,
-        inert_literal_facts(&binary.left)?,
-        inert_literal_facts(&binary.right)?,
+        inert_evaluation(&binary.left, &|_| None)?,
+        inert_evaluation(&binary.right, &|_| None)?,
     )
     .map(Value::Bool)
 }
@@ -1335,6 +1445,56 @@ mod tests {
                 },
                 "{expression}"
             );
+        }
+    }
+
+    #[test]
+    fn resolved_inert_facts_preserve_aliases_and_legacy_nullish_equality() {
+        use oxc_allocator::Allocator;
+        use oxc_ast::ast::Statement;
+        use oxc_span::SourceType;
+
+        for (expression, expected) in [
+            ("x === x", Some(None)),
+            ("object === object", Some(None)),
+            ("object == object", Some(None)),
+            ("[] === x", Some(Some(false))),
+            ("[] == object", Some(Some(false))),
+            ("null == legacy", Some(Some(true))),
+            ("null === legacy", Some(Some(false))),
+            ("null == x", Some(None)),
+            ("null == object", Some(Some(false))),
+            ("legacy == object", Some(Some(false))),
+            ("x == object", None),
+            ("x + 1", None),
+            ("!!x", Some(None)),
+            ("!![x]", Some(Some(true))),
+            ("!!{ key: x }", Some(Some(true))),
+            ("!!{ [symbol]: x }", Some(Some(true))),
+            ("!!{ [x]: 0 }", None),
+            ("!!`a${typeof x}`", Some(None)),
+            ("!!`a${symbol}`", None),
+            ("!![...object]", None),
+        ] {
+            let allocator = Allocator::default();
+            let source = format!("({expression});");
+            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+                .unwrap_or_else(|| unreachable!("{source}"));
+            let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
+                unreachable!("one expression");
+            };
+            let actual = super::inert_facts_with_resolver(&statement.expression, &|id| {
+                let types = match id.name.as_str() {
+                    "x" => super::ResultTypes::ANY,
+                    "object" => super::ResultTypes::OBJECT,
+                    "legacy" => super::ResultTypes::HTMLDDA,
+                    "symbol" => super::ResultTypes::SYMBOL,
+                    _ => return None,
+                };
+                Some(super::ResultFacts::of_type(types))
+            })
+            .map(|facts| facts.truthiness);
+            assert_eq!(actual, expected, "{expression}");
         }
     }
 
