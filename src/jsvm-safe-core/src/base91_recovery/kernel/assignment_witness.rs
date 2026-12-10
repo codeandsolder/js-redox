@@ -40,10 +40,33 @@ struct AssignmentWitness<'s, F> {
     invalid_in_loop: bool,
 }
 
-impl<F> AssignmentWitness<'_, F>
+impl<'s, F> AssignmentWitness<'s, F>
 where
     F: Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
 {
+    fn new(
+        constants: Constants<'s>,
+        aliases: &'s ReceiverAliases,
+        target: &'s ResolvedPlace,
+        loop_span: Span,
+        direct_loop: bool,
+        policy: WitnessPolicy<'s>,
+        predicate: F,
+    ) -> Self {
+        Self {
+            constants,
+            aliases,
+            target,
+            predicate,
+            loop_span,
+            direct_loop,
+            policy,
+            guaranteed: HashSet::new(),
+            matched: false,
+            invalid_in_loop: false,
+        }
+    }
+
     const fn outside_loop(&self, span: Span) -> bool {
         span.end <= self.loop_span.start || (!self.direct_loop && span.start >= self.loop_span.end)
     }
@@ -251,21 +274,17 @@ pub(super) fn assignment_witness(
     predicate: impl Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
 ) -> Option<EvidenceStrength> {
     let body = function.body.as_ref()?;
-    let mut scanner = AssignmentWitness {
-        constants: Constants::new(constants.scoping, constants.tables, constants.budget),
+    let mut scanner = AssignmentWitness::new(
+        Constants::new(constants.scoping, constants.tables, constants.budget),
         aliases,
         target,
-        predicate,
         loop_span,
-        direct_loop: body
-            .statements
+        body.statements
             .iter()
             .any(|statement| statement.span() == loop_span),
         policy,
-        guaranteed: HashSet::new(),
-        matched: false,
-        invalid_in_loop: false,
-    };
+        predicate,
+    );
     for statement in &body.statements {
         if scanner.direct_loop && statement.span().end <= loop_span.start {
             guaranteed_statement_expressions(statement, &mut |expression| {
@@ -288,4 +307,30 @@ pub(super) fn assignment_witness(
     } else {
         EvidenceStrength::Conditional
     })
+}
+
+/// Check that the input iteration body does not explicitly change any of
+/// the cells that establish its character identity or bounds. The kernel's
+/// affine hypothesis is retained here; rebuilding it independently would
+/// confuse unrelated computed state fields with unknown writes.
+///
+/// This is a local write check, not a proof about effects of arbitrary
+/// calls or interception of a dynamic receiver.
+pub(super) fn body_preserves(
+    body: &Statement<'_>,
+    constants: &Constants<'_>,
+    aliases: &ReceiverAliases,
+    target: &ResolvedPlace,
+) -> bool {
+    let mut scanner = AssignmentWitness::new(
+        constants.clone(),
+        aliases,
+        target,
+        body.span(),
+        true,
+        WitnessPolicy::StableInput,
+        |_, _| false,
+    );
+    scanner.visit_statement(body);
+    !scanner.invalid_in_loop
 }

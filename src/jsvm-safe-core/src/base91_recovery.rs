@@ -1846,6 +1846,51 @@ mod tests {
     }
 
     #[test]
+    fn loop_input_cell_must_survive_iteration_body_writes() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let element = source.replace("for (const ch of s)", "for (let ch of s)");
+        let indexed = source
+            .replace("for (const ch of s)", "for (let i=0; i<s.length; i++)")
+            .replace("alphabet.indexOf(ch)", "alphabet.indexOf(s[i])");
+        for valid in [&element, &indexed] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        for invalid in [
+            element.replace(
+                "const c=alphabet.indexOf",
+                "ch='!'; const c=alphabet.indexOf",
+            ),
+            element.replace(
+                "const c=alphabet.indexOf",
+                "if(flag) ch='!'; const c=alphabet.indexOf",
+            ),
+            element.replace(
+                "const c=alphabet.indexOf",
+                "[ch]=['!']; const c=alphabet.indexOf",
+            ),
+            indexed.replace("const c=alphabet.indexOf", "i++; const c=alphabet.indexOf"),
+            indexed.replace(
+                "const c=alphabet.indexOf",
+                "if(flag) i=0; const c=alphabet.indexOf",
+            ),
+            indexed.replace("const c=alphabet.indexOf", "i+=2; const c=alphabet.indexOf"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cached_length_must_reach_the_same_source_version() -> Result<(), BudgetExceeded> {
         let source = decoder_fixture(
             "function decode(i){if(typeof i==='number')return transform(a[i]);}",
