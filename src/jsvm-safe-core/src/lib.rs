@@ -18,6 +18,7 @@ mod decoder_recovery;
 mod effect_statements;
 mod effectful_constant;
 mod empty_iife;
+mod execution_regions;
 mod fresh_data;
 mod if_ladder_structure;
 mod iteration_history;

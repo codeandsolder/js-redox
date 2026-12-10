@@ -1,14 +1,20 @@
 use crate::base91::Base91Alphabet;
 use crate::binding_facts::BindingFacts;
+use crate::control_flow::collect_reference_spans;
 use crate::decoder::prove_returning_rotation;
+use crate::execution_regions::{
+    CompletionRegion, collect_completion_regions, collect_discarded_values,
+};
 use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
 use crate::rewrite::{Counts, Replacement, prepare_validated};
-use crate::string_exposure::{confined_array_read_values, expose_static_strings_validated};
+use crate::string_exposure::{
+    ArrayUseInventory, confined_array_read_values, expose_static_strings_validated,
+};
 use crate::value_eval::{Value, string_literal_value};
 use crate::{array_element, statically_resolved_symbol};
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::Scoping;
+use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{SourceType, Span};
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use regex::{Captures, Regex};
@@ -212,13 +218,14 @@ struct ProviderTable {
     rotator_symbol: SymbolId,
     values: Vec<String>,
     rotation: usize,
-    assignment_start: usize,
-    assignment_end: usize,
+    assignment: Span,
+    assignment_reference: ReferenceId,
     owner_scope: ScopeId,
 }
 
 struct ProviderCollector<'s> {
     scoping: &'s Scoping,
+    facts: &'s BindingFacts,
     providers: Vec<ProviderTable>,
 }
 
@@ -240,8 +247,10 @@ impl<'a> Visit<'a> for ProviderCollector<'_> {
             && let Argument::ArrayExpression(array) = &call.arguments[0]
         {
             let provider_reference = target.reference_id.get();
-            let provider_symbol = provider_reference
-                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            let provider_symbol = provider_reference.and_then(|reference| {
+                self.facts
+                    .fixed_assignment_reference(self.scoping, reference)
+            });
             let owner_scope = provider_reference.map(|reference| {
                 owning_function_scope(
                     self.scoping,
@@ -266,12 +275,14 @@ impl<'a> Visit<'a> for ProviderCollector<'_> {
                 .and_then(crate::exact_usize);
             if let (
                 Some(provider_symbol),
+                Some(assignment_reference),
                 Some(rotator_symbol),
                 Some(values),
                 Some(rotation),
                 Some(owner_scope),
             ) = (
                 provider_symbol,
+                provider_reference,
                 rotator_symbol,
                 values,
                 rotation,
@@ -284,8 +295,8 @@ impl<'a> Visit<'a> for ProviderCollector<'_> {
                     rotator_symbol,
                     rotation: rotation % values.len(),
                     values,
-                    assignment_start: assignment.span.start as usize,
-                    assignment_end: assignment.span.end as usize,
+                    assignment: assignment.span,
+                    assignment_reference,
                     owner_scope,
                 });
             }
@@ -641,6 +652,7 @@ struct DecoderCandidate {
     decoder: String,
     decoder_symbol: SymbolId,
     provider: ProviderTable,
+    initialized: CompletionRegion,
     transform: String,
     alphabet: Base91Alphabet,
     declaration_start: usize,
@@ -651,6 +663,7 @@ struct DecoderCandidate {
 struct DecoderDiscoveryContext<'a> {
     source: &'a str,
     scoping: &'a Scoping,
+    facts: &'a BindingFacts,
     scope_spans: &'a HashMap<ScopeId, Span>,
     functions: &'a [FunctionInfo],
     rotation_helpers: &'a HashSet<SymbolId>,
@@ -660,11 +673,11 @@ struct DecoderDiscoveryContext<'a> {
     arrays: &'a HashMap<String, Vec<Value>>,
 }
 
-/// Keep attribution to a provider guarded by the original declaration
-/// ordering, lexical scope, and exact reachable transform symbol.
+/// Associate a confined provider with a lexical decoder and its reachable transform.
 fn discover_decoder_candidate(
     context: &DecoderDiscoveryContext<'_>,
     provider: &ProviderTable,
+    initialized: CompletionRegion,
     decoder: &FunctionInfo,
 ) -> Option<DecoderCandidate> {
     let declaration_start = decoder.span.start as usize;
@@ -674,13 +687,10 @@ fn discover_decoder_candidate(
         decoder.owner_scope,
         context.source.len(),
     )?;
-    if decoder.owner_scope == provider.owner_scope {
-        // A same-scope helper must precede the table's initialization.
-        if declaration_start >= provider.assignment_start {
-            return None;
-        }
-    } else if !scope_is_descendant_of(context.scoping, decoder.owner_scope, provider.owner_scope)
-        || scope_start <= provider.assignment_end
+    if !scope_is_descendant_of(context.scoping, decoder.owner_scope, provider.owner_scope)
+        || !context
+            .facts
+            .binding_has_stable_value(context.scoping, decoder.symbol)
     {
         return None;
     }
@@ -712,6 +722,9 @@ fn discover_decoder_candidate(
         function.symbol == transform_symbol
             && function.span.start < decoder.span.start
             && function.owner_scope == decoder.owner_scope
+            && context
+                .facts
+                .binding_has_stable_value(context.scoping, function.symbol)
     })?;
     let transform_body = function_body(context.source, transform_fn);
     if !looks_like_base91_decoder(transform_body, context.arrays) {
@@ -739,6 +752,7 @@ fn discover_decoder_candidate(
         decoder: decoder.name.clone(),
         decoder_symbol: decoder.symbol,
         provider: rotated,
+        initialized,
         transform: transform_fn.name.clone(),
         alphabet,
         declaration_start,
@@ -750,30 +764,28 @@ fn discover_decoder_candidate(
 fn discover_decoders(
     context: &DecoderDiscoveryContext<'_>,
     providers: &[ProviderTable],
+    completion_regions: &HashMap<Span, CompletionRegion>,
+    array_uses: &ArrayUseInventory,
 ) -> Vec<DecoderCandidate> {
     let mut out = Vec::new();
     for provider in providers {
-        // Distinct assignments to a binding are distinct table states,
-        // even if only one of them matches the recognized initializer.
-        if context
-            .scoping
-            .get_resolved_reference_ids(provider.provider_symbol)
-            .iter()
-            .filter(|&&id| context.scoping.get_reference(id).is_write())
-            .count()
-            != 1
-        {
+        let Some(&initialized) = completion_regions.get(&provider.assignment) else {
+            continue;
+        };
+        if !array_uses.confines_rotated_provider(
+            context.scoping,
+            context.facts,
+            provider.provider_symbol,
+            provider.assignment_reference,
+        ) {
             continue;
         }
         if !context.rotation_helpers.contains(&provider.rotator_symbol) {
             continue;
         }
-        out.extend(
-            context
-                .functions
-                .iter()
-                .filter_map(|decoder| discover_decoder_candidate(context, provider, decoder)),
-        );
+        out.extend(context.functions.iter().filter_map(|decoder| {
+            discover_decoder_candidate(context, provider, initialized, decoder)
+        }));
     }
     // A symbol can be reached through multiple providers or through
     // multiple initializations of the same provider. Do not deduplicate
@@ -791,6 +803,10 @@ struct Base91CallCollector<'s, 'd> {
     scoping: &'s Scoping,
     decoders: &'d HashMap<SymbolId, &'d DecoderCandidate>,
     array_reads: &'d HashMap<Span, Value>,
+    facts: &'d BindingFacts,
+    reference_spans: &'d HashMap<ReferenceId, Span>,
+    budget: &'d WorkBudget,
+    failure: Option<BudgetExceeded>,
     replacements: Vec<Replacement>,
     call_owners: HashMap<(usize, usize), SymbolId>,
 }
@@ -814,38 +830,73 @@ fn raw_argument(argument: &Argument<'_>, array_reads: &HashMap<Span, Value>) -> 
     crate::exact_usize(raw)
 }
 
+impl Base91CallCollector<'_, '_> {
+    fn candidate(
+        &self,
+        call: &oxc_ast::ast::CallExpression<'_>,
+    ) -> Option<(&DecoderCandidate, ReferenceId, String)> {
+        if call.optional {
+            return None;
+        }
+        let [argument] = call.arguments.as_slice() else {
+            return None;
+        };
+        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+            return None;
+        };
+        let reference = callee.reference_id.get()?;
+        let symbol = self.facts.resolved_symbol(self.scoping, reference)?;
+        let decoder = *self.decoders.get(&symbol)?;
+        let raw = raw_argument(argument, self.array_reads)?;
+        let encoded = decoder.provider.values.get(raw)?;
+        let decoded = decoder.alphabet.decode_ascii(encoded)?;
+        let text = serde_json::to_string(&decoded).ok()?;
+        Some((decoder, reference, text))
+    }
+
+    fn rewrite_call(
+        &mut self,
+        call: &oxc_ast::ast::CallExpression<'_>,
+    ) -> Result<bool, BudgetExceeded> {
+        self.budget.checkpoint()?;
+        let Some((decoder, reference, text)) = self.candidate(call) else {
+            return Ok(false);
+        };
+        let scope = self.scoping.get_reference(reference).scope_id();
+        if !self.facts.proves_execution_region_through_observations(
+            self.scoping,
+            self.reference_spans,
+            decoder.initialized.owner,
+            decoder.initialized.after,
+            (scope, call.span),
+            self.budget,
+        )? {
+            return Ok(false);
+        }
+        let symbol = decoder.decoder_symbol;
+        self.replacements.push(Replacement {
+            start: call.span.start as usize,
+            end: call.span.end as usize,
+            text,
+            kind: "base91_decoder_call",
+            arithmetic_state_proof: None,
+        });
+        self.call_owners
+            .insert((call.span.start as usize, call.span.end as usize), symbol);
+        Ok(true)
+    }
+}
+
 impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if !call.optional
-            && call.arguments.len() == 1
-            && !call.arguments[0].is_spread()
-            && let Expression::Identifier(callee) = &call.callee
-        {
-            let decoder_symbol = callee
-                .reference_id
-                .get()
-                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
-            if let Some(decoder) = decoder_symbol.and_then(|symbol| self.decoders.get(&symbol))
-                && let Some(raw) = raw_argument(&call.arguments[0], self.array_reads)
-                && let Some(encoded) = decoder.provider.values.get(raw)
-                && let Some(decoded) = decoder.alphabet.decode_ascii(encoded)
-                && let Ok(text) = serde_json::to_string(&decoded)
-            {
-                self.replacements.push(Replacement {
-                    start: call.span.start as usize,
-                    end: call.span.end as usize,
-                    text,
-                    kind: "base91_decoder_call",
-                    arithmetic_state_proof: None,
-                });
-                self.call_owners.insert(
-                    (call.span.start as usize, call.span.end as usize),
-                    decoder.decoder_symbol,
-                );
-                return;
-            }
+        if self.failure.is_some() {
+            return;
         }
-        walk::walk_call_expression(self, call);
+        match self.rewrite_call(call) {
+            Ok(true) => {}
+            Ok(false) => walk::walk_call_expression(self, call),
+            Err(error) => self.failure = Some(error),
+        }
     }
 }
 
@@ -936,6 +987,7 @@ fn base91_collect_iteration_proofs(
     call_collector.visit_program(program);
     let mut provider_collector = ProviderCollector {
         scoping,
+        facts: &facts,
         providers: Vec::new(),
     };
     provider_collector.visit_program(program);
@@ -951,6 +1003,7 @@ fn base91_collect_iteration_proofs(
     let discovery = DecoderDiscoveryContext {
         source,
         scoping,
+        facts: &facts,
         scope_spans: &function_collector.scope_spans,
         functions: &function_collector.functions,
         rotation_helpers: &function_collector.rotation_helpers,
@@ -959,7 +1012,20 @@ fn base91_collect_iteration_proofs(
         string_values: &strings.values,
         arrays: &array_collector.arrays,
     };
-    let decoders = discover_decoders(&discovery, &provider_collector.providers);
+    let assignments = provider_collector
+        .providers
+        .iter()
+        .map(|provider| provider.assignment)
+        .collect();
+    let discarded = collect_discarded_values(program, scoping, &facts, &assignments);
+    let completion_regions = collect_completion_regions(program, &discarded);
+    let array_uses = ArrayUseInventory::collect(program);
+    let decoders = discover_decoders(
+        &discovery,
+        &provider_collector.providers,
+        &completion_regions,
+        &array_uses,
+    );
     budget.checkpoint()?;
     let decoder_map: HashMap<_, _> = decoders
         .iter()
@@ -970,14 +1036,22 @@ fn base91_collect_iteration_proofs(
     } else {
         confined_array_read_values(program, scoping, &facts, budget)?
     };
+    let reference_spans = collect_reference_spans(program);
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
         array_reads: &array_reads,
+        facts: &facts,
+        reference_spans: &reference_spans,
+        budget,
+        failure: None,
         replacements: Vec::new(),
         call_owners: HashMap::new(),
     };
     call_collector.visit_program(program);
+    if let Some(error) = call_collector.failure {
+        return Err(error);
+    }
     budget.checkpoint()?;
     Ok(Base91IterationPlan {
         replacements: call_collector.replacements,
@@ -1257,6 +1331,101 @@ mod tests {
                     recovered.source
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_initialization_must_complete_before_each_recovered_call()
+    -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let source = decoder_fixture(
+            declaration,
+            "sink(decode(0)); a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        assert!(recovered.source.contains(r#"sink(decode(0)); a=rotate("#));
+        assert!(recovered.source.contains(r#"sink("A");"#));
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        for initializer in [
+            "if (flag) a=rotate([ENCODED],0);",
+            "flag && (a=rotate([ENCODED],0));",
+            "function init(){a=rotate([ENCODED],0);}",
+        ] {
+            let source = decoder_fixture(declaration, initializer, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        }
+        let source = decoder_fixture(declaration, "", "sink(a=rotate([ENCODED],0),decode(0));");
+        // Publishing the array to an unknown receiver is an escape, even
+        // when the assignment precedes the decoder argument.
+        let recovered = recover_fixture(&source)?;
+        assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        for initializer in [
+            "function ignore(){} ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){};} ignore(); ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){};} ignore(a=rotate([ENCODED],0));",
+        ] {
+            let source = decoder_fixture(declaration, initializer, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{}",
+                recovered.source
+            );
+        }
+        for initializer in [
+            "function ignore(){observe(arguments[0]);} ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){observe(arguments[0]);};} ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){};} ignore=observe; ignore(a=rotate([ENCODED],0));",
+        ] {
+            let source = decoder_fixture(declaration, initializer, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let source = decoder_fixture(
+            declaration,
+            "(a=rotate([ENCODED],0),void 0);",
+            "sink(decode(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        assert!(
+            recovered.source.contains(r#"sink("A");"#),
+            "{}",
+            recovered.source
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_mutation_or_callable_reassignment_invalidates_decoder_value()
+    -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for calls in [
+            "a[0]='AA'; sink(decode(0));",
+            "mutate(a); sink(decode(0));",
+            "a[key](); sink(decode(0));",
+            "decode=function(){return 'different';}; sink(decode(0));",
+            "transform=function(){return 'different';}; sink(decode(0));",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
         }
         Ok(())
     }

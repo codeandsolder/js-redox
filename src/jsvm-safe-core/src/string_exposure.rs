@@ -70,12 +70,50 @@ struct ArrayReadSite {
 }
 
 #[derive(Default)]
-struct StaticArrayReadCollector {
+pub(super) struct ArrayUseInventory {
     references: HashMap<ReferenceId, ArrayReadSite>,
     receiver_escapes: HashSet<ReferenceId>,
 }
 
-impl StaticArrayReadCollector {
+impl ArrayUseInventory {
+    pub(super) fn collect(program: &oxc_ast::ast::Program<'_>) -> Self {
+        let mut inventory = Self::default();
+        inventory.visit_program(program);
+        inventory
+    }
+
+    fn confined_read(&self, scoping: &Scoping, reference: ReferenceId) -> Option<ArrayReadSite> {
+        let site = *self.references.get(&reference)?;
+        let info = scoping.get_reference(reference);
+        (info.is_read()
+            && !info.is_write()
+            && !info.flags().is_member_write_target()
+            && !self.receiver_escapes.contains(&reference))
+        .then_some(site)
+    }
+
+    /// A single, explicitly identified initializer write followed only by
+    /// confined computed reads, under the ordinary-array prototype model.
+    pub(super) fn confines_rotated_provider(
+        &self,
+        scoping: &Scoping,
+        facts: &BindingFacts,
+        symbol: SymbolId,
+        initialization: ReferenceId,
+    ) -> bool {
+        facts.is_private(scoping, symbol)
+            && !scoping.symbol_flags(symbol).is_const_variable()
+            && !facts.is_mapped_arguments_exposed(scoping, symbol)
+            && scoping.symbol_redeclarations(symbol).is_empty()
+            && facts.fixed_assignment_reference(scoping, initialization) == Some(symbol)
+            && scoping
+                .get_resolved_reference_ids(symbol)
+                .iter()
+                .all(|&reference| {
+                    reference == initialization || self.confined_read(scoping, reference).is_some()
+                })
+    }
+
     fn record_receiver_escape(&mut self, callee: &Expression<'_>) {
         let callee = callee.without_parentheses();
         let member = if let Expression::ChainExpression(chain) = callee {
@@ -92,7 +130,7 @@ impl StaticArrayReadCollector {
     }
 }
 
-impl<'a> Visit<'a> for StaticArrayReadCollector {
+impl<'a> Visit<'a> for ArrayUseInventory {
     fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
         if let Expression::Identifier(identifier) = member.object.without_parentheses()
             && let Some(reference_id) = identifier.reference_id.get()
@@ -137,7 +175,7 @@ enum ArrayReadPolicy {
 
 struct StaticArraySnapshot {
     arrays: HashMap<SymbolId, Vec<Value>>,
-    reads: StaticArrayReadCollector,
+    reads: ArrayUseInventory,
 }
 
 impl StaticArraySnapshot {
@@ -149,25 +187,16 @@ impl StaticArraySnapshot {
     ) -> Self {
         let mut candidates = StaticArrayCandidateCollector::default();
         candidates.visit_program(program);
-        let mut reads = StaticArrayReadCollector::default();
-        reads.visit_program(program);
+        let reads = ArrayUseInventory::collect(program);
         candidates.arrays.retain(|symbol, values| {
             facts.is_private(scoping, *symbol)
                 && scoping
                     .get_resolved_reference_ids(*symbol)
                     .iter()
                     .all(|reference| {
-                        let Some(site) = reads.references.get(reference) else {
+                        let Some(site) = reads.confined_read(scoping, *reference) else {
                             return false;
                         };
-                        let info = scoping.get_reference(*reference);
-                        if !info.is_read()
-                            || info.is_write()
-                            || info.flags().is_member_write_target()
-                            || reads.receiver_escapes.contains(reference)
-                        {
-                            return false;
-                        }
                         match policy {
                             ArrayReadPolicy::OwnElementsOnly => {
                                 !site.optional
