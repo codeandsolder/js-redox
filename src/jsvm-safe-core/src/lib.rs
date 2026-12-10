@@ -406,6 +406,7 @@ struct Collector<'s, 'c> {
     function_context: FunctionContext,
     active_labels: Vec<(Span, String)>,
     allow_effect_statements: bool,
+    list_entry: Option<Span>,
     flattened_blocks: HashSet<Span>,
     replacements: Vec<Replacement>,
 }
@@ -478,6 +479,14 @@ impl Collector<'_, '_> {
         visit(self);
         self.function_context = previous_context;
         self.may_remove_dead_numeric_writes = enclosing_safe;
+    }
+
+    fn terminal_placement(&self, span: Span) -> effect_statements::TerminalPlacement {
+        if self.list_entry == Some(span) {
+            effect_statements::TerminalPlacement::StatementList
+        } else {
+            effect_statements::TerminalPlacement::SingleBody
+        }
     }
 
     fn lower_if_test_statements(&mut self, statements: &[Statement<'_>]) {
@@ -1236,6 +1245,15 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         walk::walk_program(self, program);
     }
 
+    fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        let enclosing_entry = self.list_entry;
+        for statement in statements {
+            self.list_entry = Some(statement.span());
+            self.visit_statement(statement);
+        }
+        self.list_entry = enclosing_entry;
+    }
+
     fn visit_function(&mut self, it: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
         self.within_function(it.span, it.scope_id.get(), |visitor| {
             walk::walk_function(visitor, it, flags);
@@ -1252,6 +1270,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                         effect_statements::TerminalExit::Return,
                         visitor.source,
                         visitor.comments,
+                        effect_statements::TerminalPlacement::SingleBody,
                     ) {
                         visitor.push(expr.span(), text, "terminal_arrow_lowering");
                     }
@@ -1357,6 +1376,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                     effect_statements::TerminalExit::Return,
                     self.source,
                     self.comments,
+                    self.terminal_placement(it.span),
                 ) {
                     self.push(it.span, text, "terminal_return_lowering");
                     return;
@@ -1391,6 +1411,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 effect_statements::TerminalExit::Throw,
                 self.source,
                 self.comments,
+                self.terminal_placement(it.span),
             ) {
                 self.push(it.span, text, "terminal_throw_lowering");
                 return;
@@ -2082,6 +2103,7 @@ fn transform_once(
         function_context: FunctionContext::default(),
         active_labels: Vec::new(),
         allow_effect_statements: false,
+        list_entry: None,
         flattened_blocks: HashSet::new(),
         replacements: Vec::new(),
     };

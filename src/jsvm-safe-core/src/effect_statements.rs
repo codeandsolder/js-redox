@@ -8,7 +8,7 @@
 //! statement syntax. Dynamic branches are evaluated exactly once.
 mod terminal;
 
-pub use terminal::{lower_terminal, TerminalExit};
+pub use terminal::{lower_terminal, TerminalExit, TerminalPlacement};
 
 use crate::{
     binding_facts::BindingFacts,

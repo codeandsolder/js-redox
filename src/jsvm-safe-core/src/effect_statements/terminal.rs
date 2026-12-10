@@ -32,6 +32,15 @@ impl TerminalExit {
     }
 }
 
+/// Whether the replacement occupies a statement-list entry or a single
+/// syntactic body (including concise arrows). A list can accept the emitted
+/// statements directly: the plan introduces no bindings or directives.
+#[derive(Clone, Copy)]
+pub enum TerminalPlacement {
+    StatementList,
+    SingleBody,
+}
+
 #[derive(Clone, Copy)]
 enum Consumer {
     Value,
@@ -331,6 +340,7 @@ pub fn lower_terminal(
     exit: TerminalExit,
     source: &str,
     comments: &[Comment],
+    placement: TerminalPlacement,
 ) -> Option<String> {
     if !may_recover(expr, false) {
         return None;
@@ -340,12 +350,15 @@ pub fn lower_terminal(
     if (plan.prefixes == 0 && plan.branches <= 1) || !plan.preserves_comments(span, comments) {
         return None;
     }
-    Some(format!("{{\n{}}}", plan.text))
+    Some(match placement {
+        TerminalPlacement::StatementList => plan.text,
+        TerminalPlacement::SingleBody => format!("{{\n{}}}", plan.text),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{lower_terminal, TerminalExit};
+    use super::{lower_terminal, TerminalExit, TerminalPlacement};
     use crate::{completion_runtime::verify_runtime_cases, deobfuscate, parse_as};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;
@@ -394,6 +407,16 @@ mod tests {
         ("terminal_return_lowering", "function f(){return (emit('prefix',choice),(function(){return -0;}))();}f()", false),
         ("terminal_return_lowering", "function f(){return (emit('prefix',choice),{x:7}).x;}f()", false),
         ("terminal_return_lowering", "function f(){let o={x:0};return ((emit('prefix',choice),o).x=emit('rhs',-0));}f()", false),
+        ("terminal_return_lowering", "function f(){emit('before',choice)\nreturn (emit('prefix',choice),-0)}f()", false),
+        ("terminal_return_lowering", "function f(){'use strict'\nreturn ('use sloppy',emit('prefix',choice),this===undefined)}f()", false),
+        ("terminal_return_lowering", "function f(){return ('use strict',emit('prefix',choice),this===globalThis)}f()", false),
+        ("terminal_return_lowering", "function f(){if(choice)if(emit('inner',true))return (emit('yes',choice),-0);else return (emit('no',choice),0);return 7}f()", false),
+        ("terminal_return_lowering", "function f(){switch(choice){case true:emit('before',1)\nreturn (emit('yes',choice),-0);default:return (emit('no',choice),0)}}f()", false),
+        ("terminal_throw_lowering", "17;try{switch(choice){case true:emit('before',7)\nthrow (emit('yes',choice),-0);default:throw (emit('no',choice),0)}}catch(e){emit('caught',e)}", false),
+        ("terminal_return_lowering", "function f(){label:if(choice)return (emit('yes',choice),-0);return (emit('no',choice),0)}f()", false),
+        ("terminal_return_lowering", "function f(){while(choice)return (emit('inside',choice),-0);return (emit('outside',choice),0)}f()", false),
+        ("terminal_return_lowering", "function f(){with({x:7})return (emit('prefix',choice),x)}f()", false),
+        ("terminal_throw_lowering", "try{throw (emit('outer',choice),-0)}catch(e){try{throw (emit('inner',e),e)}catch(v){emit('caught',v)}}", false),
     ];
 
     #[test]
@@ -418,6 +441,23 @@ mod tests {
         }
         verify_runtime_cases(&cases)?;
         assert!(missing.is_empty(), "terminal recovery absent: {missing:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_statement_lists_need_no_synthetic_block_cleanup(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let source = "function f(){return (side(), value());}";
+        let result = deobfuscate(source, 8, &WorkBudget::unlimited("terminal-list"))?
+            .ok_or("valid terminal fixture rejected")?;
+        assert!(result.analysis_complete);
+        assert!(result.source.contains("(side());"));
+        assert!(result.source.contains("return (value());"));
+        assert_eq!(result.iterations, 1, "{result:?}");
+        assert!(!result.transforms.contains_key("flatten_redundant_block"));
+        assert!(!result
+            .transforms
+            .contains_key("remove_empty_function_statement"));
         Ok(())
     }
 
@@ -450,6 +490,7 @@ mod tests {
                 TerminalExit::Throw,
                 source,
                 &program.comments,
+                TerminalPlacement::SingleBody,
             );
             assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
             if let Some(output) = result {
