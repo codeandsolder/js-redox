@@ -55,8 +55,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 sha2 = "0.11"
-string_wizard = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "a2767e141f91eed5f24600a185212e6282f1397e", default-features = false }
-rolldown_redox = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "a2767e141f91eed5f24600a185212e6282f1397e", default-features = false }
+string_wizard = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "b7b90d8aad1b8fa3d644c8a7459269c172eb485e", default-features = false }
+rolldown_redox = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "b7b90d8aad1b8fa3d644c8a7459269c172eb485e", default-features = false }
 url = "2"
 wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "e19454f0e797c31c7b61814926ea96bf3af55682", default-features = false, features = ["tokio-rt", "cookies", "cookies-psl", "gzip", "brotli", "deflate", "stream"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
