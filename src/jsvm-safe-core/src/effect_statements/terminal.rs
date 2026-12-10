@@ -63,8 +63,9 @@ impl Consumer {
 type Operand<'a, 'e> = (&'e Expression<'a>, Consumer);
 
 /// The same immutable semantic snapshot used by declaration and assignment
-/// recovery. Reading an initialized stable lexical cell may commute with
-/// later effects; an ordinary mutable/global/import read cannot.
+/// recovery. Initialized invariant reads commute with later effects.
+/// Reinitializable var cells require the owning activation's own read;
+/// mutable/global/import reads cannot cross this edge.
 #[derive(Clone, Copy)]
 pub struct OperandOrder<'s> {
     pub scoping: &'s Scoping,
@@ -73,16 +74,13 @@ pub struct OperandOrder<'s> {
 
 impl OperandOrder<'_> {
     fn read_facts(self, identifier: &IdentifierReference<'_>) -> Option<ResultFacts> {
-        let symbol = self.bindings.initialized_reference(
-            self.scoping,
-            identifier.reference_id.get()?,
-            identifier.span,
-        )?;
-        (self.bindings.has_declarative_storage(self.scoping, symbol)
-            && self
-                .bindings
-                .binding_has_stable_cell_value(self.scoping, symbol))
-        .then(ResultFacts::default)
+        self.bindings
+            .commuting_read(
+                self.scoping,
+                identifier.reference_id.get()?,
+                identifier.span,
+            )
+            .map(|_| ResultFacts::default())
     }
 
     fn inert_facts(self, expression: &Expression<'_>) -> Option<ResultFacts> {
@@ -1357,6 +1355,41 @@ mod tests {
             "function f(){const x=emit('stable',{});return `a${typeof x}b${(emit('prefix',choice),-0)}`;}f()",
             false,
         ),
+        (
+            "terminal_return_lowering",
+            "function f(){var x=emit('initial',choice?7:9);return x+(emit('prefix',choice),4);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return x+(emit('prefix',choice),4);var x=emit('unreached',7);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){var call=emit;return call('last',(emit('prefix',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){var o=emit('object',{x:7});return o[(emit('key',choice),'x')]++;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){var o=emit('object',{});return o[(emit('key',choice),'x')]=emit('rhs',-0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(n){var x=n;return n===0?x:x+(emit('inner',f(n-1)),4);}f(2)",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function* f(){var x=emit('initial',choice?7:9);return x+(yield emit('yield',choice),4);}const it=f();emit('first',it.next().value);emit('last',it.next(2).value)",
+            false,
+        ),
     ];
 
     #[test]
@@ -1614,7 +1647,7 @@ mod tests {
             ("function f(x){throw x+(arguments[0]=2,7);}", false),
             (
                 "function f(){var x=emit('initial',1);throw x+(emit('prefix',0),7);}",
-                false,
+                true,
             ),
             ("function f(){throw x+(emit('prefix',0),7);let x=1;}", false),
             (
@@ -1674,6 +1707,25 @@ mod tests {
             (
                 "function f(){const x=emit('stable',{});throw x+1+(emit('prefix',0),7);}",
                 false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn semantic_order_distinguishes_activation_local_reinitialization() {
+        assert_semantic_order(&[
+            ("function f(){throw x+(emit('prefix',0),7);var x;}", true),
+            (
+                "function f(){var x=emit('initial',1);throw x+(x=2,7);}",
+                false,
+            ),
+            (
+                "function f(){var x=emit('initial',1);throw x+(eval('x=2'),7);}",
+                false,
+            ),
+            (
+                "function f(){var o=emit('object',{});throw o[(emit('prefix',0),'x')]=7;}",
+                true,
             ),
         ]);
     }
