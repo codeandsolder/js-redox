@@ -1,9 +1,6 @@
 //! Decoder proof cases: source fragments paired with expected replacement counts.
 
-pub(super) const PLAIN_DECODER_REQUIRES_COMPLETE_EXACT_BINDING_AND_EFFECT_ROLES: &[(
-    &str,
-    usize,
-)] = &[
+pub const PLAIN_DECODER_REQUIRES_COMPLETE_EXACT_BINDING_AND_EFFECT_ROLES: &[(&str, usize)] = &[
     ("function d(i){i=i-16;const t=p();let v=t[i];return v;}", 1),
     ("function d(i){i-=16;const t=p();return t[i]}", 1),
     (
@@ -81,10 +78,7 @@ pub(super) const PLAIN_DECODER_REQUIRES_COMPLETE_EXACT_BINDING_AND_EFFECT_ROLES:
     ("function d(i){i=i-16;const t=p();return t?.[i]}", 0),
 ];
 
-pub(super) const DECODER_ALIAS_INITIALIZATION_AUTHORIZES_ONLY_PROVEN_REFERENCE_SITES: &[(
-    &str,
-    usize,
-)] = &[
+pub const DECODER_ALIAS_INITIALIZATION_AUTHORIZES_ONLY_PROVEN_REFERENCE_SITES: &[(&str, usize)] = &[
     ("const a=d;sink(a(16));", 1),
     ("const a=d;const b=a;const c=b;sink(c(16));", 1),
     ("try{a(16)}catch(e){}const a=d;sink(a(16));", 1),
@@ -174,7 +168,7 @@ pub(super) const DECODER_ALIAS_INITIALIZATION_AUTHORIZES_ONLY_PROVEN_REFERENCE_S
     ("const run=()=>{let a=d;return a(16)};sink(run());", 1),
 ];
 
-pub(super) const CAPTURED_TABLE_INITIALIZATION_FOLLOWS_CLOSURE_CREATION_AND_OBSERVATION: &[(
+pub const CAPTURED_TABLE_INITIALIZATION_FOLLOWS_CLOSURE_CREATION_AND_OBSERVATION: &[(
     &str,
     usize,
 )] = &[
