@@ -1246,6 +1246,56 @@ mod tests {
             "try{throw ((emit('a',choice),emit('b',choice)),(emit('c',choice),-0))}catch(e){emit('caught',e)}",
             false,
         ),
+        (
+            "terminal_return_lowering",
+            "function f(){const x=emit('stable',choice?7:9);return x+(emit('prefix',choice),4);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const call=emit;return call('last',(emit('prefix',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const a=emit('stable',choice?3:4),call=emit;return call(a,(emit('prefix',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){const obj=emit('object',{x:-0});return obj[(emit('prefix',choice),'x')];}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let target;return target=(emit('prefix',choice),emit('last',-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let target;return (target=(emit('prefix',choice),function(){})).name;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let x;return [x]=(emit('prefix',choice),[-0]);}emit('result',f()[0])",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let x;return ({x}=(emit('prefix',choice),{x:-0}));}emit('result',f().x)",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "function f(){const x=emit('initial',1);throw x=(emit('prefix',choice),7);}try{f()}catch(e){emit('caught',e.name)}",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){const x=emit('stable',choice?7:9);if(x+(emit('prefix',choice),4)>12)emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
     ];
 
     #[test]
@@ -1460,6 +1510,105 @@ mod tests {
             };
             let result = lower_expression_prefix(
                 statement,
+                source,
+                &program.comments,
+                order,
+                StatementPlacement::StatementList,
+            );
+            assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
+        }
+    }
+
+    #[test]
+    fn semantic_order_distinguishes_stable_values_and_reference_acquisition() {
+        for (source, recover) in [
+            (
+                "function f(){const a=emit('initial',1);throw a+(emit('prefix',0),7);}",
+                true,
+            ),
+            (
+                "function f(){const a=emit('initial',1),call=emit;throw call(a,(emit('prefix',0),7));}",
+                true,
+            ),
+            (
+                "function f(){const o=emit('initial',{});throw o[(emit('prefix',0),'x')];}",
+                true,
+            ),
+            (
+                "function f(){let x;throw x=(emit('prefix',0),()=>7);}",
+                true,
+            ),
+            (
+                "function f(){let x;throw [x]=(emit('prefix',0),[7]);}",
+                true,
+            ),
+            (
+                "function f(){let x;throw ({x}=(emit('prefix',0),{x:7}));}",
+                true,
+            ),
+            (
+                "function f(){let x=emit('initial',1);throw x+(x=2,emit('prefix',0),7);}",
+                false,
+            ),
+            ("function f(x){throw x+(arguments[0]=2,7);}", false),
+            (
+                "function f(){var x=emit('initial',1);throw x+(emit('prefix',0),7);}",
+                false,
+            ),
+            ("function f(){throw x+(emit('prefix',0),7);let x=1;}", false),
+            (
+                "function f(){let x=emit('initial',1);throw x+(eval('x=2'),7);}",
+                false,
+            ),
+            (
+                "function f(){const x=emit('initial',null);throw x?.[(emit('prefix',0),'k')];}",
+                false,
+            ),
+            (
+                "function f(){let x=0;throw x+=(emit('prefix',0),7);}",
+                false,
+            ),
+            (
+                "function f(){throw unresolved=(emit('prefix',0),7);}",
+                false,
+            ),
+            (
+                "function f(){const x=emit('initial',null);throw x?.((emit('prefix',0),7));}",
+                false,
+            ),
+        ] {
+            let allocator = Allocator::default();
+            let program = parse_as(&allocator, source, SourceType::cjs())
+                .unwrap_or_else(|| unreachable!("valid semantic operand fixture"));
+            let semantic = SemanticBuilder::new()
+                .with_check_syntax_error(true)
+                .build(&program);
+            assert!(semantic.diagnostics.is_empty(), "{source}");
+            let scoping = semantic.semantic.scoping();
+            let bindings = BindingFacts::analyze(&program, scoping);
+            let order = OperandOrder {
+                scoping,
+                bindings: &bindings,
+            };
+            let [Statement::FunctionDeclaration(function)] = program.body.as_slice() else {
+                unreachable!("expected function declaration");
+            };
+            let statement = function
+                .body
+                .as_ref()
+                .and_then(|body| {
+                    body.statements
+                        .iter()
+                        .find_map(|statement| match statement {
+                            Statement::ThrowStatement(throw) => Some(throw),
+                            _ => None,
+                        })
+                })
+                .unwrap_or_else(|| unreachable!("expected throw in {source}"));
+            let result = lower_terminal(
+                &statement.argument,
+                statement.span,
+                TerminalExit::Throw,
                 source,
                 &program.comments,
                 order,
