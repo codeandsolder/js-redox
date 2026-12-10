@@ -1,6 +1,7 @@
 use crate::{
     browser_decode::{ScriptDecodeContext, decode_script},
     numeric::exact_u64,
+    safe_deob::SourceMode,
     source_text::{SourceLineIndex, clip_chars},
 };
 use anyhow::{Context, Result, ensure};
@@ -1337,13 +1338,6 @@ fn cluster_signals(
     materialize_clusters(source, &signals, selected, lines)
 }
 
-fn primary_source_type(path: &Path) -> SourceType {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("cjs") => SourceType::cjs(),
-        _ => SourceType::mjs(),
-    }
-}
-
 fn overlaps_opaque_span(signal: &RawSignal, opaque_spans: &[SusOpaqueParseSpan]) -> bool {
     opaque_spans
         .iter()
@@ -1526,7 +1520,13 @@ pub fn analyze_source(
 ) -> Result<SusFileReport> {
     options.validate()?;
     budget.consume(1)?;
-    let source_type = primary_source_type(input);
+    let mode = SourceMode::for_path(input);
+    // Keep module-first parsing for ambiguous filenames so classic recovery
+    // remains explicit in the scanner report.
+    let source_type = match mode {
+        SourceMode::Auto => SourceType::mjs(),
+        explicit => explicit.source_type(),
+    };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
     budget.checkpoint()?;
@@ -1549,7 +1549,7 @@ pub fn analyze_source(
     }
 
     let initial_diagnostics = parsed.diagnostics.len();
-    let recovery_type = if path_allows_classic_fallback(input) {
+    let recovery_type = if mode == SourceMode::Auto {
         budget.consume(1)?;
         let classic_allocator = Allocator::default();
         let classic = Parser::new(&classic_allocator, source, SourceType::cjs()).parse();
@@ -1596,10 +1596,6 @@ pub fn analyze_source(
         },
         budget,
     )
-}
-
-fn path_allows_classic_fallback(path: &Path) -> bool {
-    !matches!(path.extension().and_then(|ext| ext.to_str()), Some("mjs"))
 }
 
 /// Analyze a JavaScript file from raw bytes using the same browser-oriented
@@ -1650,10 +1646,13 @@ pub fn scan_file(
 }
 
 fn is_js_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("js" | "mjs" | "cjs" | "jsx")
-    )
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["js", "mjs", "cjs", "jsx"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
 }
 
 fn collect_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -2076,6 +2075,35 @@ mod tests {
         assert!(!invalid.analysis_complete);
         assert!(invalid.parse_recovery.is_none());
         assert!(invalid.opaque_parse_spans.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_filename_mode_survives_case_variants() -> Result<()> {
+        let options = options();
+        let classic = "<!-- legacy comment\nconst value = 1;";
+        for path in ["a.mjs", "a.MJS", "a.MjS"] {
+            let report = analyze_source(classic, Path::new(path), &options)?;
+            assert!(report.fatal_error, "{path}");
+            assert!(report.parse_recovery.is_none(), "{path}");
+        }
+        for path in ["a.cjs", "a.CJS", "a.CjS"] {
+            let report = analyze_source(classic, Path::new(path), &options)?;
+            assert!(!report.parser_fatal_error, "{path}");
+            assert!(report.analysis_complete, "{path}");
+            assert!(report.parse_recovery.is_none(), "{path}");
+        }
+        let workspace = tempfile::tempdir()?;
+        for path in ["a.MJS", "b.CJS", "c.JS", "d.JSX", "e.txt"] {
+            fs::write(workspace.path().join(path), "const value = 1;")?;
+        }
+        let paths = collect_input_paths(&[workspace.path().to_path_buf()])?;
+        assert_eq!(paths.len(), 4);
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.extension().is_some_and(|ext| ext != "txt"))
+        );
         Ok(())
     }
 
