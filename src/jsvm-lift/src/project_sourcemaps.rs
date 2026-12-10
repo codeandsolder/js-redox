@@ -94,10 +94,10 @@ fn safe_source_path(raw: &str, ordinal: usize) -> PathBuf {
     if components.is_empty() {
         components.push(format!("source-{ordinal:04}.js"));
     }
-    if components.last().is_some_and(|last| !last.contains('.')) {
-        if let Some(last) = components.last_mut() {
-            last.push_str(".js");
-        }
+    if components.last().is_some_and(|last| !last.contains('.'))
+        && let Some(last) = components.last_mut()
+    {
+        last.push_str(".js");
     }
     components.into_iter().collect()
 }
@@ -116,14 +116,14 @@ fn percent_decode_bytes(data: &str) -> Vec<u8> {
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) =
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
                 (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-            {
-                output.push((high << 4) | low);
-                index += 3;
-                continue;
-            }
+        {
+            output.push((high << 4) | low);
+            index += 3;
+            continue;
         }
         output.push(bytes[index]);
         index += 1;

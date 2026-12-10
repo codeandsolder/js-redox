@@ -333,14 +333,12 @@ struct HelperCollector<'c, 's, 'g> {
 
 impl<'a> Visit<'a> for HelperCollector<'_, '_, '_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        if let Some(identifier) = &function.id {
-            if let Some(symbol) = identifier.symbol_id.get() {
-                if let Some(kind) =
-                    classify_helper(self.source, function, self.scoping, self.global_aliases)
-                {
-                    self.helpers.insert(symbol, kind);
-                }
-            }
+        if let Some(identifier) = &function.id
+            && let Some(symbol) = identifier.symbol_id.get()
+            && let Some(kind) =
+                classify_helper(self.source, function, self.scoping, self.global_aliases)
+        {
+            self.helpers.insert(symbol, kind);
         }
         walk::walk_function(self, function, flags);
     }
@@ -416,15 +414,15 @@ impl Evaluator<'_, '_, '_, '_> {
                 // A helper declaration can be hoisted. Its captured alias
                 // identity is checked at discovery; its initialized value
                 // must be available at this particular invocation.
-                if let HelperKind::ArrayIdentity { alias: Some(alias) } = helper {
-                    if !facts.proves_value_initialized(
+                if let HelperKind::ArrayIdentity { alias: Some(alias) } = helper
+                    && !facts.proves_value_initialized(
                         self.scoping,
                         *alias,
                         self.scoping.get_reference(reference).scope_id(),
                         call.span,
-                    ) {
-                        return None;
-                    }
+                    )
+                {
+                    return None;
                 }
                 let first = call.arguments.first()?.as_expression()?;
                 match (helper, self.expression(first)?) {
@@ -513,17 +511,16 @@ impl<'a> Visit<'a> for WriteCollector<'_, '_, '_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left {
-                if let Some(symbol) = identifier.reference_id.get().and_then(|reference_id| {
-                    self.evaluator
-                        .scoping
-                        .get_reference(reference_id)
-                        .symbol_id()
-                }) {
-                    self.record(symbol, Some(&assignment.right));
-                }
-            }
+        if assignment.operator.as_str() == "="
+            && let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+            && let Some(symbol) = identifier.reference_id.get().and_then(|reference_id| {
+                self.evaluator
+                    .scoping
+                    .get_reference(reference_id)
+                    .symbol_id()
+            })
+        {
+            self.record(symbol, Some(&assignment.right));
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -567,17 +564,16 @@ impl<'a> Visit<'a> for OrderedWriteCollector<'_, '_, '_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left {
-                if let Some(symbol) = identifier.reference_id.get().and_then(|reference_id| {
-                    self.evaluator
-                        .scoping
-                        .get_reference(reference_id)
-                        .symbol_id()
-                }) {
-                    self.record(symbol, assignment.span.start, &assignment.right);
-                }
-            }
+        if assignment.operator.as_str() == "="
+            && let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+            && let Some(symbol) = identifier.reference_id.get().and_then(|reference_id| {
+                self.evaluator
+                    .scoping
+                    .get_reference(reference_id)
+                    .symbol_id()
+            })
+        {
+            self.record(symbol, assignment.span.start, &assignment.right);
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -672,23 +668,20 @@ impl SiteCollector<'_, '_, '_, '_, '_> {
 
 impl<'a> Visit<'a> for SiteCollector<'_, '_, '_, '_, '_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if !call.optional && !call.arguments.iter().any(Argument::is_spread) {
-            if let Some((member, _)) = namespace_member_name(
+        if !call.optional
+            && !call.arguments.iter().any(Argument::is_spread)
+            && let Some((member, _)) = namespace_member_name(
                 self.evaluator.scoping,
                 self.evaluator.global_aliases,
                 &call.callee,
                 "WebAssembly",
-            ) {
-                if member == "instantiate" {
-                    if let Some(argument) = call.arguments.first() {
-                        if let Some((sha256, identity_kind)) =
-                            self.exact_sha_from_argument(argument, call.span.start)
-                        {
-                            self.insert(call.span, sha256, identity_kind);
-                        }
-                    }
-                }
-            }
+            )
+            && member == "instantiate"
+            && let Some(argument) = call.arguments.first()
+            && let Some((sha256, identity_kind)) =
+                self.exact_sha_from_argument(argument, call.span.start)
+        {
+            self.insert(call.span, sha256, identity_kind);
         }
         walk::walk_call_expression(self, call);
     }
@@ -699,16 +692,13 @@ impl<'a> Visit<'a> for SiteCollector<'_, '_, '_, '_, '_> {
             self.evaluator.global_aliases,
             &expression.callee,
             "WebAssembly",
-        ) {
-            if member == "Instance" && !expression.arguments.iter().any(Argument::is_spread) {
-                if let Some(argument) = expression.arguments.first() {
-                    if let Some((sha256, identity_kind)) =
-                        self.exact_sha_from_argument(argument, expression.span.start)
-                    {
-                        self.insert(expression.span, sha256, identity_kind);
-                    }
-                }
-            }
+        ) && member == "Instance"
+            && !expression.arguments.iter().any(Argument::is_spread)
+            && let Some(argument) = expression.arguments.first()
+            && let Some((sha256, identity_kind)) =
+                self.exact_sha_from_argument(argument, expression.span.start)
+        {
+            self.insert(expression.span, sha256, identity_kind);
         }
         walk::walk_new_expression(self, expression);
     }

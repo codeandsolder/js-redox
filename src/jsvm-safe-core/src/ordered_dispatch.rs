@@ -224,15 +224,15 @@ impl Collector<'_, '_> {
         loop_span: Span,
     ) -> Option<(Span, String)> {
         let switch = dispatch_switch(body, self, loop_span)?;
-        if let [case] = switch.cases.as_slice() {
-            if case.test.is_none() {
-                let selector = fragment(self.source, switch.discriminant.span());
-                let arm = statement_text(self.source, &case.consequent)?;
-                return Some((
-                    switch.span,
-                    format!("{{\nvoid ({selector}\n);\n{{\n{arm}\n}}\n}}"),
-                ));
-            }
+        if let [case] = switch.cases.as_slice()
+            && case.test.is_none()
+        {
+            let selector = fragment(self.source, switch.discriminant.span());
+            let arm = statement_text(self.source, &case.consequent)?;
+            return Some((
+                switch.span,
+                format!("{{\nvoid ({selector}\n);\n{{\n{arm}\n}}\n}}"),
+            ));
         }
 
         let mut serial = 0;
@@ -499,11 +499,11 @@ impl Collector<'_, '_> {
                 let mut matched = None;
                 for (index, case) in switch.cases.iter().enumerate() {
                     self.budget.checkpoint().ok()?;
-                    if let Some(test) = &case.test {
-                        if strict_primitive_equal(value, &environment.value(test)?) {
-                            matched = Some(index);
-                            break;
-                        }
+                    if let Some(test) = &case.test
+                        && strict_primitive_equal(value, &environment.value(test)?)
+                    {
+                        matched = Some(index);
+                        break;
                     }
                 }
                 matched

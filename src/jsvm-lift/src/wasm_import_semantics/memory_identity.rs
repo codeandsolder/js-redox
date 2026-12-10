@@ -84,20 +84,18 @@ struct FunctionCollector<'c> {
 
 impl<'a> Visit<'a> for FunctionCollector<'_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        if let Some(identifier) = &function.id {
-            if let Some(symbol) = identifier.symbol_id.get() {
-                if symbol_binding_is_stable(self.scoping, symbol) {
-                    if let Some(params) = parameter_symbols(function) {
-                        self.functions.insert(
-                            symbol,
-                            FunctionInfo {
-                                name: identifier.name.to_string(),
-                                params,
-                            },
-                        );
-                    }
-                }
-            }
+        if let Some(identifier) = &function.id
+            && let Some(symbol) = identifier.symbol_id.get()
+            && symbol_binding_is_stable(self.scoping, symbol)
+            && let Some(params) = parameter_symbols(function)
+        {
+            self.functions.insert(
+                symbol,
+                FunctionInfo {
+                    name: identifier.name.to_string(),
+                    params,
+                },
+            );
         }
         walk::walk_function(self, function, flags);
     }
@@ -147,27 +145,26 @@ impl<'a> Visit<'a> for ExportsWriteCollector<'_, '_> {
             let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
                 continue;
             };
-            if declarator.init.is_some() {
-                if let Some(symbol) = identifier.symbol_id.get() {
-                    self.writes.entry(symbol).or_default().push(None);
-                }
+            if declarator.init.is_some()
+                && let Some(symbol) = identifier.symbol_id.get()
+            {
+                self.writes.entry(symbol).or_default().push(None);
             }
         }
         walk::walk_variable_declaration(self, declaration);
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left {
-            if let Some(symbol) = identifier
+        if let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+            && let Some(symbol) = identifier
                 .reference_id
                 .get()
                 .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-            {
-                let write = (assignment.operator.as_str() == "=")
-                    .then(|| self.classify_exports_expression(&assignment.right))
-                    .flatten();
-                self.writes.entry(symbol).or_default().push(write);
-            }
+        {
+            let write = (assignment.operator.as_str() == "=")
+                .then(|| self.classify_exports_expression(&assignment.right))
+                .flatten();
+            self.writes.entry(symbol).or_default().push(write);
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -244,28 +241,23 @@ struct MemoryGetterCollector<'c> {
 
 impl<'a> Visit<'a> for MemoryGetterCollector<'_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let Expression::FunctionExpression(function) = unparenthesized(&assignment.right) {
-                if let Some((symbol, import_object, import_module, import_name)) =
-                    assignment_import_object(self.scoping, &assignment.left)
-                {
-                    if symbol_binding_is_stable(self.scoping, symbol) {
-                        if let Some((exports_symbol, exports_binding)) =
-                            single_memory_getter_binding(function, self.scoping)
-                        {
-                            self.candidates.push(MemoryGetterCandidate {
-                                import_module,
-                                import_name,
-                                assignment_start: assignment.span.start,
-                                assignment_end: assignment.span.end,
-                                import_object,
-                                exports_symbol,
-                                exports_binding,
-                            });
-                        }
-                    }
-                }
-            }
+        if assignment.operator.as_str() == "="
+            && let Expression::FunctionExpression(function) = unparenthesized(&assignment.right)
+            && let Some((symbol, import_object, import_module, import_name)) =
+                assignment_import_object(self.scoping, &assignment.left)
+            && symbol_binding_is_stable(self.scoping, symbol)
+            && let Some((exports_symbol, exports_binding)) =
+                single_memory_getter_binding(function, self.scoping)
+        {
+            self.candidates.push(MemoryGetterCandidate {
+                import_module,
+                import_name,
+                assignment_start: assignment.span.start,
+                assignment_end: assignment.span.end,
+                import_object,
+                exports_symbol,
+                exports_binding,
+            });
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -349,38 +341,23 @@ struct PromiseInstanceCollector<'c> {
 
 impl<'a> Visit<'a> for PromiseInstanceCollector<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Some(("then", promise)) = member_name_and_object(&call.callee) {
-                if let Expression::CallExpression(instantiation) = unparenthesized(promise) {
-                    if !instantiation.optional
-                        && !instantiation.arguments.iter().any(Argument::is_spread)
-                    {
-                        if let Some(callback) =
-                            call.arguments.first().and_then(Argument::as_expression)
-                        {
-                            if let Expression::FunctionExpression(function) =
-                                unparenthesized(callback)
-                            {
-                                if let Some(parameter) = function.params.items.first() {
-                                    if let BindingPattern::BindingIdentifier(identifier) =
-                                        &parameter.pattern
-                                    {
-                                        if let Some(symbol) = identifier.symbol_id.get() {
-                                            if symbol_binding_is_stable(self.scoping, symbol) {
-                                                self.paths.push(ExactInstancePath {
-                                                    key: InstanceKey::PromiseResult(symbol),
-                                                    site_start: instantiation.span.start,
-                                                    site_end: instantiation.span.end,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if !call.optional
+            && let Some(("then", promise)) = member_name_and_object(&call.callee)
+            && let Expression::CallExpression(instantiation) = unparenthesized(promise)
+            && !instantiation.optional
+            && !instantiation.arguments.iter().any(Argument::is_spread)
+            && let Some(callback) = call.arguments.first().and_then(Argument::as_expression)
+            && let Expression::FunctionExpression(function) = unparenthesized(callback)
+            && let Some(parameter) = function.params.items.first()
+            && let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern
+            && let Some(symbol) = identifier.symbol_id.get()
+            && symbol_binding_is_stable(self.scoping, symbol)
+        {
+            self.paths.push(ExactInstancePath {
+                key: InstanceKey::PromiseResult(symbol),
+                site_start: instantiation.span.start,
+                site_end: instantiation.span.end,
+            });
         }
         walk::walk_call_expression(self, call);
     }
@@ -470,14 +447,12 @@ impl<'a> Visit<'a> for PromiseModuleReferenceCollector<'_> {
         &mut self,
         member: &oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
-        if !member.optional {
-            if let Expression::StringLiteral(property) = unparenthesized(&member.expression) {
-                if property.value.as_str() == Some("module")
-                    && symbol_of(self.scoping, &member.object) == Some(self.symbol)
-                {
-                    self.count += 1;
-                }
-            }
+        if !member.optional
+            && let Expression::StringLiteral(property) = unparenthesized(&member.expression)
+            && property.value.as_str() == Some("module")
+            && symbol_of(self.scoping, &member.object) == Some(self.symbol)
+        {
+            self.count += 1;
         }
         walk::walk_computed_member_expression(self, member);
     }
@@ -611,38 +586,35 @@ impl<'a> Visit<'a> for ExportCallCollector<'_, '_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional && !call.arguments.iter().any(Argument::is_spread) {
-            if let Some((export_name, exports_expression)) = member_name_and_object(&call.callee) {
-                if let Some(instance_expression) =
-                    member_object_named(exports_expression, "exports")
-                {
-                    if let Some(key) = instance_key(self.scoping, instance_expression) {
-                        self.calls.push((
-                            key,
-                            WasmInstanceExportCall {
-                                export_name: export_name.to_string(),
-                                call_start: call.span.start,
-                                call_end: call.span.end,
-                                argument_count: call.arguments.len(),
-                                static_uint32_array_argument_lengths: call
-                                    .arguments
-                                    .iter()
-                                    .map(|argument| {
-                                        argument.as_expression().and_then(|expression| {
-                                            static_uint32_array_length(
-                                                self.scoping,
-                                                self.global_aliases,
-                                                self.uint32_array_lengths,
-                                                expression,
-                                            )
-                                        })
-                                    })
-                                    .collect(),
-                            },
-                        ));
-                    }
-                }
-            }
+        if !call.optional
+            && !call.arguments.iter().any(Argument::is_spread)
+            && let Some((export_name, exports_expression)) = member_name_and_object(&call.callee)
+            && let Some(instance_expression) = member_object_named(exports_expression, "exports")
+            && let Some(key) = instance_key(self.scoping, instance_expression)
+        {
+            self.calls.push((
+                key,
+                WasmInstanceExportCall {
+                    export_name: export_name.to_string(),
+                    call_start: call.span.start,
+                    call_end: call.span.end,
+                    argument_count: call.arguments.len(),
+                    static_uint32_array_argument_lengths: call
+                        .arguments
+                        .iter()
+                        .map(|argument| {
+                            argument.as_expression().and_then(|expression| {
+                                static_uint32_array_length(
+                                    self.scoping,
+                                    self.global_aliases,
+                                    self.uint32_array_lengths,
+                                    expression,
+                                )
+                            })
+                        })
+                        .collect(),
+                },
+            ));
         }
         walk::walk_call_expression(self, call);
     }
@@ -1031,22 +1003,18 @@ impl<'a> Visit<'a> for NormalizedWriteCollector<'_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left {
-                if let Some(symbol) = identifier
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                {
-                    if self.scoping.symbol_name(symbol) == self.target_name
-                        && member_object_named(&assignment.right, "exports")
-                            .and_then(|object| symbol_of(self.scoping, object))
-                            == Some(self.parameter_symbol)
-                    {
-                        self.candidates.push((symbol, assignment.span));
-                    }
-                }
-            }
+        if assignment.operator.as_str() == "="
+            && let AssignmentTarget::AssignmentTargetIdentifier(identifier) = &assignment.left
+            && let Some(symbol) = identifier
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+            && self.scoping.symbol_name(symbol) == self.target_name
+            && member_object_named(&assignment.right, "exports")
+                .and_then(|object| symbol_of(self.scoping, object))
+                == Some(self.parameter_symbol)
+        {
+            self.candidates.push((symbol, assignment.span));
         }
         walk::walk_assignment_expression(self, assignment);
     }

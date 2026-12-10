@@ -82,12 +82,11 @@ impl RenameVisitor<'_> {
 
 impl<'a> Visit<'a> for RenameVisitor<'_> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
-        if let AstKind::IdentifierReference(id) = kind {
-            if let Some(reference_id) = id.reference_id.get() {
-                if self.unresolved.contains(&reference_id.index()) {
-                    self.record(id.name.as_str(), id.span.start, id.span.end);
-                }
-            }
+        if let AstKind::IdentifierReference(id) = kind
+            && let Some(reference_id) = id.reference_id.get()
+            && self.unresolved.contains(&reference_id.index())
+        {
+            self.record(id.name.as_str(), id.span.start, id.span.end);
         }
     }
 

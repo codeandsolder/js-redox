@@ -42,11 +42,11 @@ impl CoverageGaps {
         spans.sort_unstable();
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
         for (start, end) in spans {
-            if let Some(last) = merged.last_mut() {
-                if start <= last.1 {
-                    last.1 = last.1.max(end);
-                    continue;
-                }
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+                continue;
             }
             merged.push((start, end));
         }

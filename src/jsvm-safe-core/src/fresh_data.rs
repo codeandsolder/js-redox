@@ -693,16 +693,16 @@ impl Analyzer<'_, '_> {
         data: Option<D>,
         environment: &mut Environment,
     ) -> Option<D> {
-        if data.is_none() {
-            if let [getter] = getters.as_slice() {
-                let result = self.invoke_local_method_result(
-                    &getter.callee,
-                    &getter.receiver,
-                    Vec::new(),
-                    environment,
-                )?;
-                return environment.reachable().then_some(result);
-            }
+        if data.is_none()
+            && let [getter] = getters.as_slice()
+        {
+            let result = self.invoke_local_method_result(
+                &getter.callee,
+                &getter.receiver,
+                Vec::new(),
+                environment,
+            )?;
+            return environment.reachable().then_some(result);
         }
         let base = environment.clone();
         let first_new = self.next_identity;
@@ -1730,15 +1730,13 @@ impl Analyzer<'_, '_> {
             .last()
             .and_then(Option::as_ref)
             .map(scope_instances::ScopeTicket::scope);
-        if at_entry {
-            if let Some(scope) = scope {
-                if self
-                    .initialize_hoisted_callables(scope, &mut environment)
-                    .is_none()
-                {
-                    return;
-                }
-            }
+        if at_entry
+            && let Some(scope) = scope
+            && self
+                .initialize_hoisted_callables(scope, &mut environment)
+                .is_none()
+        {
+            return;
         }
         self.with_execution_scope(scope, |analyzer| {
             let _ = analyzer.statements(statements, &mut environment);

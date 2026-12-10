@@ -51,10 +51,10 @@ impl ConstantValueCollector<'_, '_> {
         let Some(value) = self.constants.exact_primitive(init, self.scoping) else {
             return Ok(());
         };
-        if let (VariableDeclarationKind::Var, Value::Number(number)) = (kind, &value) {
-            if let Some(number) = exact_i64(*number) {
-                self.constants.stable_var_numbers.insert(symbol, number);
-            }
+        if let (VariableDeclarationKind::Var, Value::Number(number)) = (kind, &value)
+            && let Some(number) = exact_i64(*number)
+        {
+            self.constants.stable_var_numbers.insert(symbol, number);
         }
         self.constants.bindings.insert(symbol, value);
 

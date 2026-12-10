@@ -233,14 +233,12 @@ pub(super) fn discover(
             continue;
         };
         if let (Some(installer), Some(allocation)) = (site.installer_span, argument.allocation_span)
+            && site.assignment_span.is_some()
+            && allocations
+                .get(&allocation)
+                .is_some_and(|allocation| allocation.cursor_effect_origin.is_some())
         {
-            if site.assignment_span.is_some()
-                && allocations
-                    .get(&allocation)
-                    .is_some_and(|allocation| allocation.cursor_effect_origin.is_some())
-            {
-                candidates.entry(installer).or_default().push(site);
-            }
+            candidates.entry(installer).or_default().push(site);
         }
     }
     if candidates.is_empty() {

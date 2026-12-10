@@ -957,7 +957,7 @@ impl Inventory<'_, '_> {
     }
 
     fn direct_call_effect_checks(&self, seeded: &ProvenOriginFlow) -> Vec<Value> {
-        let direct_call_effect_checks = seeded
+        seeded
                     .direct_calls
                     .iter()
                     .map(|call| {
@@ -1002,8 +1002,7 @@ impl Inventory<'_, '_> {
                             })).collect::<Vec<_>>(),
                         })
                     })
-                    .collect::<Vec<_>>();
-        direct_call_effect_checks
+                    .collect::<Vec<_>>()
     }
 
     fn field_dominance(
@@ -1289,7 +1288,7 @@ impl Inventory<'_, '_> {
         flow: &ProvenOriginFlow,
         matched: &[PrototypeMethodCallCandidate],
     ) -> Vec<Value> {
-        let candidates = matched
+        matched
             .iter()
             .map(|candidate| {
                 let function = (
@@ -1367,13 +1366,11 @@ impl Inventory<'_, '_> {
                     "local_barriers": local_barriers,
                 })
             })
-            .collect::<Vec<_>>();
-
-        candidates
+            .collect::<Vec<_>>()
     }
 
     fn runtime_rows(proofs: &[ProvenPrototypeMethodCallTarget]) -> Vec<Value> {
-        let runtime_method_calls = proofs
+        proofs
             .iter()
             .map(|proof| {
                 let candidate = &proof.candidate;
@@ -1386,9 +1383,7 @@ impl Inventory<'_, '_> {
                     "standard_prototype_semantics_required": proof.standard_prototype_semantics_required,
                 })
             })
-            .collect::<Vec<_>>();
-
-        runtime_method_calls
+            .collect::<Vec<_>>()
     }
 
     fn full_report(&self, path: &Path, summary: bool) -> Result<()> {

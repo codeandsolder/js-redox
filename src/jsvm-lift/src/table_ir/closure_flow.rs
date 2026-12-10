@@ -259,18 +259,18 @@ fn deferred_functions(
         if !poller.poll(1) {
             break;
         }
-        if let Some((scope, span, kind)) = function_scope(node.kind()) {
-            if span != root {
-                result.insert(
-                    scope,
-                    DeferredBuilder {
-                        span,
-                        kind,
-                        captures: BTreeMap::new(),
-                        accesses: Vec::new(),
-                    },
-                );
-            }
+        if let Some((scope, span, kind)) = function_scope(node.kind())
+            && span != root
+        {
+            result.insert(
+                scope,
+                DeferredBuilder {
+                    span,
+                    kind,
+                    captures: BTreeMap::new(),
+                    accesses: Vec::new(),
+                },
+            );
         }
     }
     poller.finish()?;
@@ -435,10 +435,10 @@ pub(super) fn analyze<'a>(
                 }
             }
             _ => {
-                if let Some(body) = deferred.get_mut(&scope) {
-                    if let Some(path) = deferred_access(&origins, kind)? {
-                        body.accesses.push(path);
-                    }
+                if let Some(body) = deferred.get_mut(&scope)
+                    && let Some(path) = deferred_access(&origins, kind)?
+                {
+                    body.accesses.push(path);
                 }
             }
         }

@@ -306,11 +306,11 @@ impl<'c> StateUseProbe<'c> {
 
 impl<'a> Visit<'a> for StateUseProbe<'_> {
     fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.mode == StateUseMode::Deferred {
-            if let Some(invocation) = iife_body(expression, self.scoping) {
-                self.visit_function_body(invocation.body);
-                return;
-            }
+        if self.mode == StateUseMode::Deferred
+            && let Some(invocation) = iife_body(expression, self.scoping)
+        {
+            self.visit_function_body(invocation.body);
+            return;
         }
         walk::walk_expression(self, expression);
     }
@@ -990,23 +990,23 @@ fn simulate_declaration(
         };
         let symbol = id.symbol_id.get()?;
         if let Some(init) = &d.init {
-            if env.arrays.contains(&symbol) {
-                if let Expression::ArrayExpression(array) = init {
-                    if array
-                        .elements
-                        .iter()
-                        .any(|element| matches!(element, ArrayExpressionElement::SpreadElement(_)))
-                    {
-                        env.opaque_expression(init)?;
-                        env.set(ArithmeticLocation::Binding(symbol), None);
-                        continue;
-                    }
-                    let flow = initialize_register_array(symbol, array, env)?;
-                    if flow != StateFlow::Normal {
-                        return Some(flow);
-                    }
+            if env.arrays.contains(&symbol)
+                && let Expression::ArrayExpression(array) = init
+            {
+                if array
+                    .elements
+                    .iter()
+                    .any(|element| matches!(element, ArrayExpressionElement::SpreadElement(_)))
+                {
+                    env.opaque_expression(init)?;
+                    env.set(ArithmeticLocation::Binding(symbol), None);
                     continue;
                 }
+                let flow = initialize_register_array(symbol, array, env)?;
+                if flow != StateFlow::Normal {
+                    return Some(flow);
+                }
+                continue;
             }
             let (flow, value) = simulate_expression(init, env)?;
             if flow != StateFlow::Normal {

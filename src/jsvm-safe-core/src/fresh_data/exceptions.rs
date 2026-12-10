@@ -177,11 +177,11 @@ impl Analyzer<'_, '_> {
         let mut flow = self.protected_region(environment, |analyzer, candidate| {
             analyzer.block_statement(&statement.block, candidate)
         })?;
-        if let Some(handler) = &statement.handler {
-            if let Some(paths) = flow.abrupt.remove(&Transfer::Throw) {
-                for thrown in paths {
-                    self.catch_path(handler, thrown, environment, &mut flow)?;
-                }
+        if let Some(handler) = &statement.handler
+            && let Some(paths) = flow.abrupt.remove(&Transfer::Throw)
+        {
+            for thrown in paths {
+                self.catch_path(handler, thrown, environment, &mut flow)?;
             }
         }
         if let Some(finalizer) = &statement.finalizer {

@@ -528,16 +528,16 @@ fn append_stack_frames(
             "Exact captured source SHA-256: **{sha}**. [Raw recorded code](../../../resources/runtime-scripts/{sha}.js).\n\n"
         );
         if let Some(identity) = actual {
-            if let Some(url) = identity.origin.url.as_deref() {
-                if let Ok(mut parsed) = url::Url::parse(url) {
-                    parsed.set_query(None);
-                    parsed.set_fragment(None);
-                    let _ = write!(
-                        view,
-                        "Script origin (query omitted): {}\n\n",
-                        code_span(parsed.as_str())
-                    );
-                }
+            if let Some(url) = identity.origin.url.as_deref()
+                && let Ok(mut parsed) = url::Url::parse(url)
+            {
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                let _ = write!(
+                    view,
+                    "Script origin (query omitted): {}\n\n",
+                    code_span(parsed.as_str())
+                );
             }
             if let Some(context) = identity.origin.execution_context_id {
                 let _ = write!(view, "V8 execution context ID: {context}\n\n");

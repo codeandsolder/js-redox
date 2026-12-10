@@ -162,11 +162,10 @@ impl<'a> WrapperIndex<'a> {
                 _ => 0,
             };
             positional_limit = positional_limit.saturating_add(params);
-            if let AstKind::CallExpression(call) = node.kind() {
-                if matches!(unparenthesized(&call.callee), Expression::Identifier(id) if id.name == "eval")
-                {
-                    eval_scopes.insert(node.scope_id());
-                }
+            if let AstKind::CallExpression(call) = node.kind()
+                && matches!(unparenthesized(&call.callee), Expression::Identifier(id) if id.name == "eval")
+            {
+                eval_scopes.insert(node.scope_id());
             }
         }
         Ok((eval_scopes, positional_limit))
@@ -539,18 +538,18 @@ impl<'a> ForwardingChain<'a> {
         };
         append_local_witnesses(&wrapper, &mut self.witnesses);
         let next_args = builder.call(forwarded)?;
-        if !is_new {
-            if let Some(callable) = forwarded_dispatch(
+        if !is_new
+            && let Some(callable) = forwarded_dispatch(
                 target,
                 forwarded,
                 &next_args,
                 self.sink,
                 &mut builder,
                 context,
-            )? {
-                builder.record_dependencies(&mut self.dependencies);
-                return Ok(std::ops::ControlFlow::Break(Some(callable)));
-            }
+            )?
+        {
+            builder.record_dependencies(&mut self.dependencies);
+            return Ok(std::ops::ControlFlow::Break(Some(callable)));
         }
         let Some(target_expr) = builder.expression(target)?.expression() else {
             return Ok(std::ops::ControlFlow::Break(None));

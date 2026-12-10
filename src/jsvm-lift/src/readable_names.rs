@@ -154,13 +154,12 @@ struct NameCandidates<'s> {
 impl<'a> Visit<'a> for NameCandidates<'_> {
     fn visit_import_specifier(&mut self, specifier: &oxc_ast::ast::ImportSpecifier<'a>) {
         let public = module_export_name(&specifier.imported);
-        if let (Some(name), Some(symbol)) = (public, specifier.local.symbol_id.get()) {
-            if minified_binding(&specifier.local.name)
-                && meaningful_property_name(name)
-                && !minified_binding(name)
-            {
-                self.by_symbol.insert(symbol, name.to_owned());
-            }
+        if let (Some(name), Some(symbol)) = (public, specifier.local.symbol_id.get())
+            && minified_binding(&specifier.local.name)
+            && meaningful_property_name(name)
+            && !minified_binding(name)
+        {
+            self.by_symbol.insert(symbol, name.to_owned());
         }
         walk::walk_import_specifier(self, specifier);
     }
@@ -168,50 +167,42 @@ impl<'a> Visit<'a> for NameCandidates<'_> {
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(binding), Some(initializer)) =
             (&declarator.id, declarator.init.as_ref())
+            && let Some(symbol) = binding.symbol_id.get()
         {
-            if let Some(symbol) = binding.symbol_id.get() {
-                self.has_lexical_copies |= matches!(
-                    initializer.without_parentheses(),
-                    Expression::Identifier(id)
-                        if minified_binding(&binding.name) || minified_binding(&id.name)
-                );
-                let metadata = name_from_initializer(initializer, 4, self.scoping);
-                let member = minified_binding(&binding.name)
-                    .then(|| name_from_member_alias(initializer))
-                    .flatten()
-                    .filter(|name| name.chars().count() > binding.name.chars().count());
-                if let Some(name) = metadata.or(member) {
-                    self.by_symbol.insert(symbol, name);
-                } else if minified_binding(&binding.name) && !self.scoping.symbol_is_mutated(symbol)
-                {
-                    if let Some(origin) =
-                        operations::ResultOrigins::from_initializer(initializer, self.scoping)
-                    {
-                        self.results.insert(symbol, origin);
-                    }
-                }
+            self.has_lexical_copies |= matches!(
+                initializer.without_parentheses(),
+                Expression::Identifier(id)
+                    if minified_binding(&binding.name) || minified_binding(&id.name)
+            );
+            let metadata = name_from_initializer(initializer, 4, self.scoping);
+            let member = minified_binding(&binding.name)
+                .then(|| name_from_member_alias(initializer))
+                .flatten()
+                .filter(|name| name.chars().count() > binding.name.chars().count());
+            if let Some(name) = metadata.or(member) {
+                self.by_symbol.insert(symbol, name);
+            } else if minified_binding(&binding.name)
+                && !self.scoping.symbol_is_mutated(symbol)
+                && let Some(origin) =
+                    operations::ResultOrigins::from_initializer(initializer, self.scoping)
+            {
+                self.results.insert(symbol, origin);
             }
         }
         walk::walk_variable_declarator(self, declarator);
     }
 
     fn visit_binding_property(&mut self, property: &BindingProperty<'a>) {
-        if !property.shorthand {
-            if let Some(name) =
+        if !property.shorthand
+            && let Some(name) =
                 jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
-            {
-                if meaningful_property_name(&name) {
-                    if let Some(binding) = property_binding_identifier(property) {
-                        if minified_binding(&binding.name)
-                            && name.chars().count() > binding.name.chars().count()
-                        {
-                            if let Some(symbol) = binding.symbol_id.get() {
-                                self.by_symbol.insert(symbol, name);
-                            }
-                        }
-                    }
-                }
-            }
+            && meaningful_property_name(&name)
+            && let Some(binding) = property_binding_identifier(property)
+            && minified_binding(&binding.name)
+            && name.chars().count() > binding.name.chars().count()
+            && let Some(symbol) = binding.symbol_id.get()
+        {
+            self.by_symbol.insert(symbol, name);
         }
         walk::walk_binding_property(self, property);
     }
@@ -464,14 +455,13 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
     }
 
     fn visit_binding_property(&mut self, property: &BindingProperty<'a>) {
-        if property.shorthand {
-            if let Some(binding) = property_binding_identifier(property) {
-                if let Some(symbol) = binding.symbol_id.get() {
-                    self.usages
-                        .special_bindings
-                        .insert(symbol, SyntaxAlias::Object(binding.name.to_string()));
-                }
-            }
+        if property.shorthand
+            && let Some(binding) = property_binding_identifier(property)
+            && let Some(symbol) = binding.symbol_id.get()
+        {
+            self.usages
+                .special_bindings
+                .insert(symbol, SyntaxAlias::Object(binding.name.to_string()));
         }
         walk::walk_binding_property(self, property);
     }
@@ -501,38 +491,34 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
         }
     }
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-        if property.shorthand {
-            if let Expression::Identifier(id) = &property.value {
-                if id.name == "eval" {
-                    self.usages.dynamic_scope = true;
-                }
-                if self.record_special_reference(id, SyntaxAlias::Object(id.name.to_string())) {
-                    // Key and value share a span, so the visitor must not
-                    // walk the same identifier reference a second time.
-                    return;
-                }
+        if property.shorthand
+            && let Expression::Identifier(id) = &property.value
+        {
+            if id.name == "eval" {
+                self.usages.dynamic_scope = true;
+            }
+            if self.record_special_reference(id, SyntaxAlias::Object(id.name.to_string())) {
+                // Key and value share a span, so the visitor must not
+                // walk the same identifier reference a second time.
+                return;
             }
         }
-        if !property.shorthand {
-            if let Expression::Identifier(id) = property.value.without_parentheses() {
-                if minified_binding(&id.name) {
-                    if let Some(name) =
-                        jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
-                    {
-                        self.record_named_role(id, &name, RoleKind::Property);
-                    }
-                }
-            }
+        if !property.shorthand
+            && let Expression::Identifier(id) = property.value.without_parentheses()
+            && minified_binding(&id.name)
+            && let Some(name) =
+                jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
+        {
+            self.record_named_role(id, &name, RoleKind::Property);
         }
         walk::walk_object_property(self, property);
     }
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if assignment.operator == oxc_syntax::operator::AssignmentOperator::Assign {
-            if let Expression::Identifier(id) = assignment.right.without_parentheses() {
-                if let Some(name) = assignment_property_name(&assignment.left) {
-                    self.record_named_role(id, &name, RoleKind::Property);
-                }
-            }
+        if assignment.operator == oxc_syntax::operator::AssignmentOperator::Assign
+            && let Expression::Identifier(id) = assignment.right.without_parentheses()
+            && let Some(name) = assignment_property_name(&assignment.left)
+        {
+            self.record_named_role(id, &name, RoleKind::Property);
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -550,23 +536,22 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
         walk::walk_export_named_declaration(self, export);
     }
     fn visit_export_specifier(&mut self, specifier: &oxc_ast::ast::ExportSpecifier<'a>) {
-        if specifier.local.span() == specifier.exported.span() {
-            if let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &specifier.local {
-                if self.record_special_reference(id, SyntaxAlias::Export(id.name.to_string())) {
-                    return;
-                }
-            }
+        if specifier.local.span() == specifier.exported.span()
+            && let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &specifier.local
+            && self.record_special_reference(id, SyntaxAlias::Export(id.name.to_string()))
+        {
+            return;
         }
         walk::walk_export_specifier(self, specifier);
     }
     fn visit_import_specifier(&mut self, specifier: &oxc_ast::ast::ImportSpecifier<'a>) {
-        if specifier.imported.span() == specifier.local.span {
-            if let Some(symbol) = specifier.local.symbol_id.get() {
-                self.usages.special_bindings.insert(
-                    symbol,
-                    SyntaxAlias::Import(specifier.local.name.to_string()),
-                );
-            }
+        if specifier.imported.span() == specifier.local.span
+            && let Some(symbol) = specifier.local.symbol_id.get()
+        {
+            self.usages.special_bindings.insert(
+                symbol,
+                SyntaxAlias::Import(specifier.local.name.to_string()),
+            );
         }
         walk::walk_import_specifier(self, specifier);
     }
@@ -793,22 +778,22 @@ pub fn recover_readable_names_with_imports(
     for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
         let allocator = Allocator::default();
         let parsed = parse_program(&allocator, source, source_type);
-        if parsed.is_clean() {
-            if let Some((renamed, count)) = rename_in_program(source, &parsed.program, imports) {
-                // Reject invalid edits or newly introduced binding collisions.
-                // This is a presentation-only view, but its source still needs
-                // to parse and resolve consistently for real analysts.
-                let verify_allocator = Allocator::default();
-                let verified = parse_program(&verify_allocator, &renamed, source_type);
-                if verified.is_clean()
-                    && SemanticBuilder::new()
-                        .with_check_syntax_error(true)
-                        .build(&verified.program)
-                        .diagnostics
-                        .is_empty()
-                {
-                    return Some((renamed, count));
-                }
+        if parsed.is_clean()
+            && let Some((renamed, count)) = rename_in_program(source, &parsed.program, imports)
+        {
+            // Reject invalid edits or newly introduced binding collisions.
+            // This is a presentation-only view, but its source still needs
+            // to parse and resolve consistently for real analysts.
+            let verify_allocator = Allocator::default();
+            let verified = parse_program(&verify_allocator, &renamed, source_type);
+            if verified.is_clean()
+                && SemanticBuilder::new()
+                    .with_check_syntax_error(true)
+                    .build(&verified.program)
+                    .diagnostics
+                    .is_empty()
+            {
+                return Some((renamed, count));
             }
         }
     }

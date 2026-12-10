@@ -520,13 +520,12 @@ mod tests {
             .nodes()
             .iter()
             .find_map(|node| {
-                if let AstKind::Function(function) = node.kind() {
-                    if source
+                if let AstKind::Function(function) = node.kind()
+                    && source
                         .get(function.span.start as usize..function.span.end as usize)
                         .is_some_and(|text| text.starts_with("function(arg)"))
-                    {
-                        return Some(function.span);
-                    }
+                {
+                    return Some(function.span);
                 }
                 None
             })

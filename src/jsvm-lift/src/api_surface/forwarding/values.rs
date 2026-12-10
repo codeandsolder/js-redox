@@ -92,12 +92,11 @@ impl<'s, 'a> ValueBuilder<'s, 'a> {
         expr: &'a Expression<'a>,
     ) -> Result<ForwardedValue<'a, 'a>> {
         self.budget.consume(1)?;
-        if let Some(frame) = &self.frame {
-            if let Some(value) =
+        if let Some(frame) = &self.frame
+            && let Some(value) =
                 expression_symbol(self.scoping, expr).and_then(|symbol| frame.get(&symbol))
-            {
-                return Ok(value.clone());
-            }
+        {
+            return Ok(value.clone());
         }
         if let Some(value) = self.primitive(expr) {
             if let StaticPrimitiveValue::String(text) = &value {

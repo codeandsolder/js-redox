@@ -146,11 +146,11 @@ fn infer_roles(
     let mut roles = BTreeMap::new();
     let mut used = HashSet::new();
 
-    if let Some(state) = state_property(transducer) {
-        if stats.contains_key(&state) {
-            used.insert(state.clone());
-            roles.insert("opcode_state".into(), state);
-        }
+    if let Some(state) = state_property(transducer)
+        && stats.contains_key(&state)
+    {
+        used.insert(state.clone());
+        roles.insert("opcode_state".into(), state);
     }
 
     if let Some(ip) = pc_property(transducer).filter(|p| stats.contains_key(p)) {
@@ -274,25 +274,25 @@ fn infer_method_bindings(
         out.insert(format!("ctx.{method}"), "reg_set".into());
     }
 
-    if let Some(registers) = roles.get("registers") {
-        if let Some(reg_stats) = stats.get(registers) {
-            for (method, m) in &reg_stats.methods {
-                let one = m.arg_counts.get(&1).copied().unwrap_or(0);
-                let many: usize = m
-                    .arg_counts
-                    .iter()
-                    .filter(|(n, _)| **n >= 2)
-                    .map(|(_, c)| *c)
-                    .sum();
-                let role = if one > many && one > 0 {
-                    "reg_get"
-                } else if many > 0 {
-                    "reg_set"
-                } else {
-                    "reg_method"
-                };
-                out.insert(format!("registers.{method}"), role.into());
-            }
+    if let Some(registers) = roles.get("registers")
+        && let Some(reg_stats) = stats.get(registers)
+    {
+        for (method, m) in &reg_stats.methods {
+            let one = m.arg_counts.get(&1).copied().unwrap_or(0);
+            let many: usize = m
+                .arg_counts
+                .iter()
+                .filter(|(n, _)| **n >= 2)
+                .map(|(_, c)| *c)
+                .sum();
+            let role = if one > many && one > 0 {
+                "reg_get"
+            } else if many > 0 {
+                "reg_set"
+            } else {
+                "reg_method"
+            };
+            out.insert(format!("registers.{method}"), role.into());
         }
     }
     out

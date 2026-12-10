@@ -298,11 +298,9 @@ impl Analyzer<'_, '_> {
                 self.budget,
             ))?;
         }
-        if preserve_throw {
-            if let Some(paths) = cleanup.abrupt.get_mut(&Transfer::Throw) {
-                for closed in paths {
-                    closed.value = path.value.clone();
-                }
+        if preserve_throw && let Some(paths) = cleanup.abrupt.get_mut(&Transfer::Throw) {
+            for closed in paths {
+                closed.value = path.value.clone();
             }
         }
         self.heap_result(result.merge_abrupt(cleanup, self.budget))

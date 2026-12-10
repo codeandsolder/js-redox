@@ -403,15 +403,14 @@ mod tests {
                 self.candidates.push(candidate);
             }
             if matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "Function")
-            {
-                if let Some(candidate) = detect_function_constructor(
+                && let Some(candidate) = detect_function_constructor(
                     "Function",
                     call.span.start,
                     call.span.end,
                     &call.arguments,
-                ) {
-                    self.candidates.push(candidate);
-                }
+                )
+            {
+                self.candidates.push(candidate);
             }
             walk::walk_call_expression(self, call);
         }

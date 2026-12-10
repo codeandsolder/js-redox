@@ -310,14 +310,14 @@ impl ReturnFlow<'_> {
         };
 
         if let Some((target, rhs)) = assignment(before) {
-            if binding(self.scoping, target) == Some(symbol) {
-                if let Some(expr) = self.terminal_value(rhs) {
-                    self.edits.push(Candidate {
-                        span: Span::new(before.span().start, return_statement.span().end),
-                        replacement: format!("return ({expr});"),
-                        kind: Kind::Adjacent,
-                    });
-                }
+            if binding(self.scoping, target) == Some(symbol)
+                && let Some(expr) = self.terminal_value(rhs)
+            {
+                self.edits.push(Candidate {
+                    span: Span::new(before.span().start, return_statement.span().end),
+                    replacement: format!("return ({expr});"),
+                    kind: Kind::Adjacent,
+                });
             }
             return;
         }

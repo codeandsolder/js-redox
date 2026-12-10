@@ -99,42 +99,40 @@ impl Reader<'_> {
 
 impl<'a> Visit<'a> for Reader<'_> {
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            if let Some(symbol) = id
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            && let Some(symbol) = id
                 .reference_id
                 .get()
                 .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-            {
-                if it.operator.as_str() == "=" {
-                    self.record_write(symbol, &it.right, it.span.start);
-                } else {
-                    // Compound and short-circuit assignments do not merely
-                    // assign their RHS expression value.
-                    self.unmodeled_writes.insert(symbol);
-                }
+        {
+            if it.operator.as_str() == "=" {
+                self.record_write(symbol, &it.right, it.span.start);
+            } else {
+                // Compound and short-circuit assignments do not merely
+                // assign their RHS expression value.
+                self.unmodeled_writes.insert(symbol);
             }
         }
         walk::walk_assignment_expression(self, it);
     }
 
     fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
-        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &it.argument {
-            if let Some(symbol) = id
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &it.argument
+            && let Some(symbol) = id
                 .reference_id
                 .get()
                 .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-            {
-                self.unmodeled_writes.insert(symbol);
-            }
+        {
+            self.unmodeled_writes.insert(symbol);
         }
         walk::walk_update_expression(self, it);
     }
 
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(id), Some(initializer)) = (&it.id, &it.init) {
-            if let Some(symbol) = id.symbol_id.get() {
-                self.record_write(symbol, initializer, it.span.start);
-            }
+        if let (BindingPattern::BindingIdentifier(id), Some(initializer)) = (&it.id, &it.init)
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            self.record_write(symbol, initializer, it.span.start);
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -204,17 +202,16 @@ impl<'a> Visit<'a> for Reader<'_> {
         while let Expression::ParenthesizedExpression(paren) = key {
             key = &paren.expression;
         }
-        if let Expression::Identifier(id) = key {
-            if let Some(symbol) = id
+        if let Expression::Identifier(id) = key
+            && let Some(symbol) = id
                 .reference_id
                 .get()
                 .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-            {
-                self.property_reads
-                    .entry(symbol)
-                    .or_default()
-                    .push(id.span.end);
-            }
+        {
+            self.property_reads
+                .entry(symbol)
+                .or_default()
+                .push(id.span.end);
         }
         walk::walk_computed_member_expression(self, it);
     }
@@ -499,10 +496,10 @@ impl Reader<'_> {
                 other_writes_possible: self.unmodeled_writes.contains(symbol)
                     || total_writes > tracked,
             };
-            if let Some((previous, _)) = by_name.insert(name.clone(), (*symbol, alias)) {
-                if previous != *symbol {
-                    ambiguous.insert(name);
-                }
+            if let Some((previous, _)) = by_name.insert(name.clone(), (*symbol, alias))
+                && previous != *symbol
+            {
+                ambiguous.insert(name);
             }
         }
         for name in &ambiguous {
@@ -531,22 +528,20 @@ impl<'a> Visit<'a> for CapturedReads<'_> {
             let unresolved = id.reference_id.get().is_some_and(|reference| {
                 self.scoping.get_reference(reference).symbol_id().is_none()
             });
-            if unresolved {
-                if let Some(alias) = self.candidates.get(id.name.as_str()) {
-                    let property = PropertyAlias {
-                        binding: alias.binding.clone(),
-                        reads: alias.original_reads,
-                        writes: alias.writes.clone(),
-                        other_writes_possible: alias.other_writes_possible,
-                    };
-                    let origin = alias.declaration[0];
-                    let comment = comment_text(&property).replacen(
-                        "property alias:",
-                        &format!("property alias from original declaration byte {origin}:"),
-                        1,
-                    );
-                    self.edits.push((id.span.end as usize, comment));
-                }
+            if unresolved && let Some(alias) = self.candidates.get(id.name.as_str()) {
+                let property = PropertyAlias {
+                    binding: alias.binding.clone(),
+                    reads: alias.original_reads,
+                    writes: alias.writes.clone(),
+                    other_writes_possible: alias.other_writes_possible,
+                };
+                let origin = alias.declaration[0];
+                let comment = comment_text(&property).replacen(
+                    "property alias:",
+                    &format!("property alias from original declaration byte {origin}:"),
+                    1,
+                );
+                self.edits.push((id.span.end as usize, comment));
             }
         }
         walk::walk_computed_member_expression(self, it);

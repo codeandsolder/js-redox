@@ -279,13 +279,13 @@ impl<'a> Analyzer<'_, 'a> {
         let mut arguments = Vec::new();
         for (position, argument) in call.arguments.iter().enumerate() {
             self.budget.consume(1)?;
-            if let Some(expression) = argument.as_expression() {
-                if let Some(reader_span) = self.reader(expression, bindings)? {
-                    arguments.push(CallbackArgument {
-                        position,
-                        reader_span,
-                    });
-                }
+            if let Some(expression) = argument.as_expression()
+                && let Some(reader_span) = self.reader(expression, bindings)?
+            {
+                arguments.push(CallbackArgument {
+                    position,
+                    reader_span,
+                });
             }
         }
         let direct = self.reader(&call.callee, bindings)?;
@@ -308,15 +308,14 @@ impl<'a> Analyzer<'_, 'a> {
             // our fixed-reader interpreter proves precisely that.
             return Ok(Some(CallTarget::Reader(reader)));
         }
-        if let [argument] = arguments.as_slice() {
-            if argument.position == 1 {
-                if let Some(length) = self.array_from_length(call) {
-                    return Ok(Some(CallTarget::ArrayFrom {
-                        reader_span: argument.reader_span,
-                        length,
-                    }));
-                }
-            }
+        if let [argument] = arguments.as_slice()
+            && argument.position == 1
+            && let Some(length) = self.array_from_length(call)
+        {
+            return Ok(Some(CallTarget::ArrayFrom {
+                reader_span: argument.reader_span,
+                length,
+            }));
         }
         let Some(callable) = self.index.index.callable(&call.callee, self.budget)? else {
             return Ok(Some(CallTarget::Unsupported));

@@ -44,10 +44,10 @@ impl<'c> CallableUses<'c> {
     }
 
     fn copy(&mut self, destination: SymbolId, expression: &Expression<'_>) {
-        if let Expression::Identifier(source) = expression.without_parentheses() {
-            if let Some(reference) = source.reference_id.get() {
-                self.copies.insert(reference, destination);
-            }
+        if let Expression::Identifier(source) = expression.without_parentheses()
+            && let Some(reference) = source.reference_id.get()
+        {
+            self.copies.insert(reference, destination);
         }
     }
 
@@ -60,14 +60,14 @@ impl<'c> CallableUses<'c> {
             for expression in &sequence.expressions {
                 self.discarded(expression);
             }
-        } else if let Some((target, source)) = assignment_identifier(expression) {
-            if let Some(symbol) = target.reference_id.get().and_then(|reference| {
+        } else if let Some((target, source)) = assignment_identifier(expression)
+            && let Some(symbol) = target.reference_id.get().and_then(|reference| {
                 self.facts
                     .fixed_assignment_reference(self.scoping, reference)
-            }) {
-                self.copy(symbol, source);
-                self.record_expression(source, Some(symbol));
-            }
+            })
+        {
+            self.copy(symbol, source);
+            self.record_expression(source, Some(symbol));
         }
     }
 
@@ -187,13 +187,12 @@ impl<'a> Visit<'a> for CallableUses<'_> {
             && self
                 .facts
                 .inert_function_declaration(self.scoping, function)
-        {
-            if let (Some(scope), Some(symbol)) = (
+            && let (Some(scope), Some(symbol)) = (
                 function.scope_id.get(),
                 function.id.as_ref().and_then(|id| id.symbol_id.get()),
-            ) {
-                self.candidates.entry(scope).or_default().push(symbol);
-            }
+            )
+        {
+            self.candidates.entry(scope).or_default().push(symbol);
         }
         walk::walk_function(self, function, flags);
     }

@@ -69,31 +69,31 @@ struct LiteralCallCollector<'s> {
 
 impl<'a> Visit<'a> for LiteralCallCollector<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = unparen(&call.callee) {
-                let unresolved = callee.reference_id.get().is_some_and(|reference| {
-                    self.scoping.get_reference(reference).symbol_id().is_none()
-                });
-                if unresolved {
-                    // Once a spread is encountered, subsequent source
-                    // argument indexes no longer identify formal parameters:
-                    // the spread can contribute any number of values.
-                    let constants = call
-                        .arguments
-                        .iter()
-                        .take_while(|argument| !matches!(argument, Argument::SpreadElement(_)))
-                        .enumerate()
-                        .filter_map(|(index, argument)| {
-                            literal_argument(argument, self.source).map(|literal| (index, literal))
-                        })
-                        .collect::<Vec<_>>();
-                    if !constants.is_empty() {
-                        self.calls.push(LiteralCall {
-                            helper: callee.name.to_string(),
-                            constants,
-                            span: call.span,
-                        });
-                    }
+        if !call.optional
+            && let Expression::Identifier(callee) = unparen(&call.callee)
+        {
+            let unresolved = callee.reference_id.get().is_some_and(|reference| {
+                self.scoping.get_reference(reference).symbol_id().is_none()
+            });
+            if unresolved {
+                // Once a spread is encountered, subsequent source
+                // argument indexes no longer identify formal parameters:
+                // the spread can contribute any number of values.
+                let constants = call
+                    .arguments
+                    .iter()
+                    .take_while(|argument| !matches!(argument, Argument::SpreadElement(_)))
+                    .enumerate()
+                    .filter_map(|(index, argument)| {
+                        literal_argument(argument, self.source).map(|literal| (index, literal))
+                    })
+                    .collect::<Vec<_>>();
+                if !constants.is_empty() {
+                    self.calls.push(LiteralCall {
+                        helper: callee.name.to_string(),
+                        constants,
+                        span: call.span,
+                    });
                 }
             }
         }
@@ -814,10 +814,10 @@ fn root_function_params<'a>(program: &'a oxc_ast::ast::Program<'a>) -> Option<Fu
         if item.initializer.is_some() {
             continue;
         }
-        if let BindingPattern::BindingIdentifier(id) = &item.pattern {
-            if let Some(symbol) = id.symbol_id.get() {
-                params.insert(index, symbol);
-            }
+        if let BindingPattern::BindingIdentifier(id) = &item.pattern
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            params.insert(index, symbol);
         }
     }
     Some(FunctionCandidate { params })
@@ -843,10 +843,9 @@ impl<'a> Visit<'a> for ParameterReferences<'_> {
             .reference_id
             .get()
             .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+            && let Some(literal) = self.target.get(&symbol)
         {
-            if let Some(literal) = self.target.get(&symbol) {
-                self.edits.push((id.span, format!("({literal})")));
-            }
+            self.edits.push((id.span, format!("({literal})")));
         }
     }
 

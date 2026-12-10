@@ -471,10 +471,9 @@ Names come from readable source and statically resolved captured ESM exports. Th
                 .local
                 .iter()
                 .any(|(key, local)| key == public && local == descriptive)
+                && let Some(line) = declaration_lines_by_name.get(descriptive)
             {
-                if let Some(line) = declaration_lines_by_name.get(descriptive) {
-                    write!(output, "; declaration line {line}")?;
-                }
+                write!(output, "; declaration line {line}")?;
             }
             if let Some(consumers) = incoming.get(&(url.clone(), public.clone())) {
                 let consumer_module_links = consumers
@@ -523,16 +522,16 @@ fn readable_modules(project: &Path, deob: &Value) -> Result<BTreeMap<String, (St
     for unit in deob["units"].as_array().into_iter().flatten() {
         if let (Some(raw), Some(readable)) =
             (field(unit, "raw_path"), field(unit, "readable_output_path"))
+            && safe_readable_path(readable)
+            && project.join(readable).is_file()
         {
-            if safe_readable_path(readable) && project.join(readable).is_file() {
-                by_raw.insert(
-                    raw.to_owned(),
-                    (
-                        readable.to_owned(),
-                        fs::read_to_string(project.join(readable))?,
-                    ),
-                );
-            }
+            by_raw.insert(
+                raw.to_owned(),
+                (
+                    readable.to_owned(),
+                    fs::read_to_string(project.join(readable))?,
+                ),
+            );
         }
     }
     Ok(by_raw)

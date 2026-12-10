@@ -863,14 +863,13 @@ impl MemoryBarrierAnalyzer<'_, '_, '_> {
         let value = self.body.resolve_alias(instruction);
         match &self.body.values[value] {
             ValueDef::Operator(Operator::Call { function_index }, args, _) => {
-                if let Some(imported) = self.names.externref_length_import(*function_index) {
-                    if matches!(&self.body.arg_pool[*args], [slot] if same_origin(self.body, *slot, self.source_slot))
-                    {
-                        return MemoryBarrierSummary {
-                            source_length_imports: BTreeSet::from([imported.index()]),
-                            ..MemoryBarrierSummary::default()
-                        };
-                    }
+                if let Some(imported) = self.names.externref_length_import(*function_index)
+                    && matches!(&self.body.arg_pool[*args], [slot] if same_origin(self.body, *slot, self.source_slot))
+                {
+                    return MemoryBarrierSummary {
+                        source_length_imports: BTreeSet::from([imported.index()]),
+                        ..MemoryBarrierSummary::default()
+                    };
                 }
                 let summary = self.function(*function_index);
                 if self.module.funcs[*function_index].body().is_some() && !summary.is_empty() {

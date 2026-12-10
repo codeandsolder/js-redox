@@ -501,24 +501,22 @@ impl Collector<'_> {
                     | "require"
             )
             && it.arguments.len() <= 3
+            && let Some(first) = it.arguments.first()
+            && matches!(first, Argument::NumericLiteral(_))
         {
-            if let Some(first) = it.arguments.first() {
-                if matches!(first, Argument::NumericLiteral(_)) {
-                    let raw = self.fragment(first.span()).trim();
-                    let hex = raw.starts_with("0x") || raw.starts_with("0X");
-                    self.push(
-                        "numeric_decoder_call_candidate",
-                        if hex { 3 } else { 2 },
-                        it.span,
-                        Some(format!("call:{callee}")),
-                        if hex {
-                            "identifier call with hexadecimal numeric argument"
-                        } else {
-                            "identifier call with numeric argument"
-                        },
-                    );
-                }
-            }
+            let raw = self.fragment(first.span()).trim();
+            let hex = raw.starts_with("0x") || raw.starts_with("0X");
+            self.push(
+                "numeric_decoder_call_candidate",
+                if hex { 3 } else { 2 },
+                it.span,
+                Some(format!("call:{callee}")),
+                if hex {
+                    "identifier call with hexadecimal numeric argument"
+                } else {
+                    "identifier call with numeric argument"
+                },
+            );
         }
 
         self.record_dynamic_decoder_calls(it, callee, lower);
@@ -591,30 +589,30 @@ impl Collector<'_> {
     }
 
     fn record_string_assembly_calls(&mut self, it: &CallExpression<'_>, callee: &str) {
-        if has_dotted_member_suffix(callee, "join") {
-            if let Expression::StaticMemberExpression(member) = &it.callee {
-                let empty_or_tiny_separator = it
-                    .arguments
-                    .first()
-                    .and_then(Self::argument_string)
-                    .map_or(it.arguments.is_empty(), |sep| sep.len() <= 1);
-                if empty_or_tiny_separator {
-                    let literal_parts = match &member.object {
-                        Expression::ArrayExpression(array) => array.elements.len(),
-                        _ => 0,
-                    };
-                    self.push(
-                        "string_join",
-                        if literal_parts >= 4 { 5 } else { 2 },
-                        it.span,
-                        Self::identifier(&member.object),
-                        if literal_parts >= 4 {
-                            format!("join over {literal_parts} literal array elements")
-                        } else {
-                            "join with empty/tiny separator".to_string()
-                        },
-                    );
-                }
+        if has_dotted_member_suffix(callee, "join")
+            && let Expression::StaticMemberExpression(member) = &it.callee
+        {
+            let empty_or_tiny_separator = it
+                .arguments
+                .first()
+                .and_then(Self::argument_string)
+                .map_or(it.arguments.is_empty(), |sep| sep.len() <= 1);
+            if empty_or_tiny_separator {
+                let literal_parts = match &member.object {
+                    Expression::ArrayExpression(array) => array.elements.len(),
+                    _ => 0,
+                };
+                self.push(
+                    "string_join",
+                    if literal_parts >= 4 { 5 } else { 2 },
+                    it.span,
+                    Self::identifier(&member.object),
+                    if literal_parts >= 4 {
+                        format!("join over {literal_parts} literal array elements")
+                    } else {
+                        "join with empty/tiny separator".to_string()
+                    },
+                );
             }
         }
 
@@ -984,12 +982,12 @@ fn looks_opaque_blob(value: &str) -> bool {
 
 fn plus_binary_stats(expr: &BinaryExpression<'_>) -> (usize, usize) {
     fn walk_expr(expr: &Expression<'_>, parts: &mut usize, strings: &mut usize) {
-        if let Expression::BinaryExpression(binary) = expr {
-            if binary.operator.as_str() == "+" {
-                walk_expr(&binary.left, parts, strings);
-                walk_expr(&binary.right, parts, strings);
-                return;
-            }
+        if let Expression::BinaryExpression(binary) = expr
+            && binary.operator.as_str() == "+"
+        {
+            walk_expr(&binary.left, parts, strings);
+            walk_expr(&binary.right, parts, strings);
+            return;
         }
         *parts += 1;
         if matches!(
@@ -1219,12 +1217,12 @@ fn score_cluster_candidates(
                     kind_counts.remove(signal.kind);
                 }
             }
-            if let Some(subject) = &signal.subject {
-                if let Some(count) = subject_counts.get_mut(subject) {
-                    *count -= 1;
-                    if *count == 0 {
-                        subject_counts.remove(subject);
-                    }
+            if let Some(subject) = &signal.subject
+                && let Some(count) = subject_counts.get_mut(subject)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    subject_counts.remove(subject);
                 }
             }
         }

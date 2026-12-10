@@ -535,18 +535,17 @@ impl Collector<'_, '_> {
             return;
         }
         for pair in statements.windows(2) {
-            if let [before, after] = pair {
-                if let Some((span, code, symbol)) = state_guard_folding::fold_adjacent_state_guard(
+            if let [before, after] = pair
+                && let Some((span, code, symbol)) = state_guard_folding::fold_adjacent_state_guard(
                     before,
                     after,
                     self.source,
                     self.scoping,
                     &self.constants.initialization,
-                ) {
-                    if self.safe_numeric_state_binding(symbol) {
-                        self.push(span, code, "numeric_state_guard_fold");
-                    }
-                }
+                )
+                && self.safe_numeric_state_binding(symbol)
+            {
+                self.push(span, code, "numeric_state_guard_fold");
             }
         }
     }
@@ -578,8 +577,8 @@ impl Collector<'_, '_> {
 
     fn reconstruct_while_pairs(&mut self, statements: &[Statement<'_>]) {
         for pair in statements.windows(2) {
-            if let [initial, Statement::WhileStatement(loop_stmt)] = pair {
-                if let Some(code) = self.reconstruct_loop_completion(loop_stmt.span, |live| {
+            if let [initial, Statement::WhileStatement(loop_stmt)] = pair
+                && let Some(code) = self.reconstruct_loop_completion(loop_stmt.span, |live| {
                     if_ladder_structure::reconstruct_while_adjacent(
                         initial,
                         loop_stmt,
@@ -587,11 +586,11 @@ impl Collector<'_, '_> {
                         self.scoping,
                         live,
                     )
-                }) {
-                    // The paired initializer remains in its original lexical
-                    // environment; only the loop is reconstructed.
-                    self.push(loop_stmt.span, code, "if_ladder_structured");
-                }
+                })
+            {
+                // The paired initializer remains in its original lexical
+                // environment; only the loop is reconstructed.
+                self.push(loop_stmt.span, code, "if_ladder_structured");
             }
         }
     }
@@ -697,27 +696,25 @@ impl Collector<'_, '_> {
                         )
                         .iter()
                         .any(|(other, _, _, _)| *other == symbol);
-                    if !immediately_preceded && self.safe_numeric_state_binding(symbol) {
-                        if let Some(&(initial, init_span)) = reaching.get(&symbol) {
-                            if let Some(initial) = exact_u64(initial).filter(|_| {
-                                self.reaching_state_is_stable(symbol, init_span, loop_stmt.span)
-                            }) {
-                                if let Some(code) =
-                                    self.reconstruct_loop_completion(loop_stmt.span, |live| {
-                                        if_ladder_structure::reconstruct_while_with_known_state(
-                                            loop_stmt,
-                                            name,
-                                            initial,
-                                            self.source,
-                                            self.scoping,
-                                            live,
-                                        )
-                                    })
-                                {
-                                    self.push(loop_stmt.span, code, "if_ladder_structured");
-                                }
-                            }
-                        }
+                    if !immediately_preceded
+                        && self.safe_numeric_state_binding(symbol)
+                        && let Some(&(initial, init_span)) = reaching.get(&symbol)
+                        && let Some(initial) = exact_u64(initial).filter(|_| {
+                            self.reaching_state_is_stable(symbol, init_span, loop_stmt.span)
+                        })
+                        && let Some(code) =
+                            self.reconstruct_loop_completion(loop_stmt.span, |live| {
+                                if_ladder_structure::reconstruct_while_with_known_state(
+                                    loop_stmt,
+                                    name,
+                                    initial,
+                                    self.source,
+                                    self.scoping,
+                                    live,
+                                )
+                            })
+                    {
+                        self.push(loop_stmt.span, code, "if_ladder_structured");
                     }
                 }
                 if while_allowed && matches!(&loop_stmt.body, Statement::TryStatement(_)) {
@@ -806,28 +803,26 @@ impl Collector<'_, '_> {
                     self.scoping,
                     self.source,
                     catch_scope,
-                ) {
-                    if let Some(dispatcher) = protected.block.body.first() {
-                        if let Some(value) = &certified {
-                            let span = dispatcher.span();
-                            let prefix =
-                                fragment(self.source, Span::new(loop_stmt.span.start, span.start));
-                            let suffix =
-                                fragment(self.source, Span::new(span.end, loop_stmt.span.end));
-                            // The old region proof establishes effects and control.
-                            // The independent reaching certificate restores the
-                            // original value only on normal loop exits.
-                            let loop_code = format!("{prefix}{code}\n;\n{suffix}");
-                            self.push(
-                                loop_stmt.span,
-                                completion::restore_normal_exit(&loop_code, value),
-                                "exception_state_pruned_with_completion",
-                            );
-                        } else {
-                            self.push(dispatcher.span(), code, "exception_state_pruned");
-                        }
-                        return;
+                ) && let Some(dispatcher) = protected.block.body.first()
+                {
+                    if let Some(value) = &certified {
+                        let span = dispatcher.span();
+                        let prefix =
+                            fragment(self.source, Span::new(loop_stmt.span.start, span.start));
+                        let suffix = fragment(self.source, Span::new(span.end, loop_stmt.span.end));
+                        // The old region proof establishes effects and control.
+                        // The independent reaching certificate restores the
+                        // original value only on normal loop exits.
+                        let loop_code = format!("{prefix}{code}\n;\n{suffix}");
+                        self.push(
+                            loop_stmt.span,
+                            completion::restore_normal_exit(&loop_code, value),
+                            "exception_state_pruned_with_completion",
+                        );
+                    } else {
+                        self.push(dispatcher.span(), code, "exception_state_pruned");
                     }
+                    return;
                 }
             }
         }
@@ -1275,11 +1270,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_binary_expression(&mut self, it: &oxc_ast::ast::BinaryExpression<'a>) {
-        if self.allow_effect_statements {
-            if let Some(text) = bitwise_effects::normalize(it, self.source) {
-                self.push(it.span, text, "bitwise_effects");
-                return;
-            }
+        if self.allow_effect_statements
+            && let Some(text) = bitwise_effects::normalize(it, self.source)
+        {
+            self.push(it.span, text, "bitwise_effects");
+            return;
         }
         if let Some(value) = self.fresh_data.comparison(it.span) {
             self.push_primitive(it.span, value, "reaching_heap_compare");
@@ -1340,24 +1335,22 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_return_statement(&mut self, it: &oxc_ast::ast::ReturnStatement<'a>) {
-        if let Some(Expression::SequenceExpression(sequence)) = it.argument.as_ref() {
-            if let Some((last, preceding)) = sequence.expressions.split_last() {
-                if !preceding.is_empty()
-                    && preceding.iter().all(|expr| {
-                        trivial_loops::inert_literal_statement(expr)
-                            || matches!(expr, Expression::StringLiteral(_))
-                    })
-                {
-                    // Return always performs GetValue; unlike a call
-                    // callee, it cannot observe reference/this identity.
-                    self.push(
-                        sequence.span,
-                        fragment(self.source, last.span()).to_owned(),
-                        "return_inert_sequence_prefix",
-                    );
-                    return;
-                }
-            }
+        if let Some(Expression::SequenceExpression(sequence)) = it.argument.as_ref()
+            && let Some((last, preceding)) = sequence.expressions.split_last()
+            && !preceding.is_empty()
+            && preceding.iter().all(|expr| {
+                trivial_loops::inert_literal_statement(expr)
+                    || matches!(expr, Expression::StringLiteral(_))
+            })
+        {
+            // Return always performs GetValue; unlike a call
+            // callee, it cannot observe reference/this identity.
+            self.push(
+                sequence.span,
+                fragment(self.source, last.span()).to_owned(),
+                "return_inert_sequence_prefix",
+            );
+            return;
         }
         walk::walk_return_statement(self, it);
     }
@@ -1442,11 +1435,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span, text, "reaching_heap_dispatch");
             return;
         }
-        if self.allow_effect_statements {
-            if let Some((span, text)) = self.structure_dispatch_switch(&it.body, it.span) {
-                self.push(span, text, "dispatch_switch_structured");
-                return;
-            }
+        if self.allow_effect_statements
+            && let Some((span, text)) = self.structure_dispatch_switch(&it.body, it.span)
+        {
+            self.push(span, text, "dispatch_switch_structured");
+            return;
         }
         walk::walk_for_statement(self, it);
     }
@@ -1464,11 +1457,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span, text, "single_iteration_while");
             return;
         }
-        if self.allow_effect_statements {
-            if let Some((span, text)) = self.structure_dispatch_switch(&it.body, it.span) {
-                self.push(span, text, "dispatch_switch_structured");
-                return;
-            }
+        if self.allow_effect_statements
+            && let Some((span, text)) = self.structure_dispatch_switch(&it.body, it.span)
+        {
+            self.push(span, text, "dispatch_switch_structured");
+            return;
         }
         walk::walk_while_statement(self, it);
     }
@@ -1483,11 +1476,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span, text, "single_iteration_do_while");
             return;
         }
-        if self.allow_effect_statements {
-            if let Some((span, text)) = self.structure_dispatch_switch(&it.body, it.span) {
-                self.push(span, text, "dispatch_switch_structured");
-                return;
-            }
+        if self.allow_effect_statements
+            && let Some((span, text)) = self.structure_dispatch_switch(&it.body, it.span)
+        {
+            self.push(span, text, "dispatch_switch_structured");
+            return;
         }
         walk::walk_do_while_statement(self, it);
     }
@@ -1503,12 +1496,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if self.allow_effect_statements {
-            if let Some(replacement) =
+        if self.allow_effect_statements
+            && let Some(replacement) =
                 effect_statements::reassociate_member_target_comma(it, self.source)
-            {
-                self.push(it.span, replacement, "member_target_comma_reassociation");
-            }
+        {
+            self.push(it.span, replacement, "member_target_comma_reassociation");
         }
         walk::walk_assignment_expression(self, it);
     }
@@ -1569,29 +1561,25 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
-        if !it.optional {
-            if let Some(symbol) = self
+        if !it.optional
+            && let Some(symbol) = self
                 .constants
                 .initialization
                 .initialized_read(self.scoping, &it.object)
-            {
-                if let Some(ProxyProperty::Literal(value)) = self
-                    .proxies
-                    .get(&symbol)
-                    .and_then(|object| object.get(it.property.name.as_str()))
-                {
-                    if let Some(text) = value.render_expression() {
-                        self.push(it.span, text, proxy_literal_kind(value));
-                        return;
-                    }
-                }
-            }
+            && let Some(ProxyProperty::Literal(value)) = self
+                .proxies
+                .get(&symbol)
+                .and_then(|object| object.get(it.property.name.as_str()))
+            && let Some(text) = value.render_expression()
+        {
+            self.push(it.span, text, proxy_literal_kind(value));
+            return;
         }
-        if let Some(value) = self.fresh_data.get(it.span) {
-            if let Some(text) = value.render_expression() {
-                self.push(it.span, text, "fresh_own_member");
-                return;
-            }
+        if let Some(value) = self.fresh_data.get(it.span)
+            && let Some(text) = value.render_expression()
+        {
+            self.push(it.span, text, "fresh_own_member");
+            return;
         }
         walk::walk_static_member_expression(self, it);
     }
@@ -1603,17 +1591,14 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                     .constants
                     .initialization
                     .initialized_read(self.scoping, &it.object)
-                {
-                    if let Some(ProxyProperty::Literal(value)) = self
+                    && let Some(ProxyProperty::Literal(value)) = self
                         .proxies
                         .get(&symbol)
                         .and_then(|object| object.get(&property))
-                    {
-                        if let Some(text) = value.render_expression() {
-                            self.push(it.span, text, proxy_literal_kind(value));
-                            return;
-                        }
-                    }
+                    && let Some(text) = value.render_expression()
+                {
+                    self.push(it.span, text, proxy_literal_kind(value));
+                    return;
                 }
                 if valid_property(&property) {
                     let object = fragment(self.source, it.object.span());
@@ -1641,11 +1626,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 return;
             }
         }
-        if let Some(value) = self.fresh_data.get(it.span) {
-            if let Some(text) = value.render_expression() {
-                self.push(it.span, text, "fresh_own_member");
-                return;
-            }
+        if let Some(value) = self.fresh_data.get(it.span)
+            && let Some(text) = value.render_expression()
+        {
+            self.push(it.span, text, "fresh_own_member");
+            return;
         }
         walk::walk_computed_member_expression(self, it);
     }

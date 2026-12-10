@@ -77,10 +77,10 @@ impl Fact {
     }
 
     fn charge_merge(&self, other: &Self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
-        if let (Self::Objects(a), Self::Objects(b)) = (self, other) {
-            if Rc::ptr_eq(a, b) {
-                return Ok(());
-            }
+        if let (Self::Objects(a), Self::Objects(b)) = (self, other)
+            && Rc::ptr_eq(a, b)
+        {
+            return Ok(());
         }
         charge(
             budget,
@@ -685,12 +685,13 @@ impl IndexedProperties {
             let end = left_end.min(right_end);
             let property = operation(left, right)?;
             if !matches!(property, Property::Absent) {
-                if let Some(last) = result.ranges.last_mut() {
-                    if last.end == index && last.property.same_descriptor(&property, budget)? {
-                        last.end = end;
-                        index = end;
-                        continue;
-                    }
+                if let Some(last) = result.ranges.last_mut()
+                    && last.end == index
+                    && last.property.same_descriptor(&property, budget)?
+                {
+                    last.end = end;
+                    index = end;
+                    continue;
                 }
                 result.ranges.push(IndexRange {
                     start: index,
@@ -1302,18 +1303,18 @@ impl OwnData {
                 budget,
             )
         } else {
-            if self.kind == AllocationKind::Array {
-                if let Some(index) = canonical_array_index_key(key) {
-                    let length = self.exact_length().map(|length| {
-                        Fact::Primitive(Value::Number(f64::from(length.max(index + 1))))
-                    });
-                    self.properties.replace(
-                        "length",
-                        Property::hidden_data(length),
-                        strength,
-                        budget,
-                    )?;
-                }
+            if self.kind == AllocationKind::Array
+                && let Some(index) = canonical_array_index_key(key)
+            {
+                let length = self
+                    .exact_length()
+                    .map(|length| Fact::Primitive(Value::Number(f64::from(length.max(index + 1)))));
+                self.properties.replace(
+                    "length",
+                    Property::hidden_data(length),
+                    strength,
+                    budget,
+                )?;
             }
             let replacement = self.property(key).assigned(value);
             self.properties.replace(key, replacement, strength, budget)

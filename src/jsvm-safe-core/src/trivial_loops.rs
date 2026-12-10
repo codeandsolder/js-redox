@@ -233,11 +233,11 @@ pub fn flatten_standalone_block(
         } else {
             pending.push((current, true));
             for statement in current.body.iter().rev() {
-                if let Statement::BlockStatement(child) = statement {
-                    if block_is_flattenable(child, scoping) {
-                        nested.push(child.span);
-                        pending.push((child, false));
-                    }
+                if let Statement::BlockStatement(child) = statement
+                    && block_is_flattenable(child, scoping)
+                {
+                    nested.push(child.span);
+                    pending.push((child, false));
                 }
             }
             (current.span.start as usize, "\n;")

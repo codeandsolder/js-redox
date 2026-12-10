@@ -127,10 +127,10 @@ impl<'candidate> Visit<'candidate> for DirectiveValidator<'_, '_, 'candidate> {
         if !self.valid {
             return;
         }
-        if let Some(anchors) = brace_anchors(body, self.source) {
-            if let Ok(index) = self.mapped.binary_search_by_key(&anchors, |(key, _)| *key) {
-                self.valid = same_directives(self.mapped[index].1, &body.directives);
-            }
+        if let Some(anchors) = brace_anchors(body, self.source)
+            && let Ok(index) = self.mapped.binary_search_by_key(&anchors, |(key, _)| *key)
+        {
+            self.valid = same_directives(self.mapped[index].1, &body.directives);
         }
         if self.valid {
             walk::walk_function_body(self, body);

@@ -2278,25 +2278,26 @@ impl BoundaryCorrelation<'_> {
     ) -> Result<FreshDestinationProof> {
         let mut alignment = None;
         let mut fresh_document = None;
-        if source.module_memory_proven() && source.module_memory_sources.len() == 1 {
-            if let Some(source_path) = source.module_memory_sources.iter().next() {
-                fresh_document = self.full_cache.get(source_path);
-                if let Some(document) = fresh_document {
-                    let context = CopiedInputProofContext {
-                        project: self.project,
-                        module: scope.module,
-                        report: scope.report,
-                        function_imports: scope.function_imports,
-                        document,
-                        module_memory_proofs: &source.module_memory_proofs,
-                        binding_proofs: &source.copied_binding_proofs,
-                        export_name: string_field(scope.export, "export"),
-                        budget: &self.stage_budget,
-                    };
-                    self.stage_budget.checkpoint()?;
-                    alignment = fresh_destination_alignment_proof(&context, candidate);
-                    self.stage_budget.checkpoint()?;
-                }
+        if source.module_memory_proven()
+            && source.module_memory_sources.len() == 1
+            && let Some(source_path) = source.module_memory_sources.iter().next()
+        {
+            fresh_document = self.full_cache.get(source_path);
+            if let Some(document) = fresh_document {
+                let context = CopiedInputProofContext {
+                    project: self.project,
+                    module: scope.module,
+                    report: scope.report,
+                    function_imports: scope.function_imports,
+                    document,
+                    module_memory_proofs: &source.module_memory_proofs,
+                    binding_proofs: &source.copied_binding_proofs,
+                    export_name: string_field(scope.export, "export"),
+                    budget: &self.stage_budget,
+                };
+                self.stage_budget.checkpoint()?;
+                alignment = fresh_destination_alignment_proof(&context, candidate);
+                self.stage_budget.checkpoint()?;
             }
         }
         let cleanup = if requirements.base_destination_byte_integrity_proven

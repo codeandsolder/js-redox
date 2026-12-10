@@ -131,13 +131,13 @@ fn clean_ref(raw: &str) -> Option<String> {
     if cleaned.is_empty() || cleaned.starts_with('#') {
         return None;
     }
-    if let Ok(parsed) = Url::parse(cleaned) {
-        if matches!(
+    if let Ok(parsed) = Url::parse(cleaned)
+        && matches!(
             parsed.scheme(),
             "data" | "blob" | "javascript" | "mailto" | "tel" | "about"
-        ) {
-            return None;
-        }
+        )
+    {
+        return None;
     }
     Some(cleaned.replace('\\', "/"))
 }
@@ -169,10 +169,10 @@ fn html_references(html: &str, base: &str) -> Result<Vec<Value>> {
         if tag_name == "script" {
             // Browsers do not fetch src on data-block scripts (including
             // JSON-LD and import maps). Never classify them as executable.
-            if is_executable_script(attrs.get("type").map(String::as_str)) {
-                if let Some(src) = attrs.get("src").filter(|src| !src.is_empty()) {
-                    candidates.push(("script_src".into(), src.clone()));
-                }
+            if is_executable_script(attrs.get("type").map(String::as_str))
+                && let Some(src) = attrs.get("src").filter(|src| !src.is_empty())
+            {
+                candidates.push(("script_src".into(), src.clone()));
             }
         } else if tag_name == "link" && attrs.get("href").is_some_and(|href| !href.is_empty()) {
             let rel = attrs.get("rel").map_or("", String::as_str);

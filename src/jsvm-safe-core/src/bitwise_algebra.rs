@@ -229,10 +229,10 @@ fn form(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> Option<Form> {
             _ => {}
         }
     }
-    if let Expression::UnaryExpression(unary) = expr {
-        if unary.operator.as_str() == "-" {
-            return form(&unary.argument, facts)?.scaled(-1);
-        }
+    if let Expression::UnaryExpression(unary) = expr
+        && unary.operator.as_str() == "-"
+    {
+        return form(&unary.argument, facts)?.scaled(-1);
     }
     if let Some(number) = integer_literal(expr) {
         return Form::literal(number)
@@ -411,10 +411,10 @@ impl<'a> Visit<'a> for InvalidateWrites<'_> {
     fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
         if let Some(id) = identifier.reference_id.get() {
             let reference = self.scoping.get_reference(id);
-            if reference.is_write() {
-                if let Some(symbol) = reference.symbol_id() {
-                    self.kinds.remove(&symbol);
-                }
+            if reference.is_write()
+                && let Some(symbol) = reference.symbol_id()
+            {
+                self.kinds.remove(&symbol);
             }
         }
     }

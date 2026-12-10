@@ -372,20 +372,20 @@ impl IterationBindings {
         output: &mut String,
     ) -> Option<Self> {
         let mut copies = Vec::new();
-        if let Some(ForStatementInit::VariableDeclaration(decl)) = &statement.init {
-            if decl.kind == VariableDeclarationKind::Let {
-                let mut bindings = names
-                    .scoping
-                    .get_bindings(statement.scope_id.get()?)
-                    .keys()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>();
-                bindings.sort_unstable();
-                for binding in bindings {
-                    let carry = names.next();
-                    writeln!(output, "let {carry} = {binding};").ok()?;
-                    copies.push((binding, carry));
-                }
+        if let Some(ForStatementInit::VariableDeclaration(decl)) = &statement.init
+            && decl.kind == VariableDeclarationKind::Let
+        {
+            let mut bindings = names
+                .scoping
+                .get_bindings(statement.scope_id.get()?)
+                .keys()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            bindings.sort_unstable();
+            for binding in bindings {
+                let carry = names.next();
+                writeln!(output, "let {carry} = {binding};").ok()?;
+                copies.push((binding, carry));
             }
         }
         Some(Self { copies })
@@ -489,16 +489,14 @@ fn append_update(
     statement: &ForStatement<'_>,
     after_first: bool,
 ) -> Option<()> {
-    if after_first {
-        if let Some(update) = &statement.update {
-            writeln!(
-                text,
-                "const {} = (0, ({}\n));",
-                names.next(),
-                fragment(names.source, update.span())
-            )
-            .ok()?;
-        }
+    if after_first && let Some(update) = &statement.update {
+        writeln!(
+            text,
+            "const {} = (0, ({}\n));",
+            names.next(),
+            fragment(names.source, update.span())
+        )
+        .ok()?;
     }
     Some(())
 }

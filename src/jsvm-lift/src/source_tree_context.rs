@@ -34,31 +34,30 @@ struct DefinitionVisitor {
 
 impl<'a> Visit<'a> for DefinitionVisitor {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
-            if let Some(symbol) = id.symbol_id.get() {
-                self.definitions.push(Definition {
-                    name: id.name.to_string(),
-                    symbol,
-                    value_span: init.span(),
-                    declaration: false,
-                });
-            }
+        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            self.definitions.push(Definition {
+                name: id.name.to_string(),
+                symbol,
+                value_span: init.span(),
+                declaration: false,
+            });
         }
         walk::walk_variable_declarator(self, it);
     }
 
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
-        if it.is_declaration() {
-            if let Some(id) = &it.id {
-                if let Some(symbol) = id.symbol_id.get() {
-                    self.definitions.push(Definition {
-                        name: id.name.to_string(),
-                        symbol,
-                        value_span: it.span,
-                        declaration: true,
-                    });
-                }
-            }
+        if it.is_declaration()
+            && let Some(id) = &it.id
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            self.definitions.push(Definition {
+                name: id.name.to_string(),
+                symbol,
+                value_span: it.span,
+                declaration: true,
+            });
         }
         walk::walk_function(self, it, flags);
     }
@@ -348,13 +347,14 @@ pub fn reconstruct_context(
         };
         let mut dependencies = BTreeSet::new();
         for (span, target, name) in &references.references {
-            if definition.value_span.start <= span.start && span.end <= definition.value_span.end {
-                if let Some(other) = target {
-                    if *other != symbol && by_symbol.contains_key(other) {
-                        queue.push_back(*other);
-                        dependencies.insert(name.clone());
-                    }
-                }
+            if definition.value_span.start <= span.start
+                && span.end <= definition.value_span.end
+                && let Some(other) = target
+                && *other != symbol
+                && by_symbol.contains_key(other)
+            {
+                queue.push_back(*other);
+                dependencies.insert(name.clone());
             }
         }
         let Some(value) =
@@ -476,54 +476,47 @@ impl<'a> Visit<'a> for HandlerCallAnnotator<'_> {
                     self.scoping.get_reference(reference).symbol_id().is_none()
                 });
                 let name = identifier.name.as_str();
-                if external {
-                    if let Some(helper) = self.helpers.get(name) {
-                        let mut details = Vec::new();
-                        if self.seen.insert(name.to_owned()) {
-                            let link = format!("{}{}", self.helper_prefix, helper.file);
-                            let detail = if helper.mutable_binding {
-                                format!("initial definition {link}; original binding reassigned")
-                            } else if let Some(expression) = single_return_from_original(helper) {
-                                format!("return {expression}; original definition {link}")
-                            } else {
-                                format!("original definition {link}")
-                            };
-                            details.push(detail);
-                        }
-                        if !helper.mutable_binding {
-                            if let Some((callee, constants)) =
-                                self.call_constants.get(&call.span.start)
-                            {
-                                if callee == name {
-                                    if let Some(path) =
-                                        self.specialized.get(&(name.to_owned(), constants.clone()))
-                                    {
-                                        details.push(format!(
-                                            "specialized at {} => {}{path}",
-                                            constants
-                                                .iter()
-                                                .map(|(index, value)| format!("arg{index}={value}"))
-                                                .collect::<Vec<_>>()
-                                                .join(", "),
-                                            self.helper_prefix
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        if !details.is_empty() {
-                            self.edits.push((
-                                identifier.span.end as usize,
-                                format!(
-                                    " /* lexical helper {name}: {} */",
-                                    details
-                                        .join("; ")
-                                        .replace("*/", "*\\/")
-                                        .replace('\n', "\\n")
-                                        .replace('\r', "\\r")
-                                ),
-                            ));
-                        }
+                if external && let Some(helper) = self.helpers.get(name) {
+                    let mut details = Vec::new();
+                    if self.seen.insert(name.to_owned()) {
+                        let link = format!("{}{}", self.helper_prefix, helper.file);
+                        let detail = if helper.mutable_binding {
+                            format!("initial definition {link}; original binding reassigned")
+                        } else if let Some(expression) = single_return_from_original(helper) {
+                            format!("return {expression}; original definition {link}")
+                        } else {
+                            format!("original definition {link}")
+                        };
+                        details.push(detail);
+                    }
+                    if !helper.mutable_binding
+                        && let Some((callee, constants)) = self.call_constants.get(&call.span.start)
+                        && callee == name
+                        && let Some(path) =
+                            self.specialized.get(&(name.to_owned(), constants.clone()))
+                    {
+                        details.push(format!(
+                            "specialized at {} => {}{path}",
+                            constants
+                                .iter()
+                                .map(|(index, value)| format!("arg{index}={value}"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            self.helper_prefix
+                        ));
+                    }
+                    if !details.is_empty() {
+                        self.edits.push((
+                            identifier.span.end as usize,
+                            format!(
+                                " /* lexical helper {name}: {} */",
+                                details
+                                    .join("; ")
+                                    .replace("*/", "*\\/")
+                                    .replace('\n', "\\n")
+                                    .replace('\r', "\\r")
+                            ),
+                        ));
                     }
                 }
             }

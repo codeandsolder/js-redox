@@ -989,17 +989,16 @@ fn strongly_connected_regions(
             {
                 if !self.index.contains_key(&next) {
                     self.visit(next);
-                    if let Some(&child_low) = self.low.get(&next) {
-                        if let Some(current) = self.low.get_mut(&node) {
-                            *current = (*current).min(child_low);
-                        }
+                    if let Some(&child_low) = self.low.get(&next)
+                        && let Some(current) = self.low.get_mut(&node)
+                    {
+                        *current = (*current).min(child_low);
                     }
-                } else if self.on_stack.contains(&next) {
-                    if let Some(&target_index) = self.index.get(&next) {
-                        if let Some(current) = self.low.get_mut(&node) {
-                            *current = (*current).min(target_index);
-                        }
-                    }
+                } else if self.on_stack.contains(&next)
+                    && let Some(&target_index) = self.index.get(&next)
+                    && let Some(current) = self.low.get_mut(&node)
+                {
+                    *current = (*current).min(target_index);
                 }
             }
             if self.low.get(&node) == self.index.get(&node) {
@@ -1848,20 +1847,20 @@ impl<'a> Visit<'a> for ExceptionStateWrites<'_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assignment.left {
-            if let Some(reference) = self.state_reference(id) {
-                if assignment.operator.as_str() != "=" {
-                    self.unsafe_write = true;
-                } else if let Some(route) =
-                    parse_target(&assignment.right, self.state_name, self.source)
-                {
-                    self.modeled_writes.insert(reference);
-                    let mut targets = Vec::new();
-                    route.targets(&mut targets);
-                    self.targets.extend(targets);
-                } else {
-                    self.unsafe_write = true;
-                }
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assignment.left
+            && let Some(reference) = self.state_reference(id)
+        {
+            if assignment.operator.as_str() != "=" {
+                self.unsafe_write = true;
+            } else if let Some(route) =
+                parse_target(&assignment.right, self.state_name, self.source)
+            {
+                self.modeled_writes.insert(reference);
+                let mut targets = Vec::new();
+                route.targets(&mut targets);
+                self.targets.extend(targets);
+            } else {
+                self.unsafe_write = true;
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -1870,10 +1869,9 @@ impl<'a> Visit<'a> for ExceptionStateWrites<'_> {
     fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
         if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) =
             &update.argument
+            && self.state_reference(id).is_some()
         {
-            if self.state_reference(id).is_some() {
-                self.unsafe_write = true;
-            }
+            self.unsafe_write = true;
         }
         walk::walk_update_expression(self, update);
     }
@@ -2501,18 +2499,16 @@ fn terminal_rhs_edits(
             }
         }
         value if inert_literal_value(value) => {
-            if let Some(crate::value_eval::Value::Number(number)) = eval(value) {
-                if let Some(from) = exact_u64(number) {
-                    if let Some(to) = resolve_inert_exception_chain(from, silent) {
-                        if from != to {
-                            edits.push(TerminalStateEdit {
-                                span: value.span(),
-                                from,
-                                to,
-                            });
-                        }
-                    }
-                }
+            if let Some(crate::value_eval::Value::Number(number)) = eval(value)
+                && let Some(from) = exact_u64(number)
+                && let Some(to) = resolve_inert_exception_chain(from, silent)
+                && from != to
+            {
+                edits.push(TerminalStateEdit {
+                    span: value.span(),
+                    from,
+                    to,
+                });
             }
         }
         _ => {}
@@ -3961,24 +3957,21 @@ struct CatchSelectorFiniteWrites<'s> {
 
 impl<'a> Visit<'a> for CatchSelectorFiniteWrites<'_> {
     fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &expr.left {
-            if let Some(reference) = id.reference_id.get() {
-                if self.scoping.get_reference(reference).symbol_id() == Some(self.symbol) {
-                    if expr.operator.as_str() == "=" {
-                        if let Some(route) =
-                            parse_target(&expr.right, id.name.as_str(), self.source)
-                        {
-                            let mut targets = Vec::new();
-                            route.targets(&mut targets);
-                            self.values.extend(targets);
-                            self.modeled.insert(reference);
-                        } else {
-                            self.valid = false;
-                        }
-                    } else {
-                        self.valid = false;
-                    }
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &expr.left
+            && let Some(reference) = id.reference_id.get()
+            && self.scoping.get_reference(reference).symbol_id() == Some(self.symbol)
+        {
+            if expr.operator.as_str() == "=" {
+                if let Some(route) = parse_target(&expr.right, id.name.as_str(), self.source) {
+                    let mut targets = Vec::new();
+                    route.targets(&mut targets);
+                    self.values.extend(targets);
+                    self.modeled.insert(reference);
+                } else {
+                    self.valid = false;
                 }
+            } else {
+                self.valid = false;
             }
         }
         walk::walk_assignment_expression(self, expr);
@@ -4184,30 +4177,28 @@ fn dead_exception_state_writes(
                 })
         }
         Statement::ExpressionStatement(expr) => {
-            if let Expression::AssignmentExpression(assignment) = unparen(&expr.expression) {
-                if assignment.operator.as_str() == "="
-                    && matches!(
-                        &assignment.left,
-                        AssignmentTarget::AssignmentTargetIdentifier(id)
-                            if id.reference_id.get().is_some_and(|reference|
-                                scoping.get_reference(reference).symbol_id() == Some(symbol))
-                    )
-                    && inert_literal_value(&assignment.right)
-                    && number(&assignment.right).is_some()
+            if let Expression::AssignmentExpression(assignment) = unparen(&expr.expression)
+                && assignment.operator.as_str() == "="
+                && matches!(
+                    &assignment.left,
+                    AssignmentTarget::AssignmentTargetIdentifier(id)
+                        if id.reference_id.get().is_some_and(|reference|
+                            scoping.get_reference(reference).symbol_id() == Some(symbol))
+                )
+                && inert_literal_value(&assignment.right)
+                && number(&assignment.right).is_some()
+            {
+                // A dead cell write can still supply an observable
+                // statement value. Retain the proven inert RHS span.
+                if !live_after
+                    && number(&assignment.right).is_some_and(|value| !case_labels.contains(&value))
                 {
-                    // A dead cell write can still supply an observable
-                    // statement value. Retain the proven inert RHS span.
-                    if !live_after
-                        && number(&assignment.right)
-                            .is_some_and(|value| !case_labels.contains(&value))
-                    {
-                        dead.push(DeadExceptionWrite {
-                            span: expr.span,
-                            value: assignment.right.span(),
-                        });
-                    }
-                    return false;
+                    dead.push(DeadExceptionWrite {
+                        span: expr.span,
+                        value: assignment.right.span(),
+                    });
                 }
+                return false;
             }
             live_after
                 || state_binding_read(symbol, scoping, |reads| {
@@ -4244,10 +4235,9 @@ impl<'a> Visit<'a> for NumericStateCaseLabels<'_> {
                 if matches!(unparen(candidate), Expression::Identifier(id)
                     if id.reference_id.get().is_some_and(|reference|
                         self.scoping.get_reference(reference).symbol_id() == Some(self.symbol)))
+                    && let Some(value) = comparison_number(other, strict)
                 {
-                    if let Some(value) = comparison_number(other, strict) {
-                        self.labels.insert(value);
-                    }
+                    self.labels.insert(value);
                 }
             }
         }
@@ -4820,33 +4810,32 @@ fn exception_terminal_completion_tail(
             if branch.test.may_have_side_effects(&effects) {
                 return None;
             }
-            if reachable.contains(&label) {
-                if let Some((completion, binding)) = terminal_returns.get(&label) {
-                    // This tail is emitted in the original try block, beside
-                    // the dispatch statement. A return identifier must bind
-                    // to precisely the same symbol in that enclosing scope.
-                    let Expression::BinaryExpression(test) = unparen(&branch.test) else {
-                        return None;
-                    };
-                    let state_id = [unparen(&test.left), unparen(&test.right)]
-                        .into_iter()
-                        .find_map(|side| match side {
-                            Expression::Identifier(id) if id.name == state => Some(id),
-                            _ => None,
-                        })?;
-                    let scope = scoping
-                        .get_reference(state_id.reference_id.get()?)
-                        .scope_id();
-                    if binding.is_none_or(|symbol| {
-                        scoping.find_binding(scope, scoping.symbol_name(symbol).into())
-                            == Some(symbol)
-                    }) {
-                        completion_tail.push((
-                            label,
-                            fragment(source, branch.test.span()).to_owned(),
-                            completion.clone(),
-                        ));
-                    }
+            if reachable.contains(&label)
+                && let Some((completion, binding)) = terminal_returns.get(&label)
+            {
+                // This tail is emitted in the original try block, beside
+                // the dispatch statement. A return identifier must bind
+                // to precisely the same symbol in that enclosing scope.
+                let Expression::BinaryExpression(test) = unparen(&branch.test) else {
+                    return None;
+                };
+                let state_id = [unparen(&test.left), unparen(&test.right)]
+                    .into_iter()
+                    .find_map(|side| match side {
+                        Expression::Identifier(id) if id.name == state => Some(id),
+                        _ => None,
+                    })?;
+                let scope = scoping
+                    .get_reference(state_id.reference_id.get()?)
+                    .scope_id();
+                if binding.is_none_or(|symbol| {
+                    scoping.find_binding(scope, scoping.symbol_name(symbol).into()) == Some(symbol)
+                }) {
+                    completion_tail.push((
+                        label,
+                        fragment(source, branch.test.span()).to_owned(),
+                        completion.clone(),
+                    ));
                 }
             }
             match branch.alternate.as_ref() {

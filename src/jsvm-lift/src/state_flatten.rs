@@ -234,15 +234,15 @@ fn selector_shape(expr: &Expression<'_>, state: &str) -> Option<(u64, u64)> {
     if binary.operator.as_str() != "&" {
         return None;
     }
-    if let Some(mask) = numeric_u64(&binary.left) {
-        if let Some(shift) = shifted_state(&binary.right, state) {
-            return Some((mask, shift));
-        }
+    if let Some(mask) = numeric_u64(&binary.left)
+        && let Some(shift) = shifted_state(&binary.right, state)
+    {
+        return Some((mask, shift));
     }
-    if let Some(mask) = numeric_u64(&binary.right) {
-        if let Some(shift) = shifted_state(&binary.left, state) {
-            return Some((mask, shift));
-        }
+    if let Some(mask) = numeric_u64(&binary.right)
+        && let Some(shift) = shifted_state(&binary.left, state)
+    {
+        return Some((mask, shift));
     }
     None
 }
@@ -389,12 +389,11 @@ struct GuardedBreakCollector<'s> {
 
 impl<'a> Visit<'a> for GuardedBreakCollector<'_> {
     fn visit_if_statement(&mut self, statement: &oxc_ast::ast::IfStatement<'a>) {
-        if let Expression::BinaryExpression(binary) = &statement.test {
-            if let Some(state) = binary_state_comparison_literal(binary, self.state_var) {
-                if directly_breaks_loop(&statement.consequent) {
-                    self.exit_states.insert(state);
-                }
-            }
+        if let Expression::BinaryExpression(binary) = &statement.test
+            && let Some(state) = binary_state_comparison_literal(binary, self.state_var)
+            && directly_breaks_loop(&statement.consequent)
+        {
+            self.exit_states.insert(state);
         }
         walk::walk_if_statement(self, statement);
     }
@@ -583,16 +582,16 @@ struct BranchTransitionVisitor<'s> {
 
 impl<'a> Visit<'a> for BranchTransitionVisitor<'_> {
     fn visit_if_statement(&mut self, statement: &oxc_ast::ast::IfStatement<'a>) {
-        if let Expression::BinaryExpression(binary) = &statement.test {
-            if let Some(from_state) = binary_state_comparison_literal(binary, self.state_var) {
-                collect_branch_statement_transitions(
-                    self.source,
-                    &statement.consequent,
-                    self.state_var,
-                    from_state,
-                    &mut self.transitions,
-                );
-            }
+        if let Expression::BinaryExpression(binary) = &statement.test
+            && let Some(from_state) = binary_state_comparison_literal(binary, self.state_var)
+        {
+            collect_branch_statement_transitions(
+                self.source,
+                &statement.consequent,
+                self.state_var,
+                from_state,
+                &mut self.transitions,
+            );
         }
         walk::walk_if_statement(self, statement);
     }
@@ -601,16 +600,16 @@ impl<'a> Visit<'a> for BranchTransitionVisitor<'_> {
         &mut self,
         expression: &oxc_ast::ast::ConditionalExpression<'a>,
     ) {
-        if let Expression::BinaryExpression(binary) = &expression.test {
-            if let Some(from_state) = binary_state_comparison_literal(binary, self.state_var) {
-                collect_branch_expression_transitions(
-                    self.source,
-                    &expression.consequent,
-                    self.state_var,
-                    from_state,
-                    &mut self.transitions,
-                );
-            }
+        if let Expression::BinaryExpression(binary) = &expression.test
+            && let Some(from_state) = binary_state_comparison_literal(binary, self.state_var)
+        {
+            collect_branch_expression_transitions(
+                self.source,
+                &expression.consequent,
+                self.state_var,
+                from_state,
+                &mut self.transitions,
+            );
         }
         walk::walk_conditional_expression(self, expression);
     }
@@ -653,21 +652,20 @@ impl BranchStateForSpan<'_> {
 
 impl<'a> Visit<'a> for BranchStateForSpan<'_> {
     fn visit_if_statement(&mut self, statement: &oxc_ast::ast::IfStatement<'a>) {
-        if let Expression::BinaryExpression(binary) = &statement.test {
-            if let Some(state) = binary_state_comparison_literal(binary, self.state_var) {
-                self.consider(state, statement.consequent.span());
-            }
+        if let Expression::BinaryExpression(binary) = &statement.test
+            && let Some(state) = binary_state_comparison_literal(binary, self.state_var)
+        {
+            self.consider(state, statement.consequent.span());
         }
         walk::walk_if_statement(self, statement);
     }
 
     fn visit_logical_expression(&mut self, expression: &oxc_ast::ast::LogicalExpression<'a>) {
-        if expression.operator.as_str() == "&&" {
-            if let Expression::BinaryExpression(binary) = &expression.left {
-                if let Some(state) = binary_state_comparison_literal(binary, self.state_var) {
-                    self.consider(state, expression.right.span());
-                }
-            }
+        if expression.operator.as_str() == "&&"
+            && let Expression::BinaryExpression(binary) = &expression.left
+            && let Some(state) = binary_state_comparison_literal(binary, self.state_var)
+        {
+            self.consider(state, expression.right.span());
         }
         walk::walk_logical_expression(self, expression);
     }
@@ -676,10 +674,10 @@ impl<'a> Visit<'a> for BranchStateForSpan<'_> {
         &mut self,
         expression: &oxc_ast::ast::ConditionalExpression<'a>,
     ) {
-        if let Expression::BinaryExpression(binary) = &expression.test {
-            if let Some(state) = binary_state_comparison_literal(binary, self.state_var) {
-                self.consider(state, expression.consequent.span());
-            }
+        if let Expression::BinaryExpression(binary) = &expression.test
+            && let Some(state) = binary_state_comparison_literal(binary, self.state_var)
+        {
+            self.consider(state, expression.consequent.span());
         }
         walk::walk_conditional_expression(self, expression);
     }
@@ -1696,13 +1694,12 @@ impl<'a> Visit<'a> for StructuredBranchExclusionProbe<'_> {
             .alternate
             .as_ref()
             .is_some_and(|alternate| Self::contains(alternate.span(), self.event));
-        if in_consequent || in_alternate {
-            if let Some(test) = branch_truthiness(&statement.test, self.env) {
-                if (in_consequent && !test) || (in_alternate && test) {
-                    self.excluded = true;
-                    return;
-                }
-            }
+        if (in_consequent || in_alternate)
+            && let Some(test) = branch_truthiness(&statement.test, self.env)
+            && ((in_consequent && !test) || (in_alternate && test))
+        {
+            self.excluded = true;
+            return;
         }
         walk::walk_if_statement(self, statement);
     }
@@ -1716,13 +1713,12 @@ impl<'a> Visit<'a> for StructuredBranchExclusionProbe<'_> {
         }
         let in_consequent = Self::contains(expression.consequent.span(), self.event);
         let in_alternate = Self::contains(expression.alternate.span(), self.event);
-        if in_consequent || in_alternate {
-            if let Some(test) = branch_truthiness(&expression.test, self.env) {
-                if (in_consequent && !test) || (in_alternate && test) {
-                    self.excluded = true;
-                    return;
-                }
-            }
+        if (in_consequent || in_alternate)
+            && let Some(test) = branch_truthiness(&expression.test, self.env)
+            && ((in_consequent && !test) || (in_alternate && test))
+        {
+            self.excluded = true;
+            return;
         }
         walk::walk_conditional_expression(self, expression);
     }
@@ -1731,17 +1727,17 @@ impl<'a> Visit<'a> for StructuredBranchExclusionProbe<'_> {
         if self.excluded {
             return;
         }
-        if Self::contains(expression.right.span(), self.event) {
-            if let Some(lhs) = branch_truthiness(&expression.left, self.env) {
-                let skips_right = match expression.operator.as_str() {
-                    "&&" => !lhs,
-                    "||" => lhs,
-                    _ => false,
-                };
-                if skips_right {
-                    self.excluded = true;
-                    return;
-                }
+        if Self::contains(expression.right.span(), self.event)
+            && let Some(lhs) = branch_truthiness(&expression.left, self.env)
+        {
+            let skips_right = match expression.operator.as_str() {
+                "&&" => !lhs,
+                "||" => lhs,
+                _ => false,
+            };
+            if skips_right {
+                self.excluded = true;
+                return;
             }
         }
         walk::walk_logical_expression(self, expression);
@@ -3725,56 +3721,55 @@ pub fn detect_for_state_machines(
         let test_preview = preview(source, test.span().start, test.span().end, 180);
         if test_preview.contains(&state_var)
             && (test_preview.contains("void") || test_preview.contains("undefined"))
+            && let Statement::BlockStatement(body) = &for_stmt.body
         {
-            if let Statement::BlockStatement(body) = &for_stmt.body {
-                let mut selectors = Vec::new();
-                let mut switches = Vec::new();
-                for stmt in &body.body {
-                    match stmt {
-                        Statement::VariableDeclaration(decl) => {
-                            for declarator in &decl.declarations {
-                                let oxc_ast::ast::BindingPattern::BindingIdentifier(id) =
-                                    &declarator.id
-                                else {
-                                    continue;
-                                };
-                                let Some(init) = declarator.init.as_ref() else {
-                                    continue;
-                                };
-                                if let Some((mask, shift)) = selector_shape(init, &state_var) {
-                                    selectors.push((id.name.to_string(), mask, shift));
-                                }
+            let mut selectors = Vec::new();
+            let mut switches = Vec::new();
+            for stmt in &body.body {
+                match stmt {
+                    Statement::VariableDeclaration(decl) => {
+                        for declarator in &decl.declarations {
+                            let oxc_ast::ast::BindingPattern::BindingIdentifier(id) =
+                                &declarator.id
+                            else {
+                                continue;
+                            };
+                            let Some(init) = declarator.init.as_ref() else {
+                                continue;
+                            };
+                            if let Some((mask, shift)) = selector_shape(init, &state_var) {
+                                selectors.push((id.name.to_string(), mask, shift));
                             }
                         }
-                        Statement::SwitchStatement(switch) => {
-                            if let Some(mask) = bitand_state(&switch.discriminant, &state_var) {
-                                switches.push((mask, switch.cases.len()));
-                            }
-                        }
-                        _ => {}
                     }
-                }
-                for (mask, switch_cases) in switches {
-                    let selector = selectors
-                        .iter()
-                        .find(|(_, selector_mask, _)| *selector_mask == mask);
-                    detected.switch_machines.push(StateMachineCandidate {
-                        function_id: function_id.to_string(),
-                        start: for_stmt.span.start,
-                        end: for_stmt.span.end,
-                        state_var: state_var.clone(),
-                        init_state,
-                        mask,
-                        shift: selector.map(|(_, _, shift)| *shift),
-                        selector_var: selector.map(|(name, _, _)| name.clone()),
-                        switch_cases,
-                        preview: preview(source, for_stmt.span.start, for_stmt.span.end, 180),
-                    });
+                    Statement::SwitchStatement(switch) => {
+                        if let Some(mask) = bitand_state(&switch.discriminant, &state_var) {
+                            switches.push((mask, switch.cases.len()));
+                        }
+                    }
+                    _ => {}
                 }
             }
+            for (mask, switch_cases) in switches {
+                let selector = selectors
+                    .iter()
+                    .find(|(_, selector_mask, _)| *selector_mask == mask);
+                detected.switch_machines.push(StateMachineCandidate {
+                    function_id: function_id.to_string(),
+                    start: for_stmt.span.start,
+                    end: for_stmt.span.end,
+                    state_var: state_var.clone(),
+                    init_state,
+                    mask,
+                    shift: selector.map(|(_, _, shift)| *shift),
+                    selector_var: selector.map(|(name, _, _)| name.clone()),
+                    switch_cases,
+                    preview: preview(source, for_stmt.span.start, for_stmt.span.end, 180),
+                });
+            }
         }
-        if let Some(exit_state) = state_exit_literal(test, &state_var) {
-            if let Some(machine) = detect_if_ladder_candidate(
+        if let Some(exit_state) = state_exit_literal(test, &state_var)
+            && let Some(machine) = detect_if_ladder_candidate(
                 source,
                 function_id,
                 for_stmt.span,
@@ -3782,9 +3777,9 @@ pub fn detect_for_state_machines(
                 state_var,
                 init_state,
                 exit_state,
-            ) {
-                detected.if_ladder_machines.push(machine);
-            }
+            )
+        {
+            detected.if_ladder_machines.push(machine);
         }
     }
     detected
@@ -4470,18 +4465,18 @@ fn exec_statement_impl(
             );
         }
         Statement::ExpressionStatement(expression) => {
-            if let Expression::CallExpression(call) = &expression.expression {
-                if let Some(body) = call.arguments.first().and_then(argument_function_body) {
-                    return exec_function_body_impl(
-                        body,
-                        source,
-                        state_var,
-                        env,
-                        semantic,
-                        ambiguous_envs,
-                        budget,
-                    );
-                }
+            if let Expression::CallExpression(call) = &expression.expression
+                && let Some(body) = call.arguments.first().and_then(argument_function_body)
+            {
+                return exec_function_body_impl(
+                    body,
+                    source,
+                    state_var,
+                    env,
+                    semantic,
+                    ambiguous_envs,
+                    budget,
+                );
             }
             return exec_control_expr_impl(
                 &expression.expression,
@@ -4616,12 +4611,11 @@ impl<'a> Visit<'a> for NumericMaskCollector<'_> {
         if !self.poller.poll(1) {
             return;
         }
-        if let Expression::NumericLiteral(number) = expression {
-            if let Some(value) = exact_u64(number.value) {
-                if self.masks.contains(&value) {
-                    self.found.insert(value);
-                }
-            }
+        if let Expression::NumericLiteral(number) = expression
+            && let Some(value) = exact_u64(number.value)
+            && self.masks.contains(&value)
+        {
+            self.found.insert(value);
         }
         walk::walk_expression(self, expression);
     }
@@ -4758,11 +4752,11 @@ impl<'a> Visit<'a> for MaskBindingCollector<'_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let Some(target) = assignment.left.get_identifier_name() {
-                let result = self.record_binding(target, &assignment.right, assignment.span.start);
-                self.record_result(result);
-            }
+        if assignment.operator.is_assign()
+            && let Some(target) = assignment.left.get_identifier_name()
+        {
+            let result = self.record_binding(target, &assignment.right, assignment.span.start);
+            self.record_result(result);
         }
         if self.budget_error.is_none() {
             walk::walk_assignment_expression(self, assignment);

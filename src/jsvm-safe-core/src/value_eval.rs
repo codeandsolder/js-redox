@@ -671,14 +671,14 @@ where
     if op == "!" {
         return known_bool_with_resolver(&v.argument, resolve).map(|x| Value::Bool(!x));
     }
-    if matches!(op, "void" | "typeof") {
-        if let Some(facts) = inert_literal_facts(&v.argument) {
-            if op == "void" {
-                return Some(Value::Undefined);
-            }
-            if let Some(name) = facts.types.typeof_name() {
-                return Some(Value::String(name.into()));
-            }
+    if matches!(op, "void" | "typeof")
+        && let Some(facts) = inert_literal_facts(&v.argument)
+    {
+        if op == "void" {
+            return Some(Value::Undefined);
+        }
+        if let Some(name) = facts.types.typeof_name() {
+            return Some(Value::String(name.into()));
         }
     }
     let value = eval_with_resolver(&v.argument, resolve)?;

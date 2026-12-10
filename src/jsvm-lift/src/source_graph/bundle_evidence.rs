@@ -43,15 +43,15 @@ fn seed_bundle_payload_nodes(
                 "module_count":field(bundle,"module_count"),
             }),
         )?;
-        if let Some(parent_ordinal) = u64_field(bundle, "parent_ordinal") {
-            if let Some(parent) = deob_nodes.get(&parent_ordinal) {
-                graph.add_edge(
-                    parent,
-                    &node_id,
-                    "bundle_payload",
-                    json!({"chunk_ids":bundle.get("chunk_ids").cloned().unwrap_or_else(|| json!([]))}),
-                )?;
-            }
+        if let Some(parent_ordinal) = u64_field(bundle, "parent_ordinal")
+            && let Some(parent) = deob_nodes.get(&parent_ordinal)
+        {
+            graph.add_edge(
+                parent,
+                &node_id,
+                "bundle_payload",
+                json!({"chunk_ids":bundle.get("chunk_ids").cloned().unwrap_or_else(|| json!([]))}),
+            )?;
         }
     }
 

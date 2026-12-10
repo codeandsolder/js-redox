@@ -587,11 +587,12 @@ impl DecoderCandidates {
     }
 
     pub(crate) fn leave(&mut self) {
-        if let Some(Some(candidate)) = self.stack.pop() {
-            if candidate.lookup && candidate.decode {
-                self.functions.insert(candidate.span);
-                self.needs_cfg |= candidate.assignment;
-            }
+        if let Some(Some(candidate)) = self.stack.pop()
+            && candidate.lookup
+            && candidate.decode
+        {
+            self.functions.insert(candidate.span);
+            self.needs_cfg |= candidate.assignment;
         }
     }
 
@@ -649,10 +650,10 @@ impl SelectorCandidates {
     }
 
     pub(crate) fn leave(&mut self) {
-        if let Some(Some(candidate)) = self.stack.pop() {
-            if candidate.qualified {
-                self.functions.insert(candidate.span);
-            }
+        if let Some(Some(candidate)) = self.stack.pop()
+            && candidate.qualified
+        {
+            self.functions.insert(candidate.span);
         }
     }
 
@@ -853,10 +854,10 @@ impl<'a> Visit<'a> for DirectDecodedLookupProbe<'_, 'a> {
     fn visit_expression(&mut self, expression: &Expression<'a>) {
         match expression {
             Expression::Identifier(identifier) => {
-                if let Some((symbol, value)) = self.context.alias_definition(identifier) {
-                    if self.visited.insert(symbol) {
-                        self.visit_expression(value);
-                    }
+                if let Some((symbol, value)) = self.context.alias_definition(identifier)
+                    && self.visited.insert(symbol)
+                {
+                    self.visit_expression(value);
                 }
             }
             Expression::SequenceExpression(sequence) => {
@@ -1006,16 +1007,16 @@ pub(crate) fn semantic_structural_signals(
     for node in semantic.nodes().iter() {
         match node.kind() {
             AstKind::Function(function) => {
-                if decoders.functions.contains(&function.span) {
-                    if let Some(body) = &function.body {
-                        signals.extend(detect_direct_table_decoder(
-                            semantic,
-                            &facts,
-                            &function.params,
-                            |probe| probe.visit_function_body(body),
-                            function.span,
-                        ));
-                    }
+                if decoders.functions.contains(&function.span)
+                    && let Some(body) = &function.body
+                {
+                    signals.extend(detect_direct_table_decoder(
+                        semantic,
+                        &facts,
+                        &function.params,
+                        |probe| probe.visit_function_body(body),
+                        function.span,
+                    ));
                 }
                 if selectors.functions.contains(&function.span) {
                     signals.extend(

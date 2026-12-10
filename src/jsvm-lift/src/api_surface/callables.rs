@@ -883,23 +883,23 @@ impl CallableIndex {
         constants: &ProvenConstantEnvironment,
     ) -> Option<Callable> {
         let expr = unparenthesized(expr);
-        if let Some(path) = global_path(scoping, constants, expr) {
-            if let Some(kind) = ApiKind::from_global(&path) {
-                let mut callable = Callable::native(kind);
-                callable
-                    .namespace_dependencies
-                    .extend(global_root_dependency(&path));
-                return Some(callable);
-            }
+        if let Some(path) = global_path(scoping, constants, expr)
+            && let Some(kind) = ApiKind::from_global(&path)
+        {
+            let mut callable = Callable::native(kind);
+            callable
+                .namespace_dependencies
+                .extend(global_root_dependency(&path));
+            return Some(callable);
         }
         if let Some(symbol) = expression_symbol(scoping, expr) {
             return self.aliases.get(&symbol)?.at(expr.span().start).cloned();
         }
         if let Some((object, key)) = member_parts(expr, scoping, constants) {
-            if let Some(namespace) = self.namespace(object, scoping, constants) {
-                if let Some(callable) = namespace.callable(&key) {
-                    return Some(callable);
-                }
+            if let Some(namespace) = self.namespace(object, scoping, constants)
+                && let Some(callable) = namespace.callable(&key)
+            {
+                return Some(callable);
             }
             if key == "open" {
                 let symbol = expression_symbol(scoping, object)?;
@@ -1332,18 +1332,17 @@ impl BindingCollector<'_, '_> {
         if !xhr_binding_is_not_reassigned(self.scoping, symbol) {
             return;
         }
-        if let Expression::NewExpression(new) = unparenthesized(init) {
-            if let Some(constructor) = self.resolve(&new.callee) {
-                if constructor.kind == ApiKind::XhrConstructor {
-                    self.index.xhr.insert(
-                        symbol,
-                        Available {
-                            after: declaration.span.end,
-                            value: constructor,
-                        },
-                    );
-                }
-            }
+        if let Expression::NewExpression(new) = unparenthesized(init)
+            && let Some(constructor) = self.resolve(&new.callee)
+            && constructor.kind == ApiKind::XhrConstructor
+        {
+            self.index.xhr.insert(
+                symbol,
+                Available {
+                    after: declaration.span.end,
+                    value: constructor,
+                },
+            );
         }
     }
 }
