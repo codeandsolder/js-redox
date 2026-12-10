@@ -913,10 +913,9 @@ impl<'s> Analyzer<'s> {
                         .elements
                         .iter()
                         .all(|element| matches!(element, ArrayExpressionElement::NumericLiteral(_)))
+                    && let Some(current) = self.current_mut()
                 {
-                    if let Some(current) = self.current_mut() {
-                        current.numeric_schedules.insert(name.clone());
-                    }
+                    current.numeric_schedules.insert(name.clone());
                 }
             }
             Expression::ObjectExpression(object) => self.record_object_table(&name, object),
@@ -965,11 +964,11 @@ impl<'s> Analyzer<'s> {
             return;
         };
         let target = target_source(self.source, &assignment.left);
-        if let Some(current) = self.current_mut() {
-            if let Some(draft) = current.transitions.get_mut(&result) {
-                draft.state_target = Some(target);
-                draft.state_result_index = Some(index);
-            }
+        if let Some(current) = self.current_mut()
+            && let Some(draft) = current.transitions.get_mut(&result)
+        {
+            draft.state_target = Some(target);
+            draft.state_result_index = Some(index);
         }
     }
 
@@ -980,10 +979,10 @@ impl<'s> Analyzer<'s> {
         let Some((result, index)) = result_index(argument) else {
             return;
         };
-        if let Some(current) = self.current_mut() {
-            if let Some(draft) = current.transitions.get_mut(&result) {
-                draft.opcode_result_index = Some(index);
-            }
+        if let Some(current) = self.current_mut()
+            && let Some(draft) = current.transitions.get_mut(&result)
+        {
+            draft.opcode_result_index = Some(index);
         }
     }
 

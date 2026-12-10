@@ -173,10 +173,10 @@ impl KeyShape {
         {
             return Ok(());
         }
-        if let Some(names) = &self.names {
-            if after == Some(false) || (before == Some(false) && Rc::strong_count(names) > 1) {
-                charge_names(names, budget)?;
-            }
+        if let Some(names) = &self.names
+            && (after == Some(false) || (before == Some(false) && Rc::strong_count(names) > 1))
+        {
+            charge_names(names, budget)?;
         }
         Ok(())
     }

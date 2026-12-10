@@ -134,22 +134,23 @@ pub(super) fn render_value(
             return format!("$p{index}");
         }
     }
-    if let ValueDef::BlockParam(block, index, _) = body.values[value] {
-        if block == body.entry && usize::try_from(index).is_ok_and(|index| index < body.n_params) {
-            return format!("$arg{index}");
-        }
+    if let ValueDef::BlockParam(block, index, _) = body.values[value]
+        && block == body.entry
+        && usize::try_from(index).is_ok_and(|index| index < body.n_params)
+    {
+        return format!("$arg{index}");
     }
     if let Some(value) = i32_const(body, value) {
         return format!("0x{value:08x}");
     }
     if depth > 0 {
-        if let Some(source) = reverse_bits_source(body, value) {
-            if source != value {
-                return format!(
-                    "reverse_bits32({})",
-                    render_value(body, dispatcher, state, source, depth.saturating_sub(1))
-                );
-            }
+        if let Some(source) = reverse_bits_source(body, value)
+            && source != value
+        {
+            return format!(
+                "reverse_bits32({})",
+                render_value(body, dispatcher, state, source, depth.saturating_sub(1))
+            );
         }
         if let Some(expression) = render_scalar_expression(body, dispatcher, state, value, depth) {
             return expression;
@@ -217,14 +218,14 @@ fn substitute_params(expression: &str, environment: &[String]) -> String {
             while end < bytes.len() && bytes[end].is_ascii_digit() {
                 end += 1;
             }
-            if let Ok(parameter) = expression[index + 2..end].parse::<usize>() {
-                if let Some(replacement) = environment.get(parameter) {
-                    output.push('(');
-                    output.push_str(replacement);
-                    output.push(')');
-                    index = end;
-                    continue;
-                }
+            if let Ok(parameter) = expression[index + 2..end].parse::<usize>()
+                && let Some(replacement) = environment.get(parameter)
+            {
+                output.push('(');
+                output.push_str(replacement);
+                output.push(')');
+                index = end;
+                continue;
             }
         }
         output.push(char::from(bytes[index]));
@@ -334,25 +335,24 @@ fn eval_i32_function(name: &str, arguments: &[&str]) -> Option<u32> {
 
 pub(super) fn try_eval_i32_expression(expression: &str) -> Option<u32> {
     let expression = strip_outer_parentheses(expression.trim());
-    if let Some(hex) = expression.strip_prefix("0x") {
-        if let Ok(value) = u32::from_str_radix(hex, 16) {
-            return Some(value);
-        }
+    if let Some(hex) = expression.strip_prefix("0x")
+        && let Ok(value) = u32::from_str_radix(hex, 16)
+    {
+        return Some(value);
     }
 
-    if let Some(open) = expression.find('(') {
-        if expression.ends_with(')') {
-            let name = &expression[..open];
-            if !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            {
-                let arguments =
-                    split_top_level_arguments(&expression[open + 1..expression.len() - 1]);
-                if let Some(value) = eval_i32_function(name, &arguments) {
-                    return Some(value);
-                }
+    if let Some(open) = expression.find('(')
+        && expression.ends_with(')')
+    {
+        let name = &expression[..open];
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            let arguments = split_top_level_arguments(&expression[open + 1..expression.len() - 1]);
+            if let Some(value) = eval_i32_function(name, &arguments) {
+                return Some(value);
             }
         }
     }

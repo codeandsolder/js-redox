@@ -243,11 +243,11 @@ impl<'a> Visit<'a> for LoopCandidate<'_> {
     }
 
     fn visit_while_statement(&mut self, stmt: &WhileStatement<'a>) {
-        if let Some(body) = single_trip_body(&stmt.body, self.source, self.function_depth > 0) {
-            if let Some(test) = self.slice(stmt.test.span()) {
-                self.edits
-                    .push((stmt.span, format!("if ({test}) {{{body}}}")));
-            }
+        if let Some(body) = single_trip_body(&stmt.body, self.source, self.function_depth > 0)
+            && let Some(test) = self.slice(stmt.test.span())
+        {
+            self.edits
+                .push((stmt.span, format!("if ({test}) {{{body}}}")));
         }
         walk::walk_while_statement(self, stmt);
     }

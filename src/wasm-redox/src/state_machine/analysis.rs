@@ -126,12 +126,11 @@ fn discover_state_machines(
         for (_, pred) in body.blocks.entries() {
             budget.consume(1)?;
             pred.terminator.visit_targets(|target| {
-                if target.block == dispatcher {
-                    if let Some(arg) = target.args.get(param_index) {
-                        if let Some(c) = i32_const(body, *arg) {
-                            initial.insert(c);
-                        }
-                    }
+                if target.block == dispatcher
+                    && let Some(arg) = target.args.get(param_index)
+                    && let Some(c) = i32_const(body, *arg)
+                {
+                    initial.insert(c);
                 }
             });
         }

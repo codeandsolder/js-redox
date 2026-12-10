@@ -99,10 +99,10 @@ fn evidence_reaches_computed_inner(
         if !seen.insert(name.clone()) {
             continue;
         }
-        if let Some(next) = vars.get(name) {
-            if evidence_reaches_computed_inner(next, vars, seen) {
-                return true;
-            }
+        if let Some(next) = vars.get(name)
+            && evidence_reaches_computed_inner(next, vars, seen)
+        {
+            return true;
         }
     }
     false

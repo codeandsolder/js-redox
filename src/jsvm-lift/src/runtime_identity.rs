@@ -63,10 +63,10 @@ impl<T: Eq> ScriptIdentityIndex<T> {
                 entry.insert(IdentityState::Unique(identity));
             }
             Entry::Occupied(mut entry) => {
-                if let IdentityState::Unique(previous) = entry.get_mut() {
-                    if !merge(previous, identity) {
-                        entry.insert(IdentityState::Conflict);
-                    }
+                if let IdentityState::Unique(previous) = entry.get_mut()
+                    && !merge(previous, identity)
+                {
+                    entry.insert(IdentityState::Conflict);
                 }
             }
         }

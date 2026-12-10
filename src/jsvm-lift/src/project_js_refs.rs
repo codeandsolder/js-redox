@@ -400,25 +400,24 @@ impl ReferenceInventory {
         let row_id = self.rows.len();
         // Inline scripts share the parent document URL; runtime scripts can
         // advertise a URL without being captured network response instances.
-        if row.get("origin").and_then(Value::as_str) == Some("resource") {
-            if let Some(url) = row
+        if row.get("origin").and_then(Value::as_str) == Some("resource")
+            && let Some(url) = row
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|url| !url.is_empty())
-            {
-                self.units_by_url
-                    .entry(url.to_owned())
-                    .or_default()
-                    .push(row_id);
-            }
+        {
+            self.units_by_url
+                .entry(url.to_owned())
+                .or_default()
+                .push(row_id);
         }
-        if let Some(raw) = row.get("raw_path").and_then(Value::as_str) {
-            if !raw.is_empty() {
-                self.units_by_raw
-                    .entry(raw.to_owned())
-                    .or_default()
-                    .push(row_id);
-            }
+        if let Some(raw) = row.get("raw_path").and_then(Value::as_str)
+            && !raw.is_empty()
+        {
+            self.units_by_raw
+                .entry(raw.to_owned())
+                .or_default()
+                .push(row_id);
         }
         self.rows.push(row);
         Ok(())

@@ -244,10 +244,10 @@ fn sniff_html_meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
                 _ => {}
             }
         }
-        if let (Some(encoding), Some(needs_pragma)) = (charset, need_pragma) {
-            if !needs_pragma || got_pragma {
-                return Some(encoding);
-            }
+        if let (Some(encoding), Some(needs_pragma)) = (charset, need_pragma)
+            && (!needs_pragma || got_pragma)
+        {
+            return Some(encoding);
         }
         i = end + 1;
     }

@@ -193,15 +193,15 @@ fn namespace_global(
     expression: &Expression<'_>,
     namespace: &str,
 ) -> Option<String> {
-    if let Expression::Identifier(identifier) = unparenthesized(expression) {
-        if identifier.name.as_str() == namespace {
-            let reference_id = identifier.reference_id.get()?;
-            if global_aliases
-                .facts
-                .proves_global_reference(scoping, reference_id)
-            {
-                return Some("globalThis".to_string());
-            }
+    if let Expression::Identifier(identifier) = unparenthesized(expression)
+        && identifier.name.as_str() == namespace
+    {
+        let reference_id = identifier.reference_id.get()?;
+        if global_aliases
+            .facts
+            .proves_global_reference(scoping, reference_id)
+        {
+            return Some("globalThis".to_string());
         }
     }
 

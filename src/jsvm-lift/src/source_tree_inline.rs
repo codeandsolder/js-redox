@@ -197,10 +197,10 @@ struct CallerBindings {
 }
 impl<'a> Visit<'a> for CallerBindings {
     fn visit_formal_parameter(&mut self, formal: &oxc_ast::ast::FormalParameter<'a>) {
-        if let BindingPattern::BindingIdentifier(id) = &formal.pattern {
-            if let Some(id) = id.symbol_id.get() {
-                self.parameters.insert(id);
-            }
+        if let BindingPattern::BindingIdentifier(id) = &formal.pattern
+            && let Some(id) = id.symbol_id.get()
+        {
+            self.parameters.insert(id);
         }
         walk::walk_formal_parameter(self, formal);
     }
@@ -229,31 +229,29 @@ impl<'a> Visit<'a> for CallExpander<'_> {
             while let Expression::ParenthesizedExpression(paren) = callee {
                 callee = &paren.expression;
             }
-            if let Expression::Identifier(id) = callee {
-                if let Some(reference) = id.reference_id.get() {
-                    let binding = self.scoping.get_reference(reference);
-                    if binding.symbol_id().is_none() {
-                        if let Some(template) = self.templates.get(id.name.as_str()) {
-                            // The same free name may be shadowed in one nested
-                            // function but not at another callsite. Do not reject
-                            // an entire handler for an unrelated local declaration.
-                            let scope = binding.scope_id();
-                            let free_names_visible = template.free_names.iter().all(|name| {
-                                self.scoping
-                                    .find_binding(scope, name.as_str().into())
-                                    .is_none()
-                            });
-                            if free_names_visible {
-                                if let Some(expanded) = self.expand(call, template) {
-                                    self.replacements.push((
-                                        call.span.start as usize,
-                                        call.span.end as usize,
-                                        expanded,
-                                        id.name.to_string(),
-                                    ));
-                                }
-                            }
-                        }
+            if let Expression::Identifier(id) = callee
+                && let Some(reference) = id.reference_id.get()
+            {
+                let binding = self.scoping.get_reference(reference);
+                if binding.symbol_id().is_none()
+                    && let Some(template) = self.templates.get(id.name.as_str())
+                {
+                    // The same free name may be shadowed in one nested
+                    // function but not at another callsite. Do not reject
+                    // an entire handler for an unrelated local declaration.
+                    let scope = binding.scope_id();
+                    let free_names_visible = template.free_names.iter().all(|name| {
+                        self.scoping
+                            .find_binding(scope, name.as_str().into())
+                            .is_none()
+                    });
+                    if free_names_visible && let Some(expanded) = self.expand(call, template) {
+                        self.replacements.push((
+                            call.span.start as usize,
+                            call.span.end as usize,
+                            expanded,
+                            id.name.to_string(),
+                        ));
                     }
                 }
             }

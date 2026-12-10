@@ -204,36 +204,36 @@ fn partition_calls(calls: Vec<DirectCall>, domains: &ReaderDomains) -> CallParti
         unclassified: Vec::new(),
     };
     for call in calls {
-        if let [property] = call.path.as_slice() {
-            if !call.has_spread {
-                if let Some(reader) = domains
-                    .readers
-                    .get(property)
-                    .filter(|_| call.arguments.is_empty())
-                {
-                    result.readers.push(MatchedCall {
-                        span: call.span,
-                        property: property.clone(),
-                        width: reader.width,
-                    });
-                    continue;
-                }
-                if let Some(&forward_cost) = domains.effects.get(property) {
-                    result.effects.push(EffectCall {
-                        span: call.span,
-                        property: property.clone(),
-                        forward_cost,
-                    });
-                    continue;
-                }
-                if let Some(&cost) = domains.callbacks.get(property) {
-                    result.callbacks.push(RangedCall {
-                        span: call.span,
-                        property: property.clone(),
-                        cost,
-                    });
-                    continue;
-                }
+        if let [property] = call.path.as_slice()
+            && !call.has_spread
+        {
+            if let Some(reader) = domains
+                .readers
+                .get(property)
+                .filter(|_| call.arguments.is_empty())
+            {
+                result.readers.push(MatchedCall {
+                    span: call.span,
+                    property: property.clone(),
+                    width: reader.width,
+                });
+                continue;
+            }
+            if let Some(&forward_cost) = domains.effects.get(property) {
+                result.effects.push(EffectCall {
+                    span: call.span,
+                    property: property.clone(),
+                    forward_cost,
+                });
+                continue;
+            }
+            if let Some(&cost) = domains.callbacks.get(property) {
+                result.callbacks.push(RangedCall {
+                    span: call.span,
+                    property: property.clone(),
+                    cost,
+                });
+                continue;
             }
         }
         if let Some(intrinsic) = MemoryIntrinsic::from_call(&call, &domains.memory_slots) {

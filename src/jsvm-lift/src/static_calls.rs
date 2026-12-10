@@ -156,10 +156,10 @@ fn collect_definitions(
         match node.kind() {
             AstKind::Function(fun) if fun.body.is_some() => {
                 functions.insert((fun.span.start, fun.span.end));
-                if fun.r#type == FunctionType::FunctionDeclaration {
-                    if let Some(symbol) = fun.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                        definitions.record(symbol, fun.span);
-                    }
+                if fun.r#type == FunctionType::FunctionDeclaration
+                    && let Some(symbol) = fun.id.as_ref().and_then(|id| id.symbol_id.get())
+                {
+                    definitions.record(symbol, fun.span);
                 }
             }
             AstKind::ArrowFunctionExpression(fun) => {

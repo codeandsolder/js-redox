@@ -90,11 +90,11 @@ pub fn select_constant_switch(node: &SwitchStatement<'_>, source: &str) -> Optio
                 }
                 continue;
             }
-            if let Statement::BreakStatement(brk) = statement {
-                if brk.label.is_none() {
-                    stopped = true;
-                    continue;
-                }
+            if let Statement::BreakStatement(brk) = statement
+                && brk.label.is_none()
+            {
+                stopped = true;
+                continue;
             }
             let mut hazard = SwitchBreakHazard::default();
             hazard.visit_statement(statement);
@@ -175,15 +175,15 @@ fn boolean_switch_branch(
     let mut statements = Vec::new();
     for case in node.cases.iter().skip(start) {
         for (position, statement) in case.consequent.iter().enumerate() {
-            if let Statement::BreakStatement(brk) = statement {
-                if brk.label.is_none() {
-                    // A terminal top-level break exits this switch, not the
-                    // surrounding loop; after replacement it must disappear.
-                    if position + 1 != case.consequent.len() {
-                        return None;
-                    }
-                    return Some(statements.join("\n;\n"));
+            if let Statement::BreakStatement(brk) = statement
+                && brk.label.is_none()
+            {
+                // A terminal top-level break exits this switch, not the
+                // surrounding loop; after replacement it must disappear.
+                if position + 1 != case.consequent.len() {
+                    return None;
                 }
+                return Some(statements.join("\n;\n"));
             }
             // A conditional break targeting the removed switch cannot be
             // represented by an if; retain the original statement instead.

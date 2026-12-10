@@ -234,10 +234,10 @@ impl<'a> Visit<'a> for DynamicScopeProbe {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::Identifier(identifier) = last_sequence_expression(&call.callee) {
-            if identifier.name.as_str() == "eval" {
-                self.direct_eval = true;
-            }
+        if let Expression::Identifier(identifier) = last_sequence_expression(&call.callee)
+            && identifier.name.as_str() == "eval"
+        {
+            self.direct_eval = true;
         }
         walk::walk_call_expression(self, call);
     }
@@ -385,19 +385,18 @@ impl<'a> Visit<'a> for AllocationCollector<'_, '_> {
         let callee = last_sequence_expression(&expression.callee);
         if let Some(symbol) = reference_symbol(self.scoping, callee)
             .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(function) = self.functions.get(&symbol).copied()
         {
-            if let Some(function) = self.functions.get(&symbol).copied() {
-                let origin = ObjectOrigin {
-                    allocation_start: expression.span.start,
-                    allocation_end: expression.span.end,
-                    constructor: function,
-                };
-                self.contexts.push(FunctionContext {
-                    function,
-                    this_origin: Some(origin),
-                    parameter_origins: Vec::new(),
-                });
-            }
+            let origin = ObjectOrigin {
+                allocation_start: expression.span.start,
+                allocation_end: expression.span.end,
+                constructor: function,
+            };
+            self.contexts.push(FunctionContext {
+                function,
+                this_origin: Some(origin),
+                parameter_origins: Vec::new(),
+            });
         }
         walk::walk_new_expression(self, expression);
     }
@@ -868,10 +867,10 @@ impl<'a> Visit<'a> for ContextProbe<'_, '_> {
 
     fn visit_return_statement(&mut self, statement: &oxc_ast::ast::ReturnStatement<'a>) {
         walk::walk_return_statement(self, statement);
-        if self.active {
-            if let Some(argument) = statement.argument.as_ref() {
-                self.record_exposure(argument, statement.span, "return");
-            }
+        if self.active
+            && let Some(argument) = statement.argument.as_ref()
+        {
+            self.record_exposure(argument, statement.span, "return");
         }
     }
 
@@ -3831,10 +3830,9 @@ impl<'a> Visit<'a> for PrototypeMentionProbe<'_, '_, '_> {
             .reference_id
             .get()
             .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+            && let Some(owner) = self.aliases.get(&symbol).copied()
         {
-            if let Some(owner) = self.aliases.get(&symbol).copied() {
-                self.owners.insert(owner);
-            }
+            self.owners.insert(owner);
         }
     }
 
@@ -3842,14 +3840,13 @@ impl<'a> Visit<'a> for PrototypeMentionProbe<'_, '_, '_> {
         &mut self,
         member: &oxc_ast::ast::StaticMemberExpression<'a>,
     ) {
-        if !member.optional && member.property.name.as_str() == "prototype" {
-            if let Some(symbol) = reference_symbol(self.scoping, &member.object) {
-                if symbol_binding_is_stable(self.scoping, symbol) {
-                    if let Some(owner) = self.constructors.get(&symbol).copied() {
-                        self.owners.insert(owner);
-                    }
-                }
-            }
+        if !member.optional
+            && member.property.name.as_str() == "prototype"
+            && let Some(symbol) = reference_symbol(self.scoping, &member.object)
+            && symbol_binding_is_stable(self.scoping, symbol)
+            && let Some(owner) = self.constructors.get(&symbol).copied()
+        {
+            self.owners.insert(owner);
         }
         walk::walk_static_member_expression(self, member);
     }
@@ -3900,10 +3897,9 @@ impl<'a> Visit<'a> for ConstructorEscapeProbe<'_, '_, '_> {
             .reference_id
             .get()
             .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+            && let Some(owner) = self.constructors.get(&symbol).copied()
         {
-            if let Some(owner) = self.constructors.get(&symbol).copied() {
-                self.owners.insert(owner);
-            }
+            self.owners.insert(owner);
         }
     }
 
@@ -4321,10 +4317,10 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
                 self.invalidate_constructor(constructor);
                 return;
             }
-            if let Some(symbol) = reference_symbol(self.scoping, object) {
-                if let Some(constructor) = self.constructors.get(&symbol).copied() {
-                    self.invalidate_constructor(constructor);
-                }
+            if let Some(symbol) = reference_symbol(self.scoping, object)
+                && let Some(constructor) = self.constructors.get(&symbol).copied()
+            {
+                self.invalidate_constructor(constructor);
             }
             return;
         }
@@ -4346,14 +4342,13 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
         property: &Expression<'_>,
     ) {
         let property = proof_property_key(property, self.scoping, self.property_keys);
-        if let Some(constructor) = self.constructor_value(object) {
-            if property
+        if let Some(constructor) = self.constructor_value(object)
+            && property
                 .as_deref()
                 .is_none_or(|property| property == "prototype")
-            {
-                self.invalidate_constructor(constructor);
-                return;
-            }
+        {
+            self.invalidate_constructor(constructor);
+            return;
         }
         let Some(owner) = self.prototype_value(object) else {
             return;
@@ -4427,10 +4422,10 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
                 let property = member.property.name.to_string();
                 self.process_expression(&assignment.right);
                 if property == "prototype" {
-                    if let Some(symbol) = reference_symbol(self.scoping, &member.object) {
-                        if let Some(constructor) = self.constructors.get(&symbol).copied() {
-                            self.invalidate_constructor(constructor);
-                        }
+                    if let Some(symbol) = reference_symbol(self.scoping, &member.object)
+                        && let Some(constructor) = self.constructors.get(&symbol).copied()
+                    {
+                        self.invalidate_constructor(constructor);
                     }
                     return;
                 }
@@ -4449,13 +4444,12 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
                 self.process_expression(&member.expression);
                 let property =
                     proof_property_key(&member.expression, self.scoping, self.property_keys);
-                if let Some(constructor) = self.constructor_value(&member.object) {
-                    if property
+                if let Some(constructor) = self.constructor_value(&member.object)
+                    && property
                         .as_deref()
                         .is_none_or(|property| property == "prototype")
-                    {
-                        self.invalidate_constructor(constructor);
-                    }
+                {
+                    self.invalidate_constructor(constructor);
                 }
                 self.process_expression(&assignment.right);
                 if let Some(owner) = owner {
@@ -5112,18 +5106,18 @@ impl<'a> Visit<'a> for ReceiverEffectProbe {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Some((receiver, property)) = static_member_name(&call.callee) {
-            if direct_this(receiver) {
-                self.calls.insert(property);
-                for argument in &call.arguments {
-                    if let Some(argument) = argument.as_expression() {
-                        self.visit_expression(argument);
-                    } else {
-                        self.exposes = true;
-                    }
+        if let Some((receiver, property)) = static_member_name(&call.callee)
+            && direct_this(receiver)
+        {
+            self.calls.insert(property);
+            for argument in &call.arguments {
+                if let Some(argument) = argument.as_expression() {
+                    self.visit_expression(argument);
+                } else {
+                    self.exposes = true;
                 }
-                return;
             }
+            return;
         }
         for argument in &call.arguments {
             if let Some(argument) = argument.as_expression() {

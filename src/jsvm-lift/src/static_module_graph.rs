@@ -343,10 +343,11 @@ impl<'a> SourceCatalog<'a> {
             // A document URL is also the URL of every inline script within it.
             // Imported modules cannot resolve to arbitrary inline script bodies
             // just because they share that document URL.
-            if link.kind == "javascript" && link.origin == "resource" {
-                if let Some(url) = field(row, "url").filter(|url| !url.is_empty()) {
-                    url_index.entry(url.to_owned()).or_default().push(idx);
-                }
+            if link.kind == "javascript"
+                && link.origin == "resource"
+                && let Some(url) = field(row, "url").filter(|url| !url.is_empty())
+            {
+                url_index.entry(url.to_owned()).or_default().push(idx);
             }
         }
         Ok(Self {

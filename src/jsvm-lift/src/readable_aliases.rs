@@ -190,20 +190,20 @@ impl<'a> Visit<'a> for References<'_> {
         walk::walk_call_expression(self, call);
     }
     fn visit_object_property(&mut self, prop: &ObjectProperty<'a>) {
-        if prop.shorthand {
-            if let Expression::Identifier(id) = &prop.value {
-                self.ctx
-                    .shorthand
-                    .insert(id.span.start, id.name.to_string());
-            }
+        if prop.shorthand
+            && let Expression::Identifier(id) = &prop.value
+        {
+            self.ctx
+                .shorthand
+                .insert(id.span.start, id.name.to_string());
         }
         walk::walk_object_property(self, prop);
     }
     fn visit_export_specifier(&mut self, s: &oxc_ast::ast::ExportSpecifier<'a>) {
-        if let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &s.local {
-            if let Some(symbol) = self.symbol(id) {
-                self.ctx.exported.insert(symbol);
-            }
+        if let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &s.local
+            && let Some(symbol) = self.symbol(id)
+        {
+            self.ctx.exported.insert(symbol);
         }
         walk::walk_export_specifier(self, s);
     }
@@ -232,10 +232,10 @@ impl<'a> Visit<'a> for References<'_> {
         walk::walk_export_default_declaration(self, d);
     }
     fn visit_tagged_template_expression(&mut self, t: &oxc_ast::ast::TaggedTemplateExpression<'a>) {
-        if let Expression::Identifier(id) = t.tag.without_parentheses() {
-            if let Some(symbol) = self.symbol(id) {
-                self.ctx.tagged.insert(symbol);
-            }
+        if let Expression::Identifier(id) = t.tag.without_parentheses()
+            && let Some(symbol) = self.symbol(id)
+        {
+            self.ctx.tagged.insert(symbol);
         }
         walk::walk_tagged_template_expression(self, t);
     }
@@ -256,10 +256,10 @@ impl<'a> Visit<'a> for References<'_> {
         walk::walk_update_expression(self, u);
     }
     fn visit_unary_expression(&mut self, u: &oxc_ast::ast::UnaryExpression<'a>) {
-        if u.operator.as_str() == "delete" {
-            if let Some(root) = global_root(&u.argument, self.scoping) {
-                self.ctx.modified_intrinsics.insert(root.to_owned());
-            }
+        if u.operator.as_str() == "delete"
+            && let Some(root) = global_root(&u.argument, self.scoping)
+        {
+            self.ctx.modified_intrinsics.insert(root.to_owned());
         }
         walk::walk_unary_expression(self, u);
     }

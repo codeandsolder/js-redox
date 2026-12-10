@@ -304,10 +304,10 @@ impl<'a> ProofContext<'_, 'a> {
             }
             _ => false,
         };
-        if fold || !structural {
-            if let Some(value) = integer(expression) {
-                return Some(Leaf::Literal(value));
-            }
+        if (fold || !structural)
+            && let Some(value) = integer(expression)
+        {
+            return Some(Leaf::Literal(value));
         }
         if let Some(call) = self.calls.get(&coordinates(expression.span())) {
             let reader = self.readers.get(&call.property)?;

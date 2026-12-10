@@ -115,11 +115,11 @@ pub(super) fn output_path_for(url: &str, kind: &str, mime: &str) -> String {
     });
     if parts.is_empty() {
         parts.push(format!("index.{}", extension_for(kind, mime)));
-    } else if let Some(last) = parts.last_mut() {
-        if !has_plausible_extension(last, kind) {
-            last.push('.');
-            last.push_str(extension_for(kind, mime));
-        }
+    } else if let Some(last) = parts.last_mut()
+        && !has_plausible_extension(last, kind)
+    {
+        last.push('.');
+        last.push_str(extension_for(kind, mime));
     }
     let mut path = format!("resources/{scheme}/{host}/{}", parts.join("/"));
     if let Some(query) = parsed.query() {

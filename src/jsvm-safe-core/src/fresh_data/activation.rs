@@ -195,10 +195,10 @@ impl<'a> Visit<'a> for CallableCollector<'_, 'a> {
                 .nodes
                 .insert(scope, CallableNode::Ordinary(function));
         }
-        if function.r#type == FunctionType::FunctionDeclaration {
-            if let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                self.functions.declarations.insert(symbol, function);
-            }
+        if function.r#type == FunctionType::FunctionDeclaration
+            && let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get())
+        {
+            self.functions.declarations.insert(symbol, function);
         }
         let previous = std::mem::replace(&mut self.this_owner, function.scope_id.get());
         walk::walk_function(self, function, flags);
@@ -554,19 +554,14 @@ impl<'ast> Analyzer<'_, 'ast> {
         let mut activation = Activation::from_node(node, self.scoping, publish)?;
         // Preserve a declaration's actual identity when the current
         // reaching cell establishes it; never invent it after a barrier.
-        if let Some(symbol) = symbol {
-            if let Some(Fact::Objects(locations)) =
+        if let Some(symbol) = symbol
+            && let Some(Fact::Objects(locations)) =
                 self.cell_id(symbol).and_then(|cell| environment.get(cell))
-            {
-                if let [id] = locations.as_ref() {
-                    if let Some(origin) = environment.callable_origin(*id) {
-                        if origin.scope == activation.scope {
-                            activation.capture =
-                                Some((origin, Fact::Objects(Rc::clone(locations))));
-                        }
-                    }
-                }
-            }
+            && let [id] = locations.as_ref()
+            && let Some(origin) = environment.callable_origin(*id)
+            && origin.scope == activation.scope
+        {
+            activation.capture = Some((origin, Fact::Objects(Rc::clone(locations))));
         }
         Some((activation, symbol))
     }
@@ -660,15 +655,14 @@ impl<'ast> Analyzer<'_, 'ast> {
             .arguments
             .iter()
             .any(|argument| argument.as_expression().is_none())
+            && let Some((activation, named)) = self.direct_activation(call, environment)
         {
-            if let Some((activation, named)) = self.direct_activation(call, environment) {
-                return self.invoke_resolved_call(
-                    call,
-                    Some((CallTargets::Single(activation), named)),
-                    Some(&Fact::Primitive(Value::Undefined)),
-                    environment,
-                );
-            }
+            return self.invoke_resolved_call(
+                call,
+                Some((CallTargets::Single(activation), named)),
+                Some(&Fact::Primitive(Value::Undefined)),
+                environment,
+            );
         }
         let (callee, receiver) = self.evaluate_callee(&call.callee, environment);
         self.invoke_captured_call(call, callee.fact.as_ref(), receiver.as_ref(), environment)
@@ -750,18 +744,18 @@ impl<'ast> Analyzer<'_, 'ast> {
         inert: bool,
         environment: &mut Environment,
     ) -> Evaluation {
-        if let Some(symbol) = named {
-            if let Some(function) = self.pure_functions.get(&symbol) {
-                let values = arguments.iter().map(|fact| match fact {
-                    Some(Fact::Primitive(value)) => Some(value),
-                    _ => None,
-                });
-                if let Some(value) = function.evaluate(values, self.budget) {
-                    return Evaluation::primitive(value, inert);
-                }
-                if !self.checkpoint() {
-                    return self.barrier(environment);
-                }
+        if let Some(symbol) = named
+            && let Some(function) = self.pure_functions.get(&symbol)
+        {
+            let values = arguments.iter().map(|fact| match fact {
+                Some(Fact::Primitive(value)) => Some(value),
+                _ => None,
+            });
+            if let Some(value) = function.evaluate(values, self.budget) {
+                return Evaluation::primitive(value, inert);
+            }
+            if !self.checkpoint() {
+                return self.barrier(environment);
             }
         }
         if self.activation_depth == 0 {

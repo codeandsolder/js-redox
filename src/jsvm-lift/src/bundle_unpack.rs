@@ -241,11 +241,9 @@ impl ExportCollector<'_> {
             if let Some(name) = item
                 .key()
                 .and_then(|key| exact_property_key(key, eval_static_primitive))
+                && !matches!(item, ObjectPropertyKind::ObjectProperty(property) if is_prototype_setter(property, &name))
             {
-                if !matches!(item, ObjectPropertyKind::ObjectProperty(property) if is_prototype_setter(property, &name))
-                {
-                    self.add_name(name);
-                }
+                self.add_name(name);
             }
         }
     }

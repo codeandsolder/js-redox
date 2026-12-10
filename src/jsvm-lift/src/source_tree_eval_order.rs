@@ -136,19 +136,18 @@ impl NormalPaths {
                         .enumerate()
                         .filter(|(_, (left, right))| left != right)
                         .collect::<Vec<_>>();
-                    if let [(index, (left, right))] = different.as_slice() {
-                        if left.site == right.site
-                            && left.yes == right.yes
-                            && left.no == right.no
-                            && left.positive != right.positive
-                        {
-                            let mut path = self.alternatives[i].clone();
-                            path.conditions.remove(*index);
-                            self.alternatives.remove(j);
-                            self.alternatives[i] = path;
-                            merged = true;
-                            break 'pairs;
-                        }
+                    if let [(index, (left, right))] = different.as_slice()
+                        && left.site == right.site
+                        && left.yes == right.yes
+                        && left.no == right.no
+                        && left.positive != right.positive
+                    {
+                        let mut path = self.alternatives[i].clone();
+                        path.conditions.remove(*index);
+                        self.alternatives.remove(j);
+                        self.alternatives[i] = path;
+                        merged = true;
+                        break 'pairs;
                     }
                 }
             }
@@ -475,18 +474,18 @@ impl<'s> Plan<'s> {
     }
 
     fn static_target_nullish(&mut self, target: &SimpleAssignmentTarget<'_>) {
-        if let SimpleAssignmentTarget::StaticMemberExpression(member) = target {
-            if value_facts(&member.object, 0).has(ValueProperty::Nullish) {
-                self.mark(
-                    member.object.span(),
-                    "ToObject base",
-                    "nullish base cannot be converted to an object",
-                );
-                self.throw(
-                    member.span,
-                    "static member reference on a guaranteed nullish base throws TypeError",
-                );
-            }
+        if let SimpleAssignmentTarget::StaticMemberExpression(member) = target
+            && value_facts(&member.object, 0).has(ValueProperty::Nullish)
+        {
+            self.mark(
+                member.object.span(),
+                "ToObject base",
+                "nullish base cannot be converted to an object",
+            );
+            self.throw(
+                member.span,
+                "static member reference on a guaranteed nullish base throws TypeError",
+            );
         }
     }
 

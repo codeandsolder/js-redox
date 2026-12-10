@@ -184,18 +184,17 @@ impl<'a> Visit<'a> for DynamicScopeProbe<'_> {
         if self.found {
             return;
         }
-        if let Expression::Identifier(identifier) = unparenthesized(&call.callee) {
-            if identifier.name.as_str() == "eval"
-                && identifier.reference_id.get().is_some_and(|reference_id| {
-                    self.scoping
-                        .get_reference(reference_id)
-                        .symbol_id()
-                        .is_none()
-                })
-            {
-                self.found = true;
-                return;
-            }
+        if let Expression::Identifier(identifier) = unparenthesized(&call.callee)
+            && identifier.name.as_str() == "eval"
+            && identifier.reference_id.get().is_some_and(|reference_id| {
+                self.scoping
+                    .get_reference(reference_id)
+                    .symbol_id()
+                    .is_none()
+            })
+        {
+            self.found = true;
+            return;
         }
         walk::walk_call_expression(self, call);
     }
@@ -655,84 +654,75 @@ struct HandlerCollector<'c, 'g, 'i, 'f> {
 
 impl<'a> Visit<'a> for HandlerCollector<'_, '_, '_, '_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let (Some((import_name, import_module)), Expression::FunctionExpression(function)) = (
+        if assignment.operator.as_str() == "="
+            && let (Some((import_name, import_module)), Expression::FunctionExpression(function)) = (
                 assignment_property(&assignment.left),
                 unparenthesized(&assignment.right),
+            )
+            && self
+                .import_filter
+                .is_none_or(|wanted| wanted == import_name)
+            && self
+                .module_filter
+                .is_none_or(|wanted| import_module == Some(wanted))
+        {
+            if let Some((symbol, import_object, module, name)) =
+                assignment_import_object(self.scoping, &assignment.left)
+                && module == import_module.unwrap_or_default()
+                && name == import_name
+                && symbol_binding_is_stable(self.scoping, symbol)
+                && let Some(sites) = self
+                    .instantiation_sites
+                    .get(&(assignment.span.start, assignment.span.end))
+            {
+                self.import_object_usages.push(WasmImportObjectUsage {
+                    import_module: module,
+                    import_name: name,
+                    assignment_start: assignment.span.start,
+                    assignment_end: assignment.span.end,
+                    import_object,
+                    instantiation_sites: sites.clone(),
+                });
+            }
+            let linked_sites = self
+                .instantiation_sites
+                .get(&(assignment.span.start, assignment.span.end))
+                .map_or(&[][..], Vec::as_slice);
+            if let Some((semantic, initialization_witnesses)) =
+                analyze_import_handler(function, self.scoping, self.global_aliases, linked_sites)
+            {
+                self.handler_semantics.push(handler_shape(
+                    self.scoping,
+                    assignment,
+                    import_module,
+                    import_name,
+                    semantic,
+                    initialization_witnesses,
+                ));
+            }
+            if let Some(global_object) = analyze_handler(
+                function,
+                self.scoping,
+                self.global_aliases,
+                self.offset_value,
             ) {
-                if self
-                    .import_filter
-                    .is_none_or(|wanted| wanted == import_name)
-                    && self
-                        .module_filter
-                        .is_none_or(|wanted| import_module == Some(wanted))
-                {
-                    if let Some((symbol, import_object, module, name)) =
-                        assignment_import_object(self.scoping, &assignment.left)
-                    {
-                        if module == import_module.unwrap_or_default()
-                            && name == import_name
-                            && symbol_binding_is_stable(self.scoping, symbol)
-                        {
-                            if let Some(sites) = self
-                                .instantiation_sites
-                                .get(&(assignment.span.start, assignment.span.end))
-                            {
-                                self.import_object_usages.push(WasmImportObjectUsage {
-                                    import_module: module,
-                                    import_name: name,
-                                    assignment_start: assignment.span.start,
-                                    assignment_end: assignment.span.end,
-                                    import_object,
-                                    instantiation_sites: sites.clone(),
-                                });
-                            }
-                        }
-                    }
-                    let linked_sites = self
-                        .instantiation_sites
-                        .get(&(assignment.span.start, assignment.span.end))
-                        .map_or(&[][..], Vec::as_slice);
-                    if let Some((semantic, initialization_witnesses)) = analyze_import_handler(
-                        function,
-                        self.scoping,
-                        self.global_aliases,
-                        linked_sites,
-                    ) {
-                        self.handler_semantics.push(handler_shape(
-                            self.scoping,
-                            assignment,
-                            import_module,
-                            import_name,
-                            semantic,
-                            initialization_witnesses,
-                        ));
-                    }
-                    if let Some(global_object) = analyze_handler(
-                        function,
-                        self.scoping,
-                        self.global_aliases,
-                        self.offset_value,
-                    ) {
-                        self.reports.push(WasmImportDataViewSetU32Shape {
-                            import_module: import_module.map(str::to_string),
-                            import_name: import_name.to_string(),
-                            assignment_start: assignment.span.start,
-                            assignment_end: assignment.span.end,
-                            memory_param: 0,
-                            base_param: 1,
-                            offset_param: 2,
-                            offset_value: self.offset_value,
-                            width_bits: 32,
-                            endian: "big",
-                            normal_return_set_u32_call_proven: true,
-                            standard_builtin_semantics_required: true,
-                            global_object,
-                            constructor: "DataView",
-                            method: "setUint32",
-                        });
-                    }
-                }
+                self.reports.push(WasmImportDataViewSetU32Shape {
+                    import_module: import_module.map(str::to_string),
+                    import_name: import_name.to_string(),
+                    assignment_start: assignment.span.start,
+                    assignment_end: assignment.span.end,
+                    memory_param: 0,
+                    base_param: 1,
+                    offset_param: 2,
+                    offset_value: self.offset_value,
+                    width_bits: 32,
+                    endian: "big",
+                    normal_return_set_u32_call_proven: true,
+                    standard_builtin_semantics_required: true,
+                    global_object,
+                    constructor: "DataView",
+                    method: "setUint32",
+                });
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -819,32 +809,31 @@ struct NormalizedHandlerSemanticsCollector<'c, 'g> {
 }
 impl<'a> Visit<'a> for NormalizedHandlerSemanticsCollector<'_, '_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let (Some((import_name, import_module)), Expression::FunctionExpression(function)) = (
+        if assignment.operator.as_str() == "="
+            && let (Some((import_name, import_module)), Expression::FunctionExpression(function)) = (
                 assignment_property(&assignment.left),
                 unparenthesized(&assignment.right),
-            ) {
-                *self
-                    .assignment_counts
-                    .entry((import_module.map(str::to_string), import_name.to_string()))
-                    .or_default() += 1;
-                if let Some((semantic, initialization_witnesses)) =
-                    analyze_import_handler(function, self.scoping, self.global_aliases, &[])
-                {
-                    if matches!(
-                        semantic,
-                        WasmImportHandlerSemantic::TableInitializerOnly { .. }
-                    ) {
-                        self.shapes.push(handler_shape(
-                            self.scoping,
-                            assignment,
-                            import_module,
-                            import_name,
-                            semantic,
-                            initialization_witnesses,
-                        ));
-                    }
-                }
+            )
+        {
+            *self
+                .assignment_counts
+                .entry((import_module.map(str::to_string), import_name.to_string()))
+                .or_default() += 1;
+            if let Some((semantic, initialization_witnesses)) =
+                analyze_import_handler(function, self.scoping, self.global_aliases, &[])
+                && matches!(
+                    semantic,
+                    WasmImportHandlerSemantic::TableInitializerOnly { .. }
+                )
+            {
+                self.shapes.push(handler_shape(
+                    self.scoping,
+                    assignment,
+                    import_module,
+                    import_name,
+                    semantic,
+                    initialization_witnesses,
+                ));
             }
         }
         walk::walk_assignment_expression(self, assignment);

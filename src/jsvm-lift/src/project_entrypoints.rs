@@ -64,10 +64,10 @@ impl<'a> NavigationIndex<'a> {
         for unit in &js_units {
             // Inline script bodies share their document URL but must not be treated
             // as importable modules at that URL.
-            if string(unit, "origin") != Some("inline_script") {
-                if let Some(url) = string(unit, "url") {
-                    by_url.entry(url).or_default().push(unit);
-                }
+            if string(unit, "origin") != Some("inline_script")
+                && let Some(url) = string(unit, "url")
+            {
+                by_url.entry(url).or_default().push(unit);
             }
             if let Some(raw) = string(unit, "raw_path") {
                 by_raw.insert(raw, unit);
@@ -240,10 +240,10 @@ impl<'a> NavigationIndex<'a> {
         let mut discovered = BTreeSet::<&str>::new();
         budget.consume(u64::try_from(roots.len())?)?;
         for &root in roots {
-            if let Some(raw) = string(root, "raw_path") {
-                if discovered.insert(raw) {
-                    queue.push_back((root, raw, root_reason.to_owned()));
-                }
+            if let Some(raw) = string(root, "raw_path")
+                && discovered.insert(raw)
+            {
+                queue.push_back((root, raw, root_reason.to_owned()));
             }
         }
         while let Some((unit, raw, why)) = queue.pop_front() {

@@ -248,24 +248,22 @@ impl<'r> ResponseEvidenceIndex<'r> {
                     .push(resource);
                 if resource.get("body_present").and_then(Value::as_bool) == Some(true)
                     && resource.get("body_complete").and_then(Value::as_bool) == Some(true)
-                {
-                    if let (Some(digest), Some(id)) =
+                    && let (Some(digest), Some(id)) =
                         (digest, resource.get("id").and_then(Value::as_u64))
-                    {
-                        wasm_resources
-                            .entry((url, digest.to_owned()))
-                            .or_default()
-                            .push(id);
-                    }
-                }
-            }
-            if text(resource.get("kind")) == Some("javascript") {
-                if let (Some(url), Some(id)) = (url, resource.get("id").and_then(Value::as_u64)) {
-                    js_resources_by_url
-                        .entry(url.to_owned())
+                {
+                    wasm_resources
+                        .entry((url, digest.to_owned()))
                         .or_default()
                         .push(id);
                 }
+            }
+            if text(resource.get("kind")) == Some("javascript")
+                && let (Some(url), Some(id)) = (url, resource.get("id").and_then(Value::as_u64))
+            {
+                js_resources_by_url
+                    .entry(url.to_owned())
+                    .or_default()
+                    .push(id);
             }
         }
 
@@ -277,10 +275,9 @@ impl<'r> ResponseEvidenceIndex<'r> {
             };
             if is_wasm_response(row.get("url"), row.get("mimeType"))
                 && response_body_expected(row.get("method"), row.get("status"))
+                && let Some(url) = text(row.get("url"))
             {
-                if let Some(url) = text(row.get("url")) {
-                    *cdp_wasm_counts.entry(url.to_owned()).or_default() += 1;
-                }
+                *cdp_wasm_counts.entry(url.to_owned()).or_default() += 1;
             }
         }
         Ok(Self {
@@ -387,15 +384,15 @@ impl<'r> ResponseEvidenceIndex<'r> {
         let mut runtime_path = None;
         let mut initiator_resource_ids = Vec::new();
         if let Some(primary_object) = primary.as_ref().and_then(Value::as_object) {
-            if let Some(script_id) = text(primary_object.get("script_id")) {
-                if let Some(session) = session {
-                    runtime_digest = runtime_scripts.digests.get(session, script_id);
-                    if runtime_digest.is_some() {
-                        runtime_path = runtime_scripts
-                            .paths
-                            .get(session, script_id)
-                            .and_then(Option::as_deref);
-                    }
+            if let Some(script_id) = text(primary_object.get("script_id"))
+                && let Some(session) = session
+            {
+                runtime_digest = runtime_scripts.digests.get(session, script_id);
+                if runtime_digest.is_some() {
+                    runtime_path = runtime_scripts
+                        .paths
+                        .get(session, script_id)
+                        .and_then(Option::as_deref);
                 }
             }
             if let Some(primary_url) = text(primary_object.get("url")) {

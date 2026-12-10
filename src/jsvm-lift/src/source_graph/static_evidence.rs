@@ -206,10 +206,10 @@ fn link_api_targets(
             string_field(row, "method_status"),
             Some("invalid" | "conditional")
         )
+        && let Some(url) = string_field(row, "url")
     {
-        if let Some(url) = string_field(row, "url") {
-            for target in graph.targets_for(url, budget)? {
-                graph.add_edge(
+        for target in graph.targets_for(url, budget)? {
+            graph.add_edge(
                     node_id,
                     &target,
                     "api_target",
@@ -220,7 +220,6 @@ fn link_api_targets(
                         "standard_browser_api_semantics_required":bool_field(row,"standard_browser_api_semantics_required"),
                     }),
                 )?;
-            }
         }
     }
     Ok(())
@@ -315,10 +314,10 @@ pub(super) fn seed_browser_api_callsites(
 
     for (key, node_id) in forwarded_sites {
         budget.checkpoint()?;
-        if let Some(targets) = direct_sites.get(&key) {
-            if let [target] = targets.as_slice() {
-                graph.add_edge(&node_id, target, "api_forwarded_invocation", json!({}))?;
-            }
+        if let Some(targets) = direct_sites.get(&key)
+            && let [target] = targets.as_slice()
+        {
+            graph.add_edge(&node_id, target, "api_forwarded_invocation", json!({}))?;
         }
     }
 

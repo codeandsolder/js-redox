@@ -99,24 +99,24 @@ fn print_decoder_header(
     let mut canonical_width = None;
     let mut width_score = None;
     let mut candidate_top_scoring = false;
-    if let Some(builder) = builder {
-        if let Some(hints) = builder.get("width_hints").and_then(Value::as_array) {
-            let top_score = hints
+    if let Some(builder) = builder
+        && let Some(hints) = builder.get("width_hints").and_then(Value::as_array)
+    {
+        let top_score = hints
+            .iter()
+            .filter_map(|hint| hint.get("score").and_then(Value::as_i64))
+            .max();
+        if let Some(top_score) = top_score {
+            canonical_width = hints
                 .iter()
-                .filter_map(|hint| hint.get("score").and_then(Value::as_i64))
-                .max();
-            if let Some(top_score) = top_score {
-                canonical_width = hints
-                    .iter()
-                    .filter(|hint| hint.get("score").and_then(Value::as_i64) == Some(top_score))
-                    .filter_map(|hint| hint.get("width").and_then(Value::as_u64))
-                    .min();
-                for hint in hints {
-                    if hint.get("width").and_then(Value::as_u64) == Some(width) {
-                        width_score = hint.get("score").and_then(Value::as_i64);
-                        candidate_top_scoring = width_score == Some(top_score);
-                        break;
-                    }
+                .filter(|hint| hint.get("score").and_then(Value::as_i64) == Some(top_score))
+                .filter_map(|hint| hint.get("width").and_then(Value::as_u64))
+                .min();
+            for hint in hints {
+                if hint.get("width").and_then(Value::as_u64) == Some(width) {
+                    width_score = hint.get("score").and_then(Value::as_i64);
+                    candidate_top_scoring = width_score == Some(top_score);
+                    break;
                 }
             }
         }

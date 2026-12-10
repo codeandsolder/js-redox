@@ -89,10 +89,9 @@ fn declared_charset(resource: Option<&Value>) -> Option<String> {
                 .get("name")
                 .and_then(Value::as_str)
                 .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
+                && let Some(value) = header.get("value").and_then(Value::as_str)
             {
-                if let Some(value) = header.get("value").and_then(Value::as_str) {
-                    candidates.push(value);
-                }
+                candidates.push(value);
             }
         }
     }

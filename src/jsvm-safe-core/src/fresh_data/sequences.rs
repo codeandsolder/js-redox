@@ -54,11 +54,11 @@ impl SequenceBuilder {
     }
 
     fn push(&mut self, element: Element, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
-        if self.complete {
-            if let Some(elements) = &mut self.elements {
-                budget.consume(1)?;
-                elements.push(element);
-            }
+        if self.complete
+            && let Some(elements) = &mut self.elements
+        {
+            budget.consume(1)?;
+            elements.push(element);
         }
         Ok(())
     }

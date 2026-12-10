@@ -101,12 +101,11 @@ struct Definitions<'s> {
 }
 impl<'a> Visit<'a> for Definitions<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
-            if let Some((key, def)) =
+        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init)
+            && let Some((key, def)) =
                 defined_callable(init, id.name.to_string(), id.symbol_id.get(), false)
-            {
-                self.functions.insert(key, def);
-            }
+        {
+            self.functions.insert(key, def);
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -125,30 +124,30 @@ impl<'a> Visit<'a> for Definitions<'_> {
                 }
                 _ => None,
             };
-            if let Some((label, symbol, member)) = target {
-                if let Some((key, mut def)) = defined_callable(&it.right, label, symbol, member) {
-                    // `let fn; fn = expression` has one expected resolved
-                    // write: the assignment establishing the function itself.
-                    def.initialized_by_assignment = !member;
-                    self.functions.insert(key, def);
-                }
+            if let Some((label, symbol, member)) = target
+                && let Some((key, mut def)) = defined_callable(&it.right, label, symbol, member)
+            {
+                // `let fn; fn = expression` has one expected resolved
+                // write: the assignment establishing the function itself.
+                def.initialized_by_assignment = !member;
+                self.functions.insert(key, def);
             }
         }
         walk::walk_assignment_expression(self, it);
     }
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        if function.is_declaration() {
-            if let Some(id) = &function.id {
-                self.functions.insert(
-                    key(function.span),
-                    definition(
-                        &function.params,
-                        id.name.to_string(),
-                        id.symbol_id.get(),
-                        false,
-                    ),
-                );
-            }
+        if function.is_declaration()
+            && let Some(id) = &function.id
+        {
+            self.functions.insert(
+                key(function.span),
+                definition(
+                    &function.params,
+                    id.name.to_string(),
+                    id.symbol_id.get(),
+                    false,
+                ),
+            );
         }
         walk::walk_function(self, function, flags);
     }
@@ -326,17 +325,16 @@ impl<'a> Visit<'a> for AliasCollector<'_> {
                     .reference_id
                     .get()
                     .and_then(|reference| self.scoping.get_reference(reference).symbol_id());
-                if let (Some(alias), Some(target)) = (id.symbol_id.get(), target) {
-                    if alias != target
-                        && self.scoping.symbol_redeclarations(alias).is_empty()
-                        && !self
-                            .scoping
-                            .get_resolved_reference_ids(alias)
-                            .iter()
-                            .any(|reference| self.scoping.get_reference(*reference).is_write())
-                    {
-                        self.aliases.insert(alias, target);
-                    }
+                if let (Some(alias), Some(target)) = (id.symbol_id.get(), target)
+                    && alias != target
+                    && self.scoping.symbol_redeclarations(alias).is_empty()
+                    && !self
+                        .scoping
+                        .get_resolved_reference_ids(alias)
+                        .iter()
+                        .any(|reference| self.scoping.get_reference(*reference).is_write())
+                {
+                    self.aliases.insert(alias, target);
                 }
             }
         }
@@ -353,16 +351,15 @@ struct CallPropertyWrites<'s> {
 
 impl CallPropertyWrites<'_> {
     fn mark_member(&mut self, member: &oxc_ast::ast::StaticMemberExpression<'_>) {
-        if !member.optional && member.property.name == "call" {
-            if let Expression::Identifier(id) = unparen(&member.object) {
-                if let Some(symbol) = id
-                    .reference_id
-                    .get()
-                    .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-                {
-                    self.assigned.insert(symbol);
-                }
-            }
+        if !member.optional
+            && member.property.name == "call"
+            && let Expression::Identifier(id) = unparen(&member.object)
+            && let Some(symbol) = id
+                .reference_id
+                .get()
+                .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+        {
+            self.assigned.insert(symbol);
         }
     }
 }
@@ -376,10 +373,10 @@ impl<'a> Visit<'a> for CallPropertyWrites<'_> {
     }
 
     fn visit_unary_expression(&mut self, expression: &oxc_ast::ast::UnaryExpression<'a>) {
-        if expression.operator.as_str() == "delete" {
-            if let Expression::StaticMemberExpression(member) = unparen(&expression.argument) {
-                self.mark_member(member);
-            }
+        if expression.operator.as_str() == "delete"
+            && let Expression::StaticMemberExpression(member) = unparen(&expression.argument)
+        {
+            self.mark_member(member);
         }
         walk::walk_unary_expression(self, expression);
     }
@@ -491,20 +488,17 @@ impl Calls<'_> {
                     .then(|| arg.as_expression())
                     .flatten()
                     .map(unparen)
-                {
-                    if let Some(symbol) = value
+                    && let Some(symbol) = value
                         .reference_id
                         .get()
                         .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
-                    {
-                        if let Some(original) = self.original_symbol(symbol) {
-                            forward = stable_parameter_index(
-                                self.scoping,
-                                original,
-                                origin_definition.params.iter().map(|(_, symbol)| *symbol),
-                            );
-                        }
-                    }
+                    && let Some(original) = self.original_symbol(symbol)
+                {
+                    forward = stable_parameter_index(
+                        self.scoping,
+                        original,
+                        origin_definition.params.iter().map(|(_, symbol)| *symbol),
+                    );
                 }
                 ArgumentLink {
                     expression: fragment(self.source, arg_span).to_owned(),
@@ -987,10 +981,10 @@ fn stable_function_symbols(
     let mut symbols = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();
     for (key, def) in defs {
-        if let Some(symbol) = def.symbol {
-            if symbols.insert(symbol, *key).is_some() {
-                ambiguous.insert(symbol);
-            }
+        if let Some(symbol) = def.symbol
+            && symbols.insert(symbol, *key).is_some()
+        {
+            ambiguous.insert(symbol);
         }
     }
     for symbol in ambiguous {
@@ -1022,10 +1016,10 @@ fn expand_aliases(
     for _ in 0..aliases.len() {
         let mut grew = false;
         for (alias, target) in aliases {
-            if let Some(&key) = expanded.get(target) {
-                if expanded.insert(*alias, key).is_none() {
-                    grew = true;
-                }
+            if let Some(&key) = expanded.get(target)
+                && expanded.insert(*alias, key).is_none()
+            {
+                grew = true;
             }
         }
         if !grew {

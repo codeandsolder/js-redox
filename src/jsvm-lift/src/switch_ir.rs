@@ -482,13 +482,13 @@ fn split_effects(source: &str) -> Vec<String> {
 
     let mut out = Vec::new();
     for statement in statements {
-        if let Statement::ExpressionStatement(es) = statement {
-            if let Expression::SequenceExpression(seq) = &es.expression {
-                for expr in &seq.expressions {
-                    out.push(fragment(source, expr.span().start, expr.span().end));
-                }
-                continue;
+        if let Statement::ExpressionStatement(es) = statement
+            && let Expression::SequenceExpression(seq) = &es.expression
+        {
+            for expr in &seq.expressions {
+                out.push(fragment(source, expr.span().start, expr.span().end));
             }
+            continue;
         }
         out.push(fragment(
             source,

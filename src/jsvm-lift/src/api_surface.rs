@@ -168,26 +168,26 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
                     .and_then(direct_reference_id);
                 Some((bound, receiver_ref))
             });
-        if let Some((callable, Some(reference_id))) = resolved {
-            if callable.kind == ApiKind::XhrOpen
-                && !callable
-                    .dispatch_dependencies()
-                    .iter()
-                    .any(|key| self.mutations.any(key))
-                && !self.mutations.any("xhr")
-                && !self.mutations.any("xhr_open_method")
-            {
-                self.refs.insert(reference_id);
-            }
+        if let Some((callable, Some(reference_id))) = resolved
+            && callable.kind == ApiKind::XhrOpen
+            && !callable
+                .dispatch_dependencies()
+                .iter()
+                .any(|key| self.mutations.any(key))
+            && !self.mutations.any("xhr")
+            && !self.mutations.any("xhr_open_method")
+        {
+            self.refs.insert(reference_id);
         }
         walk::walk_call_expression(self, call);
     }
 
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
-        if !member.optional && safe_xhr_member_name(member.property.name.as_str()) {
-            if let Some(reference_id) = direct_reference_id(&member.object) {
-                self.refs.insert(reference_id);
-            }
+        if !member.optional
+            && safe_xhr_member_name(member.property.name.as_str())
+            && let Some(reference_id) = direct_reference_id(&member.object)
+        {
+            self.refs.insert(reference_id);
         }
         walk::walk_static_member_expression(self, member);
     }
@@ -197,10 +197,9 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
             && static_string(&member.expression, self.scoping, self.constants)
                 .as_deref()
                 .is_some_and(safe_xhr_member_name)
+            && let Some(reference_id) = direct_reference_id(&member.object)
         {
-            if let Some(reference_id) = direct_reference_id(&member.object) {
-                self.refs.insert(reference_id);
-            }
+            self.refs.insert(reference_id);
         }
         walk::walk_computed_member_expression(self, member);
     }
@@ -466,10 +465,11 @@ impl SinkMutations {
                         affected.push(family.to_owned());
                     }
                 }
-                if let [Some(array), Some(prototype), None] = normalized {
-                    if array == "Array" && prototype == "prototype" {
-                        affected.push("rest_iterator".to_owned());
-                    }
+                if let [Some(array), Some(prototype), None] = normalized
+                    && array == "Array"
+                    && prototype == "prototype"
+                {
+                    affected.push("rest_iterator".to_owned());
                 }
                 if let [key] = normalized {
                     if let Some(key) = key {
@@ -479,12 +479,13 @@ impl SinkMutations {
                     }
                 }
                 for &(family, target) in OWN_DISPATCH_TARGETS {
-                    if let Some((key, object)) = normalized.split_last() {
-                        if object.len() == target.len() && mutation_prefix_matches(object, target) {
-                            for &operation in DISPATCH_MEMBERS {
-                                if key.as_deref().is_none_or(|key| key == operation) {
-                                    affected.push(format!("{family}_{operation}"));
-                                }
+                    if let Some((key, object)) = normalized.split_last()
+                        && object.len() == target.len()
+                        && mutation_prefix_matches(object, target)
+                    {
+                        for &operation in DISPATCH_MEMBERS {
+                            if key.as_deref().is_none_or(|key| key == operation) {
+                                affected.push(format!("{family}_{operation}"));
                             }
                         }
                     }

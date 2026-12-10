@@ -180,19 +180,19 @@ impl<'s> Scanner<'s> {
         let Some(detected) = detect_push_builder(self.source, call) else {
             return;
         };
-        if let Some(name) = &detected.receiver_ident {
-            if let Some(current) = self.stack.last_mut() {
-                current.push_builder_vars.insert(name.clone());
-                current.push_builder_sites.insert(
-                    name.clone(),
-                    BuilderSite {
-                        start: detected.candidate.start,
-                        end: detected.candidate.end,
-                        arguments: detected.candidate.arguments,
-                        width_hints: detected.candidate.width_hints.clone(),
-                    },
-                );
-            }
+        if let Some(name) = &detected.receiver_ident
+            && let Some(current) = self.stack.last_mut()
+        {
+            current.push_builder_vars.insert(name.clone());
+            current.push_builder_sites.insert(
+                name.clone(),
+                BuilderSite {
+                    start: detected.candidate.start,
+                    end: detected.candidate.end,
+                    arguments: detected.candidate.arguments,
+                    width_hints: detected.candidate.width_hints.clone(),
+                },
+            );
         }
         self.push_builders.push(detected.candidate);
     }
@@ -251,10 +251,9 @@ impl<'s> Scanner<'s> {
                 .elements
                 .iter()
                 .all(|el| matches!(el, ArrayExpressionElement::NumericLiteral(_)))
+                && let Some(cur) = self.stack.last_mut()
             {
-                if let Some(cur) = self.stack.last_mut() {
-                    cur.local_numeric_array_lengths.push(n);
-                }
+                cur.local_numeric_array_lengths.push(n);
             }
 
             if let Some(candidate) = detect_array_handler_table(self.source, arr) {
@@ -453,17 +452,17 @@ impl<'a> Visit<'a> for Scanner<'_> {
             };
 
         if let Some(current) = self.stack.last_mut() {
-            if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &declarator.id {
-                if let Some(init) = &declarator.init {
-                    let name = id.name.to_string();
-                    current
-                        .vars
-                        .insert(name.clone(), expression_evidence(self.source, init));
-                    if let Some(rhs) = expr_ident(init) {
-                        current.aliases.insert(name.clone(), rhs.to_string());
-                    } else {
-                        current.aliases.remove(&name);
-                    }
+            if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &declarator.id
+                && let Some(init) = &declarator.init
+            {
+                let name = id.name.to_string();
+                current
+                    .vars
+                    .insert(name.clone(), expression_evidence(self.source, init));
+                if let Some(rhs) = expr_ident(init) {
+                    current.aliases.insert(name.clone(), rhs.to_string());
+                } else {
+                    current.aliases.remove(&name);
                 }
             }
             if let Some((name, access)) = fetched_access {
@@ -497,15 +496,15 @@ impl<'a> Visit<'a> for Scanner<'_> {
                     .push(expression_evidence(self.source, &member.expression));
             }
         }
-        if is_function_ctor {
-            if let Some(candidate) = detect_function_constructor(
+        if is_function_ctor
+            && let Some(candidate) = detect_function_constructor(
                 "Function",
                 call.span.start,
                 call.span.end,
                 &call.arguments,
-            ) {
-                self.embedded_code.push(candidate);
-            }
+            )
+        {
+            self.embedded_code.push(candidate);
         }
         walk::walk_call_expression(self, call);
     }
@@ -517,15 +516,13 @@ impl<'a> Visit<'a> for Scanner<'_> {
         if matches!(
             &expression.callee,
             Expression::Identifier(id) if id.name.as_str() == "Function"
+        ) && let Some(candidate) = detect_function_constructor(
+            "new Function",
+            expression.span.start,
+            expression.span.end,
+            &expression.arguments,
         ) {
-            if let Some(candidate) = detect_function_constructor(
-                "new Function",
-                expression.span.start,
-                expression.span.end,
-                &expression.arguments,
-            ) {
-                self.embedded_code.push(candidate);
-            }
+            self.embedded_code.push(candidate);
         }
         walk::walk_new_expression(self, expression);
     }
@@ -583,17 +580,18 @@ impl<'a> Visit<'a> for Scanner<'_> {
 
         if let Some(current) = self.stack.last_mut() {
             current.m.binary_exprs += 1;
-            if let Some((name, mask)) = bit_mask {
-                if mask.is_power_of_two() && mask <= (1u64 << 32) {
-                    current
-                        .bit_masks
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(mask);
-                    let resolved = resolve_alias(&name, &current.aliases);
-                    if resolved != name {
-                        current.bit_masks.entry(resolved).or_default().insert(mask);
-                    }
+            if let Some((name, mask)) = bit_mask
+                && mask.is_power_of_two()
+                && mask <= (1u64 << 32)
+            {
+                current
+                    .bit_masks
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(mask);
+                let resolved = resolve_alias(&name, &current.aliases);
+                if resolved != name {
+                    current.bit_masks.entry(resolved).or_default().insert(mask);
                 }
             }
         }

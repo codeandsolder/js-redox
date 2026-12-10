@@ -62,14 +62,12 @@ struct StaticArrayReadCollector {
 
 impl<'a> Visit<'a> for StaticArrayReadCollector {
     fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
-        if !member.optional {
-            if let (Expression::Identifier(identifier), Some(index)) =
+        if !member.optional
+            && let (Expression::Identifier(identifier), Some(index)) =
                 (&member.object, static_array_index(&member.expression))
-            {
-                if let Some(reference_id) = identifier.reference_id.get() {
-                    self.references.insert(reference_id, index);
-                }
-            }
+            && let Some(reference_id) = identifier.reference_id.get()
+        {
+            self.references.insert(reference_id, index);
         }
         walk::walk_computed_member_expression(self, member);
     }

@@ -144,35 +144,33 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Some(name) = Self::callee_ident(&it.callee) {
-            if matches!(name.as_str(), "require" | "importScripts") {
-                if let Some(specifier) = it.arguments.first().and_then(Self::literal_arg) {
-                    self.push(
-                        if name == "require" {
-                            "require"
-                        } else {
-                            "import_scripts"
-                        },
-                        specifier,
-                        it.span.start,
-                        it.span.end,
-                    );
-                }
-            }
+        if let Some(name) = Self::callee_ident(&it.callee)
+            && matches!(name.as_str(), "require" | "importScripts")
+            && let Some(specifier) = it.arguments.first().and_then(Self::literal_arg)
+        {
+            self.push(
+                if name == "require" {
+                    "require"
+                } else {
+                    "import_scripts"
+                },
+                specifier,
+                it.span.start,
+                it.span.end,
+            );
         }
 
         let callee = self.source_fragment(it.callee.span());
-        if callee == "navigator.serviceWorker.register"
-            || callee.ends_with(".serviceWorker.register")
+        if (callee == "navigator.serviceWorker.register"
+            || callee.ends_with(".serviceWorker.register"))
+            && let Some(specifier) = it.arguments.first().and_then(Self::literal_arg)
         {
-            if let Some(specifier) = it.arguments.first().and_then(Self::literal_arg) {
-                self.push(
-                    "service_worker_register",
-                    specifier,
-                    it.span.start,
-                    it.span.end,
-                );
-            }
+            self.push(
+                "service_worker_register",
+                specifier,
+                it.span.start,
+                it.span.end,
+            );
         }
 
         walk::walk_call_expression(self, it);
@@ -198,10 +196,10 @@ impl<'a> Visit<'a> for Collector<'_> {
                     .arguments
                     .get(1)
                     .is_some_and(|arg| self.source_fragment(arg.span()) == "import.meta.url");
-                if import_meta_base {
-                    if let Some(specifier) = it.arguments.first().and_then(Self::literal_arg) {
-                        self.push("module_url", specifier, it.span.start, it.span.end);
-                    }
+                if import_meta_base
+                    && let Some(specifier) = it.arguments.first().and_then(Self::literal_arg)
+                {
+                    self.push("module_url", specifier, it.span.start, it.span.end);
                 }
             }
         }

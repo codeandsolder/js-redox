@@ -58,13 +58,13 @@ pub(super) fn opaque_host_effect_memory_reads(
             if let Some(imported) = names.opaque_host_effect_import(*function_index) {
                 if let [slot, base, offset] = call_args {
                     let slot = unique_transparent_origin(body, *slot, 8);
-                    if memory_grow_base_slot(body, *base, names) == Some(slot) {
-                        if let Some(offset) = i32_const(body, *offset) {
-                            earlier_host_effects.insert(
-                                (unique_transparent_origin(body, *base, 8), offset),
-                                (value, *function_index, imported),
-                            );
-                        }
+                    if memory_grow_base_slot(body, *base, names) == Some(slot)
+                        && let Some(offset) = i32_const(body, *offset)
+                    {
+                        earlier_host_effects.insert(
+                            (unique_transparent_origin(body, *base, 8), offset),
+                            (value, *function_index, imported),
+                        );
                     }
                 }
                 continue;

@@ -4017,38 +4017,46 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn source_tree_emits_caller_oriented_argument_provenance() -> Result<()> {
+    fn source_tree_caller_fixture(
+        captured: &str,
+        original_source: &str,
+        entry: &str,
+        max_iterations: usize,
+    ) -> Result<(tempfile::TempDir, PathBuf, serde_json::Value)> {
         let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("captures");
-        let output = tmp.path().join("readable");
+        let input = tmp.path().join("handlers");
+        let output = tmp.path().join("tree");
         fs::create_dir_all(&input)?;
-        fs::write(
-            input.join("entry.js"),
-            "const capturedHandler=function(){return 1;};",
-        )?;
-        let source = tmp.path().join("original.js");
-        fs::write(
-            &source,
-            "function outer(){const deep=function(value){return value;};const Wd=function(a,b){return deep(b);};const api={};api.enter=function(J,Q){return new Wd(Q,J);};}",
-        )?;
+        fs::write(input.join("handler.js"), captured)?;
+        let original = tmp.path().join("original.js");
+        fs::write(&original, original_source)?;
         run_source_tree(SourceTreeArgs {
             input,
             output: output.clone(),
-            max_iterations: 8,
+            max_iterations,
             format_output: true,
-            context_source: Some(source),
+            context_source: Some(original),
             context_full_iterations: None,
             context_guarded_helpers: vec![],
             origin_source: None,
-            caller_view_entry: Some("enter".into()),
+            caller_view_entry: Some(entry.into()),
             observed_eval: Vec::new(),
             observed_direct: Vec::new(),
             observed_direct_bundle: Vec::new(),
         })?;
-        let folder = output.join("lexical-context");
-        let manifest: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(folder.join("context.json"))?)?;
+        let context = output.join("lexical-context");
+        let report = serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
+        Ok((tmp, context, report))
+    }
+
+    #[test]
+    fn source_tree_emits_caller_oriented_argument_provenance() -> Result<()> {
+        let (_tmp, folder, manifest) = source_tree_caller_fixture(
+            "const capturedHandler=function(){return 1;};",
+            "function outer(){const deep=function(value){return value;};const Wd=function(a,b){return deep(b);};const api={};api.enter=function(J,Q){return new Wd(Q,J);};}",
+            "enter",
+            8,
+        )?;
         assert_eq!(manifest["caller_view_count"], 1);
         assert_eq!(
             manifest["caller_views"][0]["paths"][0]["functions"],
@@ -4130,33 +4138,12 @@ mod tests {
 
     #[test]
     fn source_tree_propagates_a_literal_through_a_helper_without_literal_calls() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("handlers");
-        let output = tmp.path().join("tree");
-        fs::create_dir_all(&input)?;
-        fs::write(input.join("handler.js"), "const capturedHandler = () => 0;")?;
-        let original = tmp.path().join("original.js");
-        fs::write(
-            &original,
+        let (_tmp, context, info) = source_tree_caller_fixture(
+            "const capturedHandler = () => 0;",
             "const last=(selector,value)=>selector===5?value+1:value-1;             const middle=(forwarded,input)=>last(forwarded,input);             const api={};api.enter=(input)=>middle(5,input);",
+            "enter",
+            12,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: Some("enter".into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let context = output.join("lexical-context");
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
         let Some(rows) = info["graph_specializations"].as_array() else {
             return Err(anyhow::anyhow!("missing graph variants"));
         };
@@ -4181,35 +4168,14 @@ mod tests {
 
     #[test]
     fn source_tree_traces_function_call_wrapper_and_exposes_true_callee() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("handlers");
-        let output = tmp.path().join("tree");
-        fs::create_dir_all(&input)?;
-        fs::write(input.join("handler.js"), "const capturedHandler=()=>0;")?;
-        let original = tmp.path().join("original.js");
-        fs::write(
-            &original,
+        let (_tmp, context, info) = source_tree_caller_fixture(
+            "const capturedHandler=()=>0;",
             "const hV=(opcode,selector,flag)=>opcode===88&&selector===4&&flag?'YES':'NO';\
              const U6=(selector,flag)=>hV.call(this,88,selector,!!flag);\
              const api={};api.aoF_=()=>U6(4,1);",
+            "aoF_",
+            12,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: Some("aoF_".into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let context = output.join("lexical-context");
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
         let edges = info["caller_views"][0]["reachable_edges"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("no resolved call graph"))?;
@@ -4239,33 +4205,12 @@ mod tests {
 
     #[test]
     fn source_tree_computes_original_argument_expression_through_two_callers() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("handlers");
-        let output = tmp.path().join("tree");
-        fs::create_dir_all(&input)?;
-        fs::write(input.join("handler.js"), "const capturedHandler = () => 0;")?;
-        let original = tmp.path().join("original.js");
-        fs::write(
-            &original,
+        let (_tmp, context, info) = source_tree_caller_fixture(
+            "const capturedHandler = () => 0;",
             "const leaf=(selector,flag)=>selector===11?flag+1:flag-1;             const outer=(a,b)=>leaf((a|0)+(b|0),b>4);             const middle=(x,y)=>outer(x,y);             const api={};api.enter=()=>middle(4,7);",
+            "enter",
+            12,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: Some("enter".into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let context = output.join("lexical-context");
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
         let leaf = info["graph_specializations"]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["helper"] == "leaf"))

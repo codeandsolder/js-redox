@@ -206,10 +206,10 @@ impl<'a> Visit<'a> for ArgumentsBoxCollector {
             let ArrayExpressionElement::Identifier(value) = &array.elements[0] else {
                 continue;
             };
-            if value.name.as_str() == "arguments" {
-                if let Some(symbol) = identifier.symbol_id.get() {
-                    self.boxes.insert(symbol, declarator.span.start);
-                }
+            if value.name.as_str() == "arguments"
+                && let Some(symbol) = identifier.symbol_id.get()
+            {
+                self.boxes.insert(symbol, declarator.span.start);
             }
         }
         walk::walk_variable_declaration(self, declaration);
@@ -366,10 +366,10 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
         else {
             return;
         };
-        if let Some(declaration_start) = self.declarations.get(&symbol) {
-            if identifier.span.start < *declaration_start {
-                self.valid = false;
-            }
+        if let Some(declaration_start) = self.declarations.get(&symbol)
+            && identifier.span.start < *declaration_start
+        {
+            self.valid = false;
         }
     }
 
@@ -379,10 +379,11 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
         }) {
             self.valid = false;
         }
-        if let Some((root, path)) = expression_access_path(self.scoping, &assignment.right) {
-            if self.boxes.contains(&root) && path.is_empty() {
-                self.valid = false;
-            }
+        if let Some((root, path)) = expression_access_path(self.scoping, &assignment.right)
+            && self.boxes.contains(&root)
+            && path.is_empty()
+        {
+            self.valid = false;
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -426,12 +427,11 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
     }
 
     fn visit_return_statement(&mut self, statement: &oxc_ast::ast::ReturnStatement<'a>) {
-        if let Some(expression) = &statement.argument {
-            if expression_access_path(self.scoping, expression)
+        if let Some(expression) = &statement.argument
+            && expression_access_path(self.scoping, expression)
                 .is_some_and(|(root, path)| self.boxes.contains(&root) && path.is_empty())
-            {
-                self.valid = false;
-            }
+        {
+            self.valid = false;
         }
         walk::walk_return_statement(self, statement);
     }
@@ -1089,94 +1089,89 @@ impl<'a> Visit<'a> for HelperProbe<'_> {
         self.record_string_assignment(assignment);
 
         if assignment.operator.as_str() == "=" {
-            if self.branch_path.is_empty() {
-                if let Some(left_key) = assignment_target_key(self.scoping, &assignment.left) {
-                    if let Expression::CallExpression(call) = &assignment.right {
-                        if is_resolver_call(self.scoping, call, &self.parameters, &self.boxes) {
-                            self.owner_keys.insert(left_key.clone());
-                        }
-                    }
-                    if selected_target_rhs(
-                        self.scoping,
-                        &assignment.right,
-                        &self.parameters,
-                        &self.boxes,
-                        &self.owner_keys,
-                    ) {
-                        self.target_keys
-                            .entry(left_key)
-                            .or_insert(assignment.span.start);
-                    }
+            if self.branch_path.is_empty()
+                && let Some(left_key) = assignment_target_key(self.scoping, &assignment.left)
+            {
+                if let Expression::CallExpression(call) = &assignment.right
+                    && is_resolver_call(self.scoping, call, &self.parameters, &self.boxes)
+                {
+                    self.owner_keys.insert(left_key.clone());
+                }
+                if selected_target_rhs(
+                    self.scoping,
+                    &assignment.right,
+                    &self.parameters,
+                    &self.boxes,
+                    &self.owner_keys,
+                ) {
+                    self.target_keys
+                        .entry(left_key)
+                        .or_insert(assignment.span.start);
                 }
             }
 
-            if let Some((object, property)) = assignment_member_parts(&assignment.left) {
-                if argument_index_expr(self.scoping, property, &self.parameters, &self.boxes)
+            if let Some((object, property)) = assignment_member_parts(&assignment.left)
+                && argument_index_expr(self.scoping, property, &self.parameters, &self.boxes)
                     == Some(4)
-                {
-                    if let Some(target) = expr_key(self.scoping, object) {
-                        if forwarded_member(
+                && let Some(target) = expr_key(self.scoping, object)
+                && forwarded_member(
+                    self.scoping,
+                    &assignment.right,
+                    &target,
+                    &self.parameters,
+                    &self.boxes,
+                    2,
+                )
+            {
+                self.initialized_targets.push(KeyEvidence {
+                    key: target,
+                    path: self.branch_path.clone(),
+                    start: assignment.span.start,
+                });
+            }
+
+            if let AssignmentTarget::StaticMemberExpression(member) = &assignment.left
+                && !member.optional
+                && let (Some(descriptor), Expression::FunctionExpression(function)) =
+                    (expr_key(self.scoping, &member.object), &assignment.right)
+            {
+                for target in self.target_keys.keys() {
+                    let evidence = PairEvidence {
+                        left: descriptor.clone(),
+                        right: (*target).clone(),
+                        path: self.branch_path.clone(),
+                        start: assignment.span.start,
+                    };
+                    let forwarding = match member.property.name.as_str() {
+                        "set" => setter_forwards(
                             self.scoping,
-                            &assignment.right,
-                            &target,
+                            function,
+                            target,
                             &self.parameters,
                             &self.boxes,
-                            2,
-                        ) {
-                            self.initialized_targets.push(KeyEvidence {
-                                key: target,
-                                path: self.branch_path.clone(),
-                                start: assignment.span.start,
-                            });
+                            &self.budget,
+                        ),
+                        "get" => getter_forwards(
+                            self.scoping,
+                            function,
+                            target,
+                            &self.parameters,
+                            &self.boxes,
+                            &self.budget,
+                        ),
+                        _ => Ok(false),
+                    };
+                    match forwarding {
+                        Ok(true) if member.property.name.as_str() == "set" => {
+                            self.setter_pairs.push(evidence);
                         }
-                    }
-                }
-            }
-
-            if let AssignmentTarget::StaticMemberExpression(member) = &assignment.left {
-                if !member.optional {
-                    if let (Some(descriptor), Expression::FunctionExpression(function)) =
-                        (expr_key(self.scoping, &member.object), &assignment.right)
-                    {
-                        for target in self.target_keys.keys() {
-                            let evidence = PairEvidence {
-                                left: descriptor.clone(),
-                                right: (*target).clone(),
-                                path: self.branch_path.clone(),
-                                start: assignment.span.start,
-                            };
-                            let forwarding = match member.property.name.as_str() {
-                                "set" => setter_forwards(
-                                    self.scoping,
-                                    function,
-                                    target,
-                                    &self.parameters,
-                                    &self.boxes,
-                                    &self.budget,
-                                ),
-                                "get" => getter_forwards(
-                                    self.scoping,
-                                    function,
-                                    target,
-                                    &self.parameters,
-                                    &self.boxes,
-                                    &self.budget,
-                                ),
-                                _ => Ok(false),
-                            };
-                            match forwarding {
-                                Ok(true) if member.property.name.as_str() == "set" => {
-                                    self.setter_pairs.push(evidence);
-                                }
-                                Ok(true) if member.property.name.as_str() == "get" => {
-                                    self.getter_pairs.push(evidence);
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    self.budget_error = Some(error);
-                                    return;
-                                }
-                            }
+                        Ok(true) if member.property.name.as_str() == "get" => {
+                            self.getter_pairs.push(evidence);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.budget_error = Some(error);
+                            return;
                         }
                     }
                 }
@@ -1199,18 +1194,17 @@ impl<'a> Visit<'a> for HelperProbe<'_> {
                 &self.parameters,
                 &self.boxes,
             ) == Some(4)
-        {
-            if let (Some(target), Some(descriptor)) = (
+            && let (Some(target), Some(descriptor)) = (
                 argument_key(self.scoping, &call.arguments[0]),
                 argument_key(self.scoping, &call.arguments[2]),
-            ) {
-                self.define_pairs.push(PairEvidence {
-                    left: target,
-                    right: descriptor,
-                    path: self.branch_path.clone(),
-                    start: call.span.start,
-                });
-            }
+            )
+        {
+            self.define_pairs.push(PairEvidence {
+                left: target,
+                right: descriptor,
+                path: self.branch_path.clone(),
+                start: call.span.start,
+            });
         }
         walk::walk_call_expression(self, call);
     }
@@ -1273,66 +1267,64 @@ impl<'a> Visit<'a> for HelperCollector<'_> {
         if self.budget_error.is_some() {
             return;
         }
-        if !function.r#async && !function.generator {
-            if let (Some(identifier), Some(body), Some(parameters)) =
+        if !function.r#async
+            && !function.generator
+            && let (Some(identifier), Some(body), Some(parameters)) =
                 (&function.id, &function.body, parameter_symbols(function))
-            {
-                if parameters.len() == 5 {
-                    if let Some(symbol) = identifier.symbol_id.get() {
-                        let boxes = match argument_boxes_budgeted(body, &self.budget) {
-                            Ok(boxes) => boxes,
-                            Err(error) => {
-                                self.budget_error = Some(error);
-                                return;
-                            }
-                        };
-                        let stable = match argument_roles_are_stable_budgeted(
-                            self.scoping,
-                            body,
-                            &parameters,
-                            &boxes,
-                            &self.budget,
-                        ) {
-                            Ok(stable) => stable,
-                            Err(error) => {
-                                self.budget_error = Some(error);
-                                return;
-                            }
-                        };
-                        if !stable {
-                            walk::walk_function(self, function, flags);
-                            return;
-                        }
-                        let mut probe = HelperProbe {
-                            scoping: self.scoping,
-                            parameters,
-                            boxes,
-                            owner_keys: HashSet::new(),
-                            target_keys: HashMap::new(),
-                            initialized_targets: Vec::new(),
-                            setter_pairs: Vec::new(),
-                            getter_pairs: Vec::new(),
-                            define_pairs: Vec::new(),
-                            strings: HashMap::new(),
-                            branch_path: Vec::new(),
-                            budget: self.budget.clone(),
-                            poller: BudgetPoller::new(&self.budget, 256),
-                            budget_error: None,
-                        };
-                        probe.visit_function_body(body);
-                        if let Err(error) = probe.poller.finish() {
-                            self.budget_error = Some(error);
-                            return;
-                        }
-                        if let Some(error) = probe.budget_error.take() {
-                            self.budget_error = Some(error);
-                            return;
-                        }
-                        if probe.proven() {
-                            self.helpers.insert(symbol);
-                        }
-                    }
+            && parameters.len() == 5
+            && let Some(symbol) = identifier.symbol_id.get()
+        {
+            let boxes = match argument_boxes_budgeted(body, &self.budget) {
+                Ok(boxes) => boxes,
+                Err(error) => {
+                    self.budget_error = Some(error);
+                    return;
                 }
+            };
+            let stable = match argument_roles_are_stable_budgeted(
+                self.scoping,
+                body,
+                &parameters,
+                &boxes,
+                &self.budget,
+            ) {
+                Ok(stable) => stable,
+                Err(error) => {
+                    self.budget_error = Some(error);
+                    return;
+                }
+            };
+            if !stable {
+                walk::walk_function(self, function, flags);
+                return;
+            }
+            let mut probe = HelperProbe {
+                scoping: self.scoping,
+                parameters,
+                boxes,
+                owner_keys: HashSet::new(),
+                target_keys: HashMap::new(),
+                initialized_targets: Vec::new(),
+                setter_pairs: Vec::new(),
+                getter_pairs: Vec::new(),
+                define_pairs: Vec::new(),
+                strings: HashMap::new(),
+                branch_path: Vec::new(),
+                budget: self.budget.clone(),
+                poller: BudgetPoller::new(&self.budget, 256),
+                budget_error: None,
+            };
+            probe.visit_function_body(body);
+            if let Err(error) = probe.poller.finish() {
+                self.budget_error = Some(error);
+                return;
+            }
+            if let Some(error) = probe.budget_error.take() {
+                self.budget_error = Some(error);
+                return;
+            }
+            if probe.proven() {
+                self.helpers.insert(symbol);
             }
         }
         walk::walk_function(self, function, flags);
@@ -1605,10 +1597,9 @@ impl<'a> Visit<'a> for ParameterReferenceCollector<'_, '_> {
             .parameters
             .iter()
             .position(|parameter| *parameter == symbol)
+            && let Ok(index) = u32::try_from(index)
         {
-            if let Ok(index) = u32::try_from(index) {
-                self.arguments.insert(index);
-            }
+            self.arguments.insert(index);
         }
     }
     fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
@@ -1657,54 +1648,45 @@ impl<'a> Visit<'a> for RegistryWriteCollector<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let AssignmentTarget::ComputedMemberExpression(member) = &assignment.left {
-                if !member.optional {
-                    if let (Some((receiver_argument, registry_path)), Some(key_argument)) = (
-                        parameter_member_path(
-                            self.scoping,
-                            &member.object,
-                            self.parameters,
-                            self.boxes,
-                        ),
-                        argument_index_expr(
-                            self.scoping,
-                            &member.expression,
-                            self.parameters,
-                            self.boxes,
-                        ),
-                    ) {
-                        let mut references = match parameter_references_budgeted(
-                            self.scoping,
-                            &assignment.right,
-                            self.parameters,
-                            &self.budget,
-                        ) {
-                            Ok(references) => references,
-                            Err(error) => {
-                                self.budget_error = Some(error);
-                                return;
-                            }
-                        };
-                        references.remove(&receiver_argument);
-                        references.remove(&key_argument);
-                        if references.len() == 1 {
-                            if let Some(value_argument) = references.iter().next().copied() {
-                                if value_argument != receiver_argument
-                                    && value_argument != key_argument
-                                {
-                                    self.proofs.push(RegistryForwarderProof {
-                                        receiver_argument,
-                                        key_argument,
-                                        value_argument,
-                                        registry_path,
-                                        registry_key_confined: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
+        if assignment.operator.is_assign()
+            && let AssignmentTarget::ComputedMemberExpression(member) = &assignment.left
+            && !member.optional
+            && let (Some((receiver_argument, registry_path)), Some(key_argument)) = (
+                parameter_member_path(self.scoping, &member.object, self.parameters, self.boxes),
+                argument_index_expr(
+                    self.scoping,
+                    &member.expression,
+                    self.parameters,
+                    self.boxes,
+                ),
+            )
+        {
+            let mut references = match parameter_references_budgeted(
+                self.scoping,
+                &assignment.right,
+                self.parameters,
+                &self.budget,
+            ) {
+                Ok(references) => references,
+                Err(error) => {
+                    self.budget_error = Some(error);
+                    return;
                 }
+            };
+            references.remove(&receiver_argument);
+            references.remove(&key_argument);
+            if references.len() == 1
+                && let Some(value_argument) = references.iter().next().copied()
+                && value_argument != receiver_argument
+                && value_argument != key_argument
+            {
+                self.proofs.push(RegistryForwarderProof {
+                    receiver_argument,
+                    key_argument,
+                    value_argument,
+                    registry_path,
+                    registry_key_confined: false,
+                });
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -1941,11 +1923,11 @@ impl<'c, R: RegistryFunctionProofResolver> RegistryFunctionCollector<'c, R> {
         if !self.resolver.should_prove(symbol) || self.budget_error.is_some() {
             return;
         }
-        if R::CHECKPOINT_PER_FUNCTION {
-            if let Err(error) = self.budget.checkpoint() {
-                self.budget_error = Some(error);
-                return;
-            }
+        if R::CHECKPOINT_PER_FUNCTION
+            && let Err(error) = self.budget.checkpoint()
+        {
+            self.budget_error = Some(error);
+            return;
         }
         match self
             .resolver
@@ -1960,10 +1942,10 @@ impl<'c, R: RegistryFunctionProofResolver> RegistryFunctionCollector<'c, R> {
                 return;
             }
         }
-        if R::CHECKPOINT_PER_FUNCTION {
-            if let Err(error) = self.budget.checkpoint() {
-                self.budget_error = Some(error);
-            }
+        if R::CHECKPOINT_PER_FUNCTION
+            && let Err(error) = self.budget.checkpoint()
+        {
+            self.budget_error = Some(error);
         }
     }
 }
@@ -2145,54 +2127,44 @@ impl<'a> Visit<'a> for RegistryDelegateProbe<'_, '_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(delegate) = self.known.get(&symbol) {
-                        let mapped = [
-                            delegate.receiver_argument,
-                            delegate.key_argument,
-                            delegate.value_argument,
-                        ]
-                        .map(|role| {
-                            usize::try_from(role)
-                                .ok()
-                                .and_then(|index| call.arguments.get(index))
-                                .and_then(|argument| {
-                                    argument_index_arg(
-                                        self.scoping,
-                                        argument,
-                                        self.parameters,
-                                        self.boxes,
-                                    )
-                                })
-                        });
-                        if let [
-                            Some(receiver_argument),
-                            Some(key_argument),
-                            Some(value_argument),
-                        ] = mapped
-                        {
-                            if receiver_argument != key_argument
-                                && receiver_argument != value_argument
-                                && key_argument != value_argument
-                            {
-                                self.proofs.push(RegistryForwarderProof {
-                                    receiver_argument,
-                                    key_argument,
-                                    value_argument,
-                                    registry_path: delegate.registry_path.clone(),
-                                    registry_key_confined: delegate.registry_key_confined,
-                                });
-                            }
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(delegate) = self.known.get(&symbol)
+        {
+            let mapped = [
+                delegate.receiver_argument,
+                delegate.key_argument,
+                delegate.value_argument,
+            ]
+            .map(|role| {
+                usize::try_from(role)
+                    .ok()
+                    .and_then(|index| call.arguments.get(index))
+                    .and_then(|argument| {
+                        argument_index_arg(self.scoping, argument, self.parameters, self.boxes)
+                    })
+            });
+            if let [
+                Some(receiver_argument),
+                Some(key_argument),
+                Some(value_argument),
+            ] = mapped
+                && receiver_argument != key_argument
+                && receiver_argument != value_argument
+                && key_argument != value_argument
+            {
+                self.proofs.push(RegistryForwarderProof {
+                    receiver_argument,
+                    key_argument,
+                    value_argument,
+                    registry_path: delegate.registry_path.clone(),
+                    registry_key_confined: delegate.registry_key_confined,
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -2313,10 +2285,10 @@ impl<'a> Visit<'a> for RegistryReadProbe<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let Expression::ComputedMemberExpression(member) = &assignment.right {
-                self.record_read(member);
-            }
+        if assignment.operator.is_assign()
+            && let Expression::ComputedMemberExpression(member) = &assignment.right
+        {
+            self.record_read(member);
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -2417,38 +2389,31 @@ impl<'a> Visit<'a> for RegistryCellAssignmentProbe<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let (
+        if assignment.operator.is_assign()
+            && let (
                 AssignmentTarget::AssignmentTargetIdentifier(target),
                 Expression::ComputedMemberExpression(member),
             ) = (&assignment.left, &assignment.right)
+            && !member.optional
+        {
+            let receiver =
+                parameter_member_path(self.scoping, &member.object, self.parameters, self.boxes);
+            let key = argument_index_expr(
+                self.scoping,
+                &member.expression,
+                self.parameters,
+                self.boxes,
+            );
+            if receiver.as_ref().is_some_and(|(argument, path)| {
+                *argument == self.accessor.receiver_argument && *path == self.accessor.registry_path
+            }) && key == Some(self.accessor.key_argument)
+                && let Some(symbol) = target
+                    .reference_id
+                    .get()
+                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
             {
-                if !member.optional {
-                    let receiver = parameter_member_path(
-                        self.scoping,
-                        &member.object,
-                        self.parameters,
-                        self.boxes,
-                    );
-                    let key = argument_index_expr(
-                        self.scoping,
-                        &member.expression,
-                        self.parameters,
-                        self.boxes,
-                    );
-                    if receiver.as_ref().is_some_and(|(argument, path)| {
-                        *argument == self.accessor.receiver_argument
-                            && *path == self.accessor.registry_path
-                    }) && key == Some(self.accessor.key_argument)
-                    {
-                        if let Some(symbol) = target.reference_id.get().and_then(|reference_id| {
-                            self.scoping.get_reference(reference_id).symbol_id()
-                        }) {
-                            self.matches
-                                .push((symbol, assignment.span.start, assignment.span.end));
-                        }
-                    }
-                }
+                self.matches
+                    .push((symbol, assignment.span.start, assignment.span.end));
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -2716,83 +2681,76 @@ impl<'a> Visit<'a> for LazyAccessorShapeCollector<'_> {
     }
 
     fn visit_if_statement(&mut self, statement: &oxc_ast::ast::IfStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some((probe_property, update_property)) = fast_cell_branch_parts(
+        if statement.span.start > self.after
+            && let Some((probe_property, update_property)) = fast_cell_branch_parts(
                 self.scoping,
                 &statement.test,
                 &statement.consequent,
                 self.cell,
-            ) {
-                self.fast.push(LazyAccessorFastCandidate {
-                    span_start: statement.span.start,
-                    probe_property,
-                    update_property,
-                });
-            }
+            )
+        {
+            self.fast.push(LazyAccessorFastCandidate {
+                span_start: statement.span.start,
+                probe_property,
+                update_property,
+            });
         }
         walk::walk_if_statement(self, statement);
     }
 
     fn visit_while_statement(&mut self, statement: &oxc_ast::ast::WhileStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some((probe_property, update_property)) =
+        if statement.span.start > self.after
+            && let Some((probe_property, update_property)) =
                 fast_cell_branch_parts(self.scoping, &statement.test, &statement.body, self.cell)
-            {
-                self.fast.push(LazyAccessorFastCandidate {
-                    span_start: statement.span.start,
-                    probe_property,
-                    update_property,
-                });
-            }
+        {
+            self.fast.push(LazyAccessorFastCandidate {
+                span_start: statement.span.start,
+                probe_property,
+                update_property,
+            });
         }
         walk::walk_while_statement(self, statement);
     }
 
     fn visit_switch_statement(&mut self, statement: &SwitchStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some((probe_property, update_property)) =
+        if statement.span.start > self.after
+            && let Some((probe_property, update_property)) =
                 switch_fast_cell_branch_parts(self.scoping, statement, self.cell)
-            {
-                self.fast.push(LazyAccessorFastCandidate {
-                    span_start: statement.span.start,
-                    probe_property,
-                    update_property,
-                });
-            }
+        {
+            self.fast.push(LazyAccessorFastCandidate {
+                span_start: statement.span.start,
+                probe_property,
+                update_property,
+            });
         }
         walk::walk_switch_statement(self, statement);
     }
 
     fn visit_return_statement(&mut self, statement: &oxc_ast::ast::ReturnStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some(argument) = statement.argument.as_ref() {
-                if let Some((update_property, projection_property, selector)) =
-                    slow_cell_projection(self.scoping, argument, self.cell)
-                {
-                    if let Some(selector_polynomial) = normalize_integer_polynomial(
-                        selector,
-                        self.scoping,
-                        &HashMap::new(),
-                        &HashMap::new(),
-                        &HashSet::new(),
-                    ) {
-                        if selector_polynomial
-                            .variables()
-                            .into_iter()
-                            .all(|symbol| symbol == self.key)
-                        {
-                            self.slow.push(LazyAccessorSlowCandidate {
-                                span_start: statement.span.start,
-                                update_property,
-                                projection_property,
-                                selector_start: selector.span().start,
-                                selector_end: selector.span().end,
-                                selector_polynomial,
-                            });
-                        }
-                    }
-                }
-            }
+        if statement.span.start > self.after
+            && let Some(argument) = statement.argument.as_ref()
+            && let Some((update_property, projection_property, selector)) =
+                slow_cell_projection(self.scoping, argument, self.cell)
+            && let Some(selector_polynomial) = normalize_integer_polynomial(
+                selector,
+                self.scoping,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+            )
+            && selector_polynomial
+                .variables()
+                .into_iter()
+                .all(|symbol| symbol == self.key)
+        {
+            self.slow.push(LazyAccessorSlowCandidate {
+                span_start: statement.span.start,
+                update_property,
+                projection_property,
+                selector_start: selector.span().start,
+                selector_end: selector.span().end,
+                selector_polynomial,
+            });
         }
         walk::walk_return_statement(self, statement);
     }
@@ -2911,40 +2869,35 @@ impl<'a> Visit<'a> for RegistryReadCallCollector<'_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(proof) = self.proofs.get(&symbol) {
-                        let receiver = usize::try_from(proof.receiver_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .and_then(|expression| {
-                                stable_receiver_expression(self.scoping, expression)
-                            });
-                        let key = usize::try_from(proof.key_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        if let (Some(receiver), Some(key)) = (receiver, key) {
-                            self.calls.push(ProvenRegistryReadCall {
-                                call_start: call.span.start,
-                                call_end: call.span.end,
-                                receiver_start: receiver.span().start,
-                                receiver_end: receiver.span().end,
-                                key_start: key.span().start,
-                                key_end: key.span().end,
-                                registry_path: proof.registry_path.clone(),
-                            });
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(proof) = self.proofs.get(&symbol)
+        {
+            let receiver = usize::try_from(proof.receiver_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
+            let key = usize::try_from(proof.key_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            if let (Some(receiver), Some(key)) = (receiver, key) {
+                self.calls.push(ProvenRegistryReadCall {
+                    call_start: call.span.start,
+                    call_end: call.span.end,
+                    receiver_start: receiver.span().start,
+                    receiver_end: receiver.span().end,
+                    key_start: key.span().start,
+                    key_end: key.span().end,
+                    registry_path: proof.registry_path.clone(),
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -2992,53 +2945,48 @@ impl<'a> Visit<'a> for LazyRegistryReadCallCollector<'_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(proof) = self.proofs.get(&symbol) {
-                        let receiver = usize::try_from(proof.accessor.receiver_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .and_then(|expression| {
-                                stable_receiver_expression(self.scoping, expression)
-                            });
-                        let key = usize::try_from(proof.accessor.key_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        if let (Some(receiver), Some(key)) = (receiver, key) {
-                            self.calls.push(ProvenLazyRegistryReadCall {
-                                read: ProvenRegistryReadCall {
-                                    call_start: call.span.start,
-                                    call_end: call.span.end,
-                                    receiver_start: receiver.span().start,
-                                    receiver_end: receiver.span().end,
-                                    key_start: key.span().start,
-                                    key_end: key.span().end,
-                                    registry_path: proof.accessor.registry_path.clone(),
-                                },
-                                accessor_function_start: proof.function_start,
-                                accessor_function_end: proof.function_end,
-                                cell_assignment_start: proof.cell_assignment_start,
-                                cell_assignment_end: proof.cell_assignment_end,
-                                probe_property: proof.probe_property.clone(),
-                                update_property: proof.update_property.clone(),
-                                projection_property: proof.projection_property.clone(),
-                                selector_start: proof.selector_start,
-                                selector_end: proof.selector_end,
-                                selector_key_symbol: proof.selector_key_symbol,
-                                selector_polynomial: proof.selector_polynomial.clone(),
-                            });
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(proof) = self.proofs.get(&symbol)
+        {
+            let receiver = usize::try_from(proof.accessor.receiver_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
+            let key = usize::try_from(proof.accessor.key_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            if let (Some(receiver), Some(key)) = (receiver, key) {
+                self.calls.push(ProvenLazyRegistryReadCall {
+                    read: ProvenRegistryReadCall {
+                        call_start: call.span.start,
+                        call_end: call.span.end,
+                        receiver_start: receiver.span().start,
+                        receiver_end: receiver.span().end,
+                        key_start: key.span().start,
+                        key_end: key.span().end,
+                        registry_path: proof.accessor.registry_path.clone(),
+                    },
+                    accessor_function_start: proof.function_start,
+                    accessor_function_end: proof.function_end,
+                    cell_assignment_start: proof.cell_assignment_start,
+                    cell_assignment_end: proof.cell_assignment_end,
+                    probe_property: proof.probe_property.clone(),
+                    update_property: proof.update_property.clone(),
+                    projection_property: proof.projection_property.clone(),
+                    selector_start: proof.selector_start,
+                    selector_end: proof.selector_end,
+                    selector_key_symbol: proof.selector_key_symbol,
+                    selector_polynomial: proof.selector_polynomial.clone(),
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -3227,39 +3175,34 @@ impl<'a, M: ForwardingCallProof> Visit<'a> for RegistryForwardingCallCollector<'
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(proof) = self.proofs.get(&symbol) {
-                        let receiver = usize::try_from(proof.receiver_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .and_then(|expression| {
-                                stable_receiver_expression(self.scoping, expression)
-                            });
-                        let key = usize::try_from(proof.key_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        let value = usize::try_from(proof.value_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        if let (Some(receiver), Some(key), Some(value)) = (receiver, key, value) {
-                            if let Some(evidence) = M::build(call, receiver, key, value, proof) {
-                                self.calls.push(evidence);
-                            }
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(proof) = self.proofs.get(&symbol)
+        {
+            let receiver = usize::try_from(proof.receiver_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
+            let key = usize::try_from(proof.key_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            let value = usize::try_from(proof.value_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            if let (Some(receiver), Some(key), Some(value)) = (receiver, key, value)
+                && let Some(evidence) = M::build(call, receiver, key, value, proof)
+            {
+                self.calls.push(evidence);
             }
         }
         walk::walk_call_expression(self, call);
