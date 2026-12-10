@@ -2,6 +2,7 @@ use crate::decoder_encoding::{
     decode_fixed_base64_utf16, decode_lower_alphabet_base64_rc4, decode_lower_alphabet_base64_uri,
     decode_standard_base64_latin1,
 };
+mod captured_table;
 mod fixed_base64_proof;
 mod rotation_proof;
 
@@ -1315,6 +1316,7 @@ fn fixed_direct_decoders(
 #[derive(Debug, Clone)]
 enum DecoderTransform {
     Plain,
+    ReverseCodePoints,
     LowerAlphabetBase64Uri,
     LowerAlphabetBase64Rc4,
     StandardBase64,
@@ -1334,6 +1336,10 @@ pub struct Decoder {
 impl DecoderTransform {
     fn transform_value(&self, value: Value, key: Option<&str>) -> Option<Value> {
         match (self, value) {
+            (Self::ReverseCodePoints, Value::String(encoded)) => {
+                Some(Value::String(encoded.chars().rev().collect()))
+            }
+            (Self::ReverseCodePoints, _) => None,
             (Self::LowerAlphabetBase64Uri, Value::String(encoded)) => {
                 decode_lower_alphabet_base64_uri(&encoded).map(Value::String)
             }
@@ -2815,6 +2821,7 @@ fn retain_confined_providers(
     rotations: &[RotationIife],
     decoders: &mut HashMap<SymbolId, Decoder>,
     context: &DecoderBindingContext<'_>,
+    captured_provider_references: &HashSet<ReferenceId>,
 ) {
     let DecoderBindingContext {
         scoping,
@@ -2851,6 +2858,7 @@ fn retain_confined_providers(
                 .iter()
                 .any(|reference| {
                     !rotation_references.contains(reference)
+                        && !captured_provider_references.contains(reference)
                         && !reference_spans.get(reference).is_some_and(|span| {
                             spans.iter().any(|region| span_contains(*region, *span))
                         })
@@ -2926,8 +2934,9 @@ fn detect_decoders(
         .collect::<HashMap<_, _>>();
 
     retain_unobservable_installations(functions, program, &mut decoders, context)?;
-    retain_confined_providers(functions, rotations, &mut decoders, context);
     let uses = CallableUses::collect(program, scoping, facts);
+    let captures = captured_table::recover(program, &providers, context, &uses, &mut decoders)?;
+    retain_confined_providers(functions, rotations, &mut decoders, context, &captures);
     prove_rotation_order(functions, rotations, &mut decoders, context, &uses)?;
     let RotationApplication {
         protected_spans,
