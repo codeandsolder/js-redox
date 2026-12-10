@@ -2128,8 +2128,14 @@ mod tests {
     #[test]
     fn numeric_helper_discovery_distinguishes_linear_boolean_arithmetic() -> Result<()> {
         for (expression, linear) in [
-            ("((0xff00ff00&a)+(0xff00ff00&b)>>>0&0xff00ff00)+((0xff00ff&a)+(0xff00ff&b)>>>0&0xff00ff)>>>0", false),
-            ("(-16777216&a)>>>24|(0xff0000&a)>>>8|(65280&a)<<8|(255&a)<<24", false),
+            (
+                "((0xff00ff00&a)+(0xff00ff00&b)>>>0&0xff00ff00)+((0xff00ff&a)+(0xff00ff&b)>>>0&0xff00ff)>>>0",
+                false,
+            ),
+            (
+                "(-16777216&a)>>>24|(0xff0000&a)>>>8|(65280&a)<<8|(255&a)<<24",
+                false,
+            ),
             ("(a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b)", true),
             ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))>>>0", true),
             ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))*(a^b)", true),
@@ -2138,10 +2144,26 @@ mod tests {
         ] {
             let source = format!("function f(a,b){{return {expression};}}");
             let report = analyze_source(&source, std::path::Path::new("numeric.js"), &options())?;
-            assert_eq!(kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
-            assert_eq!(kind_count(&report, "numeric_helper"), usize::from(!linear), "{expression}");
-            assert_eq!(actionable_kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
-            assert_eq!(actionable_kind_count(&report, "numeric_helper"), 0, "{expression}");
+            assert_eq!(
+                kind_count(&report, "mba_helper"),
+                usize::from(linear),
+                "{expression}"
+            );
+            assert_eq!(
+                kind_count(&report, "numeric_helper"),
+                usize::from(!linear),
+                "{expression}"
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "mba_helper"),
+                usize::from(linear),
+                "{expression}"
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "numeric_helper"),
+                0,
+                "{expression}"
+            );
         }
         Ok(())
     }
