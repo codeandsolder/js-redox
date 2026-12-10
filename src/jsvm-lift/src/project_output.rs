@@ -1,6 +1,6 @@
 //! Prepare imported projects separately from the destination being replaced.
-use crate::capture_project::{read_manifest, MANIFEST_NAME};
-use anyhow::{bail, ensure, Context, Result};
+use crate::capture_project::{MANIFEST_NAME, read_manifest};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
     fs,
@@ -36,14 +36,14 @@ fn resolve_destination(path: &Path) -> Result<PathBuf> {
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
                     Err(error) => {
                         return Err(error)
-                            .with_context(|| format!("inspecting {}", parent.display()))
+                            .with_context(|| format!("inspecting {}", parent.display()));
                     }
                 }
                 missing.push(parent.file_name().context("unresolvable output parent")?);
                 parent = parent.parent().context("unresolvable output ancestor")?;
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("resolving {}", parent.display()))
+                return Err(error).with_context(|| format!("resolving {}", parent.display()));
             }
         }
     };
@@ -190,7 +190,7 @@ impl ProjectOutput {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     fn try_atomic_publish(&self) -> Result<bool> {
         use rustix::{
-            fs::{renameat_with, RenameFlags, CWD},
+            fs::{CWD, RenameFlags, renameat_with},
             io::Errno,
         };
         let flags = if self.existed {
@@ -223,7 +223,11 @@ impl ProjectOutput {
             };
             if let Err(rollback) = rollback {
                 let retained = self.directory.keep();
-                bail!("publishing {} failed ({error}); restoring old project failed ({rollback}); recover previous project at {}",self.destination.display(),retained.join("previous").display());
+                bail!(
+                    "publishing {} failed ({error}); restoring old project failed ({rollback}); recover previous project at {}",
+                    self.destination.display(),
+                    retained.join("previous").display()
+                );
             }
             return Err(error)
                 .with_context(|| format!("publishing {}", self.destination.display()));

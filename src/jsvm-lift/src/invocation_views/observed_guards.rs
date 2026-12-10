@@ -1,16 +1,16 @@
 //! Proof-bounded correspondence between a concrete debugger pause and an AST
 //! control guard in the exact original script. Never specialize the shared JS.
-use super::{source_cache::VerifiedSources, verified_sha, RuntimeIdentityIndex};
+use super::{RuntimeIdentityIndex, source_cache::VerifiedSources, verified_sha};
 use crate::{runtime_identity::script_id_text, trace_identity::same_verified_stack_shape};
 use anyhow::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ConditionalExpression, DoWhileStatement, ForStatement, IfStatement, WhileStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]

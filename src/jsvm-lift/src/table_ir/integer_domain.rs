@@ -249,10 +249,12 @@ mod tests {
         );
         let sign_extended = word.binary(">>", shift(24)?).context("signed byte")?;
         assert_eq!((sign_extended.minimum, sign_extended.maximum), (-128, 127));
-        assert!(IntegerDomain::range(MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
-            .context("maximum")?
-            .binary("+", shift(1)?)
-            .is_none());
+        assert!(
+            IntegerDomain::range(MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+                .context("maximum")?
+                .binary("+", shift(1)?)
+                .is_none()
+        );
         Ok(())
     }
 

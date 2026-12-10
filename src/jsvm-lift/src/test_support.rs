@@ -108,7 +108,7 @@ pub fn check_node_case_count(
     expected: usize,
 ) -> anyhow::Result<()> {
     use std::{fs, process::Command, time::Duration};
-    use work_budget::{run_command, BudgetLimits, WorkBudget};
+    use work_budget::{BudgetLimits, WorkBudget, run_command};
     let scratch = tempfile::TempDir::new()?;
     let path = scratch.path().join("cases.cjs");
     fs::write(

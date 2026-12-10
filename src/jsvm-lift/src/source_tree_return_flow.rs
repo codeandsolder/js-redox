@@ -12,7 +12,7 @@ use oxc_ast::ast::{
     AssignmentTarget, Expression, FormalParameters, Function, FunctionBody, IdentifierReference,
     PropertyDefinition, Statement, WithStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{
@@ -310,14 +310,14 @@ impl ReturnFlow<'_> {
         };
 
         if let Some((target, rhs)) = assignment(before) {
-            if binding(self.scoping, target) == Some(symbol) {
-                if let Some(expr) = self.terminal_value(rhs) {
-                    self.edits.push(Candidate {
-                        span: Span::new(before.span().start, return_statement.span().end),
-                        replacement: format!("return ({expr});"),
-                        kind: Kind::Adjacent,
-                    });
-                }
+            if binding(self.scoping, target) == Some(symbol)
+                && let Some(expr) = self.terminal_value(rhs)
+            {
+                self.edits.push(Candidate {
+                    span: Span::new(before.span().start, return_statement.span().end),
+                    replacement: format!("return ({expr});"),
+                    kind: Kind::Adjacent,
+                });
             }
             return;
         }
@@ -663,12 +663,14 @@ mod tests {
         let src = "function f(q,x){if(x){log(1);const v=a();q=left(v,q);}else{log(2);const v=b();q=right(v,q);}return q;}";
         let out = recover_terminal_returns(src);
         assert_eq!(out.guarded_joins, 1, "{}", out.source);
-        assert!(out
-            .source
-            .contains("log(1);const v=a();return (left(v,q));"));
-        assert!(out
-            .source
-            .contains("log(2);const v=b();return (right(v,q));"));
+        assert!(
+            out.source
+                .contains("log(1);const v=a();return (left(v,q));")
+        );
+        assert!(
+            out.source
+                .contains("log(2);const v=b();return (right(v,q));")
+        );
         assert!(!out.source.contains("return q;"), "{}", out.source);
     }
 
@@ -855,7 +857,9 @@ mod tests {
             ),
         ];
         for (definition, observation) in cases {
-            let source = format!("const events=[];let saved;{definition}{observation};console.log(JSON.stringify(events));");
+            let source = format!(
+                "const events=[];let saved;{definition}{observation};console.log(JSON.stringify(events));"
+            );
             let recovered = recover_terminal_returns(&source);
             let original = Command::new("node").arg("-e").arg(&source).output()?;
             let derived = Command::new("node")

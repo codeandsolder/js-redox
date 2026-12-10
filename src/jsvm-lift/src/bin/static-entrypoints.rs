@@ -1,12 +1,12 @@
 //! Connect a captured HTML document to exact source-local direct-call graphs.
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use jsvm_lift::{
     analysis_artifacts::{
-        load_optional_artifact, EXECUTION_COVERAGE, JS_REFERENCES, RUNTIME_SCRIPTS, SOURCE_INDEX,
+        EXECUTION_COVERAGE, JS_REFERENCES, RUNTIME_SCRIPTS, SOURCE_INDEX, load_optional_artifact,
     },
     capture_project::read_manifest,
-    document_entrypoints::{captured_document_entrypoints, DocumentEntrypoints},
+    document_entrypoints::{DocumentEntrypoints, captured_document_entrypoints},
     safe_deob::SourceMode,
     sha256_hex,
     static_calls::analyze_static_calls,
@@ -17,7 +17,7 @@ use oxc_allocator::Allocator;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

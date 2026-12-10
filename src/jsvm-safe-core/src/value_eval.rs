@@ -671,14 +671,14 @@ where
     if op == "!" {
         return known_bool_with_resolver(&v.argument, resolve).map(|x| Value::Bool(!x));
     }
-    if matches!(op, "void" | "typeof") {
-        if let Some(facts) = inert_literal_facts(&v.argument) {
-            if op == "void" {
-                return Some(Value::Undefined);
-            }
-            if let Some(name) = facts.types.typeof_name() {
-                return Some(Value::String(name.into()));
-            }
+    if matches!(op, "void" | "typeof")
+        && let Some(facts) = inert_literal_facts(&v.argument)
+    {
+        if op == "void" {
+            return Some(Value::Undefined);
+        }
+        if let Some(name) = facts.types.typeof_name() {
+            return Some(Value::String(name.into()));
         }
     }
     let value = eval_with_resolver(&v.argument, resolve)?;
@@ -880,7 +880,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{eval_binary, Value};
+    use super::{Value, eval_binary};
 
     #[test]
     fn exact_property_keys_do_not_confuse_literal_names_and_computed_coercion() {
@@ -1272,7 +1272,7 @@ mod tests {
 #[cfg(test)]
 mod primitive_equality_tests {
     use super::{
-        identical_primitive_value, identical_primitive_values, strict_primitive_equal, Value,
+        Value, identical_primitive_value, identical_primitive_values, strict_primitive_equal,
     };
 
     #[test]

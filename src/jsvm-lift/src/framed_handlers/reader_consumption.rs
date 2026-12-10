@@ -1,7 +1,7 @@
 //! Batch fixed-reader path inventory from one selected lexical bind origin.
 use super::{analyze_generated_contexts, context_linkage::ReaderHypothesis};
 use crate::table_ir::{analyze_reader_paths, reader_paths::ReaderDomains};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
     fs,
@@ -90,7 +90,10 @@ mod tests {
         let bind_start = u32::try_from(carrier.find("Function(body).bind").context("bind site")?)?;
         let scratch = tempfile::TempDir::new()?;
         let path = scratch.path().join("handler.js");
-        fs::write(&path, "function anonymous(){const n=arguments[0],len=n[0]();for(let i=0;i<len;i++){n[1]();n[2](n[0]());}n[2](7);n[3]();}")?;
+        fs::write(
+            &path,
+            "function anonymous(){const n=arguments[0],len=n[0]();for(let i=0;i<len;i++){n[1]();n[2](n[0]());}n[2](7);n[3]();}",
+        )?;
         let report = serde_json::to_value(analyze_handler_reader_paths(
             carrier,
             bind_start,
@@ -122,8 +125,7 @@ mod tests {
             1
         );
         assert_eq!(
-            report["hypothesis"]["cursor_effect_slots"]["2"]["evidence"]["paths"][0]
-                ["forward_width"],
+            report["hypothesis"]["cursor_effect_slots"]["2"]["evidence"]["paths"][0]["forward_width"],
             0
         );
         Ok(())
@@ -302,14 +304,16 @@ mod tests {
                 .len(),
             1
         );
-        assert!(analyze_handler_reader_paths(
-            carrier,
-            bind_start,
-            1,
-            &[path],
-            &WorkBudget::unlimited("test"),
-        )
-        .is_err());
+        assert!(
+            analyze_handler_reader_paths(
+                carrier,
+                bind_start,
+                1,
+                &[path],
+                &WorkBudget::unlimited("test"),
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

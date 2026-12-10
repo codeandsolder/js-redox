@@ -343,10 +343,11 @@ impl<'a> SourceCatalog<'a> {
             // A document URL is also the URL of every inline script within it.
             // Imported modules cannot resolve to arbitrary inline script bodies
             // just because they share that document URL.
-            if link.kind == "javascript" && link.origin == "resource" {
-                if let Some(url) = field(row, "url").filter(|url| !url.is_empty()) {
-                    url_index.entry(url.to_owned()).or_default().push(idx);
-                }
+            if link.kind == "javascript"
+                && link.origin == "resource"
+                && let Some(url) = field(row, "url").filter(|url| !url.is_empty())
+            {
+                url_index.entry(url.to_owned()).or_default().push(idx);
             }
         }
         Ok(Self {
@@ -896,11 +897,13 @@ mod tests {
         assert_eq!(root_source.transform, "prettified");
         assert!(root_source.capture_manifest_raw_sha256_verified);
         assert_eq!(root_source.capture_manifest_resource_ids, vec![0]);
-        assert!(result
-            .dependencies
-            .iter()
-            .flat_map(|edge| &edge.target_candidates)
-            .all(|body| body.capture_manifest_raw_sha256_verified));
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .flat_map(|edge| &edge.target_candidates)
+                .all(|body| body.capture_manifest_raw_sha256_verified)
+        );
         assert_eq!(result.visited_module_contexts, 5);
         // An explicit empty per-document inventory overrides stale summary
         // resolution fields, even if their URL is otherwise a captured module.
@@ -936,44 +939,54 @@ mod tests {
                 assert_eq!(blocked[0].resolution, "no_matching_document_resolution");
             }
         } // doc3: root, both pkg versions, dep; doc4: root; dynamic lazy is not traversed.
-        assert!(result
-            .dependencies
-            .iter()
-            .any(|edge| edge.document_resource_id == 3
-                && edge.kind == "import_static"
-                && edge.target_candidates.len() == 2
-                && edge.import_map_key.as_deref() == Some("pkg")
-                && edge.analyzed_source_reference_bytes == [0, 13]));
-        assert!(result
-            .dependencies
-            .iter()
-            .any(|edge| edge.document_resource_id == 4
-                && edge.resolution == "no_matching_document_resolution"
-                && edge.target_candidates.is_empty()));
-        assert!(result
-            .dependencies
-            .iter()
-            .any(|edge| edge.document_resource_id == 3
-                && edge.kind == "reexport_all"
-                && edge.target_candidates.len() == 1));
-        assert!(result
-            .dependencies
-            .iter()
-            .any(|edge| edge.document_resource_id == 3
-                && edge.dynamic_import
-                && edge.resolved_url.as_deref() == Some("https://example.test/lazy.js")
-                && edge.target_candidates.len() == 1));
-        assert!(!result
-            .roots
-            .iter()
-            .any(|root| root.source.raw_path.contains("lazy")));
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .any(|edge| edge.document_resource_id == 3
+                    && edge.kind == "import_static"
+                    && edge.target_candidates.len() == 2
+                    && edge.import_map_key.as_deref() == Some("pkg")
+                    && edge.analyzed_source_reference_bytes == [0, 13])
+        );
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .any(|edge| edge.document_resource_id == 4
+                    && edge.resolution == "no_matching_document_resolution"
+                    && edge.target_candidates.is_empty())
+        );
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .any(|edge| edge.document_resource_id == 3
+                    && edge.kind == "reexport_all"
+                    && edge.target_candidates.len() == 1)
+        );
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .any(|edge| edge.document_resource_id == 3
+                    && edge.dynamic_import
+                    && edge.resolved_url.as_deref() == Some("https://example.test/lazy.js")
+                    && edge.target_candidates.len() == 1)
+        );
+        assert!(
+            !result
+                .roots
+                .iter()
+                .any(|root| root.source.raw_path.contains("lazy"))
+        );
         assert_eq!(result.ambiguous_captured_targets, 1);
         assert!(!result.import_map_timing_proven);
     }
 
     #[test]
-    fn contextual_static_imports_follow_transformed_sources_not_original_offsets(
-    ) -> anyhow::Result<()> {
+    fn contextual_static_imports_follow_transformed_sources_not_original_offsets()
+    -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let project = root.path();
         let fixture = ContextFixture::new(project)?;
@@ -989,27 +1002,31 @@ mod tests {
         assert_contextual_graph(&result);
         let mut tampered = fixture.document(3);
         tampered.scripts[0].captured_sources[0].sha256 = "tampered".into();
-        assert!(link_static_modules(
-            project,
-            &[tampered],
-            &fixture.index,
-            &fixture.refs,
-            &fixture.manifest,
-            &budget
-        )
-        .is_err());
+        assert!(
+            link_static_modules(
+                project,
+                &[tampered],
+                &fixture.index,
+                &fixture.refs,
+                &fixture.manifest,
+                &budget
+            )
+            .is_err()
+        );
         let document = fixture.document(3);
         let mut changed_manifest = fixture.manifest;
         changed_manifest.resources[1]["sha256"] = json!("incorrect-target-hash");
-        assert!(link_static_modules(
-            project,
-            &[document],
-            &fixture.index,
-            &fixture.refs,
-            &changed_manifest,
-            &budget
-        )
-        .is_err());
+        assert!(
+            link_static_modules(
+                project,
+                &[document],
+                &fixture.index,
+                &fixture.refs,
+                &changed_manifest,
+                &budget
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

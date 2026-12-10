@@ -1,17 +1,17 @@
 use crate::{
-    analysis_artifacts::{load_artifact, write_artifact, RUNTIME_SCRIPTS, SOURCE_INDEX},
-    analysis_budget::{recoverable_unit_error, AnalysisBudgets, AnalysisOperation},
-    browser_script_types::{inline_script_kind, InlineScriptKind},
-    capture_project::{load_manifest, CaptureManifest},
-    content_dedup::{default_jobs, link_or_copy, sha256_path, Materialization},
+    analysis_artifacts::{RUNTIME_SCRIPTS, SOURCE_INDEX, load_artifact, write_artifact},
+    analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
+    browser_script_types::{InlineScriptKind, inline_script_kind},
+    capture_project::{CaptureManifest, load_manifest},
+    content_dedup::{Materialization, default_jobs, link_or_copy, sha256_path},
     js_format::format_source,
     sha256_hex,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use encoding_rs::{Encoding, WINDOWS_1252};
-use rayon::{prelude::*, ThreadPoolBuilder};
+use rayon::{ThreadPoolBuilder, prelude::*};
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -89,10 +89,9 @@ fn declared_charset(resource: Option<&Value>) -> Option<String> {
                 .get("name")
                 .and_then(Value::as_str)
                 .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
+                && let Some(value) = header.get("value").and_then(Value::as_str)
             {
-                if let Some(value) = header.get("value").and_then(Value::as_str) {
-                    candidates.push(value);
-                }
+                candidates.push(value);
             }
         }
     }
@@ -774,9 +773,11 @@ mod tests {
             assert_eq!(runtime["resource_id"], Value::Null);
             assert_eq!(runtime["input_sha256"], digest);
             assert_eq!(runtime["raw_path"], raw_path);
-            assert!(runtime["source_path"]
-                .as_str()
-                .is_some_and(|path| project.join(path).is_file()));
+            assert!(
+                runtime["source_path"]
+                    .as_str()
+                    .is_some_and(|path| project.join(path).is_file())
+            );
             Ok(())
         })();
         let cleanup = fs::remove_dir_all(project);
@@ -850,14 +851,16 @@ mod tests {
                 .find(|row| row["resource_id"] == 90)
                 .context("legacy row missing")?;
             assert_eq!(legacy["source_encoding"], "cp1252");
-            assert!(fs::read_to_string(
-                project.join(
-                    legacy["source_path"]
-                        .as_str()
-                        .context("legacy source path missing")?
-                )
-            )?
-            .contains('©'));
+            assert!(
+                fs::read_to_string(
+                    project.join(
+                        legacy["source_path"]
+                            .as_str()
+                            .context("legacy source path missing")?
+                    )
+                )?
+                .contains('©')
+            );
             let xssi = rows
                 .iter()
                 .find(|row| row["resource_id"] == 5)

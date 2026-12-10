@@ -11,7 +11,7 @@ mod directives;
 use self::directives::DirectiveInventory;
 use crate::ArithmeticStateProof;
 use oxc_ast::ast::{Expression, FunctionBody, Program, Statement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, HashSet};
 use string_wizard::{MagicString, TextEdit};
@@ -895,15 +895,17 @@ mod tests {
         // Insertion into trivia immediately after the opening brace does
         // not begin at a statement span. The directive contract, rather than
         // only the separator heuristic, must catch this invalid transaction.
-        assert!(apply(
-            &program,
-            vec![replacement_with_proof(offset, offset, "'use strict';")],
-            &mut counts,
-            &mut proofs,
-            1,
-            &WorkBudget::unlimited("directive-contract-test"),
-        )
-        .is_ok_and(|result| result.is_none()));
+        assert!(
+            apply(
+                &program,
+                vec![replacement_with_proof(offset, offset, "'use strict';")],
+                &mut counts,
+                &mut proofs,
+                1,
+                &WorkBudget::unlimited("directive-contract-test"),
+            )
+            .is_ok_and(|result| result.is_none())
+        );
         assert!(counts.into_inner().is_empty());
         assert!(proofs.is_empty());
     }

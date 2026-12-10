@@ -1,11 +1,11 @@
 //! Verified, selective CDP breakpoint witnesses from a concrete browser run.
 use crate::{
-    analysis_artifacts::{load_artifact, write_artifact, RUNTIME_SCRIPTS, SELECTIVE_TRACE},
+    analysis_artifacts::{RUNTIME_SCRIPTS, SELECTIVE_TRACE, load_artifact, write_artifact},
     analysis_budget::AnalysisBudgets,
-    runtime_identity::{script_id_text, session_name, ScriptIdentityIndex},
+    runtime_identity::{ScriptIdentityIndex, script_id_text, session_name},
 };
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::{fs, path::Path};
 use work_budget::WorkBudget;
 
@@ -318,18 +318,15 @@ mod tests {
         assert_eq!(result["summary"]["verifiedFunctionDefinitions"], 2);
         assert_eq!(result["summary"]["unresolvedFunctionDefinitions"], 2);
         assert_eq!(
-            result["hits"][0]["scopes"][0]["variables"][0]["value"]["functionDefinition"]
-                ["source_identity"],
+            result["hits"][0]["scopes"][0]["variables"][0]["value"]["functionDefinition"]["source_identity"],
             "exact"
         );
         assert_eq!(
-            result["hits"][0]["scopes"][0]["variables"][0]["value"]["functionDefinition"]
-                ["sourceSha256"],
+            result["hits"][0]["scopes"][0]["variables"][0]["value"]["functionDefinition"]["sourceSha256"],
             "abc"
         );
         assert_eq!(
-            result["hits"][0]["scopes"][0]["variables"][1]["value"]["functionDefinition"]
-                ["source_identity"],
+            result["hits"][0]["scopes"][0]["variables"][1]["value"]["functionDefinition"]["source_identity"],
             "unresolved"
         );
         assert!(

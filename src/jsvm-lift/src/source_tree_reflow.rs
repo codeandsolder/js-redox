@@ -11,7 +11,7 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, BreakStatement, DoWhileStatement, Expression, ForInStatement,
     ForOfStatement, ForStatement, Function, Statement, SwitchStatement, WhileStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
@@ -243,11 +243,11 @@ impl<'a> Visit<'a> for LoopCandidate<'_> {
     }
 
     fn visit_while_statement(&mut self, stmt: &WhileStatement<'a>) {
-        if let Some(body) = single_trip_body(&stmt.body, self.source, self.function_depth > 0) {
-            if let Some(test) = self.slice(stmt.test.span()) {
-                self.edits
-                    .push((stmt.span, format!("if ({test}) {{{body}}}")));
-            }
+        if let Some(body) = single_trip_body(&stmt.body, self.source, self.function_depth > 0)
+            && let Some(test) = self.slice(stmt.test.span())
+        {
+            self.edits
+                .push((stmt.span, format!("if ({test}) {{{body}}}")));
         }
         walk::walk_while_statement(self, stmt);
     }

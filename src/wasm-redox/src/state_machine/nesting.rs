@@ -1,12 +1,12 @@
 use super::{
     reporting::{
-        summarize_state_case, target_argument_vectors, MachineMeta, NestedMachineEntryReport,
-        StateMachineReport,
+        MachineMeta, NestedMachineEntryReport, StateMachineReport, summarize_state_case,
+        target_argument_vectors,
     },
     transition::transitions_for,
 };
 use std::collections::BTreeSet;
-use waffle::{entity::EntityRef, Block, FunctionBody};
+use waffle::{Block, FunctionBody, entity::EntityRef};
 
 fn machine_contains(machines: &[StateMachineReport], outer: usize, inner: usize) -> bool {
     let dispatcher = machines[inner].dispatcher_block;

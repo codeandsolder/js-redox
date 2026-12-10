@@ -5,8 +5,8 @@
 //! presence/attributes/order, so value writes and branch joins can keep
 //! an enumeration witness alive.
 use super::{
-    canonical_array_index_key, charge, AllocationId, Enumerable, Environment, Fact, Locations,
-    LookupKey, Properties, Property, Prototype, PrototypeVisit,
+    AllocationId, Enumerable, Environment, Fact, Locations, LookupKey, Properties, Property,
+    Prototype, PrototypeVisit, canonical_array_index_key, charge,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -173,10 +173,10 @@ impl KeyShape {
         {
             return Ok(());
         }
-        if let Some(names) = &self.names {
-            if after == Some(false) || (before == Some(false) && Rc::strong_count(names) > 1) {
-                charge_names(names, budget)?;
-            }
+        if let Some(names) = &self.names
+            && (after == Some(false) || (before == Some(false) && Rc::strong_count(names) > 1))
+        {
+            charge_names(names, budget)?;
         }
         Ok(())
     }

@@ -318,11 +318,11 @@ pub fn annotate_bitfield_selectors(
             if offset == 0 && candidate.selector_var.is_none() {
                 let resolved = resolve_alias(var, aliases);
                 let masks = bit_masks.get(*var).or_else(|| bit_masks.get(&resolved));
-                if let Some(masks) = masks {
-                    if masks.len() >= 2 {
-                        candidate.selector_var = Some((*var).clone());
-                        candidate.selector_masks = masks.iter().copied().collect();
-                    }
+                if let Some(masks) = masks
+                    && masks.len() >= 2
+                {
+                    candidate.selector_var = Some((*var).clone());
+                    candidate.selector_masks = masks.iter().copied().collect();
                 }
             }
         }

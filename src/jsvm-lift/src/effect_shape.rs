@@ -1,6 +1,6 @@
 use oxc_allocator::Allocator;
-use oxc_ast::{ast::Program, AstKind};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast::{AstKind, ast::Program};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 use std::{collections::HashMap, path::Path};

@@ -6,7 +6,7 @@ use oxc_ast::ast::{
     MemberExpression, NewExpression, ObjectExpression, ObjectPropertyKind, Program,
     SimpleAssignmentTarget, TaggedTemplateExpression, TemplateLiteral, UnaryExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{AssignmentOperator, UnaryOperator};
 use std::collections::BTreeSet;
@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use crate::{
     report_markdown::literal_text,
-    source_text::{collapsed_whitespace, SourceLineIndex},
+    source_text::{SourceLineIndex, collapsed_whitespace},
     source_tree_navigation::long_assignment_roots,
 };
 
@@ -136,19 +136,18 @@ impl NormalPaths {
                         .enumerate()
                         .filter(|(_, (left, right))| left != right)
                         .collect::<Vec<_>>();
-                    if let [(index, (left, right))] = different.as_slice() {
-                        if left.site == right.site
-                            && left.yes == right.yes
-                            && left.no == right.no
-                            && left.positive != right.positive
-                        {
-                            let mut path = self.alternatives[i].clone();
-                            path.conditions.remove(*index);
-                            self.alternatives.remove(j);
-                            self.alternatives[i] = path;
-                            merged = true;
-                            break 'pairs;
-                        }
+                    if let [(index, (left, right))] = different.as_slice()
+                        && left.site == right.site
+                        && left.yes == right.yes
+                        && left.no == right.no
+                        && left.positive != right.positive
+                    {
+                        let mut path = self.alternatives[i].clone();
+                        path.conditions.remove(*index);
+                        self.alternatives.remove(j);
+                        self.alternatives[i] = path;
+                        merged = true;
+                        break 'pairs;
                     }
                 }
             }
@@ -190,25 +189,26 @@ impl NormalPaths {
         if self.alternatives.is_empty() {
             return Vec::new();
         }
-        vec![self
-            .alternatives
-            .iter()
-            .map(|path| {
-                if path.conditions.is_empty() {
-                    "unguarded".to_owned()
-                } else {
-                    format!(
-                        "({})",
-                        path.conditions
-                            .iter()
-                            .map(PathCondition::description)
-                            .collect::<Vec<_>>()
-                            .join(" and ")
-                    )
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" or ")]
+        vec![
+            self.alternatives
+                .iter()
+                .map(|path| {
+                    if path.conditions.is_empty() {
+                        "unguarded".to_owned()
+                    } else {
+                        format!(
+                            "({})",
+                            path.conditions
+                                .iter()
+                                .map(PathCondition::description)
+                                .collect::<Vec<_>>()
+                                .join(" and ")
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" or "),
+        ]
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -474,18 +474,18 @@ impl<'s> Plan<'s> {
     }
 
     fn static_target_nullish(&mut self, target: &SimpleAssignmentTarget<'_>) {
-        if let SimpleAssignmentTarget::StaticMemberExpression(member) = target {
-            if value_facts(&member.object, 0).has(ValueProperty::Nullish) {
-                self.mark(
-                    member.object.span(),
-                    "ToObject base",
-                    "nullish base cannot be converted to an object",
-                );
-                self.throw(
-                    member.span,
-                    "static member reference on a guaranteed nullish base throws TypeError",
-                );
-            }
+        if let SimpleAssignmentTarget::StaticMemberExpression(member) = target
+            && value_facts(&member.object, 0).has(ValueProperty::Nullish)
+        {
+            self.mark(
+                member.object.span(),
+                "ToObject base",
+                "nullish base cannot be converted to an object",
+            );
+            self.throw(
+                member.span,
+                "static member reference on a guaranteed nullish base throws TypeError",
+            );
         }
     }
 
@@ -570,8 +570,9 @@ impl<'s> Plan<'s> {
             };
         }
         match callee {
-            Expression::ChainExpression(chain) if chain.expression.is_member_expression() =>
-                "member receiver if the chain reaches its final reference; otherwise undefined value",
+            Expression::ChainExpression(chain) if chain.expression.is_member_expression() => {
+                "member receiver if the chain reaches its final reference; otherwise undefined value"
+            }
             Expression::Identifier(id) if direct_eval_possible && id.name == "eval" => {
                 "direct eval candidate: lexical environment remains observable"
             }
@@ -1414,7 +1415,7 @@ pub fn ordered_assignment_phases(
 
 #[cfg(test)]
 mod tests {
-    use super::{literal_text, ordered_assignment_phases, SourceLineIndex};
+    use super::{SourceLineIndex, literal_text, ordered_assignment_phases};
     use oxc_allocator::Allocator;
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
@@ -2796,12 +2797,16 @@ console.log(JSON.stringify(new B().run()));
             .filter(|line| line.contains("| DeleteProperty |"))
             .collect();
         assert_eq!(deletes.len(), 2, "{phases}");
-        assert!(deletes
-            .first()
-            .is_some_and(|row| row.contains("non-nullish")));
-        assert!(deletes
-            .last()
-            .is_some_and(|row| row.contains("| unguarded |")));
+        assert!(
+            deletes
+                .first()
+                .is_some_and(|row| row.contains("non-nullish"))
+        );
+        assert!(
+            deletes
+                .last()
+                .is_some_and(|row| row.contains("| unguarded |"))
+        );
         assert!(!phases.contains("property .c (getter"));
         assert!(phases.contains("property .d (getter"));
         assert_eq!(phases.matches("delete yields true").count(), 2);

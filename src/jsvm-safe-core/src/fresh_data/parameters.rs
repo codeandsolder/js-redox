@@ -5,8 +5,8 @@
 //! patterns use the ordinary heap lookup and enumerable-copy machinery.
 //! Array patterns require iterator proofs, not assumptions about intrinsics.
 use super::{
-    cells::CellId, heap::charge, patterns::ObjectPatternSource, AllocationKind, Analyzer,
-    Environment, Fact, OwnData, Value,
+    AllocationKind, Analyzer, Environment, Fact, OwnData, Value, cells::CellId, heap::charge,
+    patterns::ObjectPatternSource,
 };
 use oxc_ast::ast::{
     ArrayPattern, BindingPattern, Expression, FormalParameters, ObjectPattern,

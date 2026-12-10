@@ -1,11 +1,11 @@
 use super::{
-    analyze_generated_contexts, decode_literal_at, extract_handler_prefix, installer,
-    HandlerLayout, HandlerPrefix,
+    HandlerLayout, HandlerPrefix, analyze_generated_contexts, decode_literal_at,
+    extract_handler_prefix, installer,
 };
 use crate::{
-    js_format::{format_readable_source, PresentationMetrics},
+    js_format::{PresentationMetrics, format_readable_source},
     report_file::{write_bytes, write_new_json, write_text},
-    safe_deob::{deobfuscate_source, SourceMode},
+    safe_deob::{SourceMode, deobfuscate_source},
     sha256_hex,
 };
 use anyhow::{Context, Result};
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn materializes_source_selected_layout_and_embeds_its_provenance() -> Result<()> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
+        use base64::{Engine, engine::general_purpose::STANDARD};
         let scratch = tempfile::tempdir()?;
         let source_path = scratch.path().join("carrier.js");
         let body = b"return 1;";
@@ -344,15 +344,17 @@ mod tests {
             sha256_hex(body)
         );
         assert_eq!(manifest["prefix"]["stop_offset"], bytes.len() - 1);
-        assert!(materialize_handler_prefix(
-            &source_path,
-            None,
-            selection,
-            Some(0),
-            &scratch.path().join("missing-literal"),
-            &budget
-        )
-        .is_err());
+        assert!(
+            materialize_handler_prefix(
+                &source_path,
+                None,
+                selection,
+                Some(0),
+                &scratch.path().join("missing-literal"),
+                &budget
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -441,15 +443,17 @@ mod tests {
             manifest["bodies"][sha256_hex(b"}")]["recovery"]["status"],
             "invalid_body"
         );
-        assert!(materialize_handler_prefix(
-            &source,
-            None,
-            LayoutSelection::Explicit(layout),
-            Some(0),
-            &output,
-            &budget
-        )
-        .is_err());
+        assert!(
+            materialize_handler_prefix(
+                &source,
+                None,
+                LayoutSelection::Explicit(layout),
+                Some(0),
+                &output,
+                &budget
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

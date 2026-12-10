@@ -234,14 +234,12 @@ pub fn captured_document_entrypoints(
                         }
                     }
                 }
-            } else if script.executable {
-                if let Some(record) =
+            } else if script.executable
+                && let Some(record) =
                     inline_by_document.get(&(document_resource_id, script.ordinal))
-                {
-                    if let Some(source) = captured(record)? {
-                        script.captured_sources.push(source);
-                    }
-                }
+                && let Some(source) = captured(record)?
+            {
+                script.captured_sources.push(source);
             }
         }
         documents.push(DocumentEntrypoints {

@@ -4,13 +4,13 @@
 //! retains distinct per-context candidates, and only then resolves the
 //! evidence into reference rows. The owning scan stage writes the artifact.
 
-use super::{is_import_map, DYNAMIC_GLOB_KIND};
+use super::{DYNAMIC_GLOB_KIND, is_import_map};
 use crate::{
     browser_script_types::is_executable_script,
-    import_map::{resolve_with_import_map, ImportMap},
+    import_map::{ImportMap, resolve_with_import_map},
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use work_budget::WorkBudget;
 
@@ -539,16 +539,20 @@ mod tests {
             .as_array()
             .context("missing provenance candidates")?;
         assert_eq!(choices.len(), 2);
-        assert!(choices
-            .iter()
-            .any(|candidate| candidate["document_resource_id"] == 7
-                && candidate["resolution"] == "import_map"
-                && candidate["resolved_url"] == "https://app.test/mapped.js"));
-        assert!(choices
-            .iter()
-            .any(|candidate| candidate["document_resource_id"] == 9
-                && candidate["resolution"] == "unresolved_bare"
-                && candidate["resolved_url"].is_null()));
+        assert!(
+            choices
+                .iter()
+                .any(|candidate| candidate["document_resource_id"] == 7
+                    && candidate["resolution"] == "import_map"
+                    && candidate["resolved_url"] == "https://app.test/mapped.js")
+        );
+        assert!(
+            choices
+                .iter()
+                .any(|candidate| candidate["document_resource_id"] == 9
+                    && candidate["resolution"] == "unresolved_bare"
+                    && candidate["resolved_url"].is_null())
+        );
         Ok(())
     }
 

@@ -1,29 +1,29 @@
 use anyhow::{Context, Result};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use jsvm_lift::{
-    analysis_artifacts::{load_artifact, DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX},
+    analysis_artifacts::{DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX, load_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     observed_eval_import::{
-        attach_observed_eval_sources, discover_direct_eval_sites, expand_observed_direct_bundle,
-        ObservedEvalInput,
+        ObservedEvalInput, attach_observed_eval_sources, discover_direct_eval_sites,
+        expand_observed_direct_bundle,
     },
-    project_deob::{materialize_project_deobfuscation, ProjectDeobOptions},
+    project_deob::{ProjectDeobOptions, materialize_project_deobfuscation},
     project_import_names::propagate_imported_names,
-    safe_deob::{deobfuscate_source, SourceMode},
+    safe_deob::{SourceMode, deobfuscate_source},
     sha256_hex,
     source_tree_aliases::{explain_captured_handler_origins, explain_property_aliases},
-    source_tree_callflow::{reconstruct_caller_views, CallerView},
+    source_tree_callflow::{CallerView, reconstruct_caller_views},
     source_tree_context::{
-        annotate_handler_helper_calls_with_specializations, reconstruct_context, ContextHelper,
-        ContextSourceTree, SpecializedHelperCall,
+        ContextHelper, ContextSourceTree, SpecializedHelperCall,
+        annotate_handler_helper_calls_with_specializations, reconstruct_context,
     },
-    source_tree_guarded::{install_guarded_specializations, GuardedVariant},
+    source_tree_guarded::{GuardedVariant, install_guarded_specializations},
     source_tree_inline::expand_helper_returns,
     source_tree_navigation::helper_navigation,
     source_tree_reflow::reflow_single_trip_loops,
     source_tree_return_flow::recover_terminal_returns,
     source_tree_specialize::{
-        specialize_calls, specialize_resolved_call_graph, ResolvedSpecialization, Specialization,
+        ResolvedSpecialization, Specialization, specialize_calls, specialize_resolved_call_graph,
     },
 };
 use serde_json::json;
@@ -704,7 +704,7 @@ fn materialize_full_lexical_context(
 /// a kernel-level exclusive rename for this operation.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn publish_complete_tree(source: &Path, destination: &Path) -> Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
         .map_err(std::io::Error::from)
         .with_context(|| {
@@ -1056,31 +1056,51 @@ impl OriginalHelperViews {
                     "write sites. Function nesting is lexical, not a reaching-definition ",
                     "or execution-order proof.\n\n",
                 ),
-                helper_link:
-                    "\n[Browse original resolved binding writes](binding-writes/README.md).\n",
+                helper_link: "\n[Browse original resolved binding writes](binding-writes/README.md).\n",
                 root_link: concat!(
-                "\n## Mutable lexical binding provenance\n\n",
-                "[Inspect source-resolved write sites](lexical-context/binding-writes/README.md). ",
-                "These are not executed-write or reaching-definition guarantees.\n\n",
-            ),
+                    "\n## Mutable lexical binding provenance\n\n",
+                    "[Inspect source-resolved write sites](lexical-context/binding-writes/README.md). ",
+                    "These are not executed-write or reaching-definition guarantees.\n\n",
+                ),
             },
         )?;
-        publish_navigation_index(folder, &self.call_layout_rows, indexes, NavigationIndex {
-            directory: "expression-layouts", introduction: "# Whitespace-only helper expression layouts\n\n\
+        publish_navigation_index(
+            folder,
+            &self.call_layout_rows,
+            indexes,
+            NavigationIndex {
+                directory: "expression-layouts",
+                introduction: "# Whitespace-only helper expression layouts\n\n\
                  These views insert only AST-confirmed whitespace and are checked \
                  by reparsing and canonical-code comparison. The original \
                  helper and executable bytes are unchanged.\n\n",
-            helper_link: "\n[Browse long-expression source layouts](expression-layouts/README.md).\n", root_link: "\n## Readable lexical helper expression layouts\n\n\
+                helper_link: "\n[Browse long-expression source layouts](expression-layouts/README.md).\n",
+                root_link: "\n## Readable lexical helper expression layouts\n\n\
                  [Browse original-token expression layouts](lexical-context/expression-layouts/README.md).\n\n",
-        })?;
-        publish_navigation_index(folder, &self.assignment_outline_rows, indexes, NavigationIndex {
-            directory: "assignment-outlines", introduction: "# Assignment containment in long expressions\n\nThese source-backed AST outlines show nested writes, enclosing assignment relationships and conditional guard ancestry, not execution order.\n\n",
-            helper_link: "\n[Browse nested assignment structure](assignment-outlines/README.md).\n", root_link: "\n## Nested lexical-helper assignments\n\n[Browse the long-expression assignment outlines](lexical-context/assignment-outlines/README.md). This is a source-backed containment map, not evaluation order.\n\n",
-        })?;
-        publish_navigation_index(folder, &self.ordered_phase_rows, indexes, NavigationIndex {
-            directory: "evaluation-phases", introduction: "# Ordered evaluation phases in long assignments\n\n                 Static AST-derived phase plans, not runtime traces. Guards                  identify mutually exclusive branches and opaque subtrees                  preserve unknown internal ordering. Source offsets belong                  to the readable lexical helper, not the captured original.\n\n",
-            helper_link: "\n[Browse ordered assignment evaluation phases](evaluation-phases/README.md).\n", root_link: "\n## Ordered assignment evaluation phases\n\n                 [Browse original lexical helper phase plans](lexical-context/evaluation-phases/README.md).                  These are path-guarded static evaluation phases, not observed events.\n\n",
-        })?;
+            },
+        )?;
+        publish_navigation_index(
+            folder,
+            &self.assignment_outline_rows,
+            indexes,
+            NavigationIndex {
+                directory: "assignment-outlines",
+                introduction: "# Assignment containment in long expressions\n\nThese source-backed AST outlines show nested writes, enclosing assignment relationships and conditional guard ancestry, not execution order.\n\n",
+                helper_link: "\n[Browse nested assignment structure](assignment-outlines/README.md).\n",
+                root_link: "\n## Nested lexical-helper assignments\n\n[Browse the long-expression assignment outlines](lexical-context/assignment-outlines/README.md). This is a source-backed containment map, not evaluation order.\n\n",
+            },
+        )?;
+        publish_navigation_index(
+            folder,
+            &self.ordered_phase_rows,
+            indexes,
+            NavigationIndex {
+                directory: "evaluation-phases",
+                introduction: "# Ordered evaluation phases in long assignments\n\n                 Static AST-derived phase plans, not runtime traces. Guards                  identify mutually exclusive branches and opaque subtrees                  preserve unknown internal ordering. Source offsets belong                  to the readable lexical helper, not the captured original.\n\n",
+                helper_link: "\n[Browse ordered assignment evaluation phases](evaluation-phases/README.md).\n",
+                root_link: "\n## Ordered assignment evaluation phases\n\n                 [Browse original lexical helper phase plans](lexical-context/evaluation-phases/README.md).                  These are path-guarded static evaluation phases, not observed events.\n\n",
+            },
+        )?;
         if !self.call_spine_rows.is_empty() {
             let mut index = String::from(
                 "# Deep nested call structure\n\n\
@@ -1596,12 +1616,14 @@ impl LexicalPublisher<'_> {
                         &mut index,
                     )?);
                 }
-                let _ = write!(index,
+                let _ = write!(
+                    index,
                     "\n[Browse {} original callsite-specialized helper bodies](specializations/README.md).\n",
                     projections.specializations.len()
                 );
                 fs::write(dir.join("README.md"), index)?;
-                let _ = write!(indexes.helper,
+                let _ = write!(
+                    indexes.helper,
                     "\n[{} source-resolved helper variants](caller-views/specializations/README.md).\n",
                     projections.specializations.len()
                 );
@@ -1613,7 +1635,8 @@ impl LexicalPublisher<'_> {
                     .root
                     .push_str("\n## Caller-oriented source and argument forwarding\n\n");
                 indexes.root.push_str("[Browse exact lexical call chains](lexical-context/caller-views/README.md).\n\n");
-                let _ = write!(indexes.root,
+                let _ = write!(
+                    indexes.root,
                     "[Browse {} callsite-specialized readable helper bodies](lexical-context/caller-views/specializations/README.md).\n\n",
                     projections.specializations.len()
                 );
@@ -1701,12 +1724,14 @@ impl LexicalPublisher<'_> {
                 report["guarded_executable"] = metadata;
             }
             let mut index = fs::read_to_string(whole_dir.join("README.md"))?;
-            let _ = write!(index,
+            let _ = write!(
+                index,
                 "\n[Guarded executable whole-program recovery]({relative}): {} proven fast paths in {} original function(s). Original fallback retained; captured source untouched.\n",
                 guarded.fast_paths, guarded.targeted_functions,
             );
             fs::write(whole_dir.join("README.md"), index)?;
-            let _ = write!(indexes.root,
+            let _ = write!(
+                indexes.root,
                 "\n[Browse source-proven guarded whole-program executable](lexical-context/whole-program/{relative}): {} fast paths.\n",
                 guarded.fast_paths,
             );
@@ -2400,7 +2425,11 @@ impl<'a> GraphSpecializationWriter<'a> {
             candidate.function_span[0],
             candidate.function_span[1],
             candidate.call_sites.len(),
-            if candidate.call_sites.len() == 1 { "" } else { "s" },
+            if candidate.call_sites.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
             constants_hint = candidate
                 .constants
                 .iter()
@@ -2525,7 +2554,8 @@ fn publish_guarded_caller_view(
         if let Some(guarded) = install_guarded_specializations(original, &proven)? {
             let name = "executable-guarded.js";
             fs::write(args.output.join(name), &guarded.source)?;
-            let _ = write!(index,
+            let _ = write!(
+                index,
                 "\n[Executable guarded specialization]({name}): {} fast paths across {} functions, original bodies retained as fallbacks.\n",
                 guarded.fast_paths, guarded.targeted_functions
             );
@@ -2629,8 +2659,8 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        run_caller_views, run_source_tree, sha256_hex, Args, CallerViewsArgs, Command,
-        SourceTreeArgs,
+        Args, CallerViewsArgs, Command, SourceTreeArgs, run_caller_views, run_source_tree,
+        sha256_hex,
     };
     use anyhow::{Context, Result};
     use clap::Parser;
@@ -2672,15 +2702,17 @@ mod tests {
                 .map(PathBuf::from)
                 .collect::<Vec<_>>()
         );
-        assert!(Args::try_parse_from([
-            "deobfuscate-safe",
-            "source-tree",
-            "source",
-            "output",
-            "--observed-direct-bundle",
-            "just-a-bundle",
-        ])
-        .is_err());
+        assert!(
+            Args::try_parse_from([
+                "deobfuscate-safe",
+                "source-tree",
+                "source",
+                "output",
+                "--observed-direct-bundle",
+                "just-a-bundle",
+            ])
+            .is_err()
+        );
         Ok(())
     }
 
@@ -2837,8 +2869,10 @@ mod tests {
             original_source
         );
         assert!(fs::read_to_string(output.join("handler.js"))?.contains("helper(3"));
-        assert!(fs::read_to_string(lexical.join("whole-program/README.md"))?
-            .contains("readable-guarded.js"));
+        assert!(
+            fs::read_to_string(lexical.join("whole-program/README.md"))?
+                .contains("readable-guarded.js")
+        );
         Ok(())
     }
 
@@ -2999,7 +3033,10 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let source = tmp.path().join("source.js");
         let output = tmp.path().join("readable");
-        fs::write(&source, "const helper=(x)=>x*3;          const api={};api.run=()=>{let r=helper(4);          {const helper=(x)=>x*4;r+=helper(5);}return r;};")?;
+        fs::write(
+            &source,
+            "const helper=(x)=>x*3;          const api={};api.run=()=>{let r=helper(4);          {const helper=(x)=>x*4;r+=helper(5);}return r;};",
+        )?;
         run_caller_views(&CallerViewsArgs {
             input: source,
             output: output.clone(),
@@ -3055,9 +3092,11 @@ mod tests {
         assert_eq!(index["unrecovered_count"], 0);
         assert_eq!(index["semantically_changed_count"], 1);
         assert_eq!(index["presentation_only_count"], 0);
-        assert!(index["transforms"]["if_ladder_structured"]
-            .as_u64()
-            .is_some());
+        assert!(
+            index["transforms"]["if_ladder_structured"]
+                .as_u64()
+                .is_some()
+        );
         assert!(output.join("scripts/a.js").exists());
         assert!(output.join("b.mjs").exists());
         assert!(!output.join("notes.txt").exists());
@@ -3118,8 +3157,10 @@ mod tests {
         assert!(!readable.contains("if (false)"), "{readable}");
         assert!(!readable.contains("touch("), "{readable}");
         assert!(readable.contains("return x;"), "{readable}");
-        assert_eq!(fs::read_to_string(output.join("lexical-context/original.js"))?,
-                   "function root(){const modeHandler=function(x, selector, result){for(0;(selector&90)==selector;true){touch(x);break;}result=x;return result;};}");
+        assert_eq!(
+            fs::read_to_string(output.join("lexical-context/original.js"))?,
+            "function root(){const modeHandler=function(x, selector, result){for(0;(selector&90)==selector;true){touch(x);break;}result=x;return result;};}"
+        );
         assert!(fs::read_to_string(output.join("handler.js"))?.contains("modeHandler(x, 9)"));
         Ok(())
     }
@@ -3269,8 +3310,10 @@ mod tests {
         assert!(spine.contains(&format!("../expression-layouts/{stem}.js")));
         assert!(fs::read_to_string(folder.join("expression-layouts/README.md"))?.contains(stem));
         assert!(fs::read_to_string(folder.join("call-spines/README.md"))?.contains(stem));
-        assert!(fs::read_to_string(output.join("README.md"))?
-            .contains("lexical-context/call-spines/README.md"));
+        assert!(
+            fs::read_to_string(output.join("README.md"))?
+                .contains("lexical-context/call-spines/README.md")
+        );
         assert_eq!(
             fs::read_to_string(folder.join("original.js"))?,
             original_source
@@ -3380,12 +3423,16 @@ mod tests {
         assert!(exact.contains("log.push(\"loop\")"), "{exact}");
         assert_eq!(sha256_hex(exact.as_bytes()), o_u["source_sha256"]);
         assert_eq!(sha256_hex(derived_code.as_bytes()), o_u["polished_sha256"]);
-        assert!(whole["helper_polished_count"]
-            .as_u64()
-            .is_some_and(|n| n >= 1));
-        assert!(whole["helper_loop_reflows"]
-            .as_u64()
-            .is_some_and(|n| n >= 1));
+        assert!(
+            whole["helper_polished_count"]
+                .as_u64()
+                .is_some_and(|n| n >= 1)
+        );
+        assert!(
+            whole["helper_loop_reflows"]
+                .as_u64()
+                .is_some_and(|n| n >= 1)
+        );
         assert!(fs::read_to_string(whole_path.join("README.md"))?.contains("helpers.json"));
         assert!(fs::read_to_string(output.join("README.md"))?.contains("whole-program/README.md"));
         Ok(())
@@ -3504,8 +3551,10 @@ mod tests {
         assert!(outline.contains("logical && right operand"), "{outline}");
         assert!(outline.contains("U.d ="), "{outline}");
         assert!(fs::read_to_string(folder.join("assignment-outlines/README.md"))?.contains(stem));
-        assert!(fs::read_to_string(output.join("README.md"))?
-            .contains("lexical-context/assignment-outlines/README.md"));
+        assert!(
+            fs::read_to_string(output.join("README.md"))?
+                .contains("lexical-context/assignment-outlines/README.md")
+        );
         assert_eq!(
             fs::read_to_string(folder.join("original.js"))?,
             original_source
@@ -3580,8 +3629,7 @@ mod tests {
         let output = temp.path().join("readable");
         let original = temp.path().join("original.js");
         fs::create_dir_all(&input)?;
-        let original_source =
-            "function root(){const init=function(U,H){let chosen;chosen=H.length<2?new U.Factory():H.length<3?U.create():2();U.choice=chosen;U.nestedResult=((nestedEffect(),U).token=1)+3;if(((announce(),U).ready<3)){U.allow=1;}((Hm=(H.length<2&&(U.ready=1),H),U).Z_=function(){return Hm;});};}";
+        let original_source = "function root(){const init=function(U,H){let chosen;chosen=H.length<2?new U.Factory():H.length<3?U.create():2();U.choice=chosen;U.nestedResult=((nestedEffect(),U).token=1)+3;if(((announce(),U).ready<3)){U.allow=1;}((Hm=(H.length<2&&(U.ready=1),H),U).Z_=function(){return Hm;});};}";
         fs::write(&original, original_source)?;
         fs::write(
             input.join("handler.js"),
@@ -3804,8 +3852,10 @@ mod tests {
         let expanded = fs::read_to_string(context_dir.join("expanded-handlers/handler.js"))?;
         assert!(expanded.contains("(byte(x)+(16))"), "{expanded}");
         assert!(!expanded.contains("helper(x, 16)"), "{expanded}");
-        assert!(fs::read_to_string(output.join("README.md"))?
-            .contains("lexical-context/expanded-handlers/README.md"));
+        assert!(
+            fs::read_to_string(output.join("README.md"))?
+                .contains("lexical-context/expanded-handlers/README.md")
+        );
         let inline = fs::read_to_string(context_dir.join("annotated-handlers/handler.js"))?;
         assert!(
             inline.contains("helper /* lexical helper helper: return byte(x)+y; original definition ../helpers/helper-"),
@@ -3816,8 +3866,10 @@ mod tests {
             "{inline}"
         );
         assert!(fs::read_to_string(output.join("handler.js"))?.contains("helper(x, 16)"));
-        assert!(fs::read_to_string(output.join("README.md"))?
-            .contains("lexical-context/annotated-handlers/README.md"));
+        assert!(
+            fs::read_to_string(output.join("README.md"))?
+                .contains("lexical-context/annotated-handlers/README.md")
+        );
         assert_eq!(metadata["specialization_count"], 1);
         assert_eq!(metadata["explained_alias_count"], 0);
         assert!(
@@ -3879,9 +3931,11 @@ mod tests {
         assert_eq!(alias["binding"], "key");
         assert_eq!(alias["reads"], 1);
         assert_eq!(alias["writes"][0]["literal"], "push");
-        assert!(alias["writes"][1]["when"]
-            .as_str()
-            .is_some_and(|condition| condition.contains("H.length")));
+        assert!(
+            alias["writes"][1]["when"]
+                .as_str()
+                .is_some_and(|condition| condition.contains("H.length"))
+        );
         // Filename offsets are tied to the real original AST, not hardcoded
         // across formatting. Use the stored manifest relative source paths.
         let original_path = meta["explained_aliases"][0]["source_path"]
@@ -3963,36 +4017,46 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn source_tree_emits_caller_oriented_argument_provenance() -> Result<()> {
+    fn source_tree_caller_fixture(
+        captured: &str,
+        original_source: &str,
+        entry: &str,
+        max_iterations: usize,
+    ) -> Result<(tempfile::TempDir, PathBuf, serde_json::Value)> {
         let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("captures");
-        let output = tmp.path().join("readable");
+        let input = tmp.path().join("handlers");
+        let output = tmp.path().join("tree");
         fs::create_dir_all(&input)?;
-        fs::write(
-            input.join("entry.js"),
-            "const capturedHandler=function(){return 1;};",
-        )?;
-        let source = tmp.path().join("original.js");
-        fs::write(&source,
-            "function outer(){const deep=function(value){return value;};const Wd=function(a,b){return deep(b);};const api={};api.enter=function(J,Q){return new Wd(Q,J);};}")?;
+        fs::write(input.join("handler.js"), captured)?;
+        let original = tmp.path().join("original.js");
+        fs::write(&original, original_source)?;
         run_source_tree(SourceTreeArgs {
             input,
             output: output.clone(),
-            max_iterations: 8,
+            max_iterations,
             format_output: true,
-            context_source: Some(source),
+            context_source: Some(original),
             context_full_iterations: None,
             context_guarded_helpers: vec![],
             origin_source: None,
-            caller_view_entry: Some("enter".into()),
+            caller_view_entry: Some(entry.into()),
             observed_eval: Vec::new(),
             observed_direct: Vec::new(),
             observed_direct_bundle: Vec::new(),
         })?;
-        let folder = output.join("lexical-context");
-        let manifest: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(folder.join("context.json"))?)?;
+        let context = output.join("lexical-context");
+        let report = serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
+        Ok((tmp, context, report))
+    }
+
+    #[test]
+    fn source_tree_emits_caller_oriented_argument_provenance() -> Result<()> {
+        let (_tmp, folder, manifest) = source_tree_caller_fixture(
+            "const capturedHandler=function(){return 1;};",
+            "function outer(){const deep=function(value){return value;};const Wd=function(a,b){return deep(b);};const api={};api.enter=function(J,Q){return new Wd(Q,J);};}",
+            "enter",
+            8,
+        )?;
         assert_eq!(manifest["caller_view_count"], 1);
         assert_eq!(
             manifest["caller_views"][0]["paths"][0]["functions"],
@@ -4060,43 +4124,26 @@ mod tests {
         assert!(index.contains("deep — original bytes"));
         assert!(index.contains("depth 2"));
         assert_eq!(row["source_depth"], 2);
-        assert!(fs::read_to_string(dir.join("caller-views/README.md"))?
-            .contains("specializations/README.md"));
-        assert!(fs::read_to_string(output.join("README.md"))?
-            .contains("callsite-specialized readable helper bodies"));
+        assert!(
+            fs::read_to_string(dir.join("caller-views/README.md"))?
+                .contains("specializations/README.md")
+        );
+        assert!(
+            fs::read_to_string(output.join("README.md"))?
+                .contains("callsite-specialized readable helper bodies")
+        );
         assert!(fs::read_to_string(&original)?.contains("selector===7"));
         Ok(())
     }
 
     #[test]
     fn source_tree_propagates_a_literal_through_a_helper_without_literal_calls() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("handlers");
-        let output = tmp.path().join("tree");
-        fs::create_dir_all(&input)?;
-        fs::write(input.join("handler.js"), "const capturedHandler = () => 0;")?;
-        let original = tmp.path().join("original.js");
-        fs::write(
-            &original,
+        let (_tmp, context, info) = source_tree_caller_fixture(
+            "const capturedHandler = () => 0;",
             "const last=(selector,value)=>selector===5?value+1:value-1;             const middle=(forwarded,input)=>last(forwarded,input);             const api={};api.enter=(input)=>middle(5,input);",
+            "enter",
+            12,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: Some("enter".into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let context = output.join("lexical-context");
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
         let Some(rows) = info["graph_specializations"].as_array() else {
             return Err(anyhow::anyhow!("missing graph variants"));
         };
@@ -4121,35 +4168,14 @@ mod tests {
 
     #[test]
     fn source_tree_traces_function_call_wrapper_and_exposes_true_callee() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("handlers");
-        let output = tmp.path().join("tree");
-        fs::create_dir_all(&input)?;
-        fs::write(input.join("handler.js"), "const capturedHandler=()=>0;")?;
-        let original = tmp.path().join("original.js");
-        fs::write(
-            &original,
+        let (_tmp, context, info) = source_tree_caller_fixture(
+            "const capturedHandler=()=>0;",
             "const hV=(opcode,selector,flag)=>opcode===88&&selector===4&&flag?'YES':'NO';\
              const U6=(selector,flag)=>hV.call(this,88,selector,!!flag);\
              const api={};api.aoF_=()=>U6(4,1);",
+            "aoF_",
+            12,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: Some("aoF_".into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let context = output.join("lexical-context");
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
         let edges = info["caller_views"][0]["reachable_edges"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("no resolved call graph"))?;
@@ -4179,33 +4205,12 @@ mod tests {
 
     #[test]
     fn source_tree_computes_original_argument_expression_through_two_callers() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join("handlers");
-        let output = tmp.path().join("tree");
-        fs::create_dir_all(&input)?;
-        fs::write(input.join("handler.js"), "const capturedHandler = () => 0;")?;
-        let original = tmp.path().join("original.js");
-        fs::write(
-            &original,
+        let (_tmp, context, info) = source_tree_caller_fixture(
+            "const capturedHandler = () => 0;",
             "const leaf=(selector,flag)=>selector===11?flag+1:flag-1;             const outer=(a,b)=>leaf((a|0)+(b|0),b>4);             const middle=(x,y)=>outer(x,y);             const api={};api.enter=()=>middle(4,7);",
+            "enter",
+            12,
         )?;
-        run_source_tree(SourceTreeArgs {
-            input,
-            output: output.clone(),
-            max_iterations: 12,
-            format_output: true,
-            context_source: Some(original),
-            context_full_iterations: None,
-            context_guarded_helpers: vec![],
-            origin_source: None,
-            caller_view_entry: Some("enter".into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
-        })?;
-        let context = output.join("lexical-context");
-        let info: serde_json::Value =
-            serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
         let leaf = info["graph_specializations"]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["helper"] == "leaf"))

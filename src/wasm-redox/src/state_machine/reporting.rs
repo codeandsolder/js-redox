@@ -1,11 +1,11 @@
 use super::{
     ir::{i32_const, operator_family},
     scalar::{render_instruction, render_value, substitute_arguments, try_eval_i32_expression},
-    transition::{eval_next_state, is_state_predicate, TransitionTrace},
+    transition::{TransitionTrace, eval_next_state, is_state_predicate},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use waffle::{entity::EntityRef, Block, FunctionBody, Operator, Value, ValueDef};
+use waffle::{Block, FunctionBody, Operator, Value, ValueDef, entity::EntityRef};
 
 fn is_effectful_operator(op: &Operator) -> bool {
     let rendered = op.to_string();
@@ -238,20 +238,19 @@ pub(super) fn annotate_initial_entries(
 }
 
 fn initial_environment(machine: &StateMachineReport) -> Vec<String> {
-    if let [entry] = machine.initial_entries.as_slice() {
-        if entry.len() == machine.parameter_count {
-            return entry.clone();
-        }
+    if let [entry] = machine.initial_entries.as_slice()
+        && entry.len() == machine.parameter_count
+    {
+        return entry.clone();
     }
     let mut environment = (0..machine.parameter_count)
         .map(|index| format!("$p{index}"))
         .collect::<Vec<_>>();
-    if machine.initial.len() == 1 {
-        if let Some(value) = machine.initial.iter().next() {
-            if let Some(state) = environment.get_mut(machine.state_param_index) {
-                *state = format!("0x{value:08x}");
-            }
-        }
+    if machine.initial.len() == 1
+        && let Some(value) = machine.initial.iter().next()
+        && let Some(state) = environment.get_mut(machine.state_param_index)
+    {
+        *state = format!("0x{value:08x}");
     }
     environment
 }

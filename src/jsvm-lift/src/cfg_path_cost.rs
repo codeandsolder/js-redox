@@ -3,15 +3,15 @@
 //! The graph is a structural overapproximation: infeasible branches and
 //! positive cycles may widen bounds. Exception/finalizer flow requires a
 //! separate completion-aware analysis and is not included in this contract.
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use oxc_cfg::{
+    BlockNodeId, ControlFlowGraph, EdgeType, InstructionKind,
     graph::{
+        Direction,
         algo::{dijkstra, kosaraju_scc, toposort},
         graph::{DiGraph, NodeIndex},
         visit::EdgeRef,
-        Direction,
     },
-    BlockNodeId, ControlFlowGraph, EdgeType, InstructionKind,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};

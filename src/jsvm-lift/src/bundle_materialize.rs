@@ -1,15 +1,15 @@
 use crate::{
-    analysis_artifacts::{load_artifact, write_artifact, BUNDLES, DEOBFUSCATION},
-    analysis_budget::{recoverable_unit_error, AnalysisBudgets, AnalysisOperation},
-    bundle_unpack::{analyze_bundle_source, BundleInventoryReport, BundleRecord, ModuleRecord},
+    analysis_artifacts::{BUNDLES, DEOBFUSCATION, load_artifact, write_artifact},
+    analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
+    bundle_unpack::{BundleInventoryReport, BundleRecord, ModuleRecord, analyze_bundle_source},
     content_dedup::{default_jobs, sha256_path},
     js_format::format_source,
     report_markdown::{code_span, link_destination, literal_text},
     sha256_hex,
 };
-use anyhow::{bail, Context, Result};
-use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,
@@ -813,7 +813,7 @@ pub fn materialize_bundle_modules(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis_artifacts::{load_artifact, write_artifact, BUNDLES, DEOBFUSCATION};
+    use crate::analysis_artifacts::{BUNDLES, DEOBFUSCATION, load_artifact, write_artifact};
     #[test]
     fn bundle_index_preserves_literal_names_and_encodes_paths() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -988,10 +988,12 @@ mod tests {
             .get("modules")
             .and_then(Value::as_array)
             .context("bundle modules missing")?;
-        assert!(module_rows.iter().all(|module| module
-            .get("source_path")
-            .and_then(Value::as_str)
-            .is_some_and(|path| project.join(path).is_file())));
+        assert!(module_rows.iter().all(|module| {
+            module
+                .get("source_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| project.join(path).is_file())
+        }));
 
         assert_webpack_and_browserify(module_rows)?;
         assert_named_loaders(module_rows)?;
