@@ -1,10 +1,10 @@
 use crate::{
-    browser_decode::{decode_script, ScriptDecodeContext},
+    browser_decode::{ScriptDecodeContext, decode_script},
     numeric::exact_u64,
-    source_text::{clip_chars, SourceLineIndex},
+    source_text::{SourceLineIndex, clip_chars},
 };
-use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose, Engine as _};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose};
 use jsvm_safe_core::{
     eval_static_primitive, recover_browser_legacy_call_assignments, string_literal_value,
     template_element_value,
@@ -15,7 +15,7 @@ use oxc_ast::ast::{
     AssignmentExpression, BinaryExpression, CallExpression, ComputedMemberExpression, Expression,
     Function, NewExpression, ObjectExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
@@ -1733,8 +1733,8 @@ pub fn build_report(
 #[cfg(test)]
 mod tests {
     use super::{
-        analyze_bytes, analyze_source, collect_input_paths, scan_file, SusFileReport,
-        SusScanOptions,
+        SusFileReport, SusScanOptions, analyze_bytes, analyze_source, collect_input_paths,
+        scan_file,
     };
     use anyhow::{Context, Result};
     use std::{fs, path::PathBuf};
@@ -1849,19 +1849,29 @@ mod tests {
             "function differentInputs(s,a,b,c){if(s===1)return a+b;if(s===2)return a^c;return 0}",
             "function differentInputs(s,{a,b,c}){if(s===1)return a+b;if(s===2)return a^c;return 0}",
             "function redeclared(s,a,b){if(s===1)return a+b;if(s===2)return a^b;function s(){}return 0}",
-
             "function effect(s,a,b){if(effectful()&&s===1)return a+b;if(s===2)return a^b;return 0}",
             "function unreachable(s,a,b){return a+b;if(s===1)return a+b;if(s===2)return a^b}",
             "function sameReturn(s,a,b){if(s===1||s===2)return a+b;return 0}",
         ] {
-            let report = analyze_source(source, PathBuf::from("ordinary.js").as_path(), &options())?;
+            let report =
+                analyze_source(source, PathBuf::from("ordinary.js").as_path(), &options())?;
             assert!(!report.fatal_error, "{source}");
-            assert_eq!(actionable_kind_count(&report, "selector_dispatcher"), 0, "{source}: {:?}", report.signal_kinds);
-            assert_eq!(actionable_kind_count(&report, "numeric_selector_dispatch"), 0, "{source}");
+            assert_eq!(
+                actionable_kind_count(&report, "selector_dispatcher"),
+                0,
+                "{source}: {:?}",
+                report.signal_kinds
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "numeric_selector_dispatch"),
+                0,
+                "{source}"
+            );
         }
         let report = analyze_source(
             "function translate(s){if(s===1)return gl.A;if(s===2)return gl.B;if(s===3)return gl.C;if(s===4)return gl.D;return null}",
-            PathBuf::from("enum.js").as_path(), &options(),
+            PathBuf::from("enum.js").as_path(),
+            &options(),
         )?;
         assert_eq!(kind_count(&report, "numeric_selector_dispatch"), 1);
         assert_eq!(
@@ -2071,7 +2081,9 @@ mod tests {
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_~!@#$%^&*()[]{}:;,.?|"
                 .repeat(6);
         let blobs = analyze_source(
-            &format!("const encoded = {encoded:?};\nconst opaque = {opaque:?};\nsink(encoded, opaque);\n"),
+            &format!(
+                "const encoded = {encoded:?};\nconst opaque = {opaque:?};\nsink(encoded, opaque);\n"
+            ),
             PathBuf::from("data-blobs.js").as_path(),
             &options,
         )?;
@@ -2117,19 +2129,52 @@ mod tests {
         let options = options();
         let cases = [
             ("const t=['QQ==']; function f(i){ return atob(t[i]); }", 1),
-            ("const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }", 1),
+            (
+                "const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }",
+                1,
+            ),
             ("const t=['QQ==']; const f=i=>atob(t[i]);", 1),
-            ("const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}", 1),
-            ("const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}", 1),
-            ("function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}", 0),
-            ("const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }", 0),
-            ("const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}", 0),
-            ("const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}", 0),
-            ("const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}", 0),
+            (
+                "const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}",
+                1,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}",
+                1,
+            ),
+            (
+                "function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}",
+                0,
+            ),
             ("const t=['QQ==']; function f(i){return atob(()=>t[i]);}", 0),
-            ("const t=['QQ==']; function f(i,atob){return atob(t[i]);}", 0),
-            ("const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}", 1),
-            ("const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}", 0),
+            (
+                "const t=['QQ==']; function f(i,atob){return atob(t[i]);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}",
+                1,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}",
+                0,
+            ),
         ];
         for (source, expected) in cases {
             let report = analyze_source(source, std::path::Path::new("decoder.js"), &options)?;
@@ -2193,13 +2238,15 @@ mod tests {
         let rotation = load("array-rotation.js")?;
         assert!(!rotation.clusters.is_empty());
         assert_eq!(kind_count(&rotation, "array_rotation"), 2);
-        assert!(rotation
-            .signals
-            .as_deref()
-            .context("rotation signals omitted")?
-            .iter()
-            .filter(|signal| signal.kind == "array_rotation")
-            .all(|signal| signal.subject.as_deref() == Some("table")));
+        assert!(
+            rotation
+                .signals
+                .as_deref()
+                .context("rotation signals omitted")?
+                .iter()
+                .filter(|signal| signal.kind == "array_rotation")
+                .all(|signal| signal.subject.as_deref() == Some("table"))
+        );
         let rotation_control = load("array-rotation-control.js")?;
         assert!(rotation_control.clusters.is_empty());
         assert_eq!(kind_count(&rotation_control, "array_rotation"), 1);

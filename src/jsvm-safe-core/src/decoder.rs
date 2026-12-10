@@ -9,8 +9,8 @@ use crate::binding_facts::{BindingFacts, ReferenceIdentity};
 use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
-    canonical_array_index_key, eval, exact_computed_property_key, identical_primitive_values,
-    js_to_uint32, literal_property_key, render_value_array, Value,
+    Value, canonical_array_index_key, eval, exact_computed_property_key,
+    identical_primitive_values, js_to_uint32, literal_property_key, render_value_array,
 };
 use crate::{
     argument_integer, array_element, expression_integer, fragment, statically_resolved_symbol,
@@ -22,14 +22,14 @@ use fixed_base64_proof::prove_fixed_base64_algorithm;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Expression, Statement, VariableDeclarationKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
-use rotation_proof::{prove_checksum_rotation, prove_fixed_rotation, ChecksumExpression};
+use rotation_proof::{ChecksumExpression, prove_checksum_rotation, prove_fixed_rotation};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
@@ -273,7 +273,10 @@ fn provider_tail(
     facts: &BindingFacts,
 ) -> Option<ReferenceId> {
     let installation = match statements {
-        [Statement::ExpressionStatement(install), Statement::ReturnStatement(ret)] => {
+        [
+            Statement::ExpressionStatement(install),
+            Statement::ReturnStatement(ret),
+        ] => {
             if exact_identifier(zero_argument_call(ret.argument.as_ref()?)?, scoping, facts)
                 != Some(provider)
             {
@@ -522,8 +525,12 @@ fn sequence_decoder_shape(
     let Expression::SequenceExpression(sequence) = unparenthesized(ret.argument.as_ref()?) else {
         return None;
     };
-    let [offset_assignment, table_assignment, value_assignment, returned] =
-        sequence.expressions.as_slice()
+    let [
+        offset_assignment,
+        table_assignment,
+        value_assignment,
+        returned,
+    ] = sequence.expressions.as_slice()
     else {
         return None;
     };
@@ -664,8 +671,11 @@ fn statement_decoder_shape(
     facts: &BindingFacts,
 ) -> Option<PlainDecoderShape> {
     let index = *parameters.first()?;
-    let [Statement::ExpressionStatement(adjustment), declaration, remaining @ ..] =
-        function.body.as_ref()?.statements.as_slice()
+    let [
+        Statement::ExpressionStatement(adjustment),
+        declaration,
+        remaining @ ..,
+    ] = function.body.as_ref()?.statements.as_slice()
     else {
         return None;
     };
@@ -694,9 +704,10 @@ fn replacement_decoder_shape(
     let (table, initializer) = local_initializer(declaration, scoping, parameters)?;
     let provider_symbol = provider_initializer(initializer, scoping, facts)?;
     let (installation, invocation, named_tail) = match tail {
-        [Statement::ExpressionStatement(install), Statement::ReturnStatement(result)] => {
-            (&install.expression, result.argument.as_ref()?, true)
-        }
+        [
+            Statement::ExpressionStatement(install),
+            Statement::ReturnStatement(result),
+        ] => (&install.expression, result.argument.as_ref()?, true),
         [Statement::ReturnStatement(result)] => {
             let returned = unparenthesized(result.argument.as_ref()?);
             if let Expression::SequenceExpression(sequence) = returned {
@@ -1046,11 +1057,17 @@ fn standard_base64_table_for_function(
             let (alias, table) = local_assignment(assignment)?;
             atob_of_symbol(decode, alias).then_some(table)
         }
-        [Statement::ExpressionStatement(load), Statement::ReturnStatement(ret)] => {
+        [
+            Statement::ExpressionStatement(load),
+            Statement::ReturnStatement(ret),
+        ] => {
             let (alias, table) = local_assignment(&load.expression)?;
             atob_of_symbol(ret.argument.as_ref()?, alias).then_some(table)
         }
-        [Statement::VariableDeclaration(declaration), Statement::ReturnStatement(ret)] => {
+        [
+            Statement::VariableDeclaration(declaration),
+            Statement::ReturnStatement(ret),
+        ] => {
             let [declarator] = declaration.declarations.as_slice() else {
                 return None;
             };
@@ -1205,8 +1222,11 @@ fn fixed_direct_decoder(
 ) -> Option<FixedDirectDecoder> {
     let parameters = rotation_proof::simple_parameters(function)?;
     let index = *parameters.first()?;
-    let [Statement::ExpressionStatement(adjust), Statement::VariableDeclaration(declaration), Statement::ReturnStatement(result)] =
-        function.body.as_ref()?.statements.as_slice()
+    let [
+        Statement::ExpressionStatement(adjust),
+        Statement::VariableDeclaration(declaration),
+        Statement::ReturnStatement(result),
+    ] = function.body.as_ref()?.statements.as_slice()
     else {
         return None;
     };

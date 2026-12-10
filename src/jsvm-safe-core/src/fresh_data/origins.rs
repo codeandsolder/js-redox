@@ -101,8 +101,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origins_merge_path_births_without_inventing_intermediate_objects(
-    ) -> Result<(), BudgetExceeded> {
+    fn origins_merge_path_births_without_inventing_intermediate_objects()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("allocation-origins");
         let mut left = IdentityOrigins::new(10);
         for id in [10, 11, 14, 15, 18] {

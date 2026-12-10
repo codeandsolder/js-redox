@@ -1,27 +1,28 @@
 use crate::ast_utils::target_ident;
 use crate::forwarding_semantics::{
+    ProvenRegistryForwardingCall, ProvenRegistryReadCall,
     structurally_proven_lazy_registry_read_calls, structurally_proven_registry_forwarding_calls,
-    structurally_proven_registry_read_calls, ProvenRegistryForwardingCall, ProvenRegistryReadCall,
+    structurally_proven_registry_read_calls,
 };
 use crate::numeric::exact_u64;
-use crate::receiver_identity::{structurally_proven_runtime_origin_flow, ProvenOriginFlow};
+use crate::receiver_identity::{ProvenOriginFlow, structurally_proven_runtime_origin_flow};
 use crate::registry_call_value::{
     analyze as analyze_accessor_results, join_exact_origin_lazy_accessor_results,
     join_lazy_accessor_results,
 };
 use crate::registry_identity::{
-    proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
     ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin,
+    proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
 };
 use jsvm_safe_core::string_literal_value;
 use oxc_ast::{
+    AstKind,
     ast::{
         ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
         ObjectPropertyKind,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, Span};
 use serde::{Deserialize, Serialize};

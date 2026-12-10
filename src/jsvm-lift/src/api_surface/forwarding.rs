@@ -5,17 +5,17 @@ mod frame;
 mod values;
 
 use super::{
-    callables::{member_parts, DispatchOperands},
-    expression_symbol, unparenthesized, xhr_binding_is_not_reassigned, ApiBindingWitness, BTreeSet,
-    CallExpression, Callable, CallableIndex, Collector, Expression, GetSpan,
-    ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, WorkBudget,
+    ApiBindingWitness, BTreeSet, CallExpression, Callable, CallableIndex, Collector, Expression,
+    GetSpan, ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, WorkBudget,
+    callables::{DispatchOperands, member_parts},
+    expression_symbol, unparenthesized, xhr_binding_is_not_reassigned,
 };
 pub(super) use factories::collect_returned_values;
 use factories::resolve_returned_callable;
-use frame::{append_local_witnesses, instantiate, FrameProof, Wrapper};
+use frame::{FrameProof, Wrapper, append_local_witnesses, instantiate};
 use oxc_ast::{
-    ast::{Argument, Function},
     AstKind,
+    ast::{Argument, Function},
 };
 use oxc_semantic::Semantic;
 use oxc_syntax::scope::ScopeId;
@@ -303,7 +303,7 @@ impl<'a> WrapperIndex<'a> {
             }
             match binding {
                 LocalBinding::Function(fun) => {
-                    return Ok(Some(BindingOrigin::Declaration(symbol, fun)))
+                    return Ok(Some(BindingOrigin::Declaration(symbol, fun)));
                 }
                 LocalBinding::Initializer { value, declaration } => {
                     if expr.span().start < declaration.end {

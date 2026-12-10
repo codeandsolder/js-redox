@@ -1,11 +1,11 @@
 use crate::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     js_format::format_source,
-    safe_deob::{deobfuscate_source, SourceMode, SourceStructureComparison},
-    scan_report::{scan_source, EmbeddedScanReport, ScanReport},
+    safe_deob::{SourceMode, SourceStructureComparison, deobfuscate_source},
+    scan_report::{EmbeddedScanReport, ScanReport, scan_source},
     sha256_hex,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -15,7 +15,7 @@ use std::{
     process::Command,
 };
 use tempfile::TempDir;
-use work_budget::{run_command, WorkBudget};
+use work_budget::{WorkBudget, run_command};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct CorpusDefaults {

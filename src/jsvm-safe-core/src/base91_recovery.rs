@@ -1,13 +1,13 @@
-use crate::rewrite::{apply, Counts, Replacement};
+use crate::rewrite::{Counts, Replacement, apply};
 use crate::string_exposure::static_string_exposure_pass;
-use crate::value_eval::{string_literal_value, Value};
+use crate::value_eval::{Value, string_literal_value};
 use crate::{
-    array_element, decode_base91_ascii, parse_as, source_type_candidates,
-    statically_resolved_symbol, SafeSourceMode,
+    SafeSourceMode, array_element, decode_base91_ascii, parse_as, source_type_candidates,
+    statically_resolved_symbol,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{SourceType, Span};
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};

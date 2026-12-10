@@ -3,7 +3,7 @@ use clap::Parser as ClapParser;
 use jsvm_lift::pipeline::{BindingInfo, NormalizedOpcode, NormalizedPath, NormalizedVm, VmRoles};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;

@@ -1,8 +1,9 @@
 //! Materialized value origins and bounded positional argument construction.
 use super::super::{
+    Expression, GetSpan, ObjectPropertyKind, ProvenConstantEnvironment, Result, Scoping, Span,
+    StaticPrimitiveValue, SymbolId, WorkBudget,
     callables::{ForwardedValue, PositionalArguments},
-    expression_symbol, literal_data_key, unparenthesized, Expression, GetSpan, ObjectPropertyKind,
-    ProvenConstantEnvironment, Result, Scoping, Span, StaticPrimitiveValue, SymbolId, WorkBudget,
+    expression_symbol, literal_data_key, unparenthesized,
 };
 use jsvm_safe_core::eval_static_primitive_with_resolver;
 use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement};

@@ -5,7 +5,7 @@
 use super::Replacement;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Directive, FunctionBody, Program};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]

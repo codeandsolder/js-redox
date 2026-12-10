@@ -4,12 +4,12 @@ use crate::{
     global_builtin::namespace_member_name, sha256_hex,
     static_bytes::recover_webassembly_byte_artifacts_from_program,
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, Expression, ForStatementInit, Function, Program,
     Statement, VariableDeclaration,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};

@@ -1,15 +1,15 @@
 use anyhow::{Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jsvm_lift::{
     analysis_budget::AnalysisBudgets,
-    capture_import::{import_capture_project, CaptureImportOptions},
-    project_deob::{materialize_project_deobfuscation, ProjectDeobOptions},
+    capture_import::{CaptureImportOptions, import_capture_project},
+    project_deob::{ProjectDeobOptions, materialize_project_deobfuscation},
     source_graph::build_source_graph,
     source_materialize::materialize_capture_source,
     wasm_js_boundary::correlate_project,
     wasm_materialize::materialize_wasm,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::{collections::BTreeSet, fs, path::Path};
 

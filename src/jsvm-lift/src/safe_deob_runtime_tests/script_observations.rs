@@ -4,7 +4,7 @@
 //! Descriptors and reference identity are observable; coercion to a string
 //! is not a faithful comparison of records, arrays, or primitives.
 use super::node;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::fs;
 use tempfile::TempDir;
 

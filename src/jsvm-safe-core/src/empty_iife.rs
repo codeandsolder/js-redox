@@ -64,7 +64,7 @@ mod tests {
     use super::simplify_empty_iife;
     use oxc_allocator::Allocator;
     use oxc_ast::ast::CallExpression;
-    use oxc_ast_visit::{walk, Visit};
+    use oxc_ast_visit::{Visit, walk};
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
 
@@ -126,8 +126,8 @@ mod tests {
     }
     #[test]
     #[ignore = "Node differential oracle"]
-    fn node_confirms_observable_effects_of_nonspread_empty_iife(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn node_confirms_observable_effects_of_nonspread_empty_iife()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
         let original = "(function(a,b){})(side(1), side(2))";
         let rewrite = simplify(original);

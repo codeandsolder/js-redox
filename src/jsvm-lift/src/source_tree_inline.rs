@@ -4,13 +4,13 @@
 //! Never modify the executable reconstruction or mistake source identity for
 //! observed runtime execution.
 use crate::source_tree_context::{ContextHelper, ContextSourceTree, HandlerContext};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use jsvm_safe_core::eval_static_primitive;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, Expression, IdentifierReference, Statement, WithStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Reference, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::symbol::SymbolId;
@@ -482,8 +482,7 @@ mod tests {
 
     #[test]
     fn preserves_object_shorthand_keys_and_nested_expressions() -> Result<()> {
-        let original =
-            "function root(){const pack=function(J){return {J, nested:{J}, computed:{[J]:J}, explicit:J};};}";
+        let original = "function root(){const pack=function(J){return {J, nested:{J}, computed:{[J]:J}, explicit:J};};}";
         let source = "const capturedHandler=function(P){return pack(P);};";
         let context = reconstruct_context(original, &[("handler.js".into(), source.into())])?;
         let out = expand_helper_returns(source, &context, &context.handlers[0])?

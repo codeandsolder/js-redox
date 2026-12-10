@@ -1,10 +1,10 @@
-use crate::symbolic_integer::{normalize_integer_polynomial, IntegerPolynomial};
+use crate::symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial};
 use jsvm_safe_core::{exact_u32, string_literal_value};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
     Function, FunctionBody, IfStatement, Program, Statement, SwitchStatement, VariableDeclaration,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
 use oxc_syntax::{operator::UnaryOperator, scope::ScopeFlags, symbol::SymbolId};
@@ -2172,8 +2172,11 @@ impl<'a> Visit<'a> for RegistryDelegateProbe<'_, '_, '_> {
                                     )
                                 })
                         });
-                        if let [Some(receiver_argument), Some(key_argument), Some(value_argument)] =
-                            mapped
+                        if let [
+                            Some(receiver_argument),
+                            Some(key_argument),
+                            Some(value_argument),
+                        ] = mapped
                         {
                             if receiver_argument != key_argument
                                 && receiver_argument != value_argument
@@ -3347,12 +3350,12 @@ pub fn structurally_proven_forwarding_installers(
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_strings, structurally_proven_forwarding_installers,
+        ExprKey, merge_strings, structurally_proven_forwarding_installers,
         structurally_proven_registry_forwarding_calls,
         structurally_proven_registry_forwarding_value_calls,
-        structurally_proven_registry_read_calls, ExprKey,
+        structurally_proven_registry_read_calls,
     };
-    use crate::test_support::{source_slice, TestFailure, TestResult, TestValue};
+    use crate::test_support::{TestFailure, TestResult, TestValue, source_slice};
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
     use oxc_span::SourceType;

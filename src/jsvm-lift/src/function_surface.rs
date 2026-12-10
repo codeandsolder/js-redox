@@ -3,7 +3,7 @@
 //! Every event retains exact source offsets. Nested closures have a separate
 //! lexical depth: their bodies are not treated as executed parent code.
 use crate::source_text::clip_chars;
-use oxc_ast::{ast::Expression, AstKind};
+use oxc_ast::{AstKind, ast::Expression};
 use oxc_semantic::{Reference, Semantic};
 use oxc_span::{GetSpan, Span};
 use serde::Serialize;
@@ -561,14 +561,18 @@ mod tests {
                 .count(),
             1
         );
-        assert!(result
-            .external_references
-            .iter()
-            .any(|r| r.name == "external" && r.reads == 1));
-        assert!(result
-            .external_references
-            .iter()
-            .any(|r| r.name == "fetch" && r.declaration.is_none()));
+        assert!(
+            result
+                .external_references
+                .iter()
+                .any(|r| r.name == "external" && r.reads == 1)
+        );
+        assert!(
+            result
+                .external_references
+                .iter()
+                .any(|r| r.name == "fetch" && r.declaration.is_none())
+        );
         assert!(!result.external_references.iter().any(|r| r.name == "own"));
         assert!(!result.external_references.iter().any(|r| r.name == "arg"));
         assert_eq!(result.nested_functions.len(), 1);

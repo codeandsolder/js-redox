@@ -4,13 +4,13 @@
 //! Recover actual source for those bindings, including their transitive
 //! lexical dependencies, without running the original code or pretending
 //! that the extracted snippets form an independently executable module.
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, BindingPattern, Expression, Function,
     IdentifierReference, Statement, UpdateExpression, VariableDeclarator,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
@@ -753,9 +753,11 @@ mod tests {
             "{}",
             result.source
         );
-        assert!(result
-            .source
-            .contains("specialized at arg1=16 => ../../specializations/O-16.js"));
+        assert!(
+            result
+                .source
+                .contains("specialized at arg1=16 => ../../specializations/O-16.js")
+        );
         assert!(
             result.source.contains("specializations/O-comment.js")
                 && result.source.contains("*\\/"),
@@ -929,14 +931,18 @@ mod tests {
         assert!(definitions.contains("disconnected"));
         assert!(definitions.contains("reachable"));
         assert!(!definitions.contains("not_a_lexical_definition"));
-        assert!(context
-            .helpers
-            .iter()
-            .any(|helper| helper.name == "reachable"));
-        assert!(!context
-            .helpers
-            .iter()
-            .any(|helper| helper.name == "disconnected"));
+        assert!(
+            context
+                .helpers
+                .iter()
+                .any(|helper| helper.name == "reachable")
+        );
+        assert!(
+            !context
+                .helpers
+                .iter()
+                .any(|helper| helper.name == "disconnected")
+        );
         Ok(())
     }
 }

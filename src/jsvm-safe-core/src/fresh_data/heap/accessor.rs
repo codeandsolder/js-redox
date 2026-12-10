@@ -3,7 +3,7 @@
 //! The descriptor domain preserves executable local getters/setters when a
 //! control-flow join can also leave a writable data property or no own key.
 //! The data-only hot path retains its existing compact property variants.
-use super::{charge, charge_value_pair, same_value, DataDescriptor, Enumerable, Fact, Property};
+use super::{DataDescriptor, Enumerable, Fact, Property, charge, charge_value_pair, same_value};
 use work_budget::{BudgetExceeded, WorkBudget};
 
 /// Local callable identities and optional absence are independent. Unknown

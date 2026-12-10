@@ -3,9 +3,9 @@ use super::{
     indexed_table_symbol, is_base64_alphabet, rotation_iife_function, unparenthesized,
 };
 use crate::{
-    expression_integer, statically_resolved_symbol, statically_unresolved_global_reference,
-    value_eval::{eval_with_resolver, inert_literal_value, Value},
-    BindingFacts,
+    BindingFacts, expression_integer, statically_resolved_symbol,
+    statically_unresolved_global_reference,
+    value_eval::{Value, eval_with_resolver, inert_literal_value},
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -13,8 +13,8 @@ use oxc_ast::ast::{
     VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_regular_expression::{
-    ast::{CharacterClassContents, CharacterClassContentsKind, Term},
     LiteralParser as RegExpLiteralParser, Options as RegExpOptions,
+    ast::{CharacterClassContents, CharacterClassContentsKind, Term},
 };
 use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};

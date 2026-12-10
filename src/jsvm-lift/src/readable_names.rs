@@ -3,7 +3,7 @@
 //!
 //! This is ONLY a presentation transform for `src/_readable/`.
 //! `src/_deobfuscated/` keeps the semantics-preserving original names.
-use super::source_edits::{apply_owned, SourceEdit};
+use super::source_edits::{SourceEdit, apply_owned};
 use jsvm_safe_core::{
     eval_static_primitive, exact_computed_property_key, statically_resolved_symbol,
 };
@@ -14,7 +14,7 @@ use oxc_ast::ast::{
     ImportDeclarationSpecifier, MemberExpression, ModuleExportName, ObjectProperty, Program,
     VariableDeclarator,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{identifier, keyword, scope::ScopeId, symbol::SymbolId};
@@ -1462,7 +1462,7 @@ export {v as t};
 
     #[test]
     fn recovers_imported_lexical_names_without_changing_esm_public_names() -> anyhow::Result<()> {
-        use super::{recover_readable_names_with_imports, ImportedNames};
+        use super::{ImportedNames, recover_readable_names_with_imports};
         let imported = ImportedNames::from([
             (
                 "./Footer.js".into(),
@@ -1502,7 +1502,7 @@ console.log(Page, b, x);
 
     #[test]
     fn skips_collisions_and_namespace_imports() {
-        use super::{recover_readable_names_with_imports, ImportedNames};
+        use super::{ImportedNames, recover_readable_names_with_imports};
         let imported = ImportedNames::from([(
             "./x.js".into(),
             [("t".into(), "Footer".into()), ("b".into(), "Footer".into())].into(),
@@ -1689,11 +1689,15 @@ function second(a) { return {responseCode: (a)}; }
     fn copy_roles_do_not_leak_exceptional_diagnostic_names() {
         let source = "function f(a) { try { consume(a); } catch (e) { const cause = a; report(cause); } return a; }";
         assert_eq!(named(source), source);
-        let out = named("function f(a) { try { consume(a); } catch (e) { const b = a; report({cause: b}); } return a; }");
+        let out = named(
+            "function f(a) { try { consume(a); } catch (e) { const b = a; report({cause: b}); } return a; }",
+        );
         assert!(out.contains("function f(a)"), "{out}");
         assert!(out.contains("const cause = a"), "{out}");
         assert!(out.contains("return a"), "{out}");
-        let out = named("function f(a) { const b = a; try { consume(b); } catch (e) { const c = b; report({cause: c}); } return b; }");
+        let out = named(
+            "function f(a) { const b = a; try { consume(b); } catch (e) { const c = b; report({cause: c}); } return b; }",
+        );
         assert!(out.contains("function f(a)"), "{out}");
         assert!(out.contains("const b = a"), "{out}");
         assert!(out.contains("const cause = b"), "{out}");

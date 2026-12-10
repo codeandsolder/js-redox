@@ -5,7 +5,7 @@ use oxc_ast::ast::{
     Argument, CallExpression, ExportAllDeclaration, ExportFromDeclaration, ExportNamedDeclaration,
     Expression, ImportDeclaration, ImportExpression, NewExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, SourceType};
 use rolldown_redox::ecmascript::{dynamic_import_to_glob, parse_program};
 use serde::Serialize;

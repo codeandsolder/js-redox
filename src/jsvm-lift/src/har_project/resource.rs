@@ -1,6 +1,6 @@
 use super::parse::{HarContent, JsRedoxBodyRef};
 use crate::{archive_storage::insert_suffix, sha256_hex};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use std::{fs, path::Path};
 use url::Url;

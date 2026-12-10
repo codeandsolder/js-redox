@@ -7,14 +7,14 @@ use crate::{
     browser_decode::decode_html,
     browser_script_types::is_executable_script,
     har_project::html::{document_base, extract_script_tags, script_preload_links},
-    import_map::{merge_import_map, parse_import_map, resolve_with_import_map, ImportMap},
+    import_map::{ImportMap, merge_import_map, parse_import_map, resolve_with_import_map},
     js_refs::extract_js_references,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use futures_util::StreamExt;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
     fs,
@@ -23,8 +23,8 @@ use std::{
 };
 use url::Url;
 use wreq::{
-    header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, REFERER},
     Client,
+    header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, REFERER},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -477,7 +477,11 @@ mod tests {
                         "<!doctype html><script type='module' src='/entry.js'></script>",
                     )
                 };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
                 served += 1;
             }
             Ok(served)
@@ -503,9 +507,11 @@ mod tests {
             .as_array()
             .context("HAR entries")?;
         assert_eq!(entries.len(), 3);
-        assert!(entries.iter().any(|entry| entry["request"]["url"]
-            .as_str()
-            .is_some_and(|url| url.ends_with("/dep.js"))));
+        assert!(entries.iter().any(|entry| {
+            entry["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/dep.js"))
+        }));
         Ok(())
     }
 
@@ -556,7 +562,11 @@ mod tests {
                         request.contains("\r\ncookie: fixture=ready\r\n"),
                         "redirect lost cookie"
                     );
-                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", GZIP_BODY.len())?;
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        GZIP_BODY.len()
+                    )?;
                     socket.write_all(GZIP_BODY)?;
                 }
             }
@@ -631,9 +641,11 @@ mod tests {
             .queue
             .pop_front()
             .context("root request")?;
-        assert!(root_failure
-            .record_failure(&document, anyhow::anyhow!("fixture root failure"))
-            .is_err());
+        assert!(
+            root_failure
+                .record_failure(&document, anyhow::anyhow!("fixture root failure"))
+                .is_err()
+        );
         assert_eq!(root_failure.entries, [] as [Value; 0]);
         Ok(())
     }

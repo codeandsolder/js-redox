@@ -5,7 +5,7 @@ use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, CallExpression, Expression, Function, Program,
     Statement, VariableDeclaration,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use oxc_syntax::symbol::SymbolId;
@@ -22,8 +22,8 @@ use bulk_import::analyze_import_handler;
 pub use bulk_import::{
     AliasInitializationWitness, WasmImportHandlerSemantic, WasmImportHandlerShape,
 };
-use import_object::{assignment_import_object, collect_instantiation_sites};
 pub use import_object::{ModuleIdentityEvidence, WasmImportObjectUsage, WasmInstantiationSite};
+use import_object::{assignment_import_object, collect_instantiation_sites};
 use memory_identity::collect_module_memory_identity_proofs;
 pub use memory_identity::{
     InitializerEvidence, WasmInstanceExportCall, WasmModuleMemoryIdentityProof,
@@ -1072,9 +1072,11 @@ mod tests {
         assert_eq!(reports[0].global_object, "window");
         assert_eq!(reports[1].import_name, "wrapped");
         assert_eq!(reports[1].global_object, "window");
-        assert!(reports
-            .iter()
-            .all(|report| report.normal_return_set_u32_call_proven));
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.normal_return_set_u32_call_proven)
+        );
     }
 
     #[test]
@@ -1122,13 +1124,10 @@ mod tests {
                 .map(|shape| shape.offset_value),
             Some(Some(5))
         );
-        assert!(proven_wasm_import_data_view_set_u32_shape_at_offset(
-            source,
-            "wbg",
-            "conditional",
-            7
-        )
-        .is_none());
+        assert!(
+            proven_wasm_import_data_view_set_u32_shape_at_offset(source, "wbg", "conditional", 7)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1209,14 +1208,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["WebAssembly.instantiate", "new WebAssembly.Instance"]
         );
-        assert!(usage
-            .instantiation_sites
-            .iter()
-            .all(|site| site.webassembly_builtin_reference_proven));
-        assert!(usage
-            .instantiation_sites
-            .iter()
-            .all(|site| site.standard_webassembly_builtin_semantics_required));
+        assert!(
+            usage
+                .instantiation_sites
+                .iter()
+                .all(|site| site.webassembly_builtin_reference_proven)
+        );
+        assert!(
+            usage
+                .instantiation_sites
+                .iter()
+                .all(|site| site.standard_webassembly_builtin_semantics_required)
+        );
     }
 
     #[test]
@@ -1540,10 +1543,12 @@ mod tests {
         let Some(usage) = usage else {
             return;
         };
-        assert!(usage
-            .instantiation_sites
-            .iter()
-            .all(|site| !site.module.exact_module_identity_proven));
+        assert!(
+            usage
+                .instantiation_sites
+                .iter()
+                .all(|site| !site.module.exact_module_identity_proven)
+        );
 
         let shadowed_alias = r#"
             var m = window;
@@ -1570,10 +1575,12 @@ mod tests {
         let Some(usage) = usage else {
             return;
         };
-        assert!(usage
-            .instantiation_sites
-            .iter()
-            .all(|site| !site.module.exact_module_identity_proven));
+        assert!(
+            usage
+                .instantiation_sites
+                .iter()
+                .all(|site| !site.module.exact_module_identity_proven)
+        );
     }
 
     #[test]
@@ -1591,10 +1598,12 @@ mod tests {
         ";
         let analysis = proven_wasm_import_semantics(source);
         assert_eq!(analysis.handler_semantics.len(), 4);
-        assert!(analysis
-            .handler_semantics
-            .iter()
-            .all(|shape| shape.import_object.as_deref() == Some("imports")));
+        assert!(
+            analysis
+                .handler_semantics
+                .iter()
+                .all(|shape| shape.import_object.as_deref() == Some("imports"))
+        );
         let by_name = analysis
             .handler_semantics
             .iter()
@@ -1678,10 +1687,12 @@ mod tests {
                 unreachable!("both constructor uses have a lexical assignment identity")
             });
         assert_eq!(usage.instantiation_sites.len(), 2);
-        assert!(usage
-            .instantiation_sites
-            .iter()
-            .any(|site| site.start != witness.site_start));
+        assert!(
+            usage
+                .instantiation_sites
+                .iter()
+                .any(|site| site.start != witness.site_start)
+        );
 
         // Unknown invocation, dynamic reassignment, and nonordinary factory
         // returns cannot establish the captured initializer.
@@ -1777,14 +1788,18 @@ mod tests {
                         && call.static_uint32_array_argument_lengths == [Some(4)]
                 })
         }));
-        assert!(analysis
-            .module_memory_identity_proofs
-            .iter()
-            .any(|proof| proof.instance_identity_kind == "stable_instance_binding"));
-        assert!(analysis
-            .module_memory_identity_proofs
-            .iter()
-            .any(|proof| proof.instance_identity_kind == "instantiate_promise_result"));
+        assert!(
+            analysis
+                .module_memory_identity_proofs
+                .iter()
+                .any(|proof| proof.instance_identity_kind == "stable_instance_binding")
+        );
+        assert!(
+            analysis
+                .module_memory_identity_proofs
+                .iter()
+                .any(|proof| proof.instance_identity_kind == "instantiate_promise_result")
+        );
     }
 
     #[test]
@@ -1909,13 +1924,34 @@ mod tests {
             var instance = new m.WebAssembly.Instance(new m.WebAssembly.Module(G), imports);
 "#;
         for (label, initializer, tail) in [
-            ("conditional", "function init(instance) { exports_binding = instance.exports; return exports_binding; }", "if (enabled) init(instance);\n            instance.exports.copy(input);"),
-            ("internally_conditional", "function init(instance) { if (enabled) exports_binding = instance.exports; return exports_binding; }", "init(instance);\n            instance.exports.copy(input);"),
-            ("reassigned", "function init(instance) { exports_binding = instance.exports; return exports_binding; }", "init(instance);\n            exports_binding = replacement;\n            instance.exports.copy(input);"),
-            ("escaped_instance", "function init(instance) { exports_binding = instance.exports; return exports_binding; }", "init(instance);\n            instance.exports.copy(input);\n            var alias = instance;\n            alias.exports.copy(input);"),
+            (
+                "conditional",
+                "function init(instance) { exports_binding = instance.exports; return exports_binding; }",
+                "if (enabled) init(instance);\n            instance.exports.copy(input);",
+            ),
+            (
+                "internally_conditional",
+                "function init(instance) { if (enabled) exports_binding = instance.exports; return exports_binding; }",
+                "init(instance);\n            instance.exports.copy(input);",
+            ),
+            (
+                "reassigned",
+                "function init(instance) { exports_binding = instance.exports; return exports_binding; }",
+                "init(instance);\n            exports_binding = replacement;\n            instance.exports.copy(input);",
+            ),
+            (
+                "escaped_instance",
+                "function init(instance) { exports_binding = instance.exports; return exports_binding; }",
+                "init(instance);\n            instance.exports.copy(input);\n            var alias = instance;\n            alias.exports.copy(input);",
+            ),
         ] {
             let source = format!("{prefix}{initializer}{module}{tail}");
-            assert!(proven_wasm_import_semantics(&source).module_memory_identity_proofs.is_empty(), "{label}");
+            assert!(
+                proven_wasm_import_semantics(&source)
+                    .module_memory_identity_proofs
+                    .is_empty(),
+                "{label}"
+            );
         }
     }
 

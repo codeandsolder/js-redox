@@ -5,13 +5,13 @@
 //! computed property, emit a *separate* annotated analysis view displaying
 //! the actual literal candidates, dynamic writes, and their known guards.
 //! Original and deobfuscated executable source files remain unchanged.
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, ComputedMemberExpression, Expression,
     IfStatement, LogicalExpression, SimpleAssignmentTarget, UpdateExpression, VariableDeclarator,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::symbol::SymbolId;
@@ -324,8 +324,8 @@ mod tests {
     use super::explain_property_aliases;
 
     #[test]
-    fn annotates_conditional_string_alias_but_keeps_property_access_executable(
-    ) -> anyhow::Result<()> {
+    fn annotates_conditional_string_alias_but_keeps_property_access_executable()
+    -> anyhow::Result<()> {
         let source = r"function start(H,T,JM){
           T='push';JM='length';
           H.length<2 && (T=H);
@@ -336,25 +336,30 @@ mod tests {
         let result = explain_property_aliases(source)?
             .ok_or_else(|| anyhow::anyhow!("missing lexical aliases"))?;
         assert_eq!(result.annotated_reads, 2);
-        assert!(result
-            .source
-            .contains("out[T /* property alias: \"push\"; H when"));
-        assert!(result
-            .source
-            .contains("out[JM /* property alias: \"length\""));
+        assert!(
+            result
+                .source
+                .contains("out[T /* property alias: \"push\"; H when")
+        );
+        assert!(
+            result
+                .source
+                .contains("out[JM /* property alias: \"length\"")
+        );
         assert!(result.source.contains("H.length<2"));
         let length = result.aliases.iter().find(|a| a.binding == "JM");
-        assert!(length.is_some_and(|a| a.writes.iter().any(|w| w
-            .when
-            .as_deref()
-            .is_some_and(|when| when.contains("H.length<2")))));
+        assert!(length.is_some_and(|a| a.writes.iter().any(|w| {
+            w.when
+                .as_deref()
+                .is_some_and(|when| when.contains("H.length<2"))
+        })));
         assert_eq!(result.aliases.len(), 2);
         Ok(())
     }
 
     #[test]
-    fn finds_final_string_from_effectful_comma_initializer_without_discarding_prefix(
-    ) -> anyhow::Result<()> {
+    fn finds_final_string_from_effectful_comma_initializer_without_discarding_prefix()
+    -> anyhow::Result<()> {
         let source = r#"function f(obj,H,alias){alias=(touch(),H.length,"length");H.length<2&&(alias=H);return obj[alias];}"#;
         let explained = explain_property_aliases(source)?
             .ok_or_else(|| anyhow::anyhow!("missing sequence alias"))?;
@@ -670,9 +675,10 @@ mod provenance_tests {
         assert_eq!(view.aliases[0].binding, "alias");
         assert_eq!(view.aliases[0].writes[0].literal.as_deref(), Some("push"));
         assert!(view.aliases[0].writes[1].when.is_some());
-        assert!(view
-            .annotated_source
-            .contains("out[alias /* property alias from original declaration byte"));
+        assert!(
+            view.annotated_source
+                .contains("out[alias /* property alias from original declaration byte")
+        );
         Ok(())
     }
 

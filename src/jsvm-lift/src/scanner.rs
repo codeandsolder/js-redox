@@ -1,32 +1,32 @@
 use crate::{
     ast_utils::{expr_ident, target_ident},
-    bytecode::{detect_numeric_array, detect_push_builder, ArrayCandidate, PushBuilderCandidate},
+    bytecode::{ArrayCandidate, PushBuilderCandidate, detect_numeric_array, detect_push_builder},
     decoder::{
-        complete_selector_masks, index_shape, observed_opcodes, origin_ident, origin_u64,
-        resolve_alias, BuilderSite, DecoderCandidate, IndexedAccess,
+        BuilderSite, DecoderCandidate, IndexedAccess, complete_selector_masks, index_shape,
+        observed_opcodes, origin_ident, origin_u64, resolve_alias,
     },
     dispatch::{
-        detect_array_handler_table, detect_direct_switch, detect_object_handler_table,
-        DirectSwitchMapCandidate, HandlerTableCandidate,
+        DirectSwitchMapCandidate, HandlerTableCandidate, detect_array_handler_table,
+        detect_direct_switch, detect_object_handler_table,
     },
     embedded::{
-        detect_function_constructor, detect_packer_eval, detect_static_string_join,
-        EmbeddedCodeCandidate,
+        EmbeddedCodeCandidate, detect_function_constructor, detect_packer_eval,
+        detect_static_string_join,
     },
     function_analysis::{
-        evidence_reaches_computed, expression_evidence, FunctionMetrics, FunctionState,
+        FunctionMetrics, FunctionState, evidence_reaches_computed, expression_evidence,
     },
     safe_deob::SourceMode,
     source_text::preview,
     state_flatten::{
-        self, detect_for_state_machines, detect_while_state_machine, IfLadderStateMachineCandidate,
-        OpcodeMapCandidate, StateMachineCandidate, StateMachineInfo,
+        self, IfLadderStateMachineCandidate, OpcodeMapCandidate, StateMachineCandidate,
+        StateMachineInfo, detect_for_state_machines, detect_while_state_machine,
     },
     table_vm,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{ArrayExpressionElement, Expression, FunctionBody, Statement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_syntax::scope::ScopeFlags;
 use rolldown_redox::ecmascript::parse_program;
 use std::collections::{BTreeSet, HashMap};
@@ -950,10 +950,12 @@ mod tests {
         assert_eq!(core.arrays.len(), 1);
         assert_eq!(core.direct_switch_maps.len(), 1);
         assert!(core.direct_switch_maps[0].confirmed_vm);
-        assert!(core
-            .functions
-            .iter()
-            .any(|function| function.name.as_deref() == Some("vm") && function.confirmed_dispatch));
+        assert!(
+            core.functions
+                .iter()
+                .any(|function| function.name.as_deref() == Some("vm")
+                    && function.confirmed_dispatch)
+        );
         Ok(())
     }
 }

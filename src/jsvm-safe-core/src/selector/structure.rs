@@ -1,5 +1,5 @@
 //! Structural descriptions of numeric selection, without call-rewrite authority.
-use super::{entry_formal, literal_domains, selector_formal_bindings, SelectorBody, SelectorProof};
+use super::{SelectorBody, SelectorProof, entry_formal, literal_domains, selector_formal_bindings};
 use crate::BindingFacts;
 use oxc_ast::ast::{ArrowFunctionBody, Expression, FormalParameters, Function};
 use oxc_semantic::Scoping;

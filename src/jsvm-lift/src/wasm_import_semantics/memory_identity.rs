@@ -10,7 +10,7 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, BlockStatement,
     CallExpression, Expression, Function, Program, Statement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -1679,7 +1679,7 @@ pub(super) fn collect_module_memory_identity_proofs(
 
 #[cfg(test)]
 mod flow_tests {
-    use super::{statements_flow, ExitFlow, WriteStates};
+    use super::{ExitFlow, WriteStates, statements_flow};
     use crate::test_support::{TestFailure, TestResult, TestValue};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;

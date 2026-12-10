@@ -6,8 +6,8 @@ use super::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use waffle::{
-    cfg::CFGInfo, entity::EntityRef, Block, Func, FunctionBody, ImportKind, Module, Operator,
-    SideEffect, Value, ValueDef,
+    Block, Func, FunctionBody, ImportKind, Module, Operator, SideEffect, Value, ValueDef,
+    cfg::CFGInfo, entity::EntityRef,
 };
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -517,11 +517,7 @@ fn function_return_trailing_zero_bits(
                 &mut visiting_values,
             ));
         }
-        if found {
-            result
-        } else {
-            0
-        }
+        if found { result } else { 0 }
     });
     visiting_functions.remove(&function);
     function_cache.insert(function, bits);

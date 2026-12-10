@@ -1,8 +1,8 @@
 use serde::Serialize;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use waffle::{
-    entity::EntityRef, ConstVal, FrontendOptions, Func, ImportKind, InterpContext,
-    InterpMemoryAccessKind, InterpResult, Module, Operator, Table, ValueDef,
+    ConstVal, FrontendOptions, Func, ImportKind, InterpContext, InterpMemoryAccessKind,
+    InterpResult, Module, Operator, Table, ValueDef, entity::EntityRef,
 };
 use work_budget::{BudgetExceeded, WorkBudget};
 

@@ -6,8 +6,8 @@
 //! and exact safe-integer address arithmetic. No source code is executed.
 use super::{
     byte_packing::BytePacking,
-    context_linkage::coordinates,
     context_linkage::Coordinates,
+    context_linkage::coordinates,
     cursor_effect::{
         AuxiliaryAddress, CursorEffectEvidence, EffectPath, EffectValue, IntegerExpression,
         MemoryEvent, PropertyKey, StreamOrigin,

@@ -1,6 +1,6 @@
 use jsvm_safe_core::BindingFacts;
 use oxc_ast::ast::{BindingPattern, Expression, Program};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};

@@ -9,7 +9,7 @@ use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, Expression, ForStatementInit, Function,
     ObjectPropertyKind, SimpleAssignmentTarget, Statement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -1720,10 +1720,12 @@ mod tests {
             analysis.inline_wasm_literals[3].carrier_path.as_deref(),
             Some("/2/nested")
         );
-        assert!(analysis
-            .inline_wasm_literals
-            .iter()
-            .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0"));
+        assert!(
+            analysis
+                .inline_wasm_literals
+                .iter()
+                .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0")
+        );
     }
 
     #[test]
@@ -1964,10 +1966,12 @@ mod tests {
             ],
         );
         assert_eq!(analysis.artifacts.len(), 4);
-        assert!(analysis
-            .artifacts
-            .iter()
-            .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0"));
+        assert!(
+            analysis
+                .artifacts
+                .iter()
+                .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0")
+        );
         Ok(())
     }
     #[test]

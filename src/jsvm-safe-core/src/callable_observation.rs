@@ -2,12 +2,12 @@
 //! Invocation-only values cannot be exposed through an ordinary value read;
 //! the same proof supports installation elision and captured-value rewrites.
 use crate::completion::CompletionLiveness;
-use crate::{control_flow::assignment_identifier, BindingFacts};
+use crate::{BindingFacts, control_flow::assignment_identifier};
 use oxc_ast::ast::{
     CallExpression, Expression, ExpressionStatement, ForStatement, Function, FunctionType,
     VariableDeclaration, VariableDeclarationKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},

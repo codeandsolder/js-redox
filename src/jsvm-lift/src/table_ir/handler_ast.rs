@@ -6,14 +6,14 @@ use super::{ByteTransducerCandidate, PropertyStats};
 use anyhow::{Context, Result};
 use jsvm_safe_core::{BindingFacts, ReferenceIdentity};
 use oxc_ast::{
+    AstKind,
     ast::{
         ArrowFunctionExpression, AssignmentExpression, CallExpression, Class, Expression,
         FormalParameters, Function, MemberExpression, SimpleAssignmentTarget, Statement,
         UnaryExpression, VariableDeclaration, VariableDeclarationKind,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};

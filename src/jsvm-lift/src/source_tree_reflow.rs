@@ -11,7 +11,7 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, BreakStatement, DoWhileStatement, Expression, ForInStatement,
     ForOfStatement, ForStatement, Function, Statement, SwitchStatement, WhileStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;

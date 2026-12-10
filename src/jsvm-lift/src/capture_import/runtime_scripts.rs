@@ -1,14 +1,14 @@
 use super::execution_coverage::CoverageIndex;
 use crate::{
-    analysis_artifacts::{write_artifact, RUNTIME_SCRIPTS},
+    analysis_artifacts::{RUNTIME_SCRIPTS, write_artifact},
     capture_project::CaptureManifest,
     har_project::html::{find_tag_end, parse_attrs},
     runtime_identity::{captured_javascript_digest, session_name},
     sha256_hex,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,

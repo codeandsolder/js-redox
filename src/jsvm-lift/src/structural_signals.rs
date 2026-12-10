@@ -1,15 +1,15 @@
 use crate::cfg_order::prove_event_completion_before_event;
 use jsvm_safe_core::{
-    arrow_selector_structure, function_selector_structure, selector_formal_bindings,
-    selector_literal_comparison, BindingFacts, ReferenceIdentity, SelectorStructure,
+    BindingFacts, ReferenceIdentity, SelectorStructure, arrow_selector_structure,
+    function_selector_structure, selector_formal_bindings, selector_literal_comparison,
 };
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
     Expression, FormalParameters, Function, FunctionBody, ObjectExpression, ObjectPropertyKind,
     Program, Statement,
 };
-use oxc_ast::AstKind;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -289,8 +289,10 @@ fn one_shot_guard(function: &Function<'_>) -> Option<String> {
         return None;
     }
     let body = function.body.as_ref()?;
-    let [Statement::VariableDeclaration(declaration), Statement::ReturnStatement(ret)] =
-        body.statements.as_slice()
+    let [
+        Statement::VariableDeclaration(declaration),
+        Statement::ReturnStatement(ret),
+    ] = body.statements.as_slice()
     else {
         return None;
     };

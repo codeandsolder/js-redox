@@ -46,7 +46,7 @@ pub fn reserve_directory(root: &Path, base: &str, budget: &WorkBudget) -> Result
             }
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("creating archive directory {candidate}"))
+                    .with_context(|| format!("creating archive directory {candidate}"));
             }
         }
     }
@@ -157,7 +157,7 @@ impl<'a> ResourceStore<'a> {
                         || error.kind() == ErrorKind::IsADirectory => {}
                 Err(error) => {
                     return Err(error)
-                        .with_context(|| format!("creating archive resource {candidate}"))
+                        .with_context(|| format!("creating archive resource {candidate}"));
                 }
             }
         }

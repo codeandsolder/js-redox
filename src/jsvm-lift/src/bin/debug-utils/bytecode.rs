@@ -1,9 +1,9 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use jsvm_lift::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     parse_int::{parse_int_aliases, resolve_literal_parse_int},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -154,11 +154,20 @@ fn print_decoder_header(
 
     println!(
         "decoder {} object={} builder={} width={width} ip={} base={} offsets={offsets:?} confidence={confidence}/8",
-        decoder.get("function_id").and_then(Value::as_str).unwrap_or("?"),
+        decoder
+            .get("function_id")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
         decoder.get("object").and_then(Value::as_str).unwrap_or("?"),
-        decoder.get("builder_var").and_then(Value::as_str).unwrap_or("?"),
+        decoder
+            .get("builder_var")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
         decoder.get("ip").and_then(Value::as_str).unwrap_or("?"),
-        decoder.get("base").and_then(Value::as_str).unwrap_or("<inline>"),
+        decoder
+            .get("base")
+            .and_then(Value::as_str)
+            .unwrap_or("<inline>"),
     );
     println!(
         "  builder_min_top_period={} linked_decoder_width={width} candidate_width_score={} reasons={}",

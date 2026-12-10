@@ -9,17 +9,17 @@ use super::{
 };
 use crate::cfg_path_cost::{CostRange, CountedRegion};
 use anyhow::{Context, Result};
-use jsvm_safe_core::{eval_static_primitive, exact_i64, BindingFacts, StaticPrimitiveValue};
+use jsvm_safe_core::{BindingFacts, StaticPrimitiveValue, eval_static_primitive, exact_i64};
 use oxc_ast::{
+    AstKind,
     ast::{
         Expression, ForStatement, ForStatementInit, IdentifierReference, SimpleAssignmentTarget,
         VariableDeclarationKind,
     },
-    AstKind,
 };
 use oxc_cfg::{
-    graph::{visit::EdgeRef, Direction},
     EdgeType,
+    graph::{Direction, visit::EdgeRef},
 };
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};

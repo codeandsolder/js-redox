@@ -3,8 +3,8 @@
 //! exceptional alternative rather than treating successful evaluation as a
 //! guarantee that the handler or finalizer never runs.
 use super::{
-    flow::{CompletionValue, Flow, Path, Transfer},
     Analyzer, Environment,
+    flow::{CompletionValue, Flow, Path, Transfer},
 };
 use oxc_ast::ast::{BlockStatement, CatchClause, TryStatement};
 

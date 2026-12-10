@@ -1,16 +1,16 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser as ClapParser;
 use jsvm_lift::{
     numeric::{eval_js_bitwise_i64, exact_i64, js_int32_from_i64},
     pipeline::read_json_records,
-    report_file::{resolve_report_source, ReportPathBase},
+    report_file::{ReportPathBase, resolve_report_source},
 };
 use oxc_allocator::Allocator;
 use oxc_ast::{
-    ast::{Argument, AssignmentExpression, AssignmentTarget, Expression, Statement, SwitchCase},
     AstKind,
+    ast::{Argument, AssignmentExpression, AssignmentTarget, Expression, Statement, SwitchCase},
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
 use serde::{Deserialize, Serialize};

@@ -1,11 +1,11 @@
 use super::{
-    helper_recognition::{memory_grow_base_slot, SemanticCallNames},
+    helper_recognition::{SemanticCallNames, memory_grow_base_slot},
     ir::i32_const,
     value_flow::unique_transparent_origin,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
-use waffle::{entity::EntityRef, Func, FunctionBody, Operator, Value, ValueDef};
+use waffle::{Func, FunctionBody, Operator, Value, ValueDef, entity::EntityRef};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct OpaqueHostEffectMemoryReadReport {

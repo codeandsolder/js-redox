@@ -4,31 +4,31 @@ use crate::{
     forwarding_semantics::ProvenLazyRegistryReadCall,
     numeric::{eval_js_bitwise_i64, exact_i64},
     receiver_identity::{
-        proven_exact_own_data_field_at_direct_call, proven_origin_direct_call_event_unreachable,
+        ProvenExactOwnDataFieldAtDirectCall, ProvenOriginDirectCall,
+        ProvenPrototypeStringAtDirectCall, proven_exact_own_data_field_at_direct_call,
+        proven_origin_direct_call_event_unreachable,
         proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call,
         proven_origin_direct_call_preserves_exact_property, proven_prototype_string_at_allocation,
-        proven_prototype_string_at_direct_calls, ProvenExactOwnDataFieldAtDirectCall,
-        ProvenOriginDirectCall, ProvenPrototypeStringAtDirectCall,
+        proven_prototype_string_at_direct_calls,
     },
     state_flatten::{
-        prove_function_if_ladder_event_before_barriers,
+        CallArgumentEvent, IntegerParameterEvent, prove_function_if_ladder_event_before_barriers,
         prove_function_if_ladder_event_unreachable_with_integer_parameters,
         prove_function_if_ladder_states_before_event_with_integer_parameters,
         prove_function_protected_if_ladder_event_unreachable_with_call_arguments,
         prove_function_structured_branch_event_unreachable_with_integer_parameters,
-        prove_function_switch_event_unreachable_with_integer_parameters, CallArgumentEvent,
-        IntegerParameterEvent,
+        prove_function_switch_event_unreachable_with_integer_parameters,
     },
-    symbolic_integer::{normalize_integer_polynomial, IntegerPolynomial},
+    symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial},
 };
 use oxc_ast::{
+    AstKind,
     ast::{
         ArrayExpressionElement, AssignmentTarget, BindingPattern, Expression, FormalParameter,
         Function, ObjectPropertyKind, Program, Statement,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -4505,7 +4505,8 @@ pub fn structurally_proven_slow_lazy_cell_factory_shapes(
 #[cfg(test)]
 mod tests {
     use super::{
-        proven_fast_lazy_cell_factory_call, proven_slow_lazy_cell_captured_handler_from_value,
+        ForwardedSymbolQuery, SlowLazyCellResolverIndexFacts, proven_fast_lazy_cell_factory_call,
+        proven_slow_lazy_cell_captured_handler_from_value,
         proven_slow_lazy_cell_captured_handler_install,
         proven_slow_lazy_cell_captured_value_install,
         proven_slow_lazy_cell_exact_registry_assignments, proven_slow_lazy_cell_factory_call,
@@ -4514,11 +4515,10 @@ mod tests {
         proven_slow_lazy_cell_state_fields,
         proven_slow_lazy_cell_state_fields_for_exact_assignment,
         proven_slow_lazy_cell_update_state, structurally_compatible_slow_lazy_cell_read,
-        structurally_proven_slow_lazy_cell_factory_shapes, ForwardedSymbolQuery,
-        SlowLazyCellResolverIndexFacts,
+        structurally_proven_slow_lazy_cell_factory_shapes,
     };
     use crate::test_support::{
-        source_offset, source_rfind, source_slice, source_span, TestFailure, TestResult, TestValue,
+        TestFailure, TestResult, TestValue, source_offset, source_rfind, source_slice, source_span,
     };
     use crate::{
         forwarding_semantics::structurally_proven_lazy_registry_read_calls,
@@ -5035,13 +5035,10 @@ mod tests {
                     .is_ok_and(|call_source| call_source.starts_with("make("))
             })
             .test_value("make call")?;
-        assert!(proven_fast_lazy_cell_factory_call(
-            source,
-            &parsed.program,
-            &semantic.semantic,
-            call
-        )
-        .is_none());
+        assert!(
+            proven_fast_lazy_cell_factory_call(source, &parsed.program, &semantic.semantic, call)
+                .is_none()
+        );
 
         Ok(())
     }
@@ -5463,32 +5460,36 @@ mod tests {
             let resolved = proven_slow_lazy_cell_resolved_handler(&proof, &captured_handler)
                 .test_value("resolved original handler")?;
             assert_eq!(resolved.captured_handler.install.exact_key, 7);
-            assert!(proven_slow_lazy_cell_resolver_index(
-                source,
-                program,
-                semantic,
-                &update,
-                SlowLazyCellResolverIndexFacts {
-                    selector: selector_span,
-                    selector_key_symbol,
-                    exact_assignment: exact_seven,
-                    phase_value: 50,
-                },
-            )
-            .is_none());
-            assert!(proven_slow_lazy_cell_resolver_index(
-                source,
-                program,
-                semantic,
-                &update,
-                SlowLazyCellResolverIndexFacts {
-                    selector: selector_span,
-                    selector_key_symbol,
-                    exact_assignment: exact_large,
-                    phase_value: 23,
-                },
-            )
-            .is_none());
+            assert!(
+                proven_slow_lazy_cell_resolver_index(
+                    source,
+                    program,
+                    semantic,
+                    &update,
+                    SlowLazyCellResolverIndexFacts {
+                        selector: selector_span,
+                        selector_key_symbol,
+                        exact_assignment: exact_seven,
+                        phase_value: 50,
+                    },
+                )
+                .is_none()
+            );
+            assert!(
+                proven_slow_lazy_cell_resolver_index(
+                    source,
+                    program,
+                    semantic,
+                    &update,
+                    SlowLazyCellResolverIndexFacts {
+                        selector: selector_span,
+                        selector_key_symbol,
+                        exact_assignment: exact_large,
+                        phase_value: 23,
+                    },
+                )
+                .is_none()
+            );
 
             Ok(())
         })

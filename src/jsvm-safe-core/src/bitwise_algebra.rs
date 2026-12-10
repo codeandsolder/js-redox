@@ -7,8 +7,9 @@
 //! than searching a fixed catalog of candidate output expressions. The
 //! original arithmetic must be exact and identifier reads effect-free.
 use crate::{
+    BindingFacts,
     bitwise_ast::{integer_literal, unparen},
-    fragment, BindingFacts,
+    fragment,
 };
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, Expression, Statement,
@@ -630,13 +631,15 @@ mod tests {
     }
 
     #[test]
-    fn reconstructs_integer_byte_composition_without_matching_names_or_masks(
-    ) -> Result<(), BudgetExceeded> {
+    fn reconstructs_integer_byte_composition_without_matching_names_or_masks()
+    -> Result<(), BudgetExceeded> {
         for (head, a, b) in [
             ("function f(x,y,A,B,C){", "A", "B"),
             ("function f(x,y,lower,upper,C){", "lower", "upper"),
         ] {
-            let source = format!("{head} if(x) {{{a}=y&127; {b}=get() << 7; C=~{a}-2*~({a}|{b})+({a}|~{b});}} return C; }}");
+            let source = format!(
+                "{head} if(x) {{{a}=y&127; {b}=get() << 7; C=~{a}-2*~({a}|{b})+({a}|~{b});}} return C; }}"
+            );
             let (output, count) = recover(&source)?;
             assert!(count >= 1, "{output}");
             assert!(output.contains(&format!("{a} | {b}")), "{output}");
@@ -660,8 +663,8 @@ mod tests {
     }
 
     #[test]
-    fn simplifies_a_typed_control_bit_guard_without_discarding_unknown_coercions(
-    ) -> Result<(), BudgetExceeded> {
+    fn simplifies_a_typed_control_bit_guard_without_discarding_unknown_coercions()
+    -> Result<(), BudgetExceeded> {
         let typed = "function f(x,U){U=x&255;if(129+(U&-129)+(~U^128)){work();}return U;}";
         let (output, count) = recover(typed)?;
         assert!(count >= 1, "{output}");
@@ -676,10 +679,22 @@ mod tests {
     #[test]
     fn distinguishes_deferred_writes_from_read_only_observations() -> Result<(), BudgetExceeded> {
         for (source, should_rewrite) in [
-            ("function f(x,y){let a,b,c;class C{value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}", false),
-            ("function f(x,y){let a,b,c;class C{#value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}", false),
-            ("function f(x,y){let a,b,c;class C{value=a;valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}", true),
-            ("function f(x,y){let a,b,c;let read=()=>a;a=x|0;b=(read(),y)|0;c=(a+b)-(a&b);return c;}", true),
+            (
+                "function f(x,y){let a,b,c;class C{value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}",
+                false,
+            ),
+            (
+                "function f(x,y){let a,b,c;class C{#value=(a='10');valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}",
+                false,
+            ),
+            (
+                "function f(x,y){let a,b,c;class C{value=a;valueOf(){return y;}}a=x|0;b=new C()|0;c=(a+b)-(a&b);return c;}",
+                true,
+            ),
+            (
+                "function f(x,y){let a,b,c;let read=()=>a;a=x|0;b=(read(),y)|0;c=(a+b)-(a&b);return c;}",
+                true,
+            ),
         ] {
             let (output, count) = recover(source)?;
             assert_eq!(count != 0, should_rewrite, "{output}");
@@ -721,7 +736,7 @@ mod tests {
     #[test]
     fn private_module_cells_are_eligible_but_exported_cells_are_not() -> Result<(), BudgetExceeded>
     {
-        use crate::{deobfuscate_with_source_mode, SafeSourceMode};
+        use crate::{SafeSourceMode, deobfuscate_with_source_mode};
         for (source, should_rewrite) in [
             (
                 "let a=read()|0,b=read()|0; let c=(a+b)-(a&b); emit(c);",
@@ -762,8 +777,8 @@ mod tests {
     }
 
     #[test]
-    fn does_not_replace_untyped_object_coercions_or_unsafe_cross_block_facts(
-    ) -> Result<(), BudgetExceeded> {
+    fn does_not_replace_untyped_object_coercions_or_unsafe_cross_block_facts()
+    -> Result<(), BudgetExceeded> {
         for source in [
             "function f(a,b,c){c=~a-2*~(a|b)+(a|~b);return c;}",
             "function f(a,b,c,x){a=x&127; if(x){b=x<<7;} c=~a-2*~(a|b)+(a|~b);return c;}",

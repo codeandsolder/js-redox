@@ -6,13 +6,13 @@ use crate::{
 };
 use jsvm_safe_core::eval_static_primitive as eval_static;
 use oxc_ast::{
+    AstKind,
     ast::{
         Argument, AssignmentTarget, BindingPattern, Expression, ForStatement, Function,
         FunctionBody, Program, Statement, SwitchStatement, WhileStatement,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -5243,7 +5243,7 @@ pub fn analyze_function(
 mod tests {
     use super::*;
     use crate::test_support::{
-        source_offset, source_rfind, source_span, TestFailure, TestResult, TestValue,
+        TestFailure, TestResult, TestValue, source_offset, source_rfind, source_span,
     };
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
@@ -5744,8 +5744,8 @@ mod tests {
     }
 
     #[test]
-    fn proves_protected_identifier_equality_when_barrier_suffix_cannot_return_to_event(
-    ) -> TestResult {
+    fn proves_protected_identifier_equality_when_barrier_suffix_cannot_return_to_event()
+    -> TestResult {
         let source = r"
             function flattened(left, right, other) {
                 let outer, state, phase;

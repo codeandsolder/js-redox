@@ -6,11 +6,11 @@
 //! reference, not by its containing bundle.
 
 use super::{
-    array_field, bool_field, compact_key, digest_id, field, nonempty_string_field, required_u64,
-    string_field, u64_field, GraphBuilder,
+    GraphBuilder, array_field, bool_field, compact_key, digest_id, field, nonempty_string_field,
+    required_u64, string_field, u64_field,
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use work_budget::WorkBudget;
 
@@ -402,13 +402,11 @@ mod tests {
         };
         let entry = "bundle-module:1:0";
         assert_eq!(
-            direct(entry, "bundle-module:1:1").context("missing exact local factory")?
-                ["cross_bundle"],
+            direct(entry, "bundle-module:1:1").context("missing exact local factory")?["cross_bundle"],
             false
         );
         assert_eq!(
-            direct(entry, "bundle-module:4:1").context("missing exact cross-bundle factory")?
-                ["cross_bundle"],
+            direct(entry, "bundle-module:4:1").context("missing exact cross-bundle factory")?["cross_bundle"],
             true
         );
         assert_eq!(
@@ -461,19 +459,23 @@ mod tests {
             "multiple factories sharing a logical ID must not select the last factory"
         );
         for node in [&private, &ambiguous, &missing, &duplicate] {
-            assert!(graph
+            assert!(
+                graph
+                    .edges()
+                    .values()
+                    .any(|edge| edge["kind"] == "bundle_module_dependency_unresolved"
+                        && edge["from"] == entry
+                        && edge["to"] == *node)
+            );
+        }
+        assert!(
+            graph
                 .edges()
                 .values()
-                .any(|edge| edge["kind"] == "bundle_module_dependency_unresolved"
-                    && edge["from"] == entry
-                    && edge["to"] == *node));
-        }
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "bundle_payload"
-                && edge["from"] == "deob:42"
-                && edge["to"] == "bundle:1"));
+                .any(|edge| edge["kind"] == "bundle_payload"
+                    && edge["from"] == "deob:42"
+                    && edge["to"] == "bundle:1")
+        );
         Ok(())
     }
 
@@ -547,9 +549,11 @@ mod tests {
         let index = seed_bundle_module_nodes(&mut graph, &fixture, &payloads, &budget)?;
         let entry = index.module_rows["bundle-module:1:0"];
         let limited = WorkBudget::new("candidate-lookup", work_budget::BudgetLimits::work(1));
-        assert!(index
-            .resolve_dependency(1, entry, "ambiguous", &limited)
-            .is_err());
+        assert!(
+            index
+                .resolve_dependency(1, entry, "ambiguous", &limited)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -561,23 +565,27 @@ mod tests {
         let mut graph = GraphBuilder::default();
         let budget = WorkBudget::unlimited("unknown-path-bundle");
         seed_bundle_evidence(&mut graph, &fixture, &BTreeMap::new(), &budget)?;
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["from"] == "bundle-module:1:0"
-                && edge["to"] == "bundle-module:2:1"
-                && edge["kind"] == "bundle_module_dependency"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["from"] == "bundle-module:1:0"
+                    && edge["to"] == "bundle-module:2:1"
+                    && edge["kind"] == "bundle_module_dependency")
+        );
         fixture["bundles"][1]["parent_path"] = json!("a.js");
         fixture["modules"][0]["parent_path"] = json!("a.js");
         fixture["bundles"][1]["end"] = json!(110);
         let mut graph = GraphBuilder::default();
         seed_bundle_evidence(&mut graph, &fixture, &BTreeMap::new(), &budget)?;
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["from"] == "bundle-module:1:0"
-                && edge["to"] == "bundle-module:2:1"
-                && edge["kind"] == "bundle_module_dependency"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["from"] == "bundle-module:1:0"
+                    && edge["to"] == "bundle-module:2:1"
+                    && edge["kind"] == "bundle_module_dependency")
+        );
         Ok(())
     }
 
@@ -597,8 +605,10 @@ mod tests {
             &BTreeMap::new(),
             &budget,
         );
-        assert!(result.err().is_some_and(|error| error
-            .to_string()
-            .contains("duplicate bundle factory identity")));
+        assert!(result.err().is_some_and(|error| {
+            error
+                .to_string()
+                .contains("duplicate bundle factory identity")
+        }));
     }
 }

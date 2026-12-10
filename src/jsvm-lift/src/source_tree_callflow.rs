@@ -9,14 +9,14 @@ use crate::{
     report_markdown::{code_span, fenced_code, literal_text},
     source_text::clip_chars,
 };
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression,
     FormalParameters, Function, NewExpression, VariableDeclaration, VariableDeclarationKind,
     VariableDeclarator, WithStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -840,10 +840,14 @@ fn append_path_provenance(output: &mut String, view: &CallerView) {
         output.push_str("\n**Leaf parameter provenance:**\n\n");
         for param in &path.leaf_parameters {
             if let Some(receiver) = &param.constructed_receiver {
-                let _ = writeln!(output,
+                let _ = writeln!(
+                    output,
                     "- {} (parameter {}) comes from fresh receiver of new {} at source bytes {}..{}; inherited property behavior remains dynamic",
-                    literal_text(&param.param), param.index, literal_text(&receiver.constructor),
-                    receiver.new_call_span[0], receiver.new_call_span[1]
+                    literal_text(&param.param),
+                    param.index,
+                    literal_text(&receiver.constructor),
+                    receiver.new_call_span[0],
+                    receiver.new_call_span[1]
                 );
                 continue;
             }
@@ -1190,7 +1194,7 @@ mod tests {
     #[test]
     fn caller_report_keeps_multiline_template_arguments_inside_literal_spans() -> anyhow::Result<()>
     {
-        let source="const leaf=x=>x;const middle=()=>leaf(\u{60}one\n# not a heading\nthree\u{60});const api={};api.run=()=>middle();";
+        let source = "const leaf=x=>x;const middle=()=>leaf(\u{60}one\n# not a heading\nthree\u{60});const api={};api.run=()=>middle();";
         let view = reconstruct_caller_views(source, Some("run"))?.remove(0);
         let report = &view.source;
         assert!(
@@ -1199,11 +1203,12 @@ mod tests {
         );
         assert!(report.contains("```js\n") || report.contains("````js\n"));
         // The exact multiline expression remains in the machine-readable path.
-        assert!(view.paths.iter().any(|path| path
-            .links
-            .iter()
-            .flat_map(|link| &link.arguments)
-            .any(|arg| arg.expression.contains("\n# not a heading\n"))));
+        assert!(view.paths.iter().any(|path| {
+            path.links
+                .iter()
+                .flat_map(|link| &link.arguments)
+                .any(|arg| arg.expression.contains("\n# not a heading\n"))
+        }));
         Ok(())
     }
 
@@ -1254,7 +1259,7 @@ mod tests {
             "const alias=leaf;alias.call=function(){return 0;};",
             "delete leaf.call;",
         ] {
-            let source=format!(
+            let source = format!(
                 "const leaf=x=>x;{mutation}const middle=x=>leaf.call(null,7);const api={{}};api.run=()=>middle(1);"
             );
             let view = reconstruct_caller_views(&source, Some("run"))?.remove(0);
@@ -1269,8 +1274,8 @@ mod tests {
     }
 
     #[test]
-    fn shadowed_or_dynamic_function_call_target_is_not_original_lexical_function(
-    ) -> anyhow::Result<()> {
+    fn shadowed_or_dynamic_function_call_target_is_not_original_lexical_function()
+    -> anyhow::Result<()> {
         let source = r"const leaf=x=>x;
             const wrapper=(leaf,value)=>leaf.call(null,value);
             const api={};api.run=()=>wrapper(x=>x*2,7);";
@@ -1287,7 +1292,7 @@ mod tests {
     #[test]
     fn spreading_receiver_or_dynamic_eval_disables_exact_function_call_edges() -> anyhow::Result<()>
     {
-        let cases=[
+        let cases = [
             "const leaf=x=>x;const wrapper=a=>leaf.call(...a,9);",
             "const leaf=x=>x;const wrapper=()=>{eval('leaf.call=function(){}');return leaf.call(null,9);};",
         ];
@@ -1305,8 +1310,8 @@ mod tests {
     }
 
     #[test]
-    fn spread_after_function_call_receiver_does_not_shift_original_parameter_indexes(
-    ) -> anyhow::Result<()> {
+    fn spread_after_function_call_receiver_does_not_shift_original_parameter_indexes()
+    -> anyhow::Result<()> {
         let source = r"const leaf=(a,b,c)=>c;
             const wrapper=(x,y,z)=>leaf.call(null,x,...y,z);
             const api={};api.run=()=>wrapper(1,[],3);";
@@ -1334,18 +1339,21 @@ mod tests {
         let views = reconstruct_caller_views(source, Some("run"))?;
         assert_eq!(views.len(), 1);
         let view = &views[0];
-        assert!(view
-            .paths
-            .iter()
-            .all(|path| !path.functions.contains(&"f5".to_owned())));
-        assert!(view
-            .reachable_edges
-            .iter()
-            .any(|edge| edge.call.callee == "f5"));
+        assert!(
+            view.paths
+                .iter()
+                .all(|path| !path.functions.contains(&"f5".to_owned()))
+        );
+        assert!(
+            view.reachable_edges
+                .iter()
+                .any(|edge| edge.call.callee == "f5")
+        );
         assert_eq!(view.reachable_edges.len(), 6);
-        assert!(view
-            .source
-            .contains("Complete reachable lexical call graph"));
+        assert!(
+            view.source
+                .contains("Complete reachable lexical call graph")
+        );
         Ok(())
     }
 
@@ -1358,10 +1366,11 @@ mod tests {
           const f1=(p)=>f2(p);
           const api={};api.run=(input)=>f1(input);";
         let view = reconstruct_caller_views(source, Some("run"))?.remove(0);
-        assert!(view
-            .paths
-            .iter()
-            .all(|path| !path.functions.contains(&"leaf".into())));
+        assert!(
+            view.paths
+                .iter()
+                .all(|path| !path.functions.contains(&"leaf".into()))
+        );
         let leaf = view
             .reachable_functions
             .iter()
@@ -1500,9 +1509,11 @@ mod tests {
         assert_eq!(path.functions, vec![".aoF_", "Wd", "deep"]);
         assert_eq!(path.leaf_parameters[0].from_entry_index, Some(0));
         assert_eq!(path.leaf_parameters[1].from_entry_index, Some(1));
-        assert!(views[0]
-            .source
-            .contains("`a` (parameter 0) ← entry `J` (parameter 0)"));
+        assert!(
+            views[0]
+                .source
+                .contains("`a` (parameter 0) ← entry `J` (parameter 0)")
+        );
         Ok(())
     }
 
@@ -1533,15 +1544,19 @@ mod tests {
     #[test]
     fn direct_calls_and_forwarded_objects_do_not_prove_fresh_receivers() -> anyhow::Result<()> {
         for source in [
-          "const leaf=x=>x;const Wd=function(){leaf(this)};const api={};api.run=()=>Wd();",
-          "const leaf=x=>x;const Wd=function(x){leaf(x)};const api={};api.run=(obj)=>new Wd(obj);",
+            "const leaf=x=>x;const Wd=function(){leaf(this)};const api={};api.run=()=>Wd();",
+            "const leaf=x=>x;const Wd=function(x){leaf(x)};const api={};api.run=(obj)=>new Wd(obj);",
         ] {
             let view = reconstruct_caller_views(source, Some("run"))?.remove(0);
-            let path = view.paths.iter()
+            let path = view
+                .paths
+                .iter()
                 .find(|p| p.functions.last().is_some_and(|name| name == "leaf"))
                 .ok_or_else(|| anyhow::anyhow!("missing leaf"))?;
-            assert!(path.leaf_parameters[0].constructed_receiver.is_none(),
-                "unsound construction proof: {path:?}");
+            assert!(
+                path.leaf_parameters[0].constructed_receiver.is_none(),
+                "unsound construction proof: {path:?}"
+            );
         }
         Ok(())
     }
@@ -1612,10 +1627,11 @@ mod tests {
     fn shadowed_function_name_is_not_resolved_via_alias() -> anyhow::Result<()> {
         let source = "const deep=(v)=>v;const middle=(deep, arg)=>{const alias=deep;return alias(arg);};                      const entry={};entry.run=(request)=>middle(()=>0,request);";
         let views = reconstruct_caller_views(source, Some("run"))?;
-        assert!(views.iter().all(|view| view
-            .paths
-            .iter()
-            .all(|path| { !path.functions.iter().any(|name| name == "deep") })));
+        assert!(views.iter().all(|view| {
+            view.paths
+                .iter()
+                .all(|path| !path.functions.iter().any(|name| name == "deep"))
+        }));
         Ok(())
     }
 
@@ -1629,10 +1645,11 @@ mod tests {
             const entry={};entry.run=(request)=>middle(request);
         }";
         let views = reconstruct_caller_views(source, Some("run"))?;
-        assert!(views.iter().all(|view| view
-            .paths
-            .iter()
-            .all(|path| { !path.functions.iter().any(|name| name == "deep") })));
+        assert!(views.iter().all(|view| {
+            view.paths
+                .iter()
+                .all(|path| !path.functions.iter().any(|name| name == "deep"))
+        }));
         Ok(())
     }
 

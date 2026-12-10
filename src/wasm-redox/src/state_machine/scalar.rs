@@ -3,7 +3,7 @@ use super::{
     transition::is_state_predicate,
 };
 use std::collections::BTreeSet;
-use waffle::{entity::EntityRef, Block, FunctionBody, Operator, Value, ValueDef};
+use waffle::{Block, FunctionBody, Operator, Value, ValueDef, entity::EntityRef};
 
 pub(super) fn is_inlineable_scalar(op: &Operator) -> bool {
     matches!(

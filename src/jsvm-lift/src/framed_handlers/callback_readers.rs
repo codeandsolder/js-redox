@@ -6,7 +6,7 @@ mod bindings;
 mod inventory;
 
 use super::{
-    context_linkage::{coordinates, Coordinates, OriginIndex},
+    context_linkage::{Coordinates, OriginIndex, coordinates},
     cursor_effect::StreamOrigin,
     operand_reader::{Callable, ReaderEvidence},
 };
@@ -15,7 +15,7 @@ use crate::{
     global_builtin::global_constructor,
     table_ir::{
         counted_loops::{self, ReaderSpec},
-        reader_paths::{add_weight, summarize_paths, unsupported_event, MatchedCall, PathSummary},
+        reader_paths::{MatchedCall, PathSummary, add_weight, summarize_paths, unsupported_event},
     },
 };
 use anyhow::{Context, Result};
@@ -550,10 +550,12 @@ const fn bounded(paths: &PathCosts) -> Option<CostRange> {
 mod tests {
     use super::*;
     use crate::framed_handlers::analyze_generated_contexts;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn carrier(helpers: &str, wrapper: &str) -> String {
-        format!("function factory(m){{{helpers}const c=[];c[0]=()=>m[1000+m[3]++];c[1]={wrapper};return Function(body).bind(null,c);}}")
+        format!(
+            "function factory(m){{{helpers}const c=[];c[0]=()=>m[1000+m[3]++];c[1]={wrapper};return Function(body).bind(null,c);}}"
+        )
     }
 
     fn evidence(helpers: &str, wrapper: &str) -> Result<Value> {
@@ -570,7 +572,10 @@ mod tests {
     #[test]
     fn closes_forwarded_callback_bindings_and_composes_activations() -> Result<()> {
         let wrapper = format!("()=>decode({BYTE})");
-        let proof = evidence("function decode(r){const a=r,b=a;return nested(b)+nested(a)}function nested(cb){return cb()+cb()}", &wrapper)?;
+        let proof = evidence(
+            "function decode(r){const a=r,b=a;return nested(b)+nested(a)}function nested(cb){return cb()+cb()}",
+            &wrapper,
+        )?;
         assert_eq!(proof["cost"], json!({"minimum":4,"maximum":4}), "{proof}");
         let activations = proof["activations"].as_array().context("activations")?;
         assert_eq!(activations.len(), 3, "{proof}");
@@ -586,7 +591,10 @@ mod tests {
             activations[1]["calls"][1]["origin"]["activation"]
         );
         assert_eq!(proof["readers"].as_array().context("readers")?.len(), 1);
-        let proof = evidence("function decode(a,b){return a()+b()+a()}", " ()=>decode(()=>m[1000+m[3]++],()=>{let p=m[3],a=m[1000+p],b=m[1001+p];m[3]=p+2;return a*256+b})")?;
+        let proof = evidence(
+            "function decode(a,b){return a()+b()+a()}",
+            " ()=>decode(()=>m[1000+m[3]++],()=>{let p=m[3],a=m[1000+p],b=m[1001+p];m[3]=p+2;return a*256+b})",
+        )?;
         assert_eq!(proof["cost"], json!({"minimum":4,"maximum":4}), "{proof}");
         Ok(())
     }
@@ -639,7 +647,9 @@ mod tests {
         };
         let report = serde_json::to_value(analyze_reader_paths(
             "function anonymous(){const n=arguments[0],len=n[0]();for(let i=0;i<len;i++)n[1]();n[0]();}",
-            0, &domains, &budget,
+            0,
+            &domains,
+            &budget,
         )?)?;
         assert_eq!(
             report["bounds"],

@@ -2,11 +2,11 @@
 //! The synthetic environment records observable evaluation and deliberately
 //! makes implicit object coercion and array iteration effectful.
 
-use super::script_observations::{compare_pairs, Comparison};
-use anyhow::{bail, ensure, Result};
+use super::script_observations::{Comparison, compare_pairs};
+use anyhow::{Result, bail, ensure};
 use jsvm_safe_core::{
-    eval_static_primitive, is_inert_static_literal, known_static_bool_with_resolver,
-    StaticPrimitiveValue,
+    StaticPrimitiveValue, eval_static_primitive, is_inert_static_literal,
+    known_static_bool_with_resolver,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Statement;

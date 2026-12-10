@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser as ClapParser;
 use jsvm_lift::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
-    scan_report::{scan_file, EmbeddedScanReport, ScanReport},
+    scan_report::{EmbeddedScanReport, ScanReport, scan_file},
 };
 use std::path::PathBuf;
 
@@ -90,7 +90,11 @@ fn print_embedded(report: &EmbeddedScanReport, min_score: u32, depth: usize) {
     {
         println!(
             "{indent}  {} score={:2} {} {} @{:x}-{:x} bytes={} switch_cases={} loops={} computed={} computed_calls={} :: {}{}",
-            if f.confirmed_dispatch { "[CONFIRMED]" } else { "[candidate]" },
+            if f.confirmed_dispatch {
+                "[CONFIRMED]"
+            } else {
+                "[candidate]"
+            },
             f.score,
             f.kind,
             f.name.as_deref().unwrap_or("<anon>"),
@@ -216,7 +220,11 @@ fn print_vm_functions(report: &ScanReport, min_score: u32) {
     {
         println!(
             "    {} score={:2} {} {} @{:x}-{:x} bytes={} switch_cases={} loops={} ternaries={} computed={} computed_calls={} arrays={} :: {}{}",
-            if function.confirmed_dispatch { "[CONFIRMED]" } else { "[candidate]" },
+            if function.confirmed_dispatch {
+                "[CONFIRMED]"
+            } else {
+                "[candidate]"
+            },
             function.score,
             function.kind,
             function.name.as_deref().unwrap_or("<anon>"),

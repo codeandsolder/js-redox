@@ -5,11 +5,11 @@
 //! derivative takes precedence over its original captured source.
 
 use super::{
-    array_field, bool_field, field, required_u64, runtime_evidence::captured_runtime_source,
-    string_field, u64_field, GraphBuilder, InlineSourceIndex,
+    GraphBuilder, InlineSourceIndex, array_field, bool_field, field, required_u64,
+    runtime_evidence::captured_runtime_source, string_field, u64_field,
 };
-use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use work_budget::WorkBudget;
 
@@ -381,18 +381,24 @@ mod tests {
             .filter(|edge| edge["kind"] == "safe_deobfuscation")
             .collect::<Vec<_>>();
         assert_eq!(edges.len(), 3);
-        assert!(edges
-            .iter()
-            .any(|edge| { edge["from"] == "inline:7:4" && edge["to"] == "deobfuscated:4" }));
+        assert!(
+            edges
+                .iter()
+                .any(|edge| { edge["from"] == "inline:7:4" && edge["to"] == "deobfuscated:4" })
+        );
         assert!(edges.iter().any(|edge| {
             edge["from"] == "runtime:aaaaaaaaaaaaaaaaaaaa" && edge["to"] == "deobfuscated:6"
         }));
-        assert!(edges
-            .iter()
-            .any(|edge| { edge["from"] == "resource:16" && edge["to"] == "deobfuscated:11" }));
-        assert!(!edges
-            .iter()
-            .any(|edge| edge["to"] == "deobfuscated:8" || edge["to"] == "deobfuscated:10"));
+        assert!(
+            edges
+                .iter()
+                .any(|edge| { edge["from"] == "resource:16" && edge["to"] == "deobfuscated:11" })
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|edge| edge["to"] == "deobfuscated:8" || edge["to"] == "deobfuscated:10")
+        );
         assert_eq!(
             graph.node("deobfuscated:4").context("missing deob node")?["safe_static_only"],
             Value::Bool(true)
@@ -462,10 +468,12 @@ mod tests {
                 && edge["to"] == "api-call:2:0"
                 && edge["kind"] == "api_mutation_evidence"
         }));
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "api_target"));
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "api_target")
+        );
         Ok(())
     }
 
@@ -496,14 +504,18 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(forwarding.len(), 2);
         assert!(forwarding.iter().all(|edge| edge["to"] == "api-call:2:0"));
-        assert!(graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "api_target" && edge["from"] == "api-call:2:1"));
-        assert!(!graph
-            .edges()
-            .values()
-            .any(|edge| edge["kind"] == "api_target" && edge["from"] == "api-call:2:2"));
+        assert!(
+            graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "api_target" && edge["from"] == "api-call:2:1")
+        );
+        assert!(
+            !graph
+                .edges()
+                .values()
+                .any(|edge| edge["kind"] == "api_target" && edge["from"] == "api-call:2:2")
+        );
         Ok(())
     }
 
@@ -524,14 +536,16 @@ mod tests {
         });
         let budget = AnalysisBudgets::standard("api-mutation-identity-guard")
             .operation(AnalysisOperation::SourceGraph, "cross-unit");
-        assert!(seed_browser_api_callsites(
-            &mut graph,
-            &document,
-            &BTreeMap::new(),
-            &InlineSourceIndex::default(),
-            &budget,
-        )
-        .is_err());
+        assert!(
+            seed_browser_api_callsites(
+                &mut graph,
+                &document,
+                &BTreeMap::new(),
+                &InlineSourceIndex::default(),
+                &budget,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -584,10 +598,12 @@ mod tests {
             let node = graph.node(&id).context("candidate node missing")?;
             assert_eq!(node["binding_status"], "candidate");
             assert_eq!(node["url"], "https://app.test/api");
-            assert!(graph
-                .edges()
-                .values()
-                .any(|edge| { edge["to"] == id && edge["kind"] == "api_callsite" }));
+            assert!(
+                graph
+                    .edges()
+                    .values()
+                    .any(|edge| { edge["to"] == id && edge["kind"] == "api_callsite" })
+            );
         }
         Ok(())
     }

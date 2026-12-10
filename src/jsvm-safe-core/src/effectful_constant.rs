@@ -7,7 +7,7 @@
 //! make the operand unreachable.
 use crate::{
     fragment,
-    value_eval::{eval, eval_binary, eval_logical_left, eval_unary_value, LogicalStep, Value},
+    value_eval::{LogicalStep, Value, eval, eval_binary, eval_logical_left, eval_unary_value},
 };
 use oxc_ast::ast::Expression;
 use oxc_span::GetSpan;

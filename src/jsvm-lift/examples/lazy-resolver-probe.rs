@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
     forwarding_semantics::{
-        structurally_proven_lazy_registry_read_calls, ProvenLazyRegistryReadCall,
+        ProvenLazyRegistryReadCall, structurally_proven_lazy_registry_read_calls,
     },
     lazy_cell::{
+        ProvenSlowLazyCellCapturedHandlerInstall, ProvenSlowLazyCellExactRegistryAssignment,
+        ProvenSlowLazyCellUpdateState, SlowLazyCellFactoryShape, SlowLazyCellResolverIndexFacts,
         proven_slow_lazy_cell_captured_handler_install,
         proven_slow_lazy_cell_exact_registry_assignments, proven_slow_lazy_cell_factory_call,
         proven_slow_lazy_cell_prototype_carrier, proven_slow_lazy_cell_registry_assignment,
@@ -11,17 +13,15 @@ use jsvm_lift::{
         proven_slow_lazy_cell_state_fields_for_exact_assignment,
         proven_slow_lazy_cell_update_state, structurally_compatible_slow_lazy_cell_read,
         structurally_proven_slow_lazy_cell_factory_shapes,
-        ProvenSlowLazyCellCapturedHandlerInstall, ProvenSlowLazyCellExactRegistryAssignment,
-        ProvenSlowLazyCellUpdateState, SlowLazyCellFactoryShape, SlowLazyCellResolverIndexFacts,
     },
     lexical_mutation::audit_lexical_binding_mutation,
     receiver_identity::{
+        ProvenOriginFlow, ProvenPrototypeMethodPhaseClosure,
         structurally_proven_prototype_method_phase_closures,
-        structurally_proven_runtime_origin_flow, ProvenOriginFlow,
-        ProvenPrototypeMethodPhaseClosure,
+        structurally_proven_runtime_origin_flow,
     },
     registry_identity::{
-        proven_origin_registry_handler_installs, ProvenOriginRegistryHandlerInstall,
+        ProvenOriginRegistryHandlerInstall, proven_origin_registry_handler_installs,
     },
 };
 use oxc_allocator::Allocator;
@@ -29,7 +29,7 @@ use oxc_ast::ast::Program;
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{collections::HashSet, env, fs, time::Duration};
 use work_budget::{BudgetLimits, WorkBudget};
 
@@ -228,7 +228,10 @@ impl Probe<'_, '_> {
                         continue;
                     }
                     captured_count += 1;
-                    eprintln!("captured key={key} ({captured_count}/{limit}): evaluating carrier and {} structural phase candidates",phase_values.len());
+                    eprintln!(
+                        "captured key={key} ({captured_count}/{limit}): evaluating carrier and {} structural phase candidates",
+                        phase_values.len()
+                    );
                     let (state_fields_proven, per_phase) =
                         self.conditional_phases(&exact, &captured, update.as_ref(), &phase_values)?;
                     let report = json!({
@@ -292,8 +295,15 @@ fn main() -> Result<()> {
             ))
         })
         .collect::<Vec<_>>();
-    eprintln!("origin calls={} shape={} phase-closures={} reads={} distinct_accessor_shapes={} installs={}",
-        flow.direct_calls.len(),shapes.len(),phase_closures.len(),reads.len(),unique_reads.len(),installs.len());
+    eprintln!(
+        "origin calls={} shape={} phase-closures={} reads={} distinct_accessor_shapes={} installs={}",
+        flow.direct_calls.len(),
+        shapes.len(),
+        phase_closures.len(),
+        reads.len(),
+        unique_reads.len(),
+        installs.len()
+    );
 
     let probe = Probe {
         source: &source,

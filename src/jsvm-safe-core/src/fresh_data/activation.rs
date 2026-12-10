@@ -1,14 +1,14 @@
 //! Local invocation proofs share the ordinary statement/heap interpreter.
 //! The call itself remains in the output; only reaching facts cross its exit.
 use super::{
-    arguments::ArgumentsSpec, cells::CellId, scope_instances::ClosureOrigin, Analyzer, Environment,
-    Evaluation, Fact, Value,
+    Analyzer, Environment, Evaluation, Fact, Value, arguments::ArgumentsSpec, cells::CellId,
+    scope_instances::ClosureOrigin,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, CallExpression, Expression, FormalParameters,
     Function, FunctionBody, FunctionType, Program, ThisExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
 use oxc_syntax::{

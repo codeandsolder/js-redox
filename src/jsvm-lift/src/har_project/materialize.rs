@@ -10,7 +10,7 @@ use super::{HarProjectOptions, HarProjectSummary};
 use crate::{
     archive_storage::ResourceStore,
     browser_decode::decode_html,
-    capture_project::{write_manifest, CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA},
+    capture_project::{CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA, write_manifest},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;

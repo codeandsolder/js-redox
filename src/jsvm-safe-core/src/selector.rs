@@ -8,7 +8,7 @@ use oxc_ast::ast::{
     BinaryExpression, BindingPattern, Expression, FormalParameters, Function, FunctionType,
     IdentifierReference, Statement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
@@ -320,7 +320,7 @@ fn literal_domains(
 }
 
 mod structure;
-pub use structure::{arrow_selector_structure, function_selector_structure, SelectorStructure};
+pub use structure::{SelectorStructure, arrow_selector_structure, function_selector_structure};
 
 #[derive(Debug)]
 pub struct SelectorDomain {

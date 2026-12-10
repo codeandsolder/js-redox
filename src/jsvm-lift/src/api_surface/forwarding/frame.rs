@@ -1,18 +1,18 @@
 //! Ordered lexical frame plans, initializer purity, and reference confinement.
 use super::super::{
+    ApiBindingWitness, BTreeSet, Expression, GetSpan, ObjectPropertyKind,
+    ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, Visit, WorkBudget,
     callables::ForwardedValue, expression_symbol, global_path, literal_data_key, static_string,
-    unparenthesized, xhr_binding_is_not_reassigned, ApiBindingWitness, BTreeSet, Expression,
-    GetSpan, ObjectPropertyKind, ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, Visit,
-    WorkBudget,
+    unparenthesized, xhr_binding_is_not_reassigned,
 };
-use super::values::{known_array, ArgumentList, ValueBuilder, ValueFrame};
 use super::FrameContext;
+use super::values::{ArgumentList, ValueBuilder, ValueFrame, known_array};
 use oxc_ast::{
+    AstKind,
     ast::{
         Argument, ArrayExpressionElement, FormalParameters, Function, FunctionBody, Statement,
         VariableDeclarationKind,
     },
-    AstKind,
 };
 use oxc_semantic::Semantic;
 use std::rc::Rc;

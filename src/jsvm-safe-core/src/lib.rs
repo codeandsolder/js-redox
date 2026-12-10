@@ -35,12 +35,12 @@ mod value_eval;
 
 pub use binding_facts::{BindingFacts, ReferenceIdentity};
 pub use browser_legacy::{
-    recover_browser_legacy_call_assignments, BrowserLegacyCallAssignmentRecovery,
-    BrowserLegacyOpaqueSpan,
+    BrowserLegacyCallAssignmentRecovery, BrowserLegacyOpaqueSpan,
+    recover_browser_legacy_call_assignments,
 };
 pub use constant_environment::ProvenConstantEnvironment;
 use control_flow::collect_reference_spans;
-use decoder::{analyze_decoders, decoder_call_rewrite, static_decoder_pass, Decoder};
+use decoder::{Decoder, analyze_decoders, decoder_call_rewrite, static_decoder_pass};
 pub use decoder_encoding::decode_standard_base64;
 pub use iteration_history::IterationCycle;
 use iteration_history::IterationHistory;
@@ -51,7 +51,7 @@ use oxc_ast::ast::{
     Expression, ExpressionStatement, IfStatement, LogicalExpression, Statement,
     StaticMemberExpression, UnaryExpression, WithStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{
@@ -60,36 +60,36 @@ use oxc_syntax::{
     symbol::SymbolId,
 };
 use proxy::{
-    collect_proxy_objects, proxy_literal_kind, static_proxy_member, ProxyObject, ProxyProperty,
+    ProxyObject, ProxyProperty, collect_proxy_objects, proxy_literal_kind, static_proxy_member,
 };
-use pure_function::{collect_pure_functions, PureFunction};
-use rewrite::{apply, Counts, Replacement};
+use pure_function::{PureFunction, collect_pure_functions};
+use rewrite::{Counts, Replacement, apply};
 use rolldown_redox::ecmascript::parse_program;
+use selector::{SelectorDispatcher, collect_selector_dispatchers};
 pub use selector::{
-    arrow_selector_structure, function_selector_structure, selector_formal_bindings,
-    selector_literal_comparison, SelectorStructure,
+    SelectorStructure, arrow_selector_structure, function_selector_structure,
+    selector_formal_bindings, selector_literal_comparison,
 };
-use selector::{collect_selector_dispatchers, SelectorDispatcher};
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub use string_exposure::{
-    expose_static_strings, expose_static_strings_with_source_mode, StaticStringExposureResult,
+    StaticStringExposureResult, expose_static_strings, expose_static_strings_with_source_mode,
 };
 use string_exposure::{static_array_lookup_text, static_readonly_arrays};
 use value_eval::{
-    eval, eval_binary_expression, eval_logical, eval_unary, js_to_uint32, known_bool, Value,
+    Value, eval, eval_binary_expression, eval_logical, eval_unary, js_to_uint32, known_bool,
 };
 pub use value_eval::{
-    eval as eval_static_primitive, eval_with_resolver as eval_static_primitive_with_resolver,
-    exact_computed_property_key, exact_property_key,
-    inert_literal_value as is_inert_static_literal, is_prototype_setter,
+    Value as StaticPrimitiveValue, eval as eval_static_primitive,
+    eval_with_resolver as eval_static_primitive_with_resolver, exact_computed_property_key,
+    exact_property_key, inert_literal_value as is_inert_static_literal, is_prototype_setter,
     known_bool_with_resolver as known_static_bool_with_resolver, string_literal_value,
-    template_element_value, Value as StaticPrimitiveValue,
+    template_element_value,
 };
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub use base91_recovery::{
-    recover_base91_strings_with_source_mode, Base91DecoderProof, Base91Iteration,
-    Base91RecoveryResult,
+    Base91DecoderProof, Base91Iteration, Base91RecoveryResult,
+    recover_base91_strings_with_source_mode,
 };
 
 #[must_use = "Use the decoded string only when decoding proves valid ASCII"]
@@ -2319,12 +2319,12 @@ pub fn deobfuscate_with_source_mode(
 #[cfg(test)]
 mod tests {
     use super::{
+        SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, SafeTransformResult,
+        StaticDecoderRecoveryResult, StaticStringExposureResult,
         deobfuscate as deobfuscate_budgeted,
         deobfuscate_with_source_mode as deobfuscate_with_source_mode_budgeted,
         expose_static_strings as expose_static_strings_budgeted,
         recover_static_decoders as recover_static_decoders_budgeted, safe_source_rejection,
-        SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, SafeTransformResult,
-        StaticDecoderRecoveryResult, StaticStringExposureResult,
     };
 
     use work_budget::WorkBudget;
@@ -6028,14 +6028,36 @@ mod tests {
     fn proven_helper_pruning_requires_inert_declaration_execution() {
         for (source, removable) in [
             ("'use strict';7;{function helper(a){return a+1}}", true),
-            ("function run(){function helper(a){return a+1}return 7}run();", true),
-            ("7;{function helper(a){return a+1}};typeof globalThis.helper;", false),
-            ("function run(){if(true){function helper(a){return a+1}}return typeof helper}run();", false),
-            ("function f(helper){function helper(a){return a+1}return typeof arguments[0]}f(0);", false),
-            ("function run(){function helper(a){return a+1}return eval('helper(2)')}run();", false),
+            (
+                "function run(){function helper(a){return a+1}return 7}run();",
+                true,
+            ),
+            (
+                "7;{function helper(a){return a+1}};typeof globalThis.helper;",
+                false,
+            ),
+            (
+                "function run(){if(true){function helper(a){return a+1}}return typeof helper}run();",
+                false,
+            ),
+            (
+                "function f(helper){function helper(a){return a+1}return typeof arguments[0]}f(0);",
+                false,
+            ),
+            (
+                "function run(){function helper(a){return a+1}return eval('helper(2)')}run();",
+                false,
+            ),
         ] {
             let result = deobfuscate(source, 16).unwrap_or_else(|| unreachable!("{source}"));
-            assert_eq!(result.transforms.contains_key("remove_unused_proven_helper"), removable, "{source} -> {}", result.source);
+            assert_eq!(
+                result
+                    .transforms
+                    .contains_key("remove_unused_proven_helper"),
+                removable,
+                "{source} -> {}",
+                result.source
+            );
         }
     }
 
@@ -6902,12 +6924,14 @@ mod tests {
     }
 
     #[test]
-    fn shared_completion_certificate_extends_numeric_reconstruction(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn shared_completion_certificate_extends_numeric_reconstruction()
+    -> Result<(), Box<dyn std::error::Error>> {
         // The graph's independent effect proof permits these routes, but
         // its numeric-only Completion domain cannot represent their values.
         for expression in ["'done'", "-1.25", "true", "null", "a[0]"] {
-            let source = format!("let a=[7];let state=1;while(state!==9){{if(state===1){{{expression};let ignored=(state=9,0);}}}}");
+            let source = format!(
+                "let a=[7];let state=1;while(state!==9){{if(state===1){{{expression};let ignored=(state=9,0);}}}}"
+            );
             let result = deobfuscate(&source, 1).ok_or("missing result")?;
             assert!(
                 result.transforms.contains_key("if_ladder_structured"),
@@ -6950,7 +6974,11 @@ mod tests {
                 output.source,
                 output.transforms
             );
-            assert!(output.source.contains("while(state!=29)"), "{}", output.source);
+            assert!(
+                output.source.contains("while(state!=29)"),
+                "{}",
+                output.source
+            );
         }
     }
 
@@ -7304,7 +7332,11 @@ mod tests {
             "function outer(){function f(x){return x+1}function f(x){return x+9}return f(2);}outer();",
         ] {
             let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
-            assert!(!result.transforms.contains_key("pure_function_eval"), "{source} -> {}", result.source);
+            assert!(
+                !result.transforms.contains_key("pure_function_eval"),
+                "{source} -> {}",
+                result.source
+            );
         }
     }
 
@@ -7318,7 +7350,11 @@ mod tests {
             "function f(x){return x+1}function g(a=()=>eval('f=x=>x+8')){function f(x){return x+2}a()}g();f(2)",
         ] {
             let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
-            assert!(!result.transforms.contains_key("pure_function_eval"), "{source} -> {}", result.source);
+            assert!(
+                !result.transforms.contains_key("pure_function_eval"),
+                "{source} -> {}",
+                result.source
+            );
         }
         let source =
             "function g(){function f(x){return x+1}return f(2)}function h(){eval('1')}h();g()";
@@ -7402,8 +7438,15 @@ mod tests {
             "function f(){const p={invoke:function(eval,s){return eval(s);}};return p.invoke(eval,'1');}",
             "function f(){const p={op:function(a,a){return a+a;}};return p.op(1,2);}",
         ] {
-            let result=deobfuscate(source,32).unwrap_or_else(|| unreachable!("{source}"));
-            assert!(!result.transforms.keys().any(|key| key == "static_array_lookup" || key.starts_with("proxy_")), "{source} -> {}",result.source);
+            let result = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("{source}"));
+            assert!(
+                !result
+                    .transforms
+                    .keys()
+                    .any(|key| key == "static_array_lookup" || key.starts_with("proxy_")),
+                "{source} -> {}",
+                result.source
+            );
         }
         for (source, kind) in [
             (
@@ -7567,26 +7610,84 @@ mod tests {
     fn self_installing_providers_require_the_complete_structural_effect_proof() {
         let decoder = "function d(i, t, v) { return i = i - 0x10, t = p(), v = t[i], v; }";
         for (provider, expected) in [
-            ("function p() { var t=['a','b']; p=function(){return t;}; return p(); }", 1),
-            ("function p() { const t=['a','b']; return (p=function(){return t;})(); }", 1),
-            ("function p() { let t=['a','b']; return p=function(){return t;},p(); }", 1),
-            ("function p() { var /*comment*/ t=['a','b']; p = (function(){return (t);}); return (p)(); }", 1),
-            ("function p(t) { return t='a!b'.split('!'),p=function(){return t;},p(); }", 1),
-            ("function p() { var t=['a','b']; side(); p=function(){return t;}; return p(); }", 0),
-            ("function p() { var t=['a','b']; p=function(){side();return t;}; return p(); }", 0),
-            ("function p() { var t=['a','b']; p=function(){return t;}; side(); return p(); }", 0),
-            ("function p() { var t=['a','b']; p=function named(){return named;}; return p(); }", 0),
-            ("function p() { var t=['a','b']; p=async function(){return t;}; return p(); }", 0),
-            ("function p() { var t=['a','b']; p=function*(){return t;}; return p(); }", 0),
-            ("function p() { var t=['a','b']; p=function(t){return t;}; return p(); }", 0),
-            ("function p() { var t=['a','b'], additional=side(); p=function(){return t;}; return p(); }", 0),
-            ("function p(t=side()) { return t='a!b'.split('!'),p=function(){return t;},p(); }", 0),
-            ("function p() { var t=['a','b']; p=function(){return t;}; return p(); } p=replacement;", 0),
-            ("function p() { var t=['a','b']; p=function(){return t;}; return p(); } eval('p=replacement');", 0),
+            (
+                "function p() { var t=['a','b']; p=function(){return t;}; return p(); }",
+                1,
+            ),
+            (
+                "function p() { const t=['a','b']; return (p=function(){return t;})(); }",
+                1,
+            ),
+            (
+                "function p() { let t=['a','b']; return p=function(){return t;},p(); }",
+                1,
+            ),
+            (
+                "function p() { var /*comment*/ t=['a','b']; p = (function(){return (t);}); return (p)(); }",
+                1,
+            ),
+            (
+                "function p(t) { return t='a!b'.split('!'),p=function(){return t;},p(); }",
+                1,
+            ),
+            (
+                "function p() { var t=['a','b']; side(); p=function(){return t;}; return p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=function(){side();return t;}; return p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=function(){return t;}; side(); return p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=function named(){return named;}; return p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=async function(){return t;}; return p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=function*(){return t;}; return p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=function(t){return t;}; return p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b'], additional=side(); p=function(){return t;}; return p(); }",
+                0,
+            ),
+            (
+                "function p(t=side()) { return t='a!b'.split('!'),p=function(){return t;},p(); }",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=function(){return t;}; return p(); } p=replacement;",
+                0,
+            ),
+            (
+                "function p() { var t=['a','b']; p=function(){return t;}; return p(); } eval('p=replacement');",
+                0,
+            ),
         ] {
             let source = format!("{provider} {decoder} sink(d(16));");
-            let result = recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
-            assert_eq!(result.transforms.get("string_array_decode").copied().unwrap_or_default(), expected, "{source}: {}", result.source);
+            let result =
+                recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(
+                result
+                    .transforms
+                    .get("string_array_decode")
+                    .copied()
+                    .unwrap_or_default(),
+                expected,
+                "{source}: {}",
+                result.source
+            );
         }
     }
 
@@ -7615,7 +7716,9 @@ mod tests {
             ("9007199254740992", "'9007199254740993'", Some("a")),
             ("9007199254740992", "9007199254740994", Some("c")),
         ] {
-            let source = format!("{prefix}function d(i,t,v){{return i=i-({offset}),t=p(),v=t[i],v;}}sink(d({argument}));");
+            let source = format!(
+                "{prefix}function d(i,t,v){{return i=i-({offset}),t=p(),v=t[i],v;}}sink(d({argument}));"
+            );
             let result =
                 recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
             assert_eq!(
@@ -7632,7 +7735,9 @@ mod tests {
                 );
             }
         }
-        let source = format!("{prefix}function d(i,t,v){{return i=i-16,t=p(),v=t[i],v;}}sink(d(flag?'0x10':'17.0'));");
+        let source = format!(
+            "{prefix}function d(i,t,v){{return i=i-16,t=p(),v=t[i],v;}}sink(d(flag?'0x10':'17.0'));"
+        );
         let result = recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!());
         assert_eq!(result.transforms.get("string_array_decode"), Some(&1));
         assert!(
@@ -7646,33 +7751,99 @@ mod tests {
     fn plain_decoder_requires_complete_exact_binding_and_effect_roles() {
         let prefix = "function p(){var t=['a','b'];p=function(){return t;};return p();}";
         for (decoder, expected) in [
-            ("function d(i){i=i-16;const t=p();let v=t[i];return v;}",1),
-            ("function d(i){i-=16;const t=p();return t[i]}",1),
-            ("function d(i){i=(i)-(16);const /*table*/ t=(p)();return (t)[(i)];}",1),
-            ("function d(i){const t=p();return (d=function(x){return t[x-=16]})(i)}",1),
-            ("function d(i){const t=p();return d=function(x){x-=16;return t[x]},d(i)}",1),
-            ("function d(i){const t=p();d=function(x){x-=16;return t[x]};return d(i)}",1),
-            ("function d(i){const t=p();d=function(x){x-=16;return t[x]};events.push(i);return d(i)}",0),
-            ("function d(i){const t=p();d=function(x){x-=16;return t[x]};return other(i)}",0),
-            ("function d(i){const t=p();return d=function(x){x=x-16;const v=t[x];return v},d(i)}",1),
-            ("function d(i){const t=p();return (d=function named(x){return t[x-=16]})(i)}",1),
-            ("function d(i){i=i-16;const t=p();let v=t[i];events.push(v);return v;}",0),
-            ("function d(i){const t=p();return d=function(x){x=x-16;const v=t[x];events.push(v);return v},d(i)}",0),
-            ("function d(i){const t=p();return (d=function(t){return t[t-=16]})(i)}",0),
-            ("function d(i){const t=p();return (d=function(x){return t[x-=16]})(i+1)}",0),
-            ("function d(i){const t=p();return (d=function(x=events.push(i)){return t[x-=16]})(i)}",0),
-            ("function d(i){const t=p();return (d=async function(x){return t[x-=16]})(i)}",0),
-            ("function d(i){const t=p();return (d=function*(x){return t[x-=16]})(i)}",0),
-            ("function d(i){const t=p();return (d=function(x){return t[x-=16]})?.(i)}",0),
-            ("function d(i){i=i-16;const t=p();let v=t[i];return 'wrong'}",0),
-            ("function d(i){i=i-16;const t=p();using v=t[i];return v;}",0),
-            ("function d(i){i=i-16;const t=p();return t?.[i]}",0),
+            ("function d(i){i=i-16;const t=p();let v=t[i];return v;}", 1),
+            ("function d(i){i-=16;const t=p();return t[i]}", 1),
+            (
+                "function d(i){i=(i)-(16);const /*table*/ t=(p)();return (t)[(i)];}",
+                1,
+            ),
+            (
+                "function d(i){const t=p();return (d=function(x){return t[x-=16]})(i)}",
+                1,
+            ),
+            (
+                "function d(i){const t=p();return d=function(x){x-=16;return t[x]},d(i)}",
+                1,
+            ),
+            (
+                "function d(i){const t=p();d=function(x){x-=16;return t[x]};return d(i)}",
+                1,
+            ),
+            (
+                "function d(i){const t=p();d=function(x){x-=16;return t[x]};events.push(i);return d(i)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();d=function(x){x-=16;return t[x]};return other(i)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return d=function(x){x=x-16;const v=t[x];return v},d(i)}",
+                1,
+            ),
+            (
+                "function d(i){const t=p();return (d=function named(x){return t[x-=16]})(i)}",
+                1,
+            ),
+            (
+                "function d(i){i=i-16;const t=p();let v=t[i];events.push(v);return v;}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return d=function(x){x=x-16;const v=t[x];events.push(v);return v},d(i)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return (d=function(t){return t[t-=16]})(i)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return (d=function(x){return t[x-=16]})(i+1)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return (d=function(x=events.push(i)){return t[x-=16]})(i)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return (d=async function(x){return t[x-=16]})(i)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return (d=function*(x){return t[x-=16]})(i)}",
+                0,
+            ),
+            (
+                "function d(i){const t=p();return (d=function(x){return t[x-=16]})?.(i)}",
+                0,
+            ),
+            (
+                "function d(i){i=i-16;const t=p();let v=t[i];return 'wrong'}",
+                0,
+            ),
+            (
+                "function d(i){i=i-16;const t=p();using v=t[i];return v;}",
+                0,
+            ),
+            ("function d(i){i=i-16;const t=p();return t?.[i]}", 0),
         ] {
             let source = format!("{prefix}{decoder}sink(d(16));");
-            let result = recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
-            assert_eq!(result.transforms.get("string_array_decode").copied().unwrap_or_default(), expected, "{source}: {}",result.source);
+            let result =
+                recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(
+                result
+                    .transforms
+                    .get("string_array_decode")
+                    .copied()
+                    .unwrap_or_default(),
+                expected,
+                "{source}: {}",
+                result.source
+            );
         }
-        let source = format!("{prefix}function d(i){{i-=16;const t=p();return t[i]}}sink(d(16));(function(){{function p(){{var t=['other'];p=function(){{return t}};return p()}}function d(i){{i-=17;const t=p();return t[i]}}sink(d(17));}})();");
+        let source = format!(
+            "{prefix}function d(i){{i-=16;const t=p();return t[i]}}sink(d(16));(function(){{function p(){{var t=['other'];p=function(){{return t}};return p()}}function d(i){{i-=17;const t=p();return t[i]}}sink(d(17));}})();"
+        );
         let result = recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!());
         assert_eq!(
             result.transforms.get("string_array_decode"),
@@ -7957,22 +8128,75 @@ sink(decode(0x10), decode(0x11));
             (format!("{prefix}if(flag){rotation};sink(d(0));"), 0, 0),
             (format!("{prefix}flag&&{rotation};sink(d(0));"), 0, 0),
             (format!("{prefix}flag?{rotation}:0;sink(d(0));"), 0, 0),
-            (format!("{prefix}for(let i=0;i<2;i++){{{rotation};}}sink(d(0));"), 0, 0),
-            (format!("{prefix}function before(){{return d(0)}}sink(before());{rotation};sink(d(0));"), 0, 0),
-            (format!("function run(){{{prefix}function after(){{return d(0)}}{rotation};return after()}}sink(run());"), 1, 1),
-            (format!("function run(){{{prefix}function before(){{return d(0)}}sink(before());{rotation};return d(0)}}sink(run());"), 0, 0),
+            (
+                format!("{prefix}for(let i=0;i<2;i++){{{rotation};}}sink(d(0));"),
+                0,
+                0,
+            ),
+            (
+                format!(
+                    "{prefix}function before(){{return d(0)}}sink(before());{rotation};sink(d(0));"
+                ),
+                0,
+                0,
+            ),
+            (
+                format!(
+                    "function run(){{{prefix}function after(){{return d(0)}}{rotation};return after()}}sink(run());"
+                ),
+                1,
+                1,
+            ),
+            (
+                format!(
+                    "function run(){{{prefix}function before(){{return d(0)}}sink(before());{rotation};return d(0)}}sink(run());"
+                ),
+                0,
+                0,
+            ),
             (format!("{prefix}{rotation};{second};sink(d(0));"), 1, 2),
-            (format!("{prefix}{rotation};sink(d(0));{second};sink(d(0));"), 0, 0),
+            (
+                format!("{prefix}{rotation};sink(d(0));{second};sink(d(0));"),
+                0,
+                0,
+            ),
             (format!("{prefix}({rotation},sink(d(0)));"), 1, 1),
-            (format!("{prefix}for({rotation};false;){{}}sink(d(0));"), 1, 1),
+            (
+                format!("{prefix}for({rotation};false;){{}}sink(d(0));"),
+                1,
+                1,
+            ),
             (format!("{prefix}const x={rotation};sink(d(0),x);"), 1, 1),
-            (format!("{prefix}if({rotation}){{sink(d(0))}}sink(d(0));"), 2, 1),
+            (
+                format!("{prefix}if({rotation}){{sink(d(0))}}sink(d(0));"),
+                2,
+                1,
+            ),
             (format!("{prefix}42;{rotation};"), 0, 1),
             (format!("{prefix}42;!{rotation};"), 0, 1),
         ] {
-            let result = recover_static_decoders(&source, 8).unwrap_or_else(|| unreachable!("{source}"));
-            assert_eq!(result.transforms.get("string_array_decode").copied().unwrap_or_default(), calls, "{source}: {}", result.source);
-            assert_eq!(result.transforms.get("remove_decoder_rotation_iife").copied().unwrap_or_default(), rotations, "{source}: {}", result.source);
+            let result =
+                recover_static_decoders(&source, 8).unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(
+                result
+                    .transforms
+                    .get("string_array_decode")
+                    .copied()
+                    .unwrap_or_default(),
+                calls,
+                "{source}: {}",
+                result.source
+            );
+            assert_eq!(
+                result
+                    .transforms
+                    .get("remove_decoder_rotation_iife")
+                    .copied()
+                    .unwrap_or_default(),
+                rotations,
+                "{source}: {}",
+                result.source
+            );
         }
     }
 
@@ -8203,7 +8427,9 @@ sink(decode(0x10), decode(0x11));
             ),
             (format!("{setup}using resource=null;"), body.to_string(), 0),
         ] {
-            let source = format!("{prefix}(function(provider,target){{{initialization}{loop_body}}})(p,22);sink(d(0));");
+            let source = format!(
+                "{prefix}(function(provider,target){{{initialization}{loop_body}}})(p,22);sink(d(0));"
+            );
             let result =
                 recover_static_decoders(&source, 8).unwrap_or_else(|| unreachable!("{source}"));
             assert_eq!(
@@ -8246,7 +8472,13 @@ sink(decode(0x10), decode(0x11));
                 result.source
             );
         }
-        let source = format!("{prefix}function e(i,t,v){{return i=i-0,t=p(),v=t[i],v;}}(function(provider,target){{var alias=d,other=e,table=provider();{}}})(p,55);sink(d(0),e(1));",body.replace("parseInt(alias(0))", "parseInt(alias(0))+parseInt(other(1))"));
+        let source = format!(
+            "{prefix}function e(i,t,v){{return i=i-0,t=p(),v=t[i],v;}}(function(provider,target){{var alias=d,other=e,table=provider();{}}})(p,55);sink(d(0),e(1));",
+            body.replace(
+                "parseInt(alias(0))",
+                "parseInt(alias(0))+parseInt(other(1))"
+            )
+        );
         let result =
             recover_static_decoders(&source, 8).unwrap_or_else(|| unreachable!("{source}"));
         assert_eq!(
@@ -8493,37 +8725,107 @@ use();
     fn decoder_alias_initialization_authorizes_only_proven_reference_sites() {
         let functions = "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i,t,v){return i=i-16,t=p(),v=t[i],v;}";
         for (body, expected) in [
-            ("const a=d;sink(a(16));",1),
-            ("const a=d;const b=a;const c=b;sink(c(16));",1),
-            ("try{a(16)}catch(e){}const a=d;sink(a(16));",1),
-            ("try{const b=a;sink(b(16))}catch(e){}const a=d;sink(a(16));",1),
-            ("function f(){return a(16)}try{f()}catch(e){}const a=d;sink(f(),a(16));",1),
-            ("function outer(){function f(){return a(16)}const a=d;return f()}sink(outer());",1),
-            ("function outer(){function f(){return a(16)}try{f()}catch(e){}const a=d;return f()}sink(outer());",0),
-            ("function outer(){const a=d;return ()=>a(16)}sink(outer()());",1),
-            ("function outer(){const a=d;function f(){return a(16)}return f}sink(outer()());",1),
-            ("function outer(){function f(){return a(16)}const a=d;return f}sink(outer()());",1),
-            ("function outer(){function f(){return a(16)}sink(f);const a=d;return f}sink(outer()());",0),
-            ("function outer(a){for(a=d;false;){}function f(){return a(16)}return f()}sink(outer());",1),
-            ("function outer(a){for(a=d;false;){}arguments[0]=()=>7;return a(16)}sink(outer(null));",0),
-            ("function outer(a){for(a=d;false;){}let mutate=()=>{arguments[0]=()=>7};mutate();return a(16)}sink(outer(null));",0),
-            ("function outer(a){for(a=d;false;){}var arguments;arguments[0]=()=>7;return a(16)}sink(outer(null));",0),
-            ("function outer(a){'use strict';for(a=d;false;){}arguments[0]=()=>7;return a(16)}sink(outer(null));",1),
-            ("function outer(a){for(a=d;false;){}function sibling(){arguments[0]=()=>7}sibling(null);return a(16)}sink(outer(null));",1),
-            ("function outer(a){function f(){return a(16)}for(a=d;false;){}return f()}sink(outer());",0),
-            ("function outer(a,v=a(16)){for(a=d;false;){}return [v,a(16)]}sink(outer(()=>7));",0),
-            ("function outer(){eval('var d=()=>7');const a=d;return a(16)}sink(outer());",0),
-            ("function outer(){const a=d;function other(a,d,p){eval('1')}return a(16)}sink(outer());",1),
-            ("function outer(){let a=d;a=replacement;return a(16)}sink(outer());",0),
-            ("const a=d;eval('a.extra=1');sink(a(16));",0),
-            ("const a=d;const b=a;const c=b;sink((c)(16));",1),
-            ("const a=d;const b=a;const c=b;const e=c;const f=e;sink(f(16));",1),
-            ("const a=d;const b=a;sink(b(16),b(17));",2),
-            ("const run=()=>{let a=d;return a(16)};sink(run());",1),
+            ("const a=d;sink(a(16));", 1),
+            ("const a=d;const b=a;const c=b;sink(c(16));", 1),
+            ("try{a(16)}catch(e){}const a=d;sink(a(16));", 1),
+            (
+                "try{const b=a;sink(b(16))}catch(e){}const a=d;sink(a(16));",
+                1,
+            ),
+            (
+                "function f(){return a(16)}try{f()}catch(e){}const a=d;sink(f(),a(16));",
+                1,
+            ),
+            (
+                "function outer(){function f(){return a(16)}const a=d;return f()}sink(outer());",
+                1,
+            ),
+            (
+                "function outer(){function f(){return a(16)}try{f()}catch(e){}const a=d;return f()}sink(outer());",
+                0,
+            ),
+            (
+                "function outer(){const a=d;return ()=>a(16)}sink(outer()());",
+                1,
+            ),
+            (
+                "function outer(){const a=d;function f(){return a(16)}return f}sink(outer()());",
+                1,
+            ),
+            (
+                "function outer(){function f(){return a(16)}const a=d;return f}sink(outer()());",
+                1,
+            ),
+            (
+                "function outer(){function f(){return a(16)}sink(f);const a=d;return f}sink(outer()());",
+                0,
+            ),
+            (
+                "function outer(a){for(a=d;false;){}function f(){return a(16)}return f()}sink(outer());",
+                1,
+            ),
+            (
+                "function outer(a){for(a=d;false;){}arguments[0]=()=>7;return a(16)}sink(outer(null));",
+                0,
+            ),
+            (
+                "function outer(a){for(a=d;false;){}let mutate=()=>{arguments[0]=()=>7};mutate();return a(16)}sink(outer(null));",
+                0,
+            ),
+            (
+                "function outer(a){for(a=d;false;){}var arguments;arguments[0]=()=>7;return a(16)}sink(outer(null));",
+                0,
+            ),
+            (
+                "function outer(a){'use strict';for(a=d;false;){}arguments[0]=()=>7;return a(16)}sink(outer(null));",
+                1,
+            ),
+            (
+                "function outer(a){for(a=d;false;){}function sibling(){arguments[0]=()=>7}sibling(null);return a(16)}sink(outer(null));",
+                1,
+            ),
+            (
+                "function outer(a){function f(){return a(16)}for(a=d;false;){}return f()}sink(outer());",
+                0,
+            ),
+            (
+                "function outer(a,v=a(16)){for(a=d;false;){}return [v,a(16)]}sink(outer(()=>7));",
+                0,
+            ),
+            (
+                "function outer(){eval('var d=()=>7');const a=d;return a(16)}sink(outer());",
+                0,
+            ),
+            (
+                "function outer(){const a=d;function other(a,d,p){eval('1')}return a(16)}sink(outer());",
+                1,
+            ),
+            (
+                "function outer(){let a=d;a=replacement;return a(16)}sink(outer());",
+                0,
+            ),
+            ("const a=d;eval('a.extra=1');sink(a(16));", 0),
+            ("const a=d;const b=a;const c=b;sink((c)(16));", 1),
+            (
+                "const a=d;const b=a;const c=b;const e=c;const f=e;sink(f(16));",
+                1,
+            ),
+            ("const a=d;const b=a;sink(b(16),b(17));", 2),
+            ("const run=()=>{let a=d;return a(16)};sink(run());", 1),
         ] {
             let source = format!("{functions}{body}");
-            let result = recover_static_decoders(&source, 8).unwrap_or_else(|| unreachable!("{source}"));
-            assert_eq!(result.transforms.get("string_array_decode").copied().unwrap_or_default(), expected, "{source}: {}", result.source);
+            let result =
+                recover_static_decoders(&source, 8).unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(
+                result
+                    .transforms
+                    .get("string_array_decode")
+                    .copied()
+                    .unwrap_or_default(),
+                expected,
+                "{source}: {}",
+                result.source
+            );
         }
     }
 
@@ -8665,29 +8967,99 @@ use();
     #[test]
     fn direct_tables_require_exact_property_keys_own_slots_and_initialized_bindings() {
         for (source, count) in [
-            ("const t=['YQ==','Yg=='];function d(i){return atob(t[i])}sink(d(0),d('1'),d(-0),d(1n),d(1-1),d('00'),d('0x0'),d(' 1'),d('-0'),d(true),d(2));",5),
-            ("const t=['YQ==',, 'Yg=='];function d(i){return atob(t[i])}sink(d(0),d(1),d(2));",2),
-            ("const t=['YQ==',value()];function d(i){return atob(t[i])}sink(d(0),d(1));",1),
-            ("sink(d(0));const t=['YQ=='];function d(i){return atob(t[i])}sink(d(0));",1),
-            ("sink(d(0));var t=['YQ=='];function d(i){return atob(t[i])}",0),
-            ("function f(){sink(d(0));const t=['YQ=='];function d(i){return atob(t[i])}sink(d(0))}f();",1),
-            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g())}f();",1),
-            ("function f(){sink(g());const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g())}f();",0),
-            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return h()}function h(){return d(0)}sink(g())}f();",1),
-            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g)}f();",1),
-            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}eval('g()');sink(g())}f();",0),
-            ("const t=['YQ=='];function d(i){return atob(t[i])}function f(){eval('var d=()=>7');sink(d(0))}f();",0),
-            ("const t=['YQ=='];function d(i){return atob(t[i])}eval('d=()=>7');sink(d(0));",0),
-            (r#"const t=['YQ=='];function d(i){return atob(t[i])}eval('t[0]="Yg=="');sink(d(0));"#,0),
-            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function sibling(){eval('1')}sink(d(0))}f();",0),
-            ("function f(){const t=['YQ=='];function d(i){return atob(t[i])}function sibling(t,d){eval('1')}sink(d(0))}f();",1),
-            ("const t=['YQ=='];function d(i,i){return atob(t[i])}sink(d(0));",0),
-            ("const t=['YQ=='];function d(i){return d=t[i],atob(d)}sink(d(0));",0),
-            ("export const t=['YQ=='];function d(i){return atob(t[i])}sink(d(0));",0),
-            ("var t=['YQ=='];function d(i){return atob(t[i])}globalThis.t[0]='Yg==';sink(d(0));",0),
+            (
+                "const t=['YQ==','Yg=='];function d(i){return atob(t[i])}sink(d(0),d('1'),d(-0),d(1n),d(1-1),d('00'),d('0x0'),d(' 1'),d('-0'),d(true),d(2));",
+                5,
+            ),
+            (
+                "const t=['YQ==',, 'Yg=='];function d(i){return atob(t[i])}sink(d(0),d(1),d(2));",
+                2,
+            ),
+            (
+                "const t=['YQ==',value()];function d(i){return atob(t[i])}sink(d(0),d(1));",
+                1,
+            ),
+            (
+                "sink(d(0));const t=['YQ=='];function d(i){return atob(t[i])}sink(d(0));",
+                1,
+            ),
+            (
+                "sink(d(0));var t=['YQ=='];function d(i){return atob(t[i])}",
+                0,
+            ),
+            (
+                "function f(){sink(d(0));const t=['YQ=='];function d(i){return atob(t[i])}sink(d(0))}f();",
+                1,
+            ),
+            (
+                "function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g())}f();",
+                1,
+            ),
+            (
+                "function f(){sink(g());const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g())}f();",
+                0,
+            ),
+            (
+                "function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return h()}function h(){return d(0)}sink(g())}f();",
+                1,
+            ),
+            (
+                "function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}sink(g)}f();",
+                1,
+            ),
+            (
+                "function f(){const t=['YQ=='];function d(i){return atob(t[i])}function g(){return d(0)}eval('g()');sink(g())}f();",
+                0,
+            ),
+            (
+                "const t=['YQ=='];function d(i){return atob(t[i])}function f(){eval('var d=()=>7');sink(d(0))}f();",
+                0,
+            ),
+            (
+                "const t=['YQ=='];function d(i){return atob(t[i])}eval('d=()=>7');sink(d(0));",
+                0,
+            ),
+            (
+                r#"const t=['YQ=='];function d(i){return atob(t[i])}eval('t[0]="Yg=="');sink(d(0));"#,
+                0,
+            ),
+            (
+                "function f(){const t=['YQ=='];function d(i){return atob(t[i])}function sibling(){eval('1')}sink(d(0))}f();",
+                0,
+            ),
+            (
+                "function f(){const t=['YQ=='];function d(i){return atob(t[i])}function sibling(t,d){eval('1')}sink(d(0))}f();",
+                1,
+            ),
+            (
+                "const t=['YQ=='];function d(i,i){return atob(t[i])}sink(d(0));",
+                0,
+            ),
+            (
+                "const t=['YQ=='];function d(i){return d=t[i],atob(d)}sink(d(0));",
+                0,
+            ),
+            (
+                "export const t=['YQ=='];function d(i){return atob(t[i])}sink(d(0));",
+                0,
+            ),
+            (
+                "var t=['YQ=='];function d(i){return atob(t[i])}globalThis.t[0]='Yg==';sink(d(0));",
+                0,
+            ),
         ] {
-            let recovered = recover_static_decoders(source, 4).unwrap_or_else(|| unreachable!("{source}"));
-            assert_eq!(recovered.transforms.get("string_array_decode").copied().unwrap_or_default(), count, "{source}: {}",recovered.source);
+            let recovered =
+                recover_static_decoders(source, 4).unwrap_or_else(|| unreachable!("{source}"));
+            assert_eq!(
+                recovered
+                    .transforms
+                    .get("string_array_decode")
+                    .copied()
+                    .unwrap_or_default(),
+                count,
+                "{source}: {}",
+                recovered.source
+            );
         }
     }
 
@@ -8695,29 +9067,95 @@ use();
     fn captured_table_initialization_follows_closure_creation_and_observation() {
         let decoder = "function d(i){return atob(t[i])}";
         let cases = [
-            ("if(flag){var t=['YQ=='];sink(make())} function make(){return function(){return d(0)}}",1),
-            ("if(flag){var t=['YQ=='];sink(make())} function make(){return ()=>d(0)}",1),
-            ("if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)}",1),
-            ("if(flag){var t=['YQ=='];sink(make)} function make(){return ()=>d(0)}",1),
-            ("if(flag){var t=['YQ=='];sink(make())} function make(){return {method(){return d(0)}}}",1),
-            ("if(flag){var t=['YQ=='];sink(make())} function make(){return class { method(){return d(0)} }}",1),
-            ("if(flag){var t=['YQ=='];sink(g)} function g(){return h()} function h(){return flag?g():d(0)}",1),
-            ("sink(make());if(flag){var t=['YQ==']} function make(){return ()=>d(0)}",0),
-            ("sink(g);if(flag){var t=['YQ==']} function g(){return d(0)}",0),
-            ("if(flag){var t=['YQ=='];sink(g)}else sink(g);function g(){return d(0)}",0),
-            ("let early=()=>d(0);const t=['YQ=='];sink(early)",0),
-            ("const t=['YQ=='];function g(){return h()}function h(){return flag?g():d(0)}",0),
-            ("const t=['YQ=='];function g(){return d(0)}g=other;sink(g)",1),
-            ("sink(g);const t=['YQ=='];function g(){return d(0)}g=other;sink(g)",0),
-            ("const t=['YQ=='];function g(){return d(0)}eval('g()');sink(g)",0),
-            ("if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)} sink(g)",0),
-            ("var g;function invoke(){return g()}{function g(){return d(0)}try{invoke()}catch(e){}var t=['YQ=='];sink(g)}",0),
-            ("'use strict';{function g(){return d(0)}var t=['YQ=='];sink(g)}",1),
-            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",1),
-            ("if(flag){var t=['YQ=='];sink(g)}function g(){return (g=()=>d(0))()}",1),
-            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}elseSink(g)",0),
-            ("let before=g;if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",0),
-            ("if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}eval('g()')",0),
+            (
+                "if(flag){var t=['YQ=='];sink(make())} function make(){return function(){return d(0)}}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(make())} function make(){return ()=>d(0)}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(make)} function make(){return ()=>d(0)}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(make())} function make(){return {method(){return d(0)}}}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(make())} function make(){return class { method(){return d(0)} }}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g)} function g(){return h()} function h(){return flag?g():d(0)}",
+                1,
+            ),
+            (
+                "sink(make());if(flag){var t=['YQ==']} function make(){return ()=>d(0)}",
+                0,
+            ),
+            (
+                "sink(g);if(flag){var t=['YQ==']} function g(){return d(0)}",
+                0,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g)}else sink(g);function g(){return d(0)}",
+                0,
+            ),
+            ("let early=()=>d(0);const t=['YQ=='];sink(early)", 0),
+            (
+                "const t=['YQ=='];function g(){return h()}function h(){return flag?g():d(0)}",
+                0,
+            ),
+            (
+                "const t=['YQ=='];function g(){return d(0)}g=other;sink(g)",
+                1,
+            ),
+            (
+                "sink(g);const t=['YQ=='];function g(){return d(0)}g=other;sink(g)",
+                0,
+            ),
+            (
+                "const t=['YQ=='];function g(){return d(0)}eval('g()');sink(g)",
+                0,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g)} function g(){return d(0)} sink(g)",
+                0,
+            ),
+            (
+                "var g;function invoke(){return g()}{function g(){return d(0)}try{invoke()}catch(e){}var t=['YQ=='];sink(g)}",
+                0,
+            ),
+            (
+                "'use strict';{function g(){return d(0)}var t=['YQ=='];sink(g)}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g)}function g(){return (g=()=>d(0))()}",
+                1,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}elseSink(g)",
+                0,
+            ),
+            (
+                "let before=g;if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}",
+                0,
+            ),
+            (
+                "if(flag){var t=['YQ=='];sink(g())}function g(){return (g=()=>d(0))()}eval('g()')",
+                0,
+            ),
         ];
         for (body, expected) in cases {
             let source = format!("function outer(flag){{{body};{decoder}}}outer(true);");
@@ -9016,9 +9454,11 @@ console.log(d(0x10,"k"),d(0x11,"k"));
         assert!(first.transforms.contains_key("constant_fold"));
         assert!(!first.transforms.contains_key("effect_statement_lowering"));
         let complete = deobfuscate(source, 12).unwrap_or_else(|| unreachable!());
-        assert!(complete
-            .transforms
-            .contains_key("effect_statement_lowering"));
+        assert!(
+            complete
+                .transforms
+                .contains_key("effect_statement_lowering")
+        );
         assert!(complete.source.contains("if ("));
         let stable = deobfuscate(&complete.source, 1).unwrap_or_else(|| unreachable!());
         assert_eq!(stable.source, complete.source);
@@ -9118,7 +9558,7 @@ console.log(d(0x10,"k"),d(0x11,"k"));
 
 #[cfg(test)]
 mod fixture_regressions {
-    use super::{deobfuscate, safe_source_rejection, SafeSourceMode};
+    use super::{SafeSourceMode, deobfuscate, safe_source_rejection};
     use work_budget::WorkBudget;
 
     fn checked(source: &str) -> super::SafeTransformResult {
@@ -9156,24 +9596,65 @@ mod fixture_regressions {
     #[test]
     fn selector_projection_preserves_activation_and_argument_effects() {
         for (source, expected) in [
-            ("function outer(){let x=7;function f(s){if(s===0)return x;return 0;}function inner(){let x=9;return f(0);}return inner();}outer();", 1),
-            ("function outer(){let n=0;function f(s){if(++n&&s===1)return 1;if(s===0)return 2;return 3;}return [f(0),n];}outer();", 0),
-            ("function outer(){function f(s,s){if(s===0)return 1;if(s===1)return 2;return 3;}return f(0,1);}outer();", 1),
-            ("function f(s){if(s===0)return 1;return 2;}globalThis.f=()=>9;f(0);", 0),
-            ("function outer(){var a=42;function f(s){if(s===a)return 1;if(s===0)return 2;return 3;}eval('a=0');return f(0);}outer();", 0),
-            ("function outer(){function f(s,x,y){if(s===0)return (arguments[2]=9,y);return 0;}return f(0,1,2);}outer();", 0),
-            ("function outer(){function f(s,x){if(s===0)return x+1;return 0;}return f(0,unknown());}outer();", 0),
-            ("function outer(){function f(s,x,y){if(s===0)return x+1;return 0;}return f(0,7,sideEffect());}outer();", 1),
-            ("function outer(){function f(s,x){if(s===0)return (x=7,x);return 0;}return f(0,sideEffect());}outer();", 1),
-            ("function outer(){function f(s){if(s===0)return 1;return 2;function s(){}}return f(0);}outer();", 0),
-            ("var a=42;function outer(){function f(s){if(s===a)return 1;if(s===0)return 2;return 3;}globalThis.a=0;return f(0);}outer();", 0),
-            ("function outer(){let n=0;function f(s){if(s===0||++n)return 1;return 2;}return f(0);}outer();", 1),
+            (
+                "function outer(){let x=7;function f(s){if(s===0)return x;return 0;}function inner(){let x=9;return f(0);}return inner();}outer();",
+                1,
+            ),
+            (
+                "function outer(){let n=0;function f(s){if(++n&&s===1)return 1;if(s===0)return 2;return 3;}return [f(0),n];}outer();",
+                0,
+            ),
+            (
+                "function outer(){function f(s,s){if(s===0)return 1;if(s===1)return 2;return 3;}return f(0,1);}outer();",
+                1,
+            ),
+            (
+                "function f(s){if(s===0)return 1;return 2;}globalThis.f=()=>9;f(0);",
+                0,
+            ),
+            (
+                "function outer(){var a=42;function f(s){if(s===a)return 1;if(s===0)return 2;return 3;}eval('a=0');return f(0);}outer();",
+                0,
+            ),
+            (
+                "function outer(){function f(s,x,y){if(s===0)return (arguments[2]=9,y);return 0;}return f(0,1,2);}outer();",
+                0,
+            ),
+            (
+                "function outer(){function f(s,x){if(s===0)return x+1;return 0;}return f(0,unknown());}outer();",
+                0,
+            ),
+            (
+                "function outer(){function f(s,x,y){if(s===0)return x+1;return 0;}return f(0,7,sideEffect());}outer();",
+                1,
+            ),
+            (
+                "function outer(){function f(s,x){if(s===0)return (x=7,x);return 0;}return f(0,sideEffect());}outer();",
+                1,
+            ),
+            (
+                "function outer(){function f(s){if(s===0)return 1;return 2;function s(){}}return f(0);}outer();",
+                0,
+            ),
+            (
+                "var a=42;function outer(){function f(s){if(s===a)return 1;if(s===0)return 2;return 3;}globalThis.a=0;return f(0);}outer();",
+                0,
+            ),
+            (
+                "function outer(){let n=0;function f(s){if(s===0||++n)return 1;return 2;}return f(0);}outer();",
+                1,
+            ),
         ] {
             let result = checked(source);
             assert_eq!(
-                result.transforms.get("selector_dispatch_specialize").copied().unwrap_or_default(),
+                result
+                    .transforms
+                    .get("selector_dispatch_specialize")
+                    .copied()
+                    .unwrap_or_default(),
                 expected,
-                "{source} -> {}", result.source,
+                "{source} -> {}",
+                result.source,
             );
         }
     }
@@ -9181,17 +9662,50 @@ mod fixture_regressions {
     #[test]
     fn selector_projection_uses_any_formal_binding() {
         for (source, expected) in [
-            ("function outer(){function f(x,s){if(s===1)return x+1;if(s===2)return x*2;return 0;}return [f(3,1),f(3,2)];}outer();", 2),
-            ("function outer(){function f(x,s,y){if(s===1)return x+y;return 0;}return f(3,1,7);}outer();", 1),
-            ("function outer(){function f(x,s,s){if(s===1)return x+1;return 0;}return f(3,0,1);}outer();", 1),
-            ("function outer(){function f(x,s){if(s===1)return x+1;if(x===2)return 9;return 0;}return f(3,1);}outer();", 1),
-            ("function outer(){function f(x,s){if(x===2)return 9;if(s===1)return x+1;return 0;}return f(2,unknown());}outer();", 1),
-            ("function outer(){function f(x,s){if(s===1)return x+1;return 0;}return f(unknown(),1);}outer();", 0),
-            ("function outer(){let n=0;function f(x,s){if(++n&&s===1)return x+1;return 0;}return [f(3,1),n];}outer();", 0),
-            ("function outer(){function f(x,s){{let s=2;if(s===1)return x+1;}return 0;}return f(3,1);}outer();", 0),
+            (
+                "function outer(){function f(x,s){if(s===1)return x+1;if(s===2)return x*2;return 0;}return [f(3,1),f(3,2)];}outer();",
+                2,
+            ),
+            (
+                "function outer(){function f(x,s,y){if(s===1)return x+y;return 0;}return f(3,1,7);}outer();",
+                1,
+            ),
+            (
+                "function outer(){function f(x,s,s){if(s===1)return x+1;return 0;}return f(3,0,1);}outer();",
+                1,
+            ),
+            (
+                "function outer(){function f(x,s){if(s===1)return x+1;if(x===2)return 9;return 0;}return f(3,1);}outer();",
+                1,
+            ),
+            (
+                "function outer(){function f(x,s){if(x===2)return 9;if(s===1)return x+1;return 0;}return f(2,unknown());}outer();",
+                1,
+            ),
+            (
+                "function outer(){function f(x,s){if(s===1)return x+1;return 0;}return f(unknown(),1);}outer();",
+                0,
+            ),
+            (
+                "function outer(){let n=0;function f(x,s){if(++n&&s===1)return x+1;return 0;}return [f(3,1),n];}outer();",
+                0,
+            ),
+            (
+                "function outer(){function f(x,s){{let s=2;if(s===1)return x+1;}return 0;}return f(3,1);}outer();",
+                0,
+            ),
         ] {
             let result = checked(source);
-            assert_eq!(result.transforms.get("selector_dispatch_specialize").copied().unwrap_or_default(), expected, "{source} -> {}", result.source);
+            assert_eq!(
+                result
+                    .transforms
+                    .get("selector_dispatch_specialize")
+                    .copied()
+                    .unwrap_or_default(),
+                expected,
+                "{source} -> {}",
+                result.source
+            );
         }
     }
 
@@ -9233,14 +9747,18 @@ mod fixture_regressions {
                 "missing recovered value {recovered}"
             );
         }
-        assert!(result
-            .transforms
-            .get("string_array_decode")
-            .is_some_and(|count| *count >= 15));
-        assert!(result
-            .transforms
-            .get("pure_function_eval")
-            .is_some_and(|count| *count >= 5));
+        assert!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .is_some_and(|count| *count >= 15)
+        );
+        assert!(
+            result
+                .transforms
+                .get("pure_function_eval")
+                .is_some_and(|count| *count >= 5)
+        );
     }
 
     #[test]
@@ -9258,10 +9776,12 @@ mod fixture_regressions {
             );
         }
         assert!(!result.source.contains("INested(0)"));
-        assert!(result
-            .transforms
-            .get("string_array_decode")
-            .is_some_and(|count| *count >= 5));
+        assert!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .is_some_and(|count| *count >= 5)
+        );
     }
 
     #[test]
@@ -9286,7 +9806,11 @@ mod fixture_regressions {
             "let a=[[],[]];for(let state=a[0];true;){switch(state){case a[0]:effect();state=a[1];continue;case a[1]:break;}break;}",
         ] {
             let result = checked(source);
-            assert_eq!(result.transforms.get("reaching_heap_dispatch"), None, "{source}");
+            assert_eq!(
+                result.transforms.get("reaching_heap_dispatch"),
+                None,
+                "{source}"
+            );
         }
     }
 
@@ -9307,7 +9831,12 @@ mod fixture_regressions {
             "let a=[[],[]];for(let state=a[0],i=0;i<2;i++){switch(state){case a[0]:state=a[1];3;continue;case a[1]:var x;break;}try{7;}finally{9;}}",
         ] {
             let result = checked(source);
-            assert_eq!(result.transforms.get("reaching_heap_dispatch"), Some(&1), "{source} => {}", result.source);
+            assert_eq!(
+                result.transforms.get("reaching_heap_dispatch"),
+                Some(&1),
+                "{source} => {}",
+                result.source
+            );
         }
     }
 
@@ -9320,9 +9849,11 @@ mod fixture_regressions {
         assert!(result.source.contains("S[0][0] === S[4][0]"));
         assert!(result.source.contains("S[0][0] !== S[0][1]"));
         assert_eq!(result.transforms.get("reaching_heap_dispatch"), None);
-        assert!(result
-            .transforms
-            .get("dispatch_switch_structured")
-            .is_some_and(|count| *count >= 1));
+        assert!(
+            result
+                .transforms
+                .get("dispatch_switch_structured")
+                .is_some_and(|count| *count >= 1)
+        );
     }
 }

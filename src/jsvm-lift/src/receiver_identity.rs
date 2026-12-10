@@ -5,13 +5,13 @@ use crate::{
     },
     numeric::exact_i64,
     state_flatten::{
+        CallArgumentEvent, IntegerParameterEvent, ProvenIfLadderIdentifierEquality,
         prove_function_if_ladder_event_before_barriers,
         prove_function_if_ladder_event_unreachable_with_integer_parameters,
         prove_function_protected_if_ladder_event_unreachable_with_call_arguments,
         prove_function_structured_branch_event_unreachable_with_integer_parameters,
         prove_function_switch_event_unreachable_with_integer_parameters,
-        structurally_proven_if_ladder_identifier_equalities_at_event, CallArgumentEvent,
-        IntegerParameterEvent, ProvenIfLadderIdentifierEquality,
+        structurally_proven_if_ladder_identifier_equalities_at_event,
     },
 };
 use jsvm_safe_core::{eval_static_primitive, string_literal_value};
@@ -20,7 +20,7 @@ use oxc_ast::ast::{
     Function, FunctionBody, NewExpression, ObjectPropertyKind, Program, Statement,
     VariableDeclaration,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -6049,7 +6049,7 @@ mod tests {
         structurally_proven_prototype_method_receiver_preservation_summaries,
         structurally_proven_prototype_string_assignments,
     };
-    use crate::test_support::{source_offset, source_slice, TestResult, TestValue};
+    use crate::test_support::{TestResult, TestValue, source_offset, source_slice};
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
     use oxc_span::{SourceType, Span};
@@ -6183,9 +6183,11 @@ mod tests {
                 &test_budget(),
             ),
         );
-        assert!(nested
-            .iter()
-            .any(|proof| proof.candidate.call.property == "read"));
+        assert!(
+            nested
+                .iter()
+                .any(|proof| proof.candidate.call.property == "read")
+        );
 
         Ok(())
     }
@@ -6211,9 +6213,11 @@ mod tests {
             &semantic.semantic,
             &test_budget(),
         ));
-        assert!(proven
-            .iter()
-            .any(|proof| proof.candidate.call.property == "run"));
+        assert!(
+            proven
+                .iter()
+                .any(|proof| proof.candidate.call.property == "run")
+        );
     }
 
     #[test]
@@ -6237,9 +6241,11 @@ mod tests {
             &semantic.semantic,
             &test_budget(),
         ));
-        assert!(proven
-            .iter()
-            .any(|proof| proof.candidate.call.property == "run"));
+        assert!(
+            proven
+                .iter()
+                .any(|proof| proof.candidate.call.property == "run")
+        );
     }
 
     #[test]
@@ -6325,9 +6331,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["computedMethod", "staticMethod"],
         );
-        assert!(methods
-            .iter()
-            .all(|method| method.possible_functions.len() == 1));
+        assert!(
+            methods
+                .iter()
+                .all(|method| method.possible_functions.len() == 1)
+        );
     }
 
     #[test]
@@ -6431,10 +6439,11 @@ mod tests {
         assert!(edge.caller.this_origin);
         assert!(edge.callee.this_origin);
         assert_eq!(edge.exact_integer_arguments, vec![Some(7)]);
-        assert!(flow
-            .member_calls
-            .iter()
-            .any(|call| { call.context == edge.callee && call.property == "finish" }));
+        assert!(
+            flow.member_calls
+                .iter()
+                .any(|call| { call.context == edge.callee && call.property == "finish" })
+        );
 
         Ok(())
     }
@@ -6477,10 +6486,12 @@ mod tests {
             })
             .test_value("value live at target call")?;
         assert_eq!(proof.direct_call_path.len(), 2);
-        assert!(proof
-            .discharged_preserving_method_calls
-            .iter()
-            .any(|call| call.property == "read"));
+        assert!(
+            proof
+                .discharged_preserving_method_calls
+                .iter()
+                .any(|call| call.property == "read")
+        );
 
         Ok(())
     }
@@ -6629,16 +6640,18 @@ mod tests {
             .with_build_nodes(true)
             .with_cfg(true)
             .build(&parsed.program);
-        assert!(test_proof(
-            structurally_proven_prototype_method_receiver_preservation_summaries(
-                source,
-                &parsed.program,
-                &semantic.semantic,
-                &test_budget()
+        assert!(
+            test_proof(
+                structurally_proven_prototype_method_receiver_preservation_summaries(
+                    source,
+                    &parsed.program,
+                    &semantic.semantic,
+                    &test_budget()
+                )
             )
-        )
-        .iter()
-        .all(|summary| summary.call_target.candidate.call.property != "outer"));
+            .iter()
+            .all(|summary| summary.call_target.candidate.call.property != "outer")
+        );
     }
 
     #[test]
@@ -6657,16 +6670,18 @@ mod tests {
             .with_build_nodes(true)
             .with_cfg(true)
             .build(&parsed.program);
-        assert!(test_proof(
-            structurally_proven_prototype_method_receiver_preservation_summaries(
-                source,
-                &parsed.program,
-                &semantic.semantic,
-                &test_budget()
+        assert!(
+            test_proof(
+                structurally_proven_prototype_method_receiver_preservation_summaries(
+                    source,
+                    &parsed.program,
+                    &semantic.semantic,
+                    &test_budget()
+                )
             )
-        )
-        .iter()
-        .all(|summary| summary.call_target.candidate.call.property != "loop"));
+            .iter()
+            .all(|summary| summary.call_target.candidate.call.property != "loop")
+        );
     }
 
     #[test]
@@ -6714,16 +6729,18 @@ mod tests {
             .with_build_nodes(true)
             .with_cfg(true)
             .build(&parsed.program);
-        assert!(test_proof(
-            super::structurally_proven_receiver_preserving_prototype_method_calls(
-                source,
-                &parsed.program,
-                &semantic.semantic,
-                &test_budget()
+        assert!(
+            test_proof(
+                super::structurally_proven_receiver_preserving_prototype_method_calls(
+                    source,
+                    &parsed.program,
+                    &semantic.semantic,
+                    &test_budget()
+                )
             )
-        )
-        .iter()
-        .all(|call| call.candidate.call.property != "read"));
+            .iter()
+            .all(|call| call.candidate.call.property != "read")
+        );
     }
 
     #[test]
@@ -6930,9 +6947,11 @@ mod tests {
             semantic.semantic.scoping(),
             &test_budget(),
         ));
-        assert!(reads
-            .iter()
-            .any(|read| read.property.as_deref() == Some("")));
+        assert!(
+            reads
+                .iter()
+                .any(|read| read.property.as_deref() == Some(""))
+        );
     }
 
     #[test]
@@ -7386,10 +7405,11 @@ mod tests {
         assert!(edge.callee.this_origin);
         assert_eq!(edge.callee.parameter_indices, Vec::<usize>::new());
         assert_eq!(edge.exact_integer_arguments, vec![Some(7)]);
-        assert!(flow
-            .member_calls
-            .iter()
-            .any(|call| { call.context == edge.callee && call.property == "finish" }));
+        assert!(
+            flow.member_calls
+                .iter()
+                .any(|call| { call.context == edge.callee && call.property == "finish" })
+        );
         assert_eq!(flow.exposures.len(), 0);
 
         Ok(())
@@ -7480,9 +7500,11 @@ mod tests {
         let proven = calls(source);
         assert_eq!(proven.len(), 2);
         assert!(proven.iter().all(|call| call.property == "run"));
-        assert!(proven
-            .windows(2)
-            .all(|pair| pair[0].allocation_start == pair[1].allocation_start));
+        assert!(
+            proven
+                .windows(2)
+                .all(|pair| pair[0].allocation_start == pair[1].allocation_start)
+        );
     }
 
     #[test]
@@ -8098,13 +8120,15 @@ mod tests {
         assert_eq!(proven.len(), 1);
         assert_eq!(proven[0].property, "run");
         assert!(proven[0].standard_prototype_semantics_required);
-        assert!(source_slice(
-            source,
-            proven[0].possible_functions[0].function_start,
-            proven[0].possible_functions[0].function_end,
-            "method function span",
-        )?
-        .starts_with("function(value)"));
+        assert!(
+            source_slice(
+                source,
+                proven[0].possible_functions[0].function_start,
+                proven[0].possible_functions[0].function_end,
+                "method function span",
+            )?
+            .starts_with("function(value)")
+        );
 
         Ok(())
     }
@@ -8433,9 +8457,11 @@ mod tests {
         assert_eq!(proven[3].property.as_deref(), Some("old"));
         assert_eq!(proven[2].operation, "update");
         assert_eq!(proven[3].operation, "delete");
-        assert!(proven
-            .windows(2)
-            .all(|pair| { pair[0].allocation_start == pair[1].allocation_start }));
+        assert!(
+            proven
+                .windows(2)
+                .all(|pair| { pair[0].allocation_start == pair[1].allocation_start })
+        );
     }
 
     #[test]

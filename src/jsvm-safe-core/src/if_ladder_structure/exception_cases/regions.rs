@@ -4,11 +4,11 @@
 //! membership-tested do/while executes cyclic cases one iteration at a time.
 //! Each original dispatch contributes its own non-Empty completion. Neither
 //! emitter needs a temporary result cell or evaluates an original case twice.
-use super::{fragment, Ladder, StateDomain};
+use super::{Ladder, StateDomain, fragment};
 use crate::{
     control_flow::statement_has_loop_control,
     if_ladder_structure::{
-        parse_statement_route, strongly_connected_regions, Route, RouteCompletion,
+        Route, RouteCompletion, parse_statement_route, strongly_connected_regions,
     },
     statement_hazards::DeclarationHazard,
 };

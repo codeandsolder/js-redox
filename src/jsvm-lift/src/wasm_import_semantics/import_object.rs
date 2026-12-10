@@ -5,7 +5,7 @@ use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, BlockStatement, CallExpression, Expression,
     Function, Program, Statement, SwitchCase,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_syntax::symbol::SymbolId;
 use serde::Serialize;

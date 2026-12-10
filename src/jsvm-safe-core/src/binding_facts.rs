@@ -1,6 +1,7 @@
 //! Binding initialization and lexical exposure facts shared by rewrites.
 //! Lexical containment alone does not establish execution order:
 //! hoisted function declarations may be invoked before their textual site.
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, CatchClause, Declaration,
     ExportDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
@@ -8,8 +9,7 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, FormalParameters, Function, FunctionType, ModuleExportName,
     Statement, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
-use oxc_ast::AstKind;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_ecmascript::IsSimpleParameterList;
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{GetSpan, Span};
@@ -1480,8 +1480,8 @@ mod tests {
 
     #[test]
     fn identity_distinguishes_intercepted_global_and_lexical_references() {
-        use oxc_ast::ast::IdentifierReference;
         use ReferenceIdentity::{Dynamic, Global, Lexical};
+        use oxc_ast::ast::IdentifierReference;
         struct Probe<'a> {
             scoping: &'a Scoping,
             facts: &'a BindingFacts,

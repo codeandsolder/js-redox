@@ -1,8 +1,8 @@
 use crate::{
     archive_storage::reserve_directory,
-    browser_decode::{decode_html, DecodedHtml},
+    browser_decode::{DecodedHtml, decode_html},
     browser_script_types::{inline_script_extension, is_executable_script, script_type_essence},
-    capture_project::{write_manifest, CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA},
+    capture_project::{CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA, write_manifest},
     har_project::{
         html::{extract_script_tags, find_tag_end, parse_attrs},
         resource::resource_kind,
@@ -11,11 +11,11 @@ use crate::{
     sha256_hex,
     source_directive::source_directives,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use encoding_rs::{Encoding, WINDOWS_1252};
 use html_escape::decode_html_entities;
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,

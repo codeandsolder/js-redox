@@ -1,13 +1,13 @@
 use crate::{
-    analysis_artifacts::{write_artifact, WASM_RESOURCE_PROVENANCE},
+    analysis_artifacts::{WASM_RESOURCE_PROVENANCE, write_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     capture_project::load_manifest,
     runtime_identity::{
-        captured_javascript_digest, script_id_text, session_name, ScriptIdentityIndex,
+        ScriptIdentityIndex, captured_javascript_digest, script_id_text, session_name,
     },
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,

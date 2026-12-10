@@ -1,18 +1,18 @@
 use crate::{
     analysis_artifacts::{
-        load_artifact, load_optional_artifact, write_artifact, BUNDLES, DEOBFUSCATION,
-        GENERATED_RECOVERY, JSVM_INDEX, SOURCE_INDEX,
+        BUNDLES, DEOBFUSCATION, GENERATED_RECOVERY, JSVM_INDEX, SOURCE_INDEX, load_artifact,
+        load_optional_artifact, write_artifact,
     },
-    analysis_budget::{recoverable_unit_error, AnalysisBudgets, AnalysisOperation},
+    analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
     content_dedup::{link_or_copy, sha256_path},
     js_format::format_source,
     report_file::{project_relative_path as relative_string, write_json},
-    safe_deob::{deobfuscate_source, SourceMode},
-    scan_report::{scan_file, ScanReport},
+    safe_deob::{SourceMode, deobfuscate_source},
+    scan_report::{ScanReport, scan_file},
     string_recovery::recover_static_strings,
 };
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Map, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,

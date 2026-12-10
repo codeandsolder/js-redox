@@ -4,12 +4,12 @@
 //! independent claims. Never upgrade candidates by selecting the only row.
 
 use super::{
-    array_field, bool_field, compact_key, digest_id, field, nonempty_string_field,
-    runtime_evidence::RuntimeInstances, GraphBuilder,
+    GraphBuilder, array_field, bool_field, compact_key, digest_id, field, nonempty_string_field,
+    runtime_evidence::RuntimeInstances,
 };
 use crate::runtime_identity::session_name;
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use work_budget::WorkBudget;
 
@@ -429,9 +429,11 @@ mod tests {
             .filter(|node| node["type"] == "runtime_wasm_request")
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 2);
-        assert!(requests
-            .iter()
-            .all(|node| node["cdp_session"].is_null() && node["exact_runtime_instance"] == false));
+        assert!(
+            requests.iter().all(
+                |node| node["cdp_session"].is_null() && node["exact_runtime_instance"] == false
+            )
+        );
         assert!(graph.edges().is_empty());
         Ok(())
     }

@@ -4,12 +4,12 @@
 use super::{
     counted_loops::{self, InductionProof, ReaderSpec},
     handler_ast::DirectCall,
-    isolated_context::{with_isolated_context, ContextObservation, Observation},
+    isolated_context::{ContextObservation, Observation, with_isolated_context},
 };
-use crate::cfg_path_cost::{normal_path_costs, CostRange, PathCosts};
-use anyhow::{ensure, Context, Result};
+use crate::cfg_path_cost::{CostRange, PathCosts, normal_path_costs};
+use anyhow::{Context, Result, ensure};
 use jsvm_safe_core::BindingFacts;
-use oxc_ast::{ast::Function, AstKind};
+use oxc_ast::{AstKind, ast::Function};
 use oxc_cfg::BlockNodeId;
 use oxc_semantic::Semantic;
 use oxc_span::GetSpan;
@@ -563,7 +563,7 @@ pub fn analyze_reader_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn analyze(body: &str) -> Result<Value> {
         let source = format!("function anonymous(){{const n=arguments[0];{body}}}");

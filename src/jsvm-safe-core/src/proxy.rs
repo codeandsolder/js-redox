@@ -1,11 +1,11 @@
 use crate::binding_facts::BindingFacts;
-use crate::value_eval::{eval, exact_property_key, is_prototype_setter, Value};
+use crate::value_eval::{Value, eval, exact_property_key, is_prototype_setter};
 use crate::{direct_identifier_name, reference_is_statically_resolved_read};
 use oxc_ast::ast::{
     BindingPattern, ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
     StaticMemberExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_syntax::symbol::SymbolId;
 use std::collections::{HashMap, HashSet};

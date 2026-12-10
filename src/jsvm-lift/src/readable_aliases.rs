@@ -3,17 +3,17 @@
 //! This assumes standard builtins retain their native data properties throughout
 //! the program. Never use this presentation transform for proof-gated executable
 //! output.
-use super::source_edits::{apply, SourceEdit};
+use super::source_edits::{SourceEdit, apply};
 use jsvm_safe_core::{
-    eval_static_primitive, exact_computed_property_key, statically_unresolved_global_reference,
-    BindingFacts,
+    BindingFacts, eval_static_primitive, exact_computed_property_key,
+    statically_unresolved_global_reference,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, Expression, IdentifierReference, ObjectProperty, Program,
     Statement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::symbol::SymbolId;

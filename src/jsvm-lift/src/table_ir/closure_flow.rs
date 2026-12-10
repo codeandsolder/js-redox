@@ -3,12 +3,12 @@
 //! Every origin is a source site, not a reaching-heap value or an assertion
 //! that a property access succeeds or a deferred body actually executes.
 use crate::stable_origins::{ResolvedOrigin, StableOrigins};
-use jsvm_safe_core::{eval_static_primitive, exact_computed_property_key, BindingFacts};
+use jsvm_safe_core::{BindingFacts, eval_static_primitive, exact_computed_property_key};
 use oxc_ast::{
+    AstKind,
     ast::{
         ComputedMemberExpression, Expression, Function, MemberExpression, StaticMemberExpression,
     },
-    AstKind,
 };
 use oxc_semantic::{AstNodes, Semantic};
 use oxc_span::{GetSpan, Span};

@@ -6,16 +6,16 @@
 //! scheduling and source-protection policy stay centralized.
 
 use crate::value_eval::{
-    canonical_array_index, eval, eval_binary, eval_logical_left, eval_unary_value,
-    eval_with_resolver, identical_primitive_value, inert_literal_value, strict_primitive_equal,
-    LogicalStep, Value,
+    LogicalStep, Value, canonical_array_index, eval, eval_binary, eval_logical_left,
+    eval_unary_value, eval_with_resolver, identical_primitive_value, inert_literal_value,
+    strict_primitive_equal,
 };
-use crate::{binding_facts::BindingFacts, fragment, ArithmeticStateProof, Collector};
+use crate::{ArithmeticStateProof, Collector, binding_facts::BindingFacts, fragment};
 use oxc_ast::ast::{
     ArrayExpressionElement, BindingPattern, Expression, IdentifierReference, Statement,
     VariableDeclarationKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{
@@ -1992,22 +1992,62 @@ impl Collector<'_, '_> {
 
 #[cfg(test)]
 mod arithmetic_entry_tests {
-    use crate::{deobfuscate, SafeTransformResult};
+    use crate::{SafeTransformResult, deobfuscate};
     use work_budget::WorkBudget;
 
     // The containing function discards loop Completion; these fixtures isolate
     // entry and switch-control proofs from the separate live-value question.
     const CASES: &[(&str, &str, bool)] = &[
-        ("direct", "var s=2;for(;s!==5;){switch(s){case 2:out.push('A');s=4;break;case 4:out.push('B');s=5;break;}}", true),
-        ("assignment", "let s;s=-2;for(;s!==5;){switch(s){case -2:out.push('A');s=5;break;}}", true),
-        ("conditional", "if(flag)var s=2;for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;default:out.push('U');s=5;break;}}", false),
-        ("repeated", "var s=2;for(let i=0;i<2;i++){for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}}", false),
-        ("reset", "for(let i=0;i<2;i++){var s=2;for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}}", true),
-        ("nested", "var s=2;out.push('before');{for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}}", true),
-        ("fallthrough", "var s=2;for(;s!==5;){switch(s){case 2:s=flag?3:4;case 3:out.push('fall');s=5;break;case 4:out.push('wrong');s=5;break;}}", true),
-        ("last_case", "var s=2;for(;s!==5;){switch(s){case 3:out.push('A');s=5;break;case 4:out.push('B');s=5;break;case 2:s=flag?3:4;}}", true),
-        ("arguments", "var s=2;out.push(arguments[0]);for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}", true),
-        ("redeclared", "var s=2;var s=flag?3:2;for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;case 3:out.push('B');s=5;break;}}", false),
+        (
+            "direct",
+            "var s=2;for(;s!==5;){switch(s){case 2:out.push('A');s=4;break;case 4:out.push('B');s=5;break;}}",
+            true,
+        ),
+        (
+            "assignment",
+            "let s;s=-2;for(;s!==5;){switch(s){case -2:out.push('A');s=5;break;}}",
+            true,
+        ),
+        (
+            "conditional",
+            "if(flag)var s=2;for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;default:out.push('U');s=5;break;}}",
+            false,
+        ),
+        (
+            "repeated",
+            "var s=2;for(let i=0;i<2;i++){for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}}",
+            false,
+        ),
+        (
+            "reset",
+            "for(let i=0;i<2;i++){var s=2;for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}}",
+            true,
+        ),
+        (
+            "nested",
+            "var s=2;out.push('before');{for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}}",
+            true,
+        ),
+        (
+            "fallthrough",
+            "var s=2;for(;s!==5;){switch(s){case 2:s=flag?3:4;case 3:out.push('fall');s=5;break;case 4:out.push('wrong');s=5;break;}}",
+            true,
+        ),
+        (
+            "last_case",
+            "var s=2;for(;s!==5;){switch(s){case 3:out.push('A');s=5;break;case 4:out.push('B');s=5;break;case 2:s=flag?3:4;}}",
+            true,
+        ),
+        (
+            "arguments",
+            "var s=2;out.push(arguments[0]);for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;}}",
+            true,
+        ),
+        (
+            "redeclared",
+            "var s=2;var s=flag?3:2;for(;s!==5;){switch(s){case 2:out.push('A');s=5;break;case 3:out.push('B');s=5;break;}}",
+            false,
+        ),
     ];
 
     fn recover_case(
@@ -2035,8 +2075,8 @@ mod arithmetic_entry_tests {
     }
 
     #[test]
-    fn arithmetic_dispatch_requires_reaching_entry_and_no_unmodeled_fallthrough(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn arithmetic_dispatch_requires_reaching_entry_and_no_unmodeled_fallthrough()
+    -> Result<(), Box<dyn std::error::Error>> {
         for &(_, body, expected) in CASES {
             recover_case(body, expected)?;
         }
@@ -2077,50 +2117,149 @@ for(const flag of [false,true]){
 
 #[cfg(test)]
 mod live_arithmetic_tests {
-    use crate::{deobfuscate, SafeTransformResult};
+    use crate::{SafeTransformResult, deobfuscate};
     use work_budget::WorkBudget;
 
     // Every successful reconstruction must preserve both arbitrary runtime
     // expression values and the switch's independent undefined accumulator.
     const CASES: &[(&str, bool)] = &[
-        ("for(let s=1;s!==9;){switch(s){case 1:s=9;push('abc');break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=2;push('abc');continue;case 2:s=9;var x;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=2;push('abc');continue;case 2:var x=(s=9,[]);break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:var x=(s=9,[]);;break;}}", true),
-        ("for(let s=9;s!==9;){switch(s){case 1:push('never');s=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=flag?2:3;break;case 2:s=9;push('T');break;case 3:var x=(s=9,[]);break;}}", true),
-        ("for(let s=1;s!==9;){let low=s&3;switch(low){case 1:s=2;push('first');break;case 2:s=9;(-0);break;}}", true),
-        ("for(let s=1;s!==9;){let next=(s=9,0);switch(next){case 1:push('never');break;}}", true),
-        ("for(let s='first';s!==null;){switch(s){case 'first':s=true;continue;case true:s=null;({x:1});break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:if(flag){s=9;push('T');}else{s=9;push('F');}break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=9;try{if(flag)throw new TypeError('x');push('T');}catch(e){push(e.name);}finally{push('finally');}break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:{let s=2;push(s);}s=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:!function(){let s=2;push(s);}();s=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:var hidden=3;s=2;break;case 2:var hidden;s=hidden+6;break;}}", false),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=9;push('abc');break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=2;push('abc');continue;case 2:s=9;var x;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=2;push('abc');continue;case 2:var x=(s=9,[]);break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:var x=(s=9,[]);;break;}}",
+            true,
+        ),
+        (
+            "for(let s=9;s!==9;){switch(s){case 1:push('never');s=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=flag?2:3;break;case 2:s=9;push('T');break;case 3:var x=(s=9,[]);break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){let low=s&3;switch(low){case 1:s=2;push('first');break;case 2:s=9;(-0);break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){let next=(s=9,0);switch(next){case 1:push('never');break;}}",
+            true,
+        ),
+        (
+            "for(let s='first';s!==null;){switch(s){case 'first':s=true;continue;case true:s=null;({x:1});break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:if(flag){s=9;push('T');}else{s=9;push('F');}break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=9;try{if(flag)throw new TypeError('x');push('T');}catch(e){push(e.name);}finally{push('finally');}break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:{let s=2;push(s);}s=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:!function(){let s=2;push(s);}();s=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:var hidden=3;s=2;break;case 2:var hidden;s=hidden+6;break;}}",
+            false,
+        ),
         // Object-backed script var can invoke an accessor on a state write.
         ("for(var s=1;s!==9;){switch(s){case 1:s=9;break;}}", false),
         // Deferred writes and captured per-iteration cells are not interchangeable.
-        ("for(let s=1;s!==9;){switch(s){case 1:push(()=>s);s=9;break;}}", false),
-        ("for(let s=1;s!==9;){switch(s){case 1:var change=()=>{s=2};change();break;case 2:s=9;break;}}", false),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:push(()=>s);s=9;break;}}",
+            false,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:var change=()=>{s=2};change();break;case 2:s=9;break;}}",
+            false,
+        ),
         // The first branch can execute an unknown setter rather than define an own slot.
-        ("for(let s=1;s!==9;){let regs=[];switch(s){case 1:regs[0]=9;s=regs[0];break;}}", false),
-        ("for(let s=1;s!==9;){let regs=[9];switch(s){case 1:s=regs[0];break;}}", true),
-        ("var saved;function capture(){saved=capture.caller;}for(let s=1;s!==9;){switch(s){case 1:!function(){capture();push(s);s=2;}();break;case 2:s=9;break;}}saved();", false),
-        ("for(let s=1;s!==9;){switch(s){case 1:!function(){'use strict';push(s);s=9;}();break;}}", true),
-        ("var saved;function capture(){saved=capture.caller;}for(let s=1;s!==9;){switch(s){case 1:try{!function(){capture();push(s);}();}finally{}s=2;break;case 2:s=9;break;}}saved();", false),
-        ("for(let s=1;s!==9;){switch(s){case 1:!function(){try{if(flag)return;}finally{}s=2;}();s=s===1?9:3;break;case 3:s=9;break;}}", false),
-        ("for(let s=1;s!==9;){switch(s){case 1:push((s=2)+7);s=9;break;}}", false),
-        ("for(let s=1;s!==9;){switch(s){case 1:(s=2)+(s=9);break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=(flag?(s=3,9):9);break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:flag&&(s=2);s=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=flag?2:3;s=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=0;s||=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=1;s&&=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:s=null;s??=9;break;}}", true),
-        ("for(let s=1;s!==9;){switch(s){case 1:var C=class{x=s};s=9;break;}}new C().x;", false),
-        ("for(let s=1;s!==9;){switch(s){case 1:var C=class{static x=s};s=9;break;}}C.x;", true),
+        (
+            "for(let s=1;s!==9;){let regs=[];switch(s){case 1:regs[0]=9;s=regs[0];break;}}",
+            false,
+        ),
+        (
+            "for(let s=1;s!==9;){let regs=[9];switch(s){case 1:s=regs[0];break;}}",
+            true,
+        ),
+        (
+            "var saved;function capture(){saved=capture.caller;}for(let s=1;s!==9;){switch(s){case 1:!function(){capture();push(s);s=2;}();break;case 2:s=9;break;}}saved();",
+            false,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:!function(){'use strict';push(s);s=9;}();break;}}",
+            true,
+        ),
+        (
+            "var saved;function capture(){saved=capture.caller;}for(let s=1;s!==9;){switch(s){case 1:try{!function(){capture();push(s);}();}finally{}s=2;break;case 2:s=9;break;}}saved();",
+            false,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:!function(){try{if(flag)return;}finally{}s=2;}();s=s===1?9:3;break;case 3:s=9;break;}}",
+            false,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:push((s=2)+7);s=9;break;}}",
+            false,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:(s=2)+(s=9);break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=(flag?(s=3,9):9);break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:flag&&(s=2);s=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=flag?2:3;s=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=0;s||=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=1;s&&=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=null;s??=9;break;}}",
+            true,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:var C=class{x=s};s=9;break;}}new C().x;",
+            false,
+        ),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:var C=class{static x=s};s=9;break;}}C.x;",
+            true,
+        ),
         // The switch's lexical environment is shared even across unselected cases.
-        ("for(let s=1;s!==9;){switch(s){case 1:s=9;push(x);break;case 2:let x=1;break;}}", false),
+        (
+            "for(let s=1;s!==9;){switch(s){case 1:s=9;push(x);break;case 2:let x=1;break;}}",
+            false,
+        ),
     ];
 
     fn recover(
@@ -2142,8 +2281,8 @@ mod live_arithmetic_tests {
     }
 
     #[test]
-    fn arithmetic_dispatchers_preserve_observable_switch_completion(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn arithmetic_dispatchers_preserve_observable_switch_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
         for &(source, expected) in CASES {
             recover(source, expected)?;
         }

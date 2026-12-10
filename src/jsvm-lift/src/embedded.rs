@@ -1,11 +1,11 @@
 use jsvm_safe_core::{
-    eval_static_primitive as eval_static, string_literal_value, StaticPrimitiveValue as Value,
+    StaticPrimitiveValue as Value, eval_static_primitive as eval_static, string_literal_value,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Expression, Function,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 
@@ -385,7 +385,7 @@ pub fn detect_function_constructor(
 mod tests {
     use super::*;
     use oxc_allocator::Allocator;
-    use oxc_ast_visit::{walk, Visit};
+    use oxc_ast_visit::{Visit, walk};
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
 

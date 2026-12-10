@@ -2,8 +2,8 @@
 //! Parsed, absent, or zero-count scripts are not proof of non-execution.
 use crate::{
     analysis_artifacts::{
-        load_optional_artifact, write_artifact, DEOBFUSCATION, EXECUTION_COVERAGE, OBSERVED_SOURCE,
-        RUNTIME_SCRIPTS,
+        DEOBFUSCATION, EXECUTION_COVERAGE, OBSERVED_SOURCE, RUNTIME_SCRIPTS,
+        load_optional_artifact, write_artifact,
     },
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     capture_project::read_manifest,
@@ -12,8 +12,8 @@ use crate::{
     runtime_coverage::{PositiveCoverageWitness, RuntimeCoverageIndex},
     sha256_hex,
 };
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -213,11 +213,15 @@ fn witness_link(
         None => ("formatted only", String::new()),
     };
     format!(
-            "- [{} · {}](./{digest}.js) — {status}; {instances} witnessed script instance(s), {functions} positive functions, {ranges} positive ranges{readable_link}{}",
-            literal_text(&origin),
-            &digest[..12],
-            if view.formatted { "" } else { "; unformatted fallback" },
-        )
+        "- [{} · {}](./{digest}.js) — {status}; {instances} witnessed script instance(s), {functions} positive functions, {ranges} positive ranges{readable_link}{}",
+        literal_text(&origin),
+        &digest[..12],
+        if view.formatted {
+            ""
+        } else {
+            "; unformatted fallback"
+        },
+    )
 }
 
 struct ObservedSources<'a> {
@@ -393,7 +397,7 @@ pub fn materialize_observed_runtime_sources(
 mod tests {
     use super::*;
     use crate::analysis_artifacts::load_artifact;
-    use crate::capture_project::{write_manifest, CaptureManifest, CaptureSource};
+    use crate::capture_project::{CaptureManifest, CaptureSource, write_manifest};
     use serde_json::Map;
     use std::collections::BTreeMap;
     use tempfile::TempDir;

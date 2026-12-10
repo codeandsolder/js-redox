@@ -1,5 +1,5 @@
 use super::{
-    helper_recognition::{memory_slot_from_table_get, SemanticCallNames},
+    helper_recognition::{SemanticCallNames, memory_slot_from_table_get},
     ir::{i32_const, operator_family},
     scalar::{is_inlineable_scalar, render_scalar_family, reverse_bits_source},
     semantic_normalize::normalize_semantic_expression,
@@ -7,7 +7,7 @@ use super::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use waffle::{entity::EntityRef, Block, FunctionBody, Operator, Terminator, Value, ValueDef};
+use waffle::{Block, FunctionBody, Operator, Terminator, Value, ValueDef, entity::EntityRef};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]

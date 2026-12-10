@@ -8,9 +8,9 @@ mod reader_limit;
 pub(crate) mod reader_paths;
 pub(crate) use counted_loops::ReaderSpec;
 pub(crate) use isolated_context::analyze_isolated_context;
-pub(crate) use reader_paths::{analyze_reader_paths, ReaderPathReport};
+pub(crate) use reader_paths::{ReaderPathReport, analyze_reader_paths};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use handler_ast::{EvidenceContext, HandlerEvidence, HandlerIndex};
 use jsvm_safe_core::BindingFacts;
 use oxc_allocator::Allocator;
@@ -24,7 +24,7 @@ use std::{
     path::Path,
 };
 
-use crate::semantic_ir::{classify_effect, IrOp};
+use crate::semantic_ir::{IrOp, classify_effect};
 use crate::table_vm::{
     ByteTransducerCandidate, DetailedHandlerTableCandidate, HandlerFunctionSlot, TableVmAnalysis,
     TableVmCandidate,

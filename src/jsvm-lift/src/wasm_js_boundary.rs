@@ -1,21 +1,21 @@
 use crate::{
     analysis_artifacts::{
-        load_artifact, write_artifact, DEOBFUSCATION, WASM_INDEX, WASM_JS_BOUNDARY,
+        DEOBFUSCATION, WASM_INDEX, WASM_JS_BOUNDARY, load_artifact, write_artifact,
     },
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     content_dedup::sha256_path,
     wasm_import_semantics::{proven_wasm_import_semantics, proven_wasm_import_semantics_for},
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
 use wasm_redox::fresh_eval::{
-    evaluate_fresh_i32_call, evaluate_fresh_i32_sequence, FreshEvalOutcome, FreshI32Arg,
-    FreshI32CallRequest, FreshTableGrowRequest,
+    FreshEvalOutcome, FreshI32Arg, FreshI32CallRequest, FreshTableGrowRequest,
+    evaluate_fresh_i32_call, evaluate_fresh_i32_sequence,
 };
 use work_budget::WorkBudget;
 
@@ -2634,12 +2634,12 @@ pub fn correlate_project(
 #[cfg(test)]
 mod tests {
     use super::{
-        contextual_handler_usages, source_word_semantic_overlay, BoundaryCorrelation,
-        BoundaryExport, CopiedSourceEvidence, CopyDestinationRequirements, CopyImportNames,
-        CopyWordInterpretation, FreshCleanupRange, FreshCleanupSequence, FreshCleanupSetup,
-        FreshDestinationProof,
+        BoundaryCorrelation, BoundaryExport, CopiedSourceEvidence, CopyDestinationRequirements,
+        CopyImportNames, CopyWordInterpretation, FreshCleanupRange, FreshCleanupSequence,
+        FreshCleanupSetup, FreshDestinationProof, contextual_handler_usages,
+        source_word_semantic_overlay,
     };
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[test]
     fn fresh_cleanup_range_rejects_overlapping_or_unproven_post_copy_accesses() {
@@ -2826,7 +2826,10 @@ mod tests {
             row["module_memory_identity_limitation"],
             "multiple carrier sources prove module-memory identity"
         );
-        assert_eq!(row["ambiguity"], "multiple carrier sources prove the same constructor/set import semantics; multiple exact module/import-object binding proofs; multiple module-memory carrier proofs");
+        assert_eq!(
+            row["ambiguity"],
+            "multiple carrier sources prove the same constructor/set import semantics; multiple exact module/import-object binding proofs; multiple module-memory carrier proofs"
+        );
         assert_eq!(
             row["module_memory_identity_proofs"][0]["source_path"],
             "src/a.js"
@@ -2926,26 +2929,30 @@ mod tests {
             {"kind":"typed_array_set","import_module":"foreign","import_name":"set"},
             ctor
         ]});
-        assert!(BoundaryCorrelation::match_copied_source(
-            &scope,
-            &candidate,
-            names,
-            "src/carrier.js",
-            &wrong_module
-        )
-        .is_none());
+        assert!(
+            BoundaryCorrelation::match_copied_source(
+                &scope,
+                &candidate,
+                names,
+                "src/carrier.js",
+                &wrong_module
+            )
+            .is_none()
+        );
         let invalid_width = json!({"handler_semantics":[
             set,
             {"kind":"uint32_array_constructor","import_module":"wbg","import_name":"ctor","element_width_bits":16}
         ]});
-        assert!(BoundaryCorrelation::match_copied_source(
-            &scope,
-            &candidate,
-            names,
-            "src/carrier.js",
-            &invalid_width
-        )
-        .is_none());
+        assert!(
+            BoundaryCorrelation::match_copied_source(
+                &scope,
+                &candidate,
+                names,
+                "src/carrier.js",
+                &invalid_width
+            )
+            .is_none()
+        );
     }
 
     fn transitive_word_fixture() -> (Value, Vec<Value>) {

@@ -12,8 +12,8 @@ use std::{
     io::{self, Read},
     process::{Child, Command, Output, Stdio},
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -214,7 +214,7 @@ fn configure_process_group(_command: &mut Command) {}
 
 #[cfg(unix)]
 fn kill_process_group(child: &Child) {
-    use rustix::process::{kill_process_group, Pid, Signal};
+    use rustix::process::{Pid, Signal, kill_process_group};
 
     if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
         let _ = kill_process_group(pid, Signal::KILL);

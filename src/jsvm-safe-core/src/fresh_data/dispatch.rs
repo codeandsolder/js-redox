@@ -1,8 +1,8 @@
 //! Exact normal dispatcher traces derived from the reaching allocation heap.
 //! Selection is evaluated in source order, never from a predicted table shape.
 use super::{
-    flow::{CompletionValue, Flow, Transfer},
     Analyzer, Environment, Fact, Observation, ReachingObservations,
+    flow::{CompletionValue, Flow, Transfer},
 };
 use crate::{
     completion, control_flow::statement_has_loop_control, fragment,

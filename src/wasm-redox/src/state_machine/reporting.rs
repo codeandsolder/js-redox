@@ -1,11 +1,11 @@
 use super::{
     ir::{i32_const, operator_family},
     scalar::{render_instruction, render_value, substitute_arguments, try_eval_i32_expression},
-    transition::{eval_next_state, is_state_predicate, TransitionTrace},
+    transition::{TransitionTrace, eval_next_state, is_state_predicate},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use waffle::{entity::EntityRef, Block, FunctionBody, Operator, Value, ValueDef};
+use waffle::{Block, FunctionBody, Operator, Value, ValueDef, entity::EntityRef};
 
 fn is_effectful_operator(op: &Operator) -> bool {
     let rendered = op.to_string();

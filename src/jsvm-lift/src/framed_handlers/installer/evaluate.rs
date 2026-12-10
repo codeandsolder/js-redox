@@ -2,9 +2,9 @@
 //! certificates and cursor-effect certificates. Inline only statically
 //! resolved simple synchronous activations; every other effect is rejected.
 use super::{
+    BindSite, Coordinates, OriginIndex, StreamOrigin,
     fetch::dispatch_fetch,
     trace::{Affine, Event, HeaderRead, Value},
-    BindSite, Coordinates, OriginIndex, StreamOrigin,
 };
 use crate::{
     framed_handlers::{

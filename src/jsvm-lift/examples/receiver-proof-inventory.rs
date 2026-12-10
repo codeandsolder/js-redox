@@ -8,6 +8,7 @@ use jsvm_lift::{
     },
     lexical_mutation::audit_lexical_binding_mutation,
     receiver_identity::{
+        PrototypeMethodCallCandidate, ProvenOriginFlow, ProvenPrototypeMethodCallTarget,
         propagate_matched_prototype_method_call_origins,
         propagate_proven_prototype_method_call_origins, proven_exact_own_data_field_at_direct_call,
         proven_origin_direct_call_event_unreachable,
@@ -25,8 +26,7 @@ use jsvm_lift::{
         structurally_proven_prototype_method_receiver_effects,
         structurally_proven_prototype_string_assignments,
         structurally_proven_receiver_preserving_prototype_method_calls,
-        structurally_proven_runtime_origin_flow, PrototypeMethodCallCandidate, ProvenOriginFlow,
-        ProvenPrototypeMethodCallTarget,
+        structurally_proven_runtime_origin_flow,
     },
     registry_identity::{
         proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
@@ -38,7 +38,7 @@ use oxc_ast::ast::Program;
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 use work_budget::{BudgetLimits, WorkBudget};

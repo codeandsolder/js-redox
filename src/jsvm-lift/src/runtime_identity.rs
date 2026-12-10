@@ -17,7 +17,7 @@ pub fn session_name(value: Option<&Value>) -> Option<&str> {
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::{BTreeMap, btree_map::Entry};
 use work_budget::WorkBudget;
 
 /// A conflicting identity remains unresolved even if a later row repeats one

@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-use crate::semantic_ir::{classify_effect, IrOp};
+use crate::semantic_ir::{IrOp, classify_effect};
 
 use work_budget::WorkBudget;
 

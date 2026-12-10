@@ -11,7 +11,7 @@ use oxc_ast::ast::{
     BlockStatement, DoWhileStatement, Expression, ForStatement, ForStatementInit, IfStatement,
     SequenceExpression, Statement, VariableDeclarationKind, WhileStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 
@@ -536,8 +536,8 @@ mod tests {
     }
 
     #[test]
-    fn single_iteration_proof_tracks_the_actual_break_and_continue_targets(
-    ) -> Result<(), BudgetExceeded> {
+    fn single_iteration_proof_tracks_the_actual_break_and_continue_targets()
+    -> Result<(), BudgetExceeded> {
         for input in [
             "function f(x){while(1){switch(x){case 1:work();break;}break;}}",
             "function f(){for(;;){for(var i=0;i<2;i++){continue;}work();break;}}",
@@ -579,8 +579,8 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_exactly_one_iteration_but_not_a_possible_second_iteration(
-    ) -> Result<(), BudgetExceeded> {
+    fn unwraps_exactly_one_iteration_but_not_a_possible_second_iteration()
+    -> Result<(), BudgetExceeded> {
         let source = "function f(x){for(0;true;true){x++;break;}return x;}";
         let result = rewritten(source)?;
         assert!(!result.contains("for(0;"), "{result}");

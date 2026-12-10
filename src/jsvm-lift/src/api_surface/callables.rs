@@ -5,13 +5,13 @@
 //! captured at the bind expression, and unknown spreads never shift a later
 //! argument into a falsely proven position.
 use super::{
-    allowed_fetch_path, allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path,
-    direct_reference_id, exact_property_key, expression_symbol, fetch_init_method, global_path,
-    literal_method_evidence, method_from_init, method_value_evidence, source_fragment,
-    static_string, unparenthesized, walk, xhr_binding_is_not_reassigned, ApiBindingWitness,
-    BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod, GetSpan, MutationPath,
-    Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span, StaticPrimitiveValue, SymbolId,
-    VariableDeclarator, Visit,
+    ApiBindingWitness, BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod,
+    GetSpan, MutationPath, Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span,
+    StaticPrimitiveValue, SymbolId, VariableDeclarator, Visit, allowed_fetch_path,
+    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, direct_reference_id,
+    exact_property_key, expression_symbol, fetch_init_method, global_path, literal_method_evidence,
+    method_from_init, method_value_evidence, source_fragment, static_string, unparenthesized, walk,
+    xhr_binding_is_not_reassigned,
 };
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, VariableDeclaration, VariableDeclarationKind,

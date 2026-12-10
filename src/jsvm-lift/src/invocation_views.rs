@@ -2,22 +2,22 @@
 //! This is evidence from a particular paused invocation, never a general proof.
 mod observed_guards;
 mod source_cache;
-use source_cache::{VerifiedSource, VerifiedSources, SOURCE_CACHE_BYTES};
+use source_cache::{SOURCE_CACHE_BYTES, VerifiedSource, VerifiedSources};
 
 use crate::{
     analysis_artifacts::{
-        load_artifact, load_optional_artifact, stage_artifact, RUNTIME_SCRIPTS, SELECTIVE_TRACE,
+        RUNTIME_SCRIPTS, SELECTIVE_TRACE, load_artifact, load_optional_artifact, stage_artifact,
     },
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     report_file::stage_text,
     report_markdown::{code_span, fenced_code, literal_text},
     runtime_identity::{
-        retain_agreed, script_id_text, session_name, ScriptIdentityIndex, ScriptOriginContext,
+        ScriptIdentityIndex, ScriptOriginContext, retain_agreed, script_id_text, session_name,
     },
     source_text::clip_chars,
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,
@@ -31,7 +31,12 @@ fn display_json(value: &Value) -> Result<String> {
     if !clipped {
         return Ok(fenced_code(&shortened, "json"));
     }
-    Ok(fenced_code(&format!("{shortened}\n... truncated in this view; complete values remain in analysis/selective-trace.json"), "text"))
+    Ok(fenced_code(
+        &format!(
+            "{shortened}\n... truncated in this view; complete values remain in analysis/selective-trace.json"
+        ),
+        "text",
+    ))
 }
 
 fn verified_sha(value: &Value) -> Option<&str> {
@@ -232,12 +237,16 @@ fn append_observed_callable_definitions(
             line.saturating_add(1),
             column.saturating_add(1),
         );
-        let _ = write!(page,
+        let _ = write!(
+            page,
             "Source SHA-256: **{sha}**. [Original code](../../../resources/runtime-scripts/{sha}.js).\n\n"
         );
         let readable = format!("src/_readable/runtime-scripts/{sha}.js");
         if sources.project.join(&readable).is_file() {
-            let _ = write!(page, "[Shared readable code](../../../{readable}) — original V8 coordinates do not apply to transformed code.\n\n");
+            let _ = write!(
+                page,
+                "[Shared readable code](../../../{readable}) — original V8 coordinates do not apply to transformed code.\n\n"
+            );
         }
         page.push_str("Observed references to this **definition site**:\n\n");
         page.push_str(&display_json(&json!(seen_as))?);
@@ -305,8 +314,8 @@ fn append_path_step(
     let script = code_span(script_id.as_deref().unwrap_or("?"));
     let line = location.get("lineNumber").and_then(Value::as_u64);
     let column = location.get("columnNumber").and_then(Value::as_u64);
-    let _ =
-        write!(page,
+    let _ = write!(
+        page,
         "## Step {index}: {}\n\nV8 script {script}, original line {}, column {} (zero-based).\n\n",
         literal_text(function),
         line.map_or_else(|| "?".to_owned(), |v| v.to_string()),
@@ -325,7 +334,8 @@ fn append_path_step(
         if identity.is_some_and(|source| source.capture_instrumentation == Some(true))
             && !sources.project.join(&raw_path).is_file()
         {
-            let _ = write!(page,
+            let _ = write!(
+                page,
                 "Exact captured script SHA-256 **{sha}**; this is **recorder instrumentation**,                      intentionally excluded from the recovered application source tree.                      No original-source excerpt or application link is claimed.\n\n"
             );
         } else {
@@ -336,7 +346,8 @@ fn append_path_step(
             );
             let readable = format!("src/_readable/runtime-scripts/{sha}.js");
             if sources.project.join(&readable).is_file() {
-                let _ = write!(page,
+                let _ = write!(
+                    page,
                     "[General safe-readable view](../../../{readable}) (different source offsets).\n\n"
                 );
             }
@@ -491,7 +502,8 @@ fn append_stack_frames(
         let script = code_span(script_id.as_deref().unwrap_or("?"));
         let line = location.get("lineNumber").and_then(Value::as_u64);
         let column = location.get("columnNumber").and_then(Value::as_u64);
-        let _ = write!(view,
+        let _ = write!(
+            view,
             "### Frame {depth}: {}\n\nCDP script ID: {script}, line: **{}**, column: **{}** (zero-based).\n\n",
             literal_text(function),
             line.map_or_else(|| "?".into(), |n| n.to_string()),
@@ -511,7 +523,8 @@ fn append_stack_frames(
         }
         let sha = expected.context("checked exact source identity")?;
         let raw = sources.load(sha)?;
-        let _ = write!(view,
+        let _ = write!(
+            view,
             "Exact captured source SHA-256: **{sha}**. [Raw recorded code](../../../resources/runtime-scripts/{sha}.js).\n\n"
         );
         if let Some(identity) = actual {
@@ -631,9 +644,12 @@ impl InvocationRenderer<'_, '_> {
             self.staged
                 .push(stage_text(&self.output.join(&path_name), &path_view)?);
             hit["path_view_path"] = json!(path_destination);
-            let _ = write!(view,
+            let _ = write!(
+                view,
                 "## Ordered execution witness\n\n[Browse {} observed debugger steps](./{path_name}). This is a bounded sequence, not universal path specialization.\n\n",
-                hit.get("steps").and_then(Value::as_array).map_or(0, Vec::len),
+                hit.get("steps")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
             );
         }
         view.push_str("## Observed bindings and expression results\n\n");
@@ -692,7 +708,7 @@ pub fn materialize_invocation_views(project: &Path, budgets: &AnalysisBudgets) -
         "# Concrete observed invocations\n\nThese are **individual browser breakpoint witnesses**, \
          not an exhaustive execution trace or a proof that other branches are impossible.\n\
          Code locations use original captured V8 script coordinates (zero-based, UTF-16); \
-         formatted or deobfuscated source positions may differ.\n\n"
+         formatted or deobfuscated source positions may differ.\n\n",
     );
 
     let mut staged = Vec::new();
@@ -751,8 +767,10 @@ mod tests {
         assert!(source_excerpt(&indexed, 14, Some(10)).contains(">     15 | four"));
         assert!(source_excerpt(&indexed, 15, Some(10)).contains(">     16 |"));
         assert!(source_excerpt(&indexed, 16, Some(10)).contains("outside"));
-        assert!(source_excerpt(&indexed, u64::MAX, Some(u64::MAX))
-            .contains("18446744073709551616 | zero"));
+        assert!(
+            source_excerpt(&indexed, u64::MAX, Some(u64::MAX))
+                .contains("18446744073709551616 | zero")
+        );
     }
 
     #[test]
@@ -895,11 +913,10 @@ mod tests {
             "frames":[{"source_identity":"exact","sourceSha256":"f".repeat(64),"location":{"scriptId":"7","lineNumber":0,"columnNumber":0}}]
         }));
         write_artifact(project, SELECTIVE_TRACE, &invalid)?;
-        assert!(materialize_invocation_views(
-            project,
-            &AnalysisBudgets::standard("failed generation")
-        )
-        .is_err());
+        assert!(
+            materialize_invocation_views(project, &AnalysisBudgets::standard("failed generation"))
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(output.join("0000.md"))?, page);
         assert_eq!(fs::read_to_string(output.join("0000-path.md"))?, path);
         assert_eq!(fs::read(output.join("README.md"))?, old_index);
@@ -932,9 +949,11 @@ mod tests {
         let hit = &trace["hits"][0];
         assert!(hit.get("path_view_path").is_none());
         assert!(hit.get("observed_guard_witnesses").is_none());
-        assert!(!project
-            .join("src/_observed/invocations/0000-path.md")
-            .exists());
+        assert!(
+            !project
+                .join("src/_observed/invocations/0000-path.md")
+                .exists()
+        );
         assert!(project.join("src/_observed/invocations/0000.md").is_file());
         Ok(())
     }

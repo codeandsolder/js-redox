@@ -3,10 +3,10 @@
 //! Unknown protocol calls invalidate the heap; the rest array itself is
 //! nevertheless a fresh ordinary allocation after successful exhaustion.
 use super::{
+    Access, Analyzer, Environment, Fact, Value,
     activation::{ReturnDomain, ReturnSummary},
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::{MethodCandidates, ReadPlan},
-    Access, Analyzer, Environment, Fact, Value,
 };
 use std::rc::Rc;
 
@@ -94,7 +94,7 @@ impl Analyzer<'_, '_> {
                     value: wrap(value),
                     environment,
                     opaque: false,
-                }])
+                }]);
             }
             ReadPlan::Call { getters, data } => (getters, data),
         };
@@ -499,7 +499,7 @@ impl Analyzer<'_, '_> {
                         environment,
                     },
                     Some(Fact::Primitive(Value::Undefined)),
-                )])
+                )]);
             }
             IteratorRecord::Opaque => {
                 return Some(
@@ -507,7 +507,7 @@ impl Analyzer<'_, '_> {
                         .map(|path| (path, None))
                         .into_iter()
                         .collect(),
-                )
+                );
             }
             IteratorRecord::Known(iterator) => iterator,
         };

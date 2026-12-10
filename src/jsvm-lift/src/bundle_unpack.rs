@@ -1,16 +1,16 @@
 use jsvm_safe_core::{
-    eval_static_primitive, exact_computed_property_key, exact_property_key, exact_u32,
-    is_prototype_setter, string_literal_value, StaticPrimitiveValue,
+    StaticPrimitiveValue, eval_static_primitive, exact_computed_property_key, exact_property_key,
+    exact_u32, is_prototype_setter, string_literal_value,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::{
+    AstKind,
     ast::{
         Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, Expression,
         IdentifierReference, ObjectPropertyKind, Statement,
     },
-    AstKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::symbol::SymbolId;
@@ -875,8 +875,10 @@ impl Collector<'_, '_> {
         if !body.directives.is_empty() {
             return None;
         }
-        let [Statement::FunctionDeclaration(bootstrap), Statement::ReturnStatement(ret)] =
-            body.statements.as_slice()
+        let [
+            Statement::FunctionDeclaration(bootstrap),
+            Statement::ReturnStatement(ret),
+        ] = body.statements.as_slice()
         else {
             return None;
         };
@@ -1676,13 +1678,15 @@ mod tests {
         assert!(!missing_define.supports_named_modules(2));
 
         for member in [Define, Require, RequireJs, LoadModules] {
-            assert!(AmdLoaderMember::from_property(match member {
-                Define => "define",
-                Require => "require",
-                RequireJs => "requirejs",
-                LoadModules => "loadModules",
-            })
-            .is_some());
+            assert!(
+                AmdLoaderMember::from_property(match member {
+                    Define => "define",
+                    Require => "require",
+                    RequireJs => "requirejs",
+                    LoadModules => "loadModules",
+                })
+                .is_some()
+            );
         }
         assert!(AmdLoaderMember::from_property("unrelated").is_none());
     }
@@ -1818,8 +1822,8 @@ mod tests {
     }
 
     #[test]
-    fn method_factories_preserve_exports_dependencies_and_property_identity(
-    ) -> Result<(), BudgetExceeded> {
+    fn method_factories_preserve_exports_dependencies_and_property_identity()
+    -> Result<(), BudgetExceeded> {
         let source = r#"
             webpackJsonp([1], {
                 ["m" + "ain"](module,exports,require) {
@@ -1851,8 +1855,8 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_module_slots_and_impossible_array_lengths_are_rejected(
-    ) -> Result<(), BudgetExceeded> {
+    fn ambiguous_module_slots_and_impossible_array_lengths_are_rejected()
+    -> Result<(), BudgetExceeded> {
         let budget = WorkBudget::unlimited("canonical-module-rejections");
         for source in [
             "webpackJsonp([1],{1e21:function(){},'1e+21':function(){}});",
