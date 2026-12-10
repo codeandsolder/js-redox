@@ -609,10 +609,7 @@ mod tests {
         let mut cases = Vec::new();
         let mut missing = Vec::new();
         for &(family, source, asynchronous) in CASES {
-            let result = deobfuscate(source, 32, &WorkBudget::unlimited("terminal-recovery"))?
-                .ok_or_else(|| {
-                    std::io::Error::other(format!("valid fixture rejected: {source}"))
-                })?;
+            let result = deobfuscate(source, 32, &WorkBudget::unlimited("terminal-recovery"))??;
             if !result.transforms.contains_key(family) {
                 missing.push((
                     family,
@@ -630,11 +627,13 @@ mod tests {
 
     #[test]
     fn terminal_recovery_respects_dynamic_scope_rejection() {
-        use crate::{SafeSourceMode, SafeSourceRejection, safe_source_rejection};
+        use crate::{SafeSourceRejection, SafeTransformRejection};
         let source = "function f(){with({x:7})return (emit('prefix',choice),x)}f()";
         assert!(matches!(
-            safe_source_rejection(source, SafeSourceMode::Auto),
-            Some(SafeSourceRejection::DynamicWithScope)
+            deobfuscate(source, 0, &WorkBudget::unlimited("terminal-dynamic-scope")),
+            Ok(Err(SafeTransformRejection::Source(
+                SafeSourceRejection::DynamicWithScope
+            )))
         ));
     }
 
@@ -642,9 +641,8 @@ mod tests {
     fn terminal_statement_lists_need_no_synthetic_block_cleanup()
     -> Result<(), Box<dyn std::error::Error>> {
         let source = "function f(){return (side(), value());}";
-        let result = deobfuscate(source, 8, &WorkBudget::unlimited("terminal-list"))?
-            .ok_or("valid terminal fixture rejected")?;
-        assert!(result.analysis_complete);
+        let result = deobfuscate(source, 8, &WorkBudget::unlimited("terminal-list"))??;
+        assert!(result.outcome.is_fixed_point());
         assert!(result.source.contains("(side());"));
         assert!(result.source.contains("return (value());"));
         assert_eq!(result.iterations, 1, "{result:?}");

@@ -800,8 +800,8 @@ mod tests {
     fn statement_list_recovery_has_no_synthetic_block_cleanup() -> Result<(), BudgetExceeded> {
         let input = "function f(x){(x?(first(),second()):(third(),fourth()));}";
         let result = deobfuscate(input, 8, &WorkBudget::unlimited("direct-statement-list"))?
-            .unwrap_or_else(|| unreachable!("valid program"));
-        assert!(result.analysis_complete);
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+        assert!(result.outcome.is_fixed_point());
         assert!(result.source.contains("if ("));
         assert!(result.source.contains("(first());"));
         assert!(result.source.contains("(fourth());"));
