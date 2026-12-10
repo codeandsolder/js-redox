@@ -326,6 +326,24 @@ fn evaluate(expr: &Expression<'_>) -> Evaluation {
 }
 
 pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
+    let mut root = expr;
+    while let Expression::ParenthesizedExpression(paren) = root {
+        root = &paren.expression;
+    }
+    // Other expression forms may contribute result facts to a parent, but
+    // cannot themselves produce a shorter effect-preserving replacement:
+    // they either remain one opaque residual or an exact pure primitive.
+    // A standalone assignment's exact result retains the entire assignment.
+    if !matches!(
+        root,
+        Expression::SequenceExpression(_)
+            | Expression::UnaryExpression(_)
+            | Expression::BinaryExpression(_)
+            | Expression::LogicalExpression(_)
+            | Expression::ConditionalExpression(_)
+    ) {
+        return None;
+    }
     let Evaluation { effects, value } = evaluate(expr);
     let mut rendered_effects = effects
         .iter()
@@ -342,10 +360,6 @@ pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
             // Parentheses alone preserve References. Only rewrite a
             // control expression that already performs GetValue, and retain
             // that value identity even when its discarded guard is inert.
-            let mut root = expr;
-            while let Expression::ParenthesizedExpression(paren) = root {
-                root = &paren.expression;
-            }
             if !matches!(
                 root,
                 Expression::LogicalExpression(_) | Expression::ConditionalExpression(_)
