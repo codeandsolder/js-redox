@@ -1,8 +1,9 @@
+use crate::base91::Base91Alphabet;
 use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
 use crate::rewrite::{Counts, Replacement, prepare_validated};
 use crate::string_exposure::expose_static_strings_validated;
 use crate::value_eval::{Value, string_literal_value};
-use crate::{array_element, decode_base91_ascii, statically_resolved_symbol};
+use crate::{array_element, statically_resolved_symbol};
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -298,7 +299,6 @@ impl<'a> Visit<'a> for ProviderCollector<'_> {
 #[derive(Default)]
 struct SimpleArrayCollector {
     arrays: HashMap<String, Vec<Value>>,
-    by_symbol: HashMap<SymbolId, Vec<Value>>,
 }
 
 impl<'a> Visit<'a> for SimpleArrayCollector {
@@ -319,9 +319,6 @@ impl<'a> Visit<'a> for SimpleArrayCollector {
                 continue;
             };
             if !values.is_empty() {
-                if let Some(symbol) = id.symbol_id.get() {
-                    self.by_symbol.insert(symbol, values.clone());
-                }
                 self.arrays.insert(id.name.to_string(), values);
             }
         }
@@ -583,14 +580,7 @@ fn affine_base91_signature_matches(body: &str, arrays: &HashMap<String, Vec<Valu
     semantic_affine_base91_signature_matches(window, arrays)
 }
 
-fn looks_like_base91_decoder(
-    body: &str,
-    alphabet: &str,
-    arrays: &HashMap<String, Vec<Value>>,
-) -> bool {
-    if alphabet.chars().count() != 91 || alphabet.chars().collect::<HashSet<_>>().len() != 91 {
-        return false;
-    }
+fn looks_like_base91_decoder(body: &str, arrays: &HashMap<String, Vec<Value>>) -> bool {
     let resolved = substitute_simple_array_literals(body, arrays);
     base91_signature_matches(&resolved) || affine_base91_signature_matches(body, arrays)
 }
@@ -667,7 +657,7 @@ struct DecoderCandidate {
     decoder_symbol: SymbolId,
     provider: ProviderTable,
     transform: String,
-    alphabet: String,
+    alphabet: Base91Alphabet,
     declaration_start: usize,
     scope_start: usize,
     scope_end: usize,
@@ -738,15 +728,25 @@ fn discover_decoder_candidate(
             && function.owner_scope == decoder.owner_scope
     })?;
     let transform_body = function_body(context.source, transform_fn);
-    let alphabet = context
+    if !looks_like_base91_decoder(transform_body, context.arrays) {
+        return None;
+    }
+    let mut alphabets = context
         .string_values
         .iter()
         .filter(|literal| {
             transform_fn.span.start <= literal.span.start
                 && literal.span.end <= transform_fn.span.end
         })
-        .map(|literal| literal.value.clone())
-        .find(|candidate| looks_like_base91_decoder(transform_body, candidate, context.arrays))?;
+        .filter_map(|literal| {
+            Base91Alphabet::parse(&literal.value).map(|alphabet| (&literal.value, alphabet))
+        });
+    let (alphabet_text, alphabet) = alphabets.next()?;
+    // Multiple distinct alphabets need an explicit receiver-identity proof.
+    // Do not guess which one the transform actually uses.
+    if alphabets.any(|(other, _)| other != alphabet_text) {
+        return None;
+    }
     let mut rotated = provider.clone();
     rotated.values.rotate_left(rotated.rotation);
     Some(DecoderCandidate {
@@ -806,35 +806,19 @@ fn discover_decoders(
 struct Base91CallCollector<'s, 'd> {
     scoping: &'s Scoping,
     decoders: &'d HashMap<SymbolId, &'d DecoderCandidate>,
-    arrays: &'d HashMap<SymbolId, Vec<Value>>,
     replacements: Vec<Replacement>,
     call_owners: HashMap<(usize, usize), SymbolId>,
 }
 
-impl Base91CallCollector<'_, '_> {
-    fn raw_argument(&self, argument: &Argument<'_>) -> Option<usize> {
-        match argument {
-            Argument::NumericLiteral(value) => crate::exact_usize(value.value),
-            Argument::ComputedMemberExpression(member) if !member.optional => {
-                let Expression::Identifier(array) = &member.object else {
-                    return None;
-                };
-                let array_symbol = array
-                    .reference_id
-                    .get()
-                    .and_then(|reference| statically_resolved_symbol(self.scoping, reference))?;
-                let values = self.arrays.get(&array_symbol)?;
-                let index = crate::value_eval::eval(&member.expression)
-                    .map(|value| value.number())
-                    .and_then(crate::exact_usize)?;
-                values
-                    .get(index)
-                    .map(Value::number)
-                    .and_then(crate::exact_usize)
-            }
-            _ => None,
-        }
-    }
+// Use only an independently inert numeric expression. Member reads are
+// exposed by the shared heap/readonly-array proof in the next phase; treating
+// a syntactic initializer as the value at this call loses intervening writes,
+// property-key identity, initialization, and abrupt completions.
+fn raw_argument(argument: &Argument<'_>) -> Option<usize> {
+    let Value::Number(raw) = crate::value_eval::eval(argument.as_expression()?)? else {
+        return None;
+    };
+    crate::exact_usize(raw)
 }
 
 impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
@@ -849,9 +833,9 @@ impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
                 .get()
                 .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
             if let Some(decoder) = decoder_symbol.and_then(|symbol| self.decoders.get(&symbol))
-                && let Some(raw) = self.raw_argument(&call.arguments[0])
+                && let Some(raw) = raw_argument(&call.arguments[0])
                 && let Some(encoded) = decoder.provider.values.get(raw)
-                && let Some(decoded) = decode_base91_ascii(encoded, &decoder.alphabet)
+                && let Some(decoded) = decoder.alphabet.decode_ascii(encoded)
                 && let Ok(text) = serde_json::to_string(&decoded)
             {
                 self.replacements.push(Replacement {
@@ -986,7 +970,6 @@ fn base91_collect_iteration_proofs(
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
-        arrays: &array_collector.by_symbol,
         replacements: Vec::new(),
         call_owners: HashMap::new(),
     };
@@ -1019,10 +1002,10 @@ pub fn recover_base91_strings(
             let current = program.source_text;
             let mut string_collector = StringValueCollector::default();
             string_collector.visit_program(program);
-            let preflight = string_collector.values.iter().any(|literal| {
-                literal.value.chars().count() == 91
-                    && literal.value.chars().collect::<HashSet<_>>().len() == 91
-            });
+            let preflight = string_collector
+                .values
+                .iter()
+                .any(|literal| Base91Alphabet::parse(&literal.value).is_some());
             if !preflight {
                 iterations.push(Base91Iteration {
                     iteration,
@@ -1219,6 +1202,82 @@ mod tests {
                 .sum::<usize>(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_arguments_use_proven_reaching_values_and_property_keys() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for (calls, expected) in [
+            (
+                "const indices=[0]; sink(decode(indices[0]));",
+                Some(r#"sink("A");"#),
+            ),
+            (
+                "const indices=[0]; sink(decode(indices['0']));",
+                Some(r#"sink("A");"#),
+            ),
+            ("const indices=[0]; sink(decode(indices['00']));", None),
+            ("const indices=[0]; sink(decode(indices[null]));", None),
+            ("const indices=['0']; sink(decode(indices[0]));", None),
+            (
+                "const indices=[0]; indices[0]=99; sink(decode(indices[0]));",
+                None,
+            ),
+            (
+                "const indices=[0]; mutate(indices); sink(decode(indices[0]));",
+                None,
+            ),
+            ("sink(decode(1-1));", Some(r#"sink("A");"#)),
+            ("sink(decode((effect(),0)));", None),
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            if let Some(expected) = expected {
+                assert!(
+                    recovered.source.contains(expected),
+                    "{calls}: {}",
+                    recovered.source
+                );
+                assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+            } else {
+                assert!(
+                    !recovered.transforms.contains_key("base91_decoder_call"),
+                    "{calls}: {}",
+                    recovered.source
+                );
+                assert!(
+                    recovered.source.contains("sink(decode("),
+                    "{calls}: {}",
+                    recovered.source
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_distinct_alphabet_literals_are_not_arbitrarily_selected()
+    -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let alternative: String = ('!'..='~')
+            .filter(|&ch| !matches!(ch, '\'' | '\\' | '"'))
+            .rev()
+            .collect();
+        let ambiguous = source.replace(
+            "const alphabet = ",
+            &format!("const alternative = '{alternative}'; const alphabet = "),
+        );
+        let recovered = recover_fixture(&ambiguous)?;
+        assert!(
+            recovered.source.contains("sink(decode(0));"),
+            "{}",
+            recovered.source
+        );
+        assert!(recovered.decoders.is_empty());
+        assert!(!recovered.transforms.contains_key("base91_decoder_call"));
         Ok(())
     }
 
