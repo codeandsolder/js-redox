@@ -6,13 +6,19 @@
 //! delete, typeof, call and tagged-template references must retain the comma's
 //! value barrier. No temporary binding is introduced.
 
-use super::StatementPlacement;
+use super::{StatementPlacement, name_inference_hazard};
 use crate::{
     effectful_constant, fragment,
     trivial_loops::inherently_value,
-    value_eval::{eval, inert_literal_value},
+    value_eval::{
+        eval, inert_array_element, inert_literal_facts, inert_literal_value, inert_object_property,
+        inert_primitive_string_conversion, logical_evaluates_right,
+    },
 };
-use oxc_ast::ast::{ChainElement, Comment, CommentPosition, Expression, SequenceExpression};
+use oxc_ast::ast::{
+    Argument, ArrayExpressionElement, ChainElement, Comment, CommentPosition, Expression,
+    IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression,
+};
 use oxc_span::{GetSpan, Span};
 use std::fmt::Write as _;
 
@@ -37,23 +43,125 @@ impl TerminalExit {
 enum Consumer {
     Value,
     ReferenceSensitive,
+    NameInferenceSensitive,
+}
+
+impl Consumer {
+    fn needs_barrier(self, expression: &Expression<'_>) -> bool {
+        match self {
+            Self::Value => false,
+            Self::ReferenceSensitive => !inherently_value(expression),
+            Self::NameInferenceSensitive => name_inference_hazard(expression),
+        }
+    }
 }
 
 type Operand<'a, 'e> = (&'e Expression<'a>, Consumer);
 
-/// Follow only operands which are evaluated before every other potentially
-/// observable part of the expression. In particular do not visit arguments,
-/// computed keys, guarded RHS operands or destructuring assignment targets.
+/// Earlier ordinary arguments are evaluated for value only. A spread
+/// starts an observable iterator protocol, so do not cross it.
+fn first_argument<'a, 'e>(arguments: &'e [Argument<'a>]) -> Option<Operand<'a, 'e>> {
+    for argument in arguments {
+        let expression = match argument {
+            Argument::SpreadElement(spread) => return Some((&spread.argument, Consumer::Value)),
+            argument => argument.as_expression()?,
+        };
+        if !inert_literal_value(expression) {
+            return Some((expression, Consumer::Value));
+        }
+    }
+    None
+}
+
+/// An inert callee is already a value (not a Reference). Argument
+/// evaluation precedes the callability/constructibility check. Optional
+/// calls can cross this edge only when the nullish test cannot skip it.
+fn first_call_operand<'a, 'e>(
+    callee: &'e Expression<'a>,
+    arguments: &'e [Argument<'a>],
+    optional: bool,
+    consumer: Consumer,
+) -> Option<Operand<'a, 'e>> {
+    if inert_literal_facts(callee).is_some_and(|facts| !optional || facts.nullish() == Some(false))
+    {
+        first_argument(arguments)
+    } else {
+        Some((callee, consumer))
+    }
+}
+
+/// A computed key is evaluated before the ordinary property access
+/// can fail on a nullish base; an optional access instead skips it.
+fn first_member_operand<'a, 'e>(member: &'e MemberExpression<'a>) -> Operand<'a, 'e> {
+    if let MemberExpression::ComputedMemberExpression(computed) = member
+        && inert_literal_facts(&computed.object)
+            .is_some_and(|facts| !computed.optional || facts.nullish() == Some(false))
+    {
+        (&computed.expression, Consumer::Value)
+    } else {
+        (member.object(), Consumer::Value)
+    }
+}
+
+/// Object properties first evaluate the computed key and its conversion,
+/// then the value. Anonymous definitions retain their original naming context.
+fn first_object_operand<'a, 'e>(
+    properties: &'e [ObjectPropertyKind<'a>],
+) -> Option<Operand<'a, 'e>> {
+    let property = properties
+        .iter()
+        .find(|property| !inert_object_property(property))?;
+    if let Some(key) = property
+        .key()
+        .and_then(oxc_ast::ast::PropertyKey::as_expression)
+        && !inert_primitive_string_conversion(key)
+    {
+        return Some((key, Consumer::Value));
+    }
+    match property {
+        ObjectPropertyKind::ObjectProperty(property) => {
+            Some((&property.value, Consumer::NameInferenceSensitive))
+        }
+        ObjectPropertyKind::SpreadProperty(spread) => Some((&spread.argument, Consumer::Value)),
+        ObjectPropertyKind::MethodProperty(_) => None,
+    }
+}
+
+/// Follow the first potentially observable evaluation edge. Inert prefix
+/// evaluations may be crossed, but not a reference acquisition, iterator
+/// operation, user-defined coercion, or conditionally evaluated operand.
 fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
     let value = |expr| Some((expr, Consumer::Value));
     let reference = |expr| Some((expr, Consumer::ReferenceSensitive));
     if let Some(member) = expr.as_member_expression() {
-        return value(member.object());
+        return Some(first_member_operand(member));
     }
     match expr {
-        Expression::BinaryExpression(binary) => value(&binary.left),
-        Expression::LogicalExpression(logical) => value(&logical.left),
-        Expression::ConditionalExpression(conditional) => value(&conditional.test),
+        Expression::BinaryExpression(binary) => value(if inert_literal_value(&binary.left) {
+            &binary.right
+        } else {
+            &binary.left
+        }),
+        Expression::LogicalExpression(logical) => value(
+            if inert_literal_facts(&logical.left).is_some_and(|facts| {
+                logical_evaluates_right(
+                    logical.operator.as_str(),
+                    facts.truthiness,
+                    facts.nullish(),
+                ) == Some(true)
+            }) {
+                &logical.right
+            } else {
+                &logical.left
+            },
+        ),
+        Expression::ConditionalExpression(conditional) => value(
+            match inert_literal_facts(&conditional.test).and_then(|facts| facts.truthiness) {
+                Some(true) => &conditional.consequent,
+                Some(false) => &conditional.alternate,
+                None => &conditional.test,
+            },
+        ),
         Expression::UnaryExpression(unary) => {
             if matches!(unary.operator.as_str(), "delete" | "typeof") {
                 reference(&unary.argument)
@@ -61,22 +169,66 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
                 value(&unary.argument)
             }
         }
-        Expression::CallExpression(call) => reference(&call.callee),
-        Expression::TaggedTemplateExpression(template) => reference(&template.tag),
-        Expression::NewExpression(new) => value(&new.callee),
+        Expression::CallExpression(call) => first_call_operand(
+            &call.callee,
+            &call.arguments,
+            call.optional,
+            Consumer::ReferenceSensitive,
+        ),
+        // Tagged substitutions pass values directly, without ToString.
+        // GetTemplateObject only creates or retrieves the site's immutable
+        // template object; it does not call user code.
+        Expression::TaggedTemplateExpression(template) => {
+            if inert_literal_value(&template.tag) {
+                value(
+                    template
+                        .quasi
+                        .expressions
+                        .iter()
+                        .find(|expression| !inert_literal_value(expression))?,
+                )
+            } else {
+                reference(&template.tag)
+            }
+        }
+        Expression::NewExpression(new) => {
+            first_call_operand(&new.callee, &new.arguments, false, Consumer::Value)
+        }
         Expression::AwaitExpression(awaited) => value(&awaited.argument),
         Expression::YieldExpression(yielded) => value(yielded.argument.as_ref()?),
         Expression::PrivateInExpression(private) => value(&private.right),
         Expression::ChainExpression(chain) => match &chain.expression {
-            ChainElement::CallExpression(call) => reference(&call.callee),
-            member => value(member.as_member_expression()?.object()),
+            ChainElement::CallExpression(call) => first_call_operand(
+                &call.callee,
+                &call.arguments,
+                call.optional,
+                Consumer::ReferenceSensitive,
+            ),
+            member => Some(first_member_operand(member.as_member_expression()?)),
         },
-        Expression::AssignmentExpression(assignment) => {
-            value(assignment.left.as_member_expression()?.object())
+        Expression::AssignmentExpression(assignment) => Some(first_member_operand(
+            assignment.left.as_member_expression()?,
+        )),
+        Expression::UpdateExpression(update) => Some(first_member_operand(
+            update.argument.as_member_expression()?,
+        )),
+        Expression::ArrayExpression(array) => {
+            match array
+                .elements
+                .iter()
+                .find(|element| !inert_array_element(element))?
+            {
+                ArrayExpressionElement::SpreadElement(spread) => value(&spread.argument),
+                element => value(element.as_expression()?),
+            }
         }
-        Expression::UpdateExpression(update) => {
-            value(update.argument.as_member_expression()?.object())
-        }
+        Expression::ObjectExpression(object) => first_object_operand(&object.properties),
+        Expression::TemplateLiteral(template) => value(
+            template
+                .expressions
+                .iter()
+                .find(|expression| !inert_primitive_string_conversion(expression))?,
+        ),
         _ => None,
     }
 }
@@ -119,6 +271,14 @@ fn has_comment(comments: &[Comment], span: Span) -> bool {
     comments
         .get(index)
         .is_some_and(|comment| comment.span.start < span.end)
+}
+
+#[derive(Clone, Copy)]
+struct ResidualEdit {
+    sequence: Span,
+    last: Span,
+    needs_group: bool,
+    barrier: bool,
 }
 
 #[derive(Default)]
@@ -177,56 +337,71 @@ impl Plan {
         self.text.push_str(");\n");
     }
 
+    /// Extract effects before reconstructing the operand. The edit describes
+    /// only original source fragments and the necessary comma-value barrier.
+    fn lift_first_sequence(
+        &mut self,
+        expr: &Expression<'_>,
+        source: &str,
+        comments: &[Comment],
+    ) -> Option<ResidualEdit> {
+        let (sequence, consumer, wrapper) = first_sequence(expr)?;
+        let (last, prefixes) = sequence.expressions.split_last()?;
+        let barrier = consumer.needs_barrier(last);
+        // Keep annotations belonging to the original comma wrapper.
+        if has_comment(comments, Span::new(wrapper.start, sequence.span.start))
+            || has_comment(comments, Span::new(sequence.span.end, wrapper.end))
+            // A canonical (0, reference) value barrier must not produce an
+            // identical rewrite in every fixed-point iteration.
+            || (barrier && prefixes.iter().all(|prefix| {
+                !has_comment(comments, prefix.span())
+                    && (inert_literal_value(prefix) || eval(prefix).is_some())
+            }))
+        {
+            return None;
+        }
+        for prefix in prefixes {
+            self.emit_prefix(prefix, source, comments);
+        }
+        Some(ResidualEdit {
+            sequence: sequence.span,
+            last: last.span(),
+            needs_group: wrapper == sequence.span,
+            barrier,
+        })
+    }
+
+    fn residual(&mut self, expr: &Expression<'_>, edit: Option<ResidualEdit>, source: &str) {
+        let Some(edit) = edit else {
+            self.original(source, expr.span());
+            return;
+        };
+        self.original(source, Span::new(expr.span().start, edit.sequence.start));
+        // Reuse explicit grouping in the original surrounding fragments.
+        if edit.needs_group {
+            self.text.push('(');
+        }
+        if edit.barrier {
+            self.text.push_str("0, ");
+        }
+        self.original(source, edit.last);
+        if edit.needs_group {
+            self.text.push(')');
+        }
+        self.original(source, Span::new(edit.sequence.end, expr.span().end));
+    }
+
     fn leaf(
         &mut self,
         expr: &Expression<'_>,
         exit: TerminalExit,
         source: &str,
         comments: &[Comment],
-    ) -> Option<()> {
-        if let Some((sequence, consumer, wrapper)) = first_sequence(expr) {
-            let (last, prefixes) = sequence.expressions.split_last()?;
-            // A canonical (0, reference) value barrier must not generate
-            // another identical barrier each fixed-point iteration.
-            // The parentheses surrounding a comma expression can carry
-            // annotations for that expression as a whole. Even if the
-            // annotation's token survives, peeling must not change its subject.
-            let annotated_wrapper =
-                has_comment(comments, Span::new(wrapper.start, sequence.span.start))
-                    || has_comment(comments, Span::new(sequence.span.end, wrapper.end));
-            if !annotated_wrapper
-                && prefixes.iter().any(|prefix| {
-                    has_comment(comments, prefix.span())
-                        || !(inert_literal_value(prefix) || eval(prefix).is_some())
-                })
-            {
-                for prefix in prefixes {
-                    self.emit_prefix(prefix, source, comments);
-                }
-                self.start_exit(exit);
-                self.original(source, Span::new(expr.span().start, sequence.span.start));
-                // An inner comma expression normally already has explicit
-                // grouping, copied in the surrounding fragments. Reuse it.
-                let needs_group = wrapper == sequence.span;
-                if needs_group {
-                    self.text.push('(');
-                }
-                if matches!(consumer, Consumer::ReferenceSensitive) && !inherently_value(last) {
-                    self.text.push_str("0, ");
-                }
-                self.original(source, last.span());
-                if needs_group {
-                    self.text.push(')');
-                }
-                self.original(source, Span::new(sequence.span.end, expr.span().end));
-                self.end_exit();
-                return Some(());
-            }
-        }
+    ) {
+        let residual = self.lift_first_sequence(expr, source, comments);
         self.start_exit(exit);
-        self.original(source, expr.span());
+        self.residual(expr, residual, source);
         self.end_exit();
-        Some(())
     }
 
     fn emit(
@@ -245,14 +420,14 @@ impl Plan {
             Expression::ConditionalExpression(conditional) => {
                 self.branches += 1;
                 let test = self.peel(&conditional.test, source, comments)?;
+                let residual = self.lift_first_sequence(test, source, comments);
                 self.text.push_str("if (");
-                self.original(source, test.span());
+                self.residual(test, residual, source);
                 self.text.push_str(") {\n");
                 self.emit(&conditional.consequent, exit, source, comments, depth + 1)?;
                 self.text.push_str("} else {\n");
                 self.emit(&conditional.alternate, exit, source, comments, depth + 1)?;
                 self.text.push_str("}\n");
-                Some(())
             }
             Expression::LogicalExpression(logical) => {
                 let op = logical.operator.as_str();
@@ -260,20 +435,22 @@ impl Plan {
                     .short_circuit_value(op)
                     .and_then(|value| value.render())
                 else {
-                    return self.leaf(expr, exit, source, comments);
+                    self.leaf(expr, exit, source, comments);
+                    return Some(());
                 };
                 self.branches += 1;
                 let test = self.peel(&logical.left, source, comments)?;
+                let residual = self.lift_first_sequence(test, source, comments);
                 self.text.push_str("if (");
                 if op == "&&" {
                     self.text.push_str("!(");
-                    self.original(source, test.span());
+                    self.residual(test, residual, source);
                     self.text.push(')');
                 } else if op == "||" {
-                    self.original(source, test.span());
+                    self.residual(test, residual, source);
                 } else {
                     self.text.push('(');
-                    self.original(source, test.span());
+                    self.residual(test, residual, source);
                     write!(self.text, ") === ({skipped})").ok()?;
                 }
                 self.text.push_str(") {\n");
@@ -283,10 +460,10 @@ impl Plan {
                 self.text.push_str("} else {\n");
                 self.emit(&logical.right, exit, source, comments, depth + 1)?;
                 self.text.push_str("}\n");
-                Some(())
             }
             _ => self.leaf(expr, exit, source, comments),
         }
+        Some(())
     }
 
     fn preserves_comments(&mut self, span: Span, comments: &[Comment]) -> bool {
@@ -321,6 +498,58 @@ impl Plan {
                 })
             })
     }
+}
+
+/// Extract a guaranteed-first sequence from a sibling if guard. The original
+/// if retains its normal/jump completion semantics; its branch source and
+/// lexical environments are copied exactly.
+pub fn lower_guard(
+    statement: &IfStatement<'_>,
+    source: &str,
+    comments: &[Comment],
+) -> Option<String> {
+    let mut plan = Plan::default();
+    let test = plan.peel(&statement.test, source, comments)?;
+    let edit = plan.lift_first_sequence(test, source, comments);
+    if plan.prefixes == 0 {
+        return None;
+    }
+    plan.original(
+        source,
+        Span::new(statement.span.start, statement.test.span().start),
+    );
+    plan.residual(test, edit, source);
+    plan.original(
+        source,
+        Span::new(statement.test.span().end, statement.span.end),
+    );
+    plan.preserves_comments(statement.span, comments)
+        .then_some(plan.text)
+}
+
+/// Extract an initial sequence from an expression statement without changing
+/// its value-producing completion. The last expression always executes on a
+/// normal path; its value replaces the preceding prefix completion. The
+/// enclosing parentheses prevent directive promotion and declaration syntax.
+pub fn lower_expression_prefix(
+    statement: &oxc_ast::ast::ExpressionStatement<'_>,
+    source: &str,
+    comments: &[Comment],
+    placement: StatementPlacement,
+) -> Option<String> {
+    let mut plan = Plan::default();
+    let expr = plan.peel(&statement.expression, source, comments)?;
+    let edit = plan.lift_first_sequence(expr, source, comments);
+    if plan.prefixes == 0 {
+        return None;
+    }
+    plan.text.push('(');
+    plan.residual(expr, edit, source);
+    plan.text.push_str(");");
+    if !plan.preserves_comments(statement.span, comments) {
+        return None;
+    }
+    Some(placement.render(plan.text))
 }
 
 /// Recover terminal sequencing and nested decision structure. A single
@@ -601,6 +830,191 @@ mod tests {
             "try{throw (emit('outer',choice),-0)}catch(e){try{throw (emit('inner',e),e)}catch(v){emit('caught',v)}}",
             false,
         ),
+        (
+            "terminal_return_lowering",
+            "function f(){return [1,,(emit('element',choice),-0),emit('last',7)];}let a=f();emit('hole',1 in a);emit('signed',a[2]);a.length",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let iterable={*[Symbol.iterator](){emit('iterator',choice);yield -0;}};return [0,...(emit('prefix',choice),iterable),emit('last',7)];}let a=f();emit('signed',a[1]);a.length",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return {a:1,[(emit('key',choice),'x')]:emit('value',-0),y:emit('last',7)};}let o=f();emit('signed',o.x);Object.keys(o).join(',')",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return {a:1,fn:(emit('prefix',choice),function(){return -0;})};}let o=f();emit('name',o.fn.name);o.fn()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return {a:1,cls:(emit('prefix',choice),class{static recorded=this.name;})};}let o=f();emit('class-name',o.cls.name);o.cls.recorded",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return {a:1,arrow:(emit('prefix',choice),()=>-0)};}let o=f();emit('name',o.arrow.name);o.arrow()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return {a:1,[(emit('key',choice),'m')](){return -0;}};}f().m()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={get x(){return emit('get',-0);}};return {a:1,...(emit('prefix',choice),o),y:emit('last',7)};}let o=f();emit('signed',o.x);o.y",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return `a${3}b${(emit('prefix',choice),-0)}c${emit('tail','end')}`;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({valueOf(){emit('coerce',choice);return 3;}})+(emit('right',choice),4);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (1+(emit('prefix',choice),choice))?emit('yes',-0):emit('no',0);}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return !!(1+(emit('prefix',choice),choice))&&(emit('right',choice),-0);}f()",
+            false,
+        ),
+        (
+            "terminal_arrow_lowering",
+            "const f=()=>({a:1,b:(emit('prefix',choice),-0)});emit('result',f().b)",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "try{throw [1,(emit('prefix',choice),-0)]}catch(e){emit('signed',e[1]);e.length}",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){let o={m(){'use strict';emit('receiver',this===undefined);return choice;}};if((emit('prefix',choice),o.m)())emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){let local=9;if((emit('prefix',choice),eval)('typeof local')==='undefined')emit('indirect',-0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){let o={tag(){'use strict';emit('receiver',this===undefined);return choice;}};if((emit('prefix',choice),o.tag)`tag`)emit('yes',-0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){let o=choice?null:{m(){emit('call',choice);return true;}};if((emit('prefix',choice),o)?.m())emit('yes',-0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){if([1,(emit('prefix',choice),choice)][1])emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){if(({a:1,b:(emit('prefix',choice),choice)}).b)emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){switch(choice){case true:if((emit('prefix',choice),choice))emit('yes',-0);break;default:emit('no',0)}}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:7})[(emit('key',choice),'x')];}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:-0})?.[(emit('key',choice),'x')];}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return null[(emit('key',choice),'x')];}try{f()}catch(e){emit('error',e.name)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (function(a,b){emit('first',a);return b})(1,(emit('argument',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ((a,b)=>{emit('first',a);return b})?.(1,(emit('argument',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return null((emit('argument',choice),0));}try{f()}catch(e){emit('error',e.name)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return new (function(a,b){emit('first',a);this.x=b})(1,(emit('argument',choice),-0));}emit('result',f().x)",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return new (null)((emit('argument',choice),0));}try{f()}catch(e){emit('error',e.name)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let iterable={*[Symbol.iterator](){emit('iterator',choice);yield -0;}};return ((a,b,c)=>{emit('last',c);return b})(1,...(emit('prefix',choice),iterable),emit('last-arg',7));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (function(strings,a,b){emit('first',a);return b})`a${1}b${(emit('tag-value',choice),-0)}`;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:-0})[(emit('key',choice),'x')]++;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:0})[(emit('key',choice),'x')]=emit('rhs',-0);}f()",
+            false,
+        ),
+        (
+            "terminal_arrow_lowering",
+            "const f=()=>((a,b)=>b)(1,(emit('arg',choice),-0));f()",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "try{throw ((a,b)=>b)(1,(emit('arg',choice),-0))}catch(e){emit('caught',e)}",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){if(((a,b)=>b)(1,(emit('arg',choice),choice)))emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){if(({yes:true,no:false})[(emit('key',choice),choice?'yes':'no')])emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
     ];
 
     #[test]
@@ -658,6 +1072,43 @@ mod tests {
     }
 
     #[test]
+    fn expression_prefix_preserves_completion_and_comment_boundaries() {
+        use super::lower_expression_prefix;
+        for (source, recover) in [
+            ("(emit('prefix',0),obj.m)();", true),
+            ("(emit('prefix',0),obj).m();", true),
+            ("(emit('prefix',0),eval)('value');", true),
+            ("delete (emit('prefix',0),obj.x);", true),
+            ("(emit('prefix',0),obj.tag)`tag`;", true),
+            ("((a,b)=>b)(1,(emit('prefix',0),7));", true),
+            ("(emit('prefix',0),obj).x=2;", true),
+            ("(emit('prefix',0),obj).x+=2;", true),
+            ("(emit(/* inside */ 'prefix',0),obj).x=2;", true),
+            ("(emit('prefix',0),/* wrapper */ obj).x=2;", false),
+            ("(emit('prefix',0),obj/* attachment */).x=2;", false),
+            ("obj.x=(emit('later',0),7);", false),
+            ("obj[(emit('later',0),'x')];", false),
+            ("callee((emit('later',0),7));", false),
+            ("gate&&((emit('later',0),obj).x=2);", false),
+            ("(0,eval)('value');", false),
+        ] {
+            let allocator = Allocator::default();
+            let program = parse_as(&allocator, source, SourceType::cjs())
+                .unwrap_or_else(|| unreachable!("valid expression fixture"));
+            let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
+                unreachable!("expected expression statement");
+            };
+            let result = lower_expression_prefix(
+                statement,
+                source,
+                &program.comments,
+                StatementPlacement::StatementList,
+            );
+            assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
+        }
+    }
+
+    #[test]
     fn terminal_comment_and_reference_boundaries() {
         for (source, recover) in [
             ("throw (emit('prefix',0), /* between */ 7);", false),
@@ -667,6 +1118,35 @@ mod tests {
             ("throw ((emit('prefix',0),obj/* attachment */).x=2);", false),
             ("throw (emit('https://example.test',0),7);", true),
             ("throw (0,callee)();", false),
+            ("throw [emit('earlier',0),(emit('later',0),7)];", false),
+            ("throw [...iter,(emit('later',0),7)];", false),
+            ("throw {a:emit('earlier',0),b:(emit('later',0),7)};", false),
+            ("throw {[key]:(emit('later',0),7)};", false),
+            ("throw `a${obj}b${(emit('later',0),7)}`;", false),
+            ("throw left+(emit('later',0),7);", false),
+            ("throw gate&&(emit('later',0),7);", false),
+            ("throw {a:1,b:(emit('prefix',0),function(){})};", true),
+            ("throw [1,,(emit('prefix',0),7)];", true),
+            ("throw 1+(emit('prefix',0),7);", true),
+            ("throw obj[(emit('later',0),'x')];", false),
+            ("throw null?.[(emit('later',0),'x')];", false),
+            ("throw (null)?.((emit('later',0),7));", false),
+            ("throw read()((emit('later',0),7));", false),
+            ("throw (()=>0)(read(),(emit('later',0),7));", false),
+            ("throw (()=>0)(...iter,(emit('later',0),7));", false),
+            ("throw new (read())((emit('later',0),7));", false),
+            ("throw tag`a${(emit('later',0),7)}`;", false),
+            ("throw (()=>0)`a${read()}b${(emit('later',0),7)}`;", false),
+            ("throw ({x: 1})[(emit('first',0),'x')];", true),
+            ("throw ({x: 1})?.[(emit('first',0),'x')];", true),
+            ("throw (()=>0)(1,(emit('first',0),7));", true),
+            ("throw (()=>0)?.(1,(emit('first',0),7));", true),
+            ("throw new (function(){})((emit('first',0),7));", true),
+            ("throw (()=>0)`a${1}b${(emit('first',0),7)}`;", true),
+            ("throw 2+(true&&(emit('first',0),7));", true),
+            ("throw 2+(false&&(emit('later',0),7));", false),
+            ("throw 2+(true?(emit('first',0),7):0);", true),
+            ("throw 2+(false?(emit('later',0),7):0);", false),
             ("throw choice?1:2;", false),
             ("throw (emit('prefix',0),callee)();", true),
             ("throw value&&(emit('right',0),7);", false),
