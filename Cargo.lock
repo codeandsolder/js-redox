@@ -2177,7 +2177,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "waffle"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/waffle.git?rev=7516b741da931fb51fa24938939ef3f63f7ec3a2#7516b741da931fb51fa24938939ef3f63f7ec3a2"
+source = "git+https://github.com/codeandsolder/waffle.git?rev=109596547a47580e0b707d904387852f1e509d4b#109596547a47580e0b707d904387852f1e509d4b"
 dependencies = [
  "anyhow",
  "log",
