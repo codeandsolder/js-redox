@@ -7,8 +7,9 @@
 mod argument;
 mod lookup;
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
+pub(super) use lookup::KernelEvidence;
 pub use lookup::LookupEvidence;
-use lookup::{LookupAssignments, ReceiverAliases};
+use lookup::{AlphabetAssignments, LookupAssignments, ReceiverAliases};
 
 use crate::numeric::exact_i64;
 use crate::value_eval::{Value, canonical_array_index, eval_with_resolver};
@@ -446,6 +447,7 @@ struct Kernel<'s> {
     operations: HashSet<Operation>,
     witnesses: Vec<Witness>,
     lookups: LookupAssignments,
+    aliases: &'s ReceiverAliases,
 }
 
 impl Kernel<'_> {
@@ -495,7 +497,7 @@ impl Kernel<'_> {
         roles.remove(&StateRole::Digit)
     }
 
-    fn evidence(&self, aliases: &ReceiverAliases) -> Option<LookupEvidence> {
+    fn evidence(&self, alphabets: &AlphabetAssignments) -> Option<KernelEvidence> {
         if !self.constants.unique()
             || ![
                 Operation::InvalidDigitGuard,
@@ -514,8 +516,12 @@ impl Kernel<'_> {
         {
             return None;
         }
-        self.lookups
-            .evidence(&self.constants, aliases, &self.digit_identity()?)
+        self.lookups.evidence(
+            &self.constants,
+            self.aliases,
+            alphabets,
+            &self.digit_identity()?,
+        )
     }
 }
 
@@ -580,7 +586,8 @@ impl<'a> Visit<'a> for Kernel<'_> {
                 target_witness(constants, assignment, 8, StateRole::BitCount)
             }),
             "=" => {
-                self.lookups.assignment(&self.constants, assignment);
+                self.lookups
+                    .assignment(&self.constants, self.aliases, assignment);
                 self.observe(Operation::Reset, |constants| {
                     target_witness(constants, assignment, -1, StateRole::Pending)
                 });
@@ -591,7 +598,8 @@ impl<'a> Visit<'a> for Kernel<'_> {
     }
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        self.lookups.declaration(declarator);
+        self.lookups
+            .declaration(&self.constants, self.aliases, declarator);
         walk::walk_variable_declarator(self, declarator);
     }
 
@@ -626,19 +634,21 @@ enum FunctionWitness {
 #[derive(Default)]
 struct FunctionEvidence {
     symbol: Option<SymbolId>,
-    kernel: Option<LookupEvidence>,
+    kernel: Option<KernelEvidence>,
     witnesses: HashSet<FunctionWitness>,
 }
 
 #[derive(Default)]
 pub(super) struct Recognition {
-    pub(super) transforms: HashMap<SymbolId, LookupEvidence>,
+    pub(super) transforms: HashMap<SymbolId, KernelEvidence>,
+    ambiguous_transforms: HashSet<SymbolId>,
     pub(super) wrappers: HashSet<SymbolId>,
 }
 
 struct Collector<'s> {
     constants: Constants<'s>,
     aliases: ReceiverAliases,
+    alphabets: AlphabetAssignments,
     frames: Vec<FunctionEvidence>,
     recognition: Recognition,
 }
@@ -657,9 +667,10 @@ impl Collector<'_> {
             operations: HashSet::new(),
             witnesses: Vec::new(),
             lookups: LookupAssignments::default(),
+            aliases: &self.aliases,
         };
         kernel.visit_statement(body);
-        if let Some(evidence) = kernel.evidence(&self.aliases)
+        if let Some(evidence) = kernel.evidence(&self.alphabets)
             && let Some(frame) = self.frames.last_mut()
         {
             frame.kernel = Some(evidence);
@@ -680,11 +691,22 @@ impl Collector<'_> {
                 .into_iter()
                 .chain(self.frames.iter().filter_map(|frame| frame.symbol))
             {
-                self.recognition
-                    .transforms
-                    .entry(symbol)
-                    .and_modify(|previous| *previous = previous.combine(evidence))
-                    .or_insert(evidence);
+                if self.recognition.ambiguous_transforms.contains(&symbol) {
+                    continue;
+                }
+                match self.recognition.transforms.entry(symbol) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(evidence.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        if entry.get().alphabet == evidence.alphabet {
+                            entry.get_mut().lookup = entry.get().lookup.combine(evidence.lookup);
+                        } else {
+                            entry.remove();
+                            self.recognition.ambiguous_transforms.insert(symbol);
+                        }
+                    }
+                }
             }
         }
         if frame.witnesses.contains(&FunctionWitness::Typeof)
@@ -768,8 +790,11 @@ pub(super) fn recognize(
     tables: &Tables,
 ) -> Recognition {
     let constants = Constants::new(scoping, tables);
+    let aliases = ReceiverAliases::analyze(program, &constants);
+    let alphabets = AlphabetAssignments::analyze(program, &constants, &aliases);
     let mut collector = Collector {
-        aliases: ReceiverAliases::analyze(program, &constants),
+        aliases,
+        alphabets,
         constants,
         frames: Vec::new(),
         recognition: Recognition::default(),

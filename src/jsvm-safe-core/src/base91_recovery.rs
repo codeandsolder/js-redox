@@ -313,24 +313,17 @@ fn function_scope_span(
         .map(|span| (span.start as usize, span.end as usize))
 }
 
-#[derive(Debug, Clone)]
-struct StringValue {
-    span: Span,
-    value: String,
-}
-
 #[derive(Default)]
-struct StringValueCollector {
-    values: Vec<StringValue>,
+struct AlphabetPreflight {
+    found: bool,
 }
 
-impl<'a> Visit<'a> for StringValueCollector {
+impl<'a> Visit<'a> for AlphabetPreflight {
     fn visit_string_literal(&mut self, literal: &oxc_ast::ast::StringLiteral<'a>) {
-        if let Some(value) = string_literal_value(literal) {
-            self.values.push(StringValue {
-                span: literal.span,
-                value,
-            });
+        if !self.found
+            && let Some(value) = string_literal_value(literal)
+        {
+            self.found = Base91Alphabet::parse(&value).is_some();
         }
     }
 }
@@ -419,7 +412,6 @@ struct DecoderDiscoveryContext<'a> {
     rotation_helpers: &'a HashSet<SymbolId>,
     calls: &'a HashMap<ScopeId, HashSet<SymbolId>>,
     wrapper_links: &'a [WrapperLink],
-    string_values: &'a [StringValue],
     recognition: &'a kernel::Recognition,
     origins: &'a kernel::ArgumentOrigins<'a>,
 }
@@ -487,23 +479,9 @@ fn discover_decoder_candidate(
                 .facts
                 .binding_has_stable_value(context.scoping, function.symbol)
     })?;
-    let lookup_evidence = *context.recognition.transforms.get(&transform_fn.symbol)?;
-    let mut alphabets = context
-        .string_values
-        .iter()
-        .filter(|literal| {
-            transform_fn.span.start <= literal.span.start
-                && literal.span.end <= transform_fn.span.end
-        })
-        .filter_map(|literal| {
-            Base91Alphabet::parse(&literal.value).map(|alphabet| (&literal.value, alphabet))
-        });
-    let (alphabet_text, alphabet) = alphabets.next()?;
-    // Multiple distinct alphabets need an explicit receiver-identity proof.
-    // Do not guess which one the transform actually uses.
-    if alphabets.any(|(other, _)| other != alphabet_text) {
-        return None;
-    }
+    let evidence = context.recognition.transforms.get(&transform_fn.symbol)?;
+    let lookup_evidence = evidence.lookup;
+    let alphabet = Base91Alphabet::parse(&evidence.alphabet)?;
     let mut rotated = provider.clone();
     rotated.values.rotate_left(rotated.rotation);
     Some(DecoderCandidate {
@@ -728,7 +706,6 @@ fn base91_collect_iteration_proofs(
     source: &str,
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
-    strings: &StringValueCollector,
     budget: &WorkBudget,
 ) -> Result<Base91IterationPlan, BudgetExceeded> {
     let facts = BindingFacts::analyze(program, scoping);
@@ -789,7 +766,6 @@ fn base91_collect_iteration_proofs(
         rotation_helpers: &function_collector.rotation_helpers,
         calls: &call_collector.calls,
         wrapper_links: &wrapper_collector.links,
-        string_values: &strings.values,
         recognition: &recognition,
         origins: &origins,
     };
@@ -868,13 +844,9 @@ pub fn recover_base91_strings(
         budget,
         |program, scoping, iteration| {
             let current = program.source_text;
-            let mut string_collector = StringValueCollector::default();
-            string_collector.visit_program(program);
-            let preflight = string_collector
-                .values
-                .iter()
-                .any(|literal| Base91Alphabet::parse(&literal.value).is_some());
-            if !preflight {
+            let mut preflight = AlphabetPreflight::default();
+            preflight.visit_program(program);
+            if !preflight.found {
                 iterations.push(Base91Iteration {
                     iteration,
                     analysis: Base91IterationAnalysis::PreflightSkipped,
@@ -882,13 +854,7 @@ pub fn recover_base91_strings(
                 return Ok(Some(current.to_owned()));
             }
             budget.checkpoint()?;
-            let plan = base91_collect_iteration_proofs(
-                current,
-                program,
-                scoping,
-                &string_collector,
-                budget,
-            )?;
+            let plan = base91_collect_iteration_proofs(current, program, scoping, budget)?;
             let Some(AppliedDecoderIteration {
                 source: next,
                 proofs: iteration_proofs,
@@ -1297,26 +1263,46 @@ mod tests {
     }
 
     #[test]
-    fn multiple_distinct_alphabet_literals_are_not_arbitrarily_selected()
-    -> Result<(), BudgetExceeded> {
+    fn alphabet_is_selected_by_lookup_receiver_not_unrelated_literals() -> Result<(), BudgetExceeded>
+    {
         let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
         let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
         let alternative: String = ('!'..='~')
             .filter(|&ch| !matches!(ch, '\'' | '\\' | '"'))
             .rev()
             .collect();
-        let ambiguous = source.replace(
+        let unrelated = source.replace(
             "const alphabet = ",
             &format!("const alternative = '{alternative}'; const alphabet = "),
         );
-        let recovered = recover_fixture(&ambiguous)?;
+        let recovered = recover_fixture(&unrelated)?;
         assert!(
-            recovered.source.contains("sink(decode(0));"),
+            recovered.source.contains(r#"sink("A");"#),
             "{}",
             recovered.source
         );
-        assert!(recovered.decoders.is_empty());
-        assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        for rejected in [
+            source
+                .replace("const alphabet = ", "let alphabet = ")
+                .replace(
+                    "let v=-1",
+                    &format!("if(flag) alphabet='{alternative}'; let v=-1"),
+                ),
+            source.replace("alphabet.indexOf(ch)", "'wrong'.indexOf(ch)"),
+            source
+                .replace("const alphabet = ", "const unused = ")
+                .replace("alphabet.indexOf(ch)", "other.indexOf(ch)"),
+            source
+                .replace("const alphabet = ", "let alphabet = ")
+                .replace("let v=-1", "alphabet = other; let v=-1"),
+        ] {
+            let recovered = recover_fixture(&rejected)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
         Ok(())
     }
 
