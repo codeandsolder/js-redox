@@ -294,6 +294,15 @@ pub fn inert_literal_value(expr: &Expression<'_>) -> bool {
     inert_literal_facts(expr).is_some()
 }
 
+/// Share the result properties of an independently proven inert expression
+/// with the effect-aware evaluator, without exposing the internal type lattice.
+pub(super) fn inert_result_properties(
+    expr: &Expression<'_>,
+) -> Option<(Option<bool>, Option<bool>, Option<&'static str>)> {
+    let facts = inert_literal_facts(expr)?;
+    Some((facts.truthiness, facts.nullish(), facts.types.typeof_name()))
+}
+
 /// Possible result types and constructor refinements of a proven inert expression.
 ///
 /// A union retains type uncertainty without requiring a constant value.
@@ -832,7 +841,7 @@ pub enum LogicalStep {
 }
 
 // Exact values and partial literal facts share the same operator selection.
-fn logical_evaluates_right(
+pub(super) fn logical_evaluates_right(
     op: &str,
     truthiness: Option<bool>,
     nullish: Option<bool>,

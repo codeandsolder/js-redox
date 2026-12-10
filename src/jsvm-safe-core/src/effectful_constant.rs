@@ -1,169 +1,365 @@
-//! Preserve the effects of an expression whose resulting primitive value is
-//! statically known, including effects nested inside sequence expressions.
-//!
-//! This is deliberately distinct from pure constant folding: the effect list
-//! is emitted in original evaluation order, and unknown operand outcomes
-//! prevent folding unless the operator discards the operand value or makes
-//! that operand unreachable.
+//! Analyze expression results on normal completion, independently of whether
+//! their evaluation can run user code or throw. Exact primitive values and
+//! partial result facts select control paths; residual expressions retain all
+//! evaluation that must still occur, in its original order.
 use crate::{
     fragment,
-    value_eval::{LogicalStep, Value, eval, eval_binary, eval_logical_left, eval_unary_value},
+    value_eval::{
+        eval, eval_binary, eval_unary_value, identical_primitive_value, inert_result_properties,
+        logical_evaluates_right, template_element_value, Value,
+    },
 };
 use oxc_ast::ast::Expression;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 
-struct KnownEffects {
-    value: Value,
-    effects: Vec<String>,
+#[derive(Clone, Copy, Default)]
+struct ResultFacts {
+    truthiness: Option<bool>,
+    nullish: Option<bool>,
+    typeof_name: Option<&'static str>,
 }
 
-enum ControlSelection<'expr, 'ast> {
-    Constant(KnownEffects),
-    Branch {
-        effects: Vec<String>,
-        expression: &'expr Expression<'ast>,
+impl ResultFacts {
+    fn exact(value: &Value) -> Self {
+        Self {
+            truthiness: Some(value.truthy()),
+            nullish: Some(matches!(value, Value::Null | Value::Undefined)),
+            typeof_name: Some(match value {
+                Value::String(_) => "string",
+                Value::Number(_) => "number",
+                Value::Bool(_) => "boolean",
+                Value::Null => "object",
+                Value::Undefined => "undefined",
+            }),
+        }
+    }
+
+    const fn non_nullish(typeof_name: Option<&'static str>, truthiness: Option<bool>) -> Self {
+        Self {
+            truthiness,
+            nullish: Some(false),
+            typeof_name,
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        fn agree<T: PartialEq>(left: Option<T>, right: Option<T>) -> Option<T> {
+            if left == right {
+                left
+            } else {
+                None
+            }
+        }
+        Self {
+            truthiness: agree(self.truthiness, other.truthiness),
+            nullish: agree(self.nullish, other.nullish),
+            typeof_name: agree(self.typeof_name, other.typeof_name),
+        }
+    }
+
+    // Only the left values which skip the RHS can reach the result here.
+    // Falsy does not imply nullish (including for legacy HTMLDDA objects).
+    fn short_circuit_left(mut self, op: &str) -> Self {
+        match op {
+            "&&" => self.truthiness = Some(false),
+            "||" => {
+                self.truthiness = Some(true);
+                self.nullish = Some(false);
+            }
+            "??" => self.nullish = Some(false),
+            _ => {}
+        }
+        self
+    }
+
+    fn disjoint(self, other: Self) -> bool {
+        fn differ<T: PartialEq>(left: Option<T>, right: Option<T>) -> bool {
+            left.zip(right).is_some_and(|(left, right)| left != right)
+        }
+        differ(self.truthiness, other.truthiness)
+            || differ(self.nullish, other.nullish)
+            || differ(self.typeof_name, other.typeof_name)
+    }
+}
+
+enum ResultValue {
+    Exact(Value),
+    Residual {
+        span: Span,
+        facts: ResultFacts,
+        inert: bool,
     },
 }
 
-fn collect_discarded_effects(expr: &Expression<'_>, source: &str, effects: &mut Vec<String>) {
-    if let Some(known) = evaluate(expr, source) {
-        effects.extend(known.effects);
-    } else {
-        // Keep the original expression intact: GetValue may run getters,
-        // mutate state or throw even when its result is not used.
-        effects.push(fragment(source, expr.span()).to_owned());
-    }
+// Spans refer to original expressions, never source synthesized during
+// analysis. The effect list is evaluated for GetValue in source order;
+// residual expressions retain their value when the enclosing context needs it.
+struct Evaluation {
+    effects: Vec<Span>,
+    value: ResultValue,
 }
 
-fn select_control<'expr, 'ast>(
-    expr: &'expr Expression<'ast>,
-    source: &str,
-) -> Option<ControlSelection<'expr, 'ast>> {
-    match expr {
-        Expression::ParenthesizedExpression(paren) => select_control(&paren.expression, source),
-        Expression::LogicalExpression(logical) => {
-            let left = evaluate(&logical.left, source)?;
-            Some(
-                match eval_logical_left(logical.operator.as_str(), left.value)? {
-                    LogicalStep::Value(value) => ControlSelection::Constant(KnownEffects {
-                        value,
-                        effects: left.effects,
-                    }),
-                    LogicalStep::EvaluateRight => ControlSelection::Branch {
-                        effects: left.effects,
-                        expression: &logical.right,
-                    },
-                },
-            )
+impl Evaluation {
+    fn exact(value: Value, effects: Vec<Span>) -> Self {
+        Self {
+            effects,
+            value: ResultValue::Exact(value),
         }
-        Expression::ConditionalExpression(conditional) => {
-            let condition = evaluate(&conditional.test, source)?;
-            let expression = if condition.value.truthy() {
-                &conditional.consequent
-            } else {
-                &conditional.alternate
-            };
-            Some(ControlSelection::Branch {
-                effects: condition.effects,
-                expression,
-            })
-        }
-        _ => None,
     }
-}
 
-fn evaluate(expr: &Expression<'_>, source: &str) -> Option<KnownEffects> {
-    if let Some(value) = eval(expr) {
-        return Some(KnownEffects {
-            value,
+    fn opaque(expr: &Expression<'_>, mut facts: ResultFacts) -> Self {
+        // Reuse the independent inert-literal proof; a fact about normal
+        // results alone is never permission to discard evaluation.
+        let inert = if let Some((truthiness, nullish, typeof_name)) = inert_result_properties(expr)
+        {
+            facts.truthiness = truthiness.or(facts.truthiness);
+            facts.nullish = nullish.or(facts.nullish);
+            facts.typeof_name = typeof_name.or(facts.typeof_name);
+            true
+        } else {
+            false
+        };
+        Self {
             effects: Vec::new(),
-        });
+            value: ResultValue::Residual {
+                span: expr.span(),
+                facts,
+                inert,
+            },
+        }
     }
+
+    fn facts(&self) -> ResultFacts {
+        match &self.value {
+            ResultValue::Exact(value) => ResultFacts::exact(value),
+            ResultValue::Residual { facts, .. } => *facts,
+        }
+    }
+
+    fn exact_value(&self) -> Option<&Value> {
+        match &self.value {
+            ResultValue::Exact(value) => Some(value),
+            ResultValue::Residual { .. } => None,
+        }
+    }
+
+    fn discard_into(self, effects: &mut Vec<Span>) {
+        effects.extend(self.effects);
+        if let ResultValue::Residual {
+            span, inert: false, ..
+        } = self.value
+        {
+            effects.push(span);
+        }
+    }
+
+    fn discarded(self) -> Vec<Span> {
+        let mut effects = Vec::new();
+        self.discard_into(&mut effects);
+        effects
+    }
+
+    fn after(mut self, mut effects: Vec<Span>) -> Self {
+        effects.append(&mut self.effects);
+        self.effects = effects;
+        self
+    }
+}
+
+fn evaluate(expr: &Expression<'_>) -> Evaluation {
+    if let Some(value) = eval(expr) {
+        return Evaluation::exact(value, Vec::new());
+    }
+    let unknown = || Evaluation::opaque(expr, ResultFacts::default());
     match expr {
-        Expression::ParenthesizedExpression(paren) => evaluate(&paren.expression, source),
-        Expression::SequenceExpression(seq) => {
-            let (last, prefix) = seq.expressions.split_last()?;
+        Expression::ParenthesizedExpression(paren) => evaluate(&paren.expression),
+        Expression::SequenceExpression(sequence) => {
+            let Some((last, prefixes)) = sequence.expressions.split_last() else {
+                return unknown();
+            };
             let mut effects = Vec::new();
-            for expression in prefix {
-                collect_discarded_effects(expression, source, &mut effects);
+            for prefix in prefixes {
+                evaluate(prefix).discard_into(&mut effects);
             }
-            let last = evaluate(last, source)?;
-            effects.extend(last.effects);
-            Some(KnownEffects {
-                value: last.value,
-                effects,
-            })
+            evaluate(last).after(effects)
         }
         Expression::BinaryExpression(binary) => {
-            let mut left = evaluate(&binary.left, source)?;
-            let right = evaluate(&binary.right, source)?;
-            let value = eval_binary(binary.operator.as_str(), &left.value, &right.value)?;
-            left.effects.extend(right.effects);
-            Some(KnownEffects {
-                value,
-                effects: left.effects,
-            })
+            let op = binary.operator.as_str();
+            let left = evaluate(&binary.left);
+            let right = evaluate(&binary.right);
+            let exact = left
+                .exact_value()
+                .zip(right.exact_value())
+                .and_then(|(left, right)| eval_binary(op, left, right))
+                .or_else(|| {
+                    // Different result properties imply strict inequality,
+                    // but do not imply abstract inequality (which coerces).
+                    (matches!(op, "===" | "!==") && left.facts().disjoint(right.facts()))
+                        .then(|| Value::Bool(op == "!=="))
+                });
+            if let Some(value) = exact {
+                let mut effects = left.discarded();
+                right.discard_into(&mut effects);
+                return Evaluation::exact(value, effects);
+            }
+            let typeof_name = match op {
+                "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "instanceof" => {
+                    Some("boolean")
+                }
+                ">>>" => Some("number"),
+                _ => None,
+            };
+            Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, None))
         }
-        Expression::LogicalExpression(_) | Expression::ConditionalExpression(_) => {
-            match select_control(expr, source)? {
-                ControlSelection::Constant(result) => Some(result),
-                ControlSelection::Branch {
-                    mut effects,
-                    expression,
-                } => {
-                    let result = evaluate(expression, source)?;
-                    effects.extend(result.effects);
-                    Some(KnownEffects {
-                        value: result.value,
-                        effects,
-                    })
+        Expression::LogicalExpression(logical) => {
+            let op = logical.operator.as_str();
+            let left = evaluate(&logical.left);
+            let facts = left.facts();
+            match logical_evaluates_right(op, facts.truthiness, facts.nullish) {
+                Some(true) => evaluate(&logical.right).after(left.discarded()),
+                Some(false) => left,
+                None => {
+                    let right = evaluate(&logical.right);
+                    Evaluation::opaque(expr, facts.short_circuit_left(op).join(right.facts()))
                 }
             }
         }
-        Expression::UnaryExpression(unary) => {
-            if unary.operator.as_str() == "void" {
-                // Every normal completion of void is undefined. Retaining
-                // the discarded operand as a sequence prefix also preserves
-                // its abrupt completions, without needing its exact value.
-                let mut effects = Vec::new();
-                collect_discarded_effects(&unary.argument, source, &mut effects);
-                return Some(KnownEffects {
-                    value: Value::Undefined,
-                    effects,
-                });
+        Expression::ConditionalExpression(conditional) => {
+            let condition = evaluate(&conditional.test);
+            if let Some(truthiness) = condition.facts().truthiness {
+                let selected = if truthiness {
+                    &conditional.consequent
+                } else {
+                    &conditional.alternate
+                };
+                return evaluate(selected).after(condition.discarded());
             }
-            let argument = evaluate(&unary.argument, source)?;
-            let value = eval_unary_value(unary.operator.as_str(), &argument.value)?;
-            Some(KnownEffects {
-                value,
-                effects: argument.effects,
-            })
+            let consequent = evaluate(&conditional.consequent);
+            let alternate = evaluate(&conditional.alternate);
+            if let Some((left, right)) = consequent.exact_value().zip(alternate.exact_value()) {
+                if identical_primitive_value(left, right) {
+                    // Only discard the arms themselves if both are inert.
+                    // Otherwise retain the original branch-dependent effects.
+                    let effects = if consequent.effects.is_empty() && alternate.effects.is_empty() {
+                        condition.discarded()
+                    } else {
+                        vec![expr.span()]
+                    };
+                    return Evaluation::exact(left.clone(), effects);
+                }
+            }
+            Evaluation::opaque(expr, consequent.facts().join(alternate.facts()))
         }
-        _ => None,
+        Expression::UnaryExpression(unary) => {
+            let op = unary.operator.as_str();
+            // delete consumes a Reference rather than only its GetValue.
+            if op == "delete" {
+                return Evaluation::opaque(expr, ResultFacts::non_nullish(Some("boolean"), None));
+            }
+            let argument = evaluate(&unary.argument);
+            let facts = argument.facts();
+            let value = match op {
+                "void" => Some(Value::Undefined),
+                "!" => facts.truthiness.map(|truthy| Value::Bool(!truthy)),
+                "typeof" => facts.typeof_name.map(|name| Value::String(name.into())),
+                _ => argument
+                    .exact_value()
+                    .and_then(|value| eval_unary_value(op, value)),
+            };
+            if let Some(value) = value {
+                return Evaluation::exact(value, argument.discarded());
+            }
+            // In particular, keep the complete unresolved typeof expression:
+            // evaluating just its operand would introduce ReferenceError.
+            let (typeof_name, truthiness) = match op {
+                "typeof" => (Some("string"), Some(true)),
+                "!" => (Some("boolean"), None),
+                "+" => (Some("number"), None),
+                _ => (None, None),
+            };
+            Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, truthiness))
+        }
+        Expression::ArrayExpression(_)
+        | Expression::ObjectExpression(_)
+        | Expression::RegExpLiteral(_) => {
+            Evaluation::opaque(expr, ResultFacts::non_nullish(Some("object"), Some(true)))
+        }
+        Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::ClassExpression(_) => {
+            Evaluation::opaque(expr, ResultFacts::non_nullish(Some("function"), Some(true)))
+        }
+        Expression::TemplateLiteral(template) => {
+            let truthiness = template
+                .quasis
+                .iter()
+                .any(|quasi| template_element_value(quasi).is_some_and(|value| !value.is_empty()))
+                .then_some(true);
+            Evaluation::opaque(expr, ResultFacts::non_nullish(Some("string"), truthiness))
+        }
+        Expression::AssignmentExpression(assignment) => {
+            let op = assignment.operator.as_str();
+            if op == "=" {
+                let right = evaluate(&assignment.right);
+                if let Some(value) = right.exact_value() {
+                    return Evaluation::exact(value.clone(), vec![expr.span()]);
+                }
+                Evaluation::opaque(expr, right.facts())
+            } else if assignment.operator.is_logical() {
+                let right = evaluate(&assignment.right);
+                let op = op.trim_end_matches('=');
+                Evaluation::opaque(
+                    expr,
+                    ResultFacts::default()
+                        .short_circuit_left(op)
+                        .join(right.facts()),
+                )
+            } else {
+                Evaluation::opaque(expr, ResultFacts::non_nullish(None, None))
+            }
+        }
+        Expression::UpdateExpression(_) => {
+            Evaluation::opaque(expr, ResultFacts::non_nullish(None, None))
+        }
+        _ => unknown(),
     }
 }
 
 pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
-    let (effects, rendered) = if let Some(result) = evaluate(expr, source) {
-        (result.effects, result.value.render()?)
-    } else {
-        // Selecting an arm does not require knowing that arm's value.
-        // Keep its exact source and use a sequence, not grouping alone:
-        // the original conditional/logical result is a value, not a
-        // Reference, which is observable in calls, eval and delete.
-        let ControlSelection::Branch {
-            effects,
-            expression,
-        } = select_control(expr, source)?
-        else {
-            return None;
-        };
-        (effects, fragment(source, expression.span()).to_owned())
+    let Evaluation { effects, value } = evaluate(expr);
+    let mut rendered_effects = effects
+        .iter()
+        .map(|span| fragment(source, *span))
+        .collect::<Vec<_>>();
+    let rendered = match value {
+        ResultValue::Exact(value) => {
+            if rendered_effects.is_empty() {
+                return None; // The pure evaluator owns this case.
+            }
+            value.render()?
+        }
+        ResultValue::Residual { span, .. } => {
+            // Parentheses alone preserve References. Only rewrite a
+            // control expression that already performs GetValue, and retain
+            // that value identity even when its discarded guard is inert.
+            let mut root = expr;
+            while let Expression::ParenthesizedExpression(paren) = root {
+                root = &paren.expression;
+            }
+            if !matches!(
+                root,
+                Expression::LogicalExpression(_) | Expression::ConditionalExpression(_)
+            ) || span == root.span()
+            {
+                return None;
+            }
+            if rendered_effects.is_empty() {
+                rendered_effects.push("0");
+            }
+            fragment(source, span).to_owned()
+        }
     };
-    if effects.is_empty() {
-        return None;
-    }
-    let replacement = format!("({}, {rendered})", effects.join(", "));
+    let replacement = format!("({}, {rendered})", rendered_effects.join(", "));
     (replacement.len() < fragment(source, expr.span()).len()).then_some(replacement)
 }
 
@@ -193,6 +389,31 @@ mod tests {
         ("anonymous-function-name", "let f = void emit('prefix',choice) ? emit('dead-branch',0) : function(){};emit('name',f.name);", Some("dead-branch")),
         ("abrupt-selected", "emit('result', (void emit('prefix', choice)) ?? (choice ? (()=>{throw -0})() : emit('selected', 3)));", Some("??")),
         ("unknown-guard", "emit('result', choice ? emit('left',1) : emit('right',2));", None),
+        ("typeof-unbound", "emit('result', typeof missingBinding ? emit('chosen',choice) : emit('dead-branch',0));", Some("dead-branch")),
+        ("typeof-tdz", "try { emit('result', typeof x ? 1 : emit('dead-branch',0)); let x = 1; } catch(e) {emit('caught',e.name);}", Some("dead-branch")),
+        ("typeof-getter", "emit('result', typeof ({get x(){emit('getter',choice); if(choice) throw -0; return 7}}).x !== '' ? emit('chosen',choice) : emit('dead-branch',0));", Some("dead-branch")),
+        ("typeof-boolean", "emit('result', typeof (emit('first',choice) === emit('second',0)) === 'boolean' ? 1 : emit('dead-branch',0));", Some("dead-branch")),
+        ("fresh-object", "emit('result', ({[emit('key',choice)]:emit('value',2)}) ? emit('chosen',choice) : emit('dead-branch',0));", Some("dead-branch")),
+        ("array-spread", "emit('result', typeof [...(choice ? [1] : null)] === 'object' ? 1 : emit('dead-branch',0));", Some("dead-branch")),
+        ("fresh-class", "emit('result', typeof (class extends (choice ? null : (()=>{})) {}) === 'function' ? 1 : emit('dead-branch',0));", Some("dead-branch")),
+        ("template-coercion", "emit('result', `x${{toString(){emit('coerce',choice);if(choice) throw -0;return ''}}}` ? 1 : emit('dead-branch',0));", Some("dead-branch")),
+        ("same-exact", "emit('result', ((emit('test',choice) ? 42 : 42) === 42) ? 7 : emit('dead-branch',0));", Some("dead-branch")),
+        ("same-exact-effects", "emit('result', (choice ? (emit('yes',choice),42) : (emit('no',choice),42)) === 42 ? 7 : emit('dead-branch',0));", Some("dead-branch")),
+        ("joined-truthiness", "emit('result', (choice ? (emit('yes',choice),1) : (emit('no',choice),2)) ? 7 : emit('dead-branch',0));", Some("dead-branch")),
+        ("joined-falsiness", "emit('result', (choice && 0) ? emit('dead-branch',0) : emit('chosen',choice));", Some("dead-branch")),
+        ("joined-or", "emit('result', (choice || 'x') ? emit('chosen',choice) : emit('dead-branch',0));", Some("dead-branch")),
+        ("joined-nullish", "emit('result', (choice ?? 7) ?? emit('dead-branch',0));", Some("dead-branch")),
+        ("falsy-not-nullish", "emit('result', (choice ? 0 : false) ?? emit('dead-branch',0));", Some("dead-branch")),
+        ("assignment", "let x; emit('result', (x = (emit('prefix',choice),42)) === 42 ? 7 : emit('dead-branch',0)); emit('write',x);", Some("dead-branch")),
+        ("assignment-setter", "let o={set x(v){emit('set',v);if(choice)throw -0;}};emit('result', (o.x=42) === 42 ? 7 : emit('dead-branch',0));", Some("dead-branch")),
+        ("logical-assignment", "let x=choice; emit('result', (x ||= 2) ? 7 : emit('dead-branch',0)); emit('write',x);", Some("dead-branch")),
+        ("signed-zero-join", "emit('result', 1 / (choice ? -0 : 0));", None),
+        ("strict-not-abstract", "emit('result', (choice ? 0 : false) == '0');", None),
+        ("coercion-throws", "emit('result', typeof (+{valueOf(){emit('coerce',choice);if(choice)throw -0;return 3}}) === 'number' ? 7 : emit('dead-branch',0));", Some("dead-branch")),
+        ("delete-reference", "let o={x:1};emit('result', typeof delete o.x === 'boolean' ? 7 : emit('dead-branch',0));emit('still',o.x);", Some("dead-branch")),
+        ("parenthesized-reference", "let o={m(){'use strict';return this === o;}};emit('result', (((((((o.m)))))))());", None),
+        ("short-circuit-value", "emit('result', typeof missingBinding || emit('dead-branch',0));", Some("dead-branch")),
+        ("unselected-typeof-reference", "function f(){let x=0;(typeof missingBinding ? eval : emit('dead-branch',0))('x=7');return x;}f();", Some("dead-branch")),
     ];
 
     fn completion_cases() -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
