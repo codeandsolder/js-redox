@@ -36,7 +36,9 @@ fn main() {
         println!("{line}");
     }
     match rows {
-        None => eprintln!("TRACE:none; steps={steps}; truncated={truncated}; compile_ms={compiled_ms}; execute_ms={executed_ms}"),
+        None => eprintln!(
+            "TRACE:none; steps={steps}; truncated={truncated}; compile_ms={compiled_ms}; execute_ms={executed_ms}"
+        ),
         Some(rows) => {
             let mut pcs = BTreeSet::new();
             let mut opcodes = BTreeMap::<u8, usize>::new();
@@ -44,9 +46,16 @@ fn main() {
             for (idx, row) in rows.iter().enumerate() {
                 pcs.insert(row.pc);
                 *opcodes.entry(row.opcode).or_default() += 1;
-                if let Some(next) = rows.get(idx + 1) { edges.insert((row.pc, next.pc)); }
+                if let Some(next) = rows.get(idx + 1) {
+                    edges.insert((row.pc, next.pc));
+                }
             }
-            eprintln!("TRACE:rows={};unique_pcs={};unique_pc_edges={};steps={steps};truncated={truncated};compile_ms={compiled_ms};execute_ms={executed_ms};opcodes={opcodes:?}", rows.len(), pcs.len(), edges.len());
+            eprintln!(
+                "TRACE:rows={};unique_pcs={};unique_pc_edges={};steps={steps};truncated={truncated};compile_ms={compiled_ms};execute_ms={executed_ms};opcodes={opcodes:?}",
+                rows.len(),
+                pcs.len(),
+                edges.len()
+            );
         }
     }
     if execution.is_err() {
