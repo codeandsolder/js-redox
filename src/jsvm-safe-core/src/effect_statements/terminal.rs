@@ -92,14 +92,38 @@ fn first_call_operand<'a, 'e>(
 
 /// A computed key is evaluated before the ordinary property access
 /// can fail on a nullish base; an optional access instead skips it.
-fn first_member_operand<'a, 'e>(member: &'e MemberExpression<'a>) -> Option<Operand<'a, 'e>> {
+fn first_member_operand<'a, 'e>(member: &'e MemberExpression<'a>) -> Operand<'a, 'e> {
     if let MemberExpression::ComputedMemberExpression(computed) = member
         && inert_literal_facts(&computed.object)
             .is_some_and(|facts| !computed.optional || facts.nullish() == Some(false))
     {
-        Some((&computed.expression, Consumer::Value))
+        (&computed.expression, Consumer::Value)
     } else {
-        Some((member.object(), Consumer::Value))
+        (member.object(), Consumer::Value)
+    }
+}
+
+/// Object properties first evaluate the computed key and its conversion,
+/// then the value. Anonymous definitions retain their original naming context.
+fn first_object_operand<'a, 'e>(
+    properties: &'e [ObjectPropertyKind<'a>],
+) -> Option<Operand<'a, 'e>> {
+    let property = properties
+        .iter()
+        .find(|property| !inert_object_property(property))?;
+    if let Some(key) = property
+        .key()
+        .and_then(oxc_ast::ast::PropertyKey::as_expression)
+        && !inert_primitive_string_conversion(key)
+    {
+        return Some((key, Consumer::Value));
+    }
+    match property {
+        ObjectPropertyKind::ObjectProperty(property) => {
+            Some((&property.value, Consumer::NameInferenceSensitive))
+        }
+        ObjectPropertyKind::SpreadProperty(spread) => Some((&spread.argument, Consumer::Value)),
+        ObjectPropertyKind::MethodProperty(_) => None,
     }
 }
 
@@ -110,7 +134,7 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
     let value = |expr| Some((expr, Consumer::Value));
     let reference = |expr| Some((expr, Consumer::ReferenceSensitive));
     if let Some(member) = expr.as_member_expression() {
-        return first_member_operand(member);
+        return Some(first_member_operand(member));
     }
     match expr {
         Expression::BinaryExpression(binary) => value(if inert_literal_value(&binary.left) {
@@ -180,14 +204,14 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
                 call.optional,
                 Consumer::ReferenceSensitive,
             ),
-            member => first_member_operand(member.as_member_expression()?),
+            member => Some(first_member_operand(member.as_member_expression()?)),
         },
-        Expression::AssignmentExpression(assignment) => {
-            first_member_operand(assignment.left.as_member_expression()?)
-        }
-        Expression::UpdateExpression(update) => {
-            first_member_operand(update.argument.as_member_expression()?)
-        }
+        Expression::AssignmentExpression(assignment) => Some(first_member_operand(
+            assignment.left.as_member_expression()?,
+        )),
+        Expression::UpdateExpression(update) => Some(first_member_operand(
+            update.argument.as_member_expression()?,
+        )),
         Expression::ArrayExpression(array) => {
             match array
                 .elements
@@ -198,26 +222,7 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
                 element => value(element.as_expression()?),
             }
         }
-        Expression::ObjectExpression(object) => {
-            let property = object
-                .properties
-                .iter()
-                .find(|property| !inert_object_property(property))?;
-            if let Some(key) = property
-                .key()
-                .and_then(oxc_ast::ast::PropertyKey::as_expression)
-                && !inert_primitive_string_conversion(key)
-            {
-                return value(key);
-            }
-            match property {
-                ObjectPropertyKind::ObjectProperty(property) => {
-                    Some((&property.value, Consumer::NameInferenceSensitive))
-                }
-                ObjectPropertyKind::SpreadProperty(spread) => value(&spread.argument),
-                ObjectPropertyKind::MethodProperty(_) => None,
-            }
-        }
+        Expression::ObjectExpression(object) => first_object_operand(&object.properties),
         Expression::TemplateLiteral(template) => value(
             template
                 .expressions
