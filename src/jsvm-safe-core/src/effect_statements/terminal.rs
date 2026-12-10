@@ -403,9 +403,9 @@ impl Plan {
         edits
     }
 
-    fn residual(&mut self, expr: &Expression<'_>, edits: Vec<ResidualEdit>, source: &str) {
+    fn residual(&mut self, expr: &Expression<'_>, edits: &[ResidualEdit], source: &str) {
         let mut span = expr.span();
-        for edit in &edits {
+        for edit in edits {
             self.original(source, Span::new(span.start, edit.sequence.start));
             // Reuse explicit grouping in the original surrounding fragments.
             if edit.needs_group {
@@ -423,7 +423,7 @@ impl Plan {
             }
             let container = index
                 .checked_sub(1)
-                .map_or(expr.span(), |parent| edits[parent].last);
+                .map_or_else(|| expr.span(), |parent| edits[parent].last);
             self.original(source, Span::new(edit.sequence.end, container.end));
         }
     }
@@ -437,7 +437,7 @@ impl Plan {
     ) {
         let residual = self.lift_first_sequence(expr, Consumer::Value, source, comments);
         self.start_exit(exit);
-        self.residual(expr, residual, source);
+        self.residual(expr, &residual, source);
         self.end_exit();
     }
 
@@ -459,7 +459,7 @@ impl Plan {
                 let test = self.peel(&conditional.test, source, comments)?;
                 let residual = self.lift_first_sequence(test, Consumer::Value, source, comments);
                 self.text.push_str("if (");
-                self.residual(test, residual, source);
+                self.residual(test, &residual, source);
                 self.text.push_str(") {\n");
                 self.emit(&conditional.consequent, exit, source, comments, depth + 1)?;
                 self.text.push_str("} else {\n");
@@ -481,13 +481,13 @@ impl Plan {
                 self.text.push_str("if (");
                 if op == "&&" {
                     self.text.push_str("!(");
-                    self.residual(test, residual, source);
+                    self.residual(test, &residual, source);
                     self.text.push(')');
                 } else if op == "||" {
-                    self.residual(test, residual, source);
+                    self.residual(test, &residual, source);
                 } else {
                     self.text.push('(');
-                    self.residual(test, residual, source);
+                    self.residual(test, &residual, source);
                     write!(self.text, ") === ({skipped})").ok()?;
                 }
                 self.text.push_str(") {\n");
@@ -526,7 +526,7 @@ pub fn lower_guard(
         source,
         Span::new(statement.span.start, statement.test.span().start),
     );
-    plan.residual(test, edit, source);
+    plan.residual(test, &edit, source);
     plan.original(
         source,
         Span::new(statement.test.span().end, statement.span.end),
@@ -552,7 +552,7 @@ pub fn lower_expression_prefix(
         return None;
     }
     plan.text.push('(');
-    plan.residual(expr, edit, source);
+    plan.residual(expr, &edit, source);
     plan.text.push_str(");");
     if !plan.preserves_comments(statement.span, comments) {
         return None;
@@ -626,7 +626,7 @@ pub fn lower_declaration_prefix(
             && !edit.is_empty()
         {
             plan.original(source, Span::new(declarator.span.start, init.span().start));
-            plan.residual(init, edit, source);
+            plan.residual(init, &edit, source);
             plan.original(source, Span::new(init.span().end, declarator.span.end));
         } else {
             plan.original(source, declarator.span);
