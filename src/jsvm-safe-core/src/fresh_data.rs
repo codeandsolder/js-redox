@@ -1410,9 +1410,9 @@ impl Analyzer<'_, '_> {
         evaluation: Evaluation,
         environment: &mut Environment,
     ) -> Evaluation {
-        if !environment.reachable() {
-            return Evaluation::default();
-        }
+        // A reached expression that throws is not an absent observation.
+        // It must invalidate an exact observation from another execution.
+        let reachable = environment.reachable();
         let member = expression.is_member_expression();
         let comparison = matches!(expression, Expression::BinaryExpression(binary)
             if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"));
@@ -1424,15 +1424,17 @@ impl Analyzer<'_, '_> {
             if self.heap_result(self.budget.consume(1)).is_none() {
                 return self.barrier(environment);
             }
-            let observation =
-                if let Some(value) = evaluation.primitive_value().filter(|_| evaluation.inert) {
-                    if !self.charge_values([value]) {
-                        return self.barrier(environment);
-                    }
-                    Observation::Exact(value.clone())
-                } else {
-                    Observation::Unknown
-                };
+            let observation = if let Some(value) = evaluation
+                .primitive_value()
+                .filter(|_| reachable && evaluation.inert)
+            {
+                if !self.charge_values([value]) {
+                    return self.barrier(environment);
+                }
+                Observation::Exact(value.clone())
+            } else {
+                Observation::Unknown
+            };
             let observations = if member {
                 &mut self.reads.members
             } else if comparison {
@@ -1447,7 +1449,11 @@ impl Analyzer<'_, '_> {
                 identical_primitive_value,
             );
         }
-        evaluation
+        if reachable {
+            evaluation
+        } else {
+            Evaluation::default()
+        }
     }
 
     /// `GetValue` on a callee retains its reference receiver until after
@@ -4135,6 +4141,11 @@ mod tests {
                 None,
             ),
             (
+                "let a={x:{y:7}};for(let i=0;i<2;i++){try{a?.x.y;}catch(e){}a.x=null;}",
+                "a?.x.y",
+                None,
+            ),
+            (
                 "let a={x:null};for(let i=0;i<2;i++){a?.x?.[effect()];}",
                 "a?.x?.[effect()]",
                 Some("void 0"),
@@ -5080,6 +5091,25 @@ mod tests {
         let nested =
             "let a=[7];let x=0;for(let i=0;i<2;i++){for(let j=0;j<(i===0?1:flag);j++){x=a[0];}}x;";
         assert_eq!(reads(nested)?, [] as [(String, String); 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn abrupt_executions_invalidate_prior_normal_observations() -> Result<(), BudgetExceeded> {
+        for (expression, comparison) in [("a.x.y", false), ("a.x.y === 7", true)] {
+            let source = format!(
+                "let a={{x:{{y:7}}}}, stable=[9];for(let i=0;i<2;i++){{try{{{expression};}}catch(e){{}}a.x=null;}}stable[0];"
+            );
+            let values = observed(&source, comparison)?;
+            assert!(
+                !values.iter().any(|(text, _)| text == expression),
+                "{source}: {values:?}"
+            );
+            assert!(
+                reads(&source)?.contains(&("stable[0]".into(), "9".into())),
+                "loop simulation did not establish the post-loop witness: {source}"
+            );
+        }
         Ok(())
     }
 

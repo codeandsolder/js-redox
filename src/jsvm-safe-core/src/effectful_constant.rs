@@ -660,6 +660,21 @@ mod tests {
             None,
         ),
         (
+            "heap-chain-later-throw",
+            "let a={x:{y:7}},caught=0;for(let i=0;i<2;i++){try{a?.x.y;}catch(e){caught++;}a.x=null;}emit('caught',caught);",
+            None,
+        ),
+        (
+            "heap-member-later-throw",
+            "let a={x:{y:7}},caught=0;for(let i=0;i<2;i++){try{a.x.y;}catch(e){caught++;}a.x=null;}emit('caught',caught);",
+            None,
+        ),
+        (
+            "heap-comparison-later-throw",
+            "let a={x:{y:7}},caught=0;for(let i=0;i<2;i++){try{a.x.y===7;}catch(e){caught++;}a.x=null;}emit('caught',caught);",
+            None,
+        ),
+        (
             "heap-chain-grouped-receiver",
             "let a={x:7,m(){return this.x}};emit('result',(a?.m)());",
             None,
