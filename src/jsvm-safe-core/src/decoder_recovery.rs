@@ -118,7 +118,9 @@ pub struct StringRecoveryStages {
 }
 
 /// Recover independently proven strings without inferring the language mode
-/// again after source rewrites. Dynamic scope excludes classic decoding, but
+/// again after source rewrites.
+///
+/// Dynamic scope excludes classic decoding, but
 /// the narrower Base91 proofs may still prove statically resolved references.
 ///
 /// # Errors

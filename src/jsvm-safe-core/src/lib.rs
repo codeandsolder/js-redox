@@ -41,7 +41,6 @@ pub use browser_legacy::{
     recover_browser_legacy_call_assignments,
 };
 pub use constant_environment::ProvenConstantEnvironment;
-use control_flow::collect_reference_spans;
 use decoder::{Decoder, analyze_decoders, decoder_call_rewrite};
 pub use decoder_encoding::decode_standard_base64;
 pub use decoder_recovery::{
