@@ -1,5 +1,5 @@
 use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
-use crate::rewrite::{Counts, Replacement, apply};
+use crate::rewrite::{Counts, Replacement, prepare_validated};
 use crate::string_exposure::expose_static_strings_validated;
 use crate::value_eval::{Value, string_literal_value};
 use crate::{array_element, decode_base91_ascii, statically_resolved_symbol};
@@ -767,6 +767,18 @@ fn discover_decoders(
 ) -> Vec<DecoderCandidate> {
     let mut out = Vec::new();
     for provider in providers {
+        // Distinct assignments to a binding are distinct table states,
+        // even if only one of them matches the recognized initializer.
+        if context
+            .scoping
+            .get_resolved_reference_ids(provider.provider_symbol)
+            .iter()
+            .filter(|&&id| context.scoping.get_reference(id).is_write())
+            .count()
+            != 1
+        {
+            continue;
+        }
         let Some(_rotator) = context.functions.iter().find(|function| {
             function.symbol == provider.rotator_symbol && rotator_matches(context.source, function)
         }) else {
@@ -779,19 +791,15 @@ fn discover_decoders(
                 .filter_map(|decoder| discover_decoder_candidate(context, provider, decoder)),
         );
     }
-    out.sort_by_key(|decoder| {
-        (
-            decoder.declaration_start,
-            decoder.scope_start,
-            decoder.decoder.clone(),
-        )
-    });
-    out.dedup_by(|left, right| {
-        left.declaration_start == right.declaration_start
-            && left.scope_start == right.scope_start
-            && left.decoder_symbol == right.decoder_symbol
-            && left.provider.provider_symbol == right.provider.provider_symbol
-    });
+    // A symbol can be reached through multiple providers or through
+    // multiple initializations of the same provider. Do not deduplicate
+    // these distinct observations into an apparently unique association.
+    let mut frequencies = HashMap::<SymbolId, usize>::new();
+    for candidate in &out {
+        *frequencies.entry(candidate.decoder_symbol).or_default() += 1;
+    }
+    out.retain(|candidate| frequencies.get(&candidate.decoder_symbol) == Some(&1));
+    out.sort_by_key(|decoder| (decoder.declaration_start, decoder.scope_start));
     out
 }
 
@@ -800,7 +808,7 @@ struct Base91CallCollector<'s, 'd> {
     decoders: &'d HashMap<SymbolId, &'d DecoderCandidate>,
     arrays: &'d HashMap<SymbolId, Vec<Value>>,
     replacements: Vec<Replacement>,
-    counts: HashMap<SymbolId, usize>,
+    call_owners: HashMap<(usize, usize), SymbolId>,
 }
 
 impl Base91CallCollector<'_, '_> {
@@ -853,7 +861,10 @@ impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
                     kind: "base91_decoder_call",
                     arithmetic_state_proof: None,
                 });
-                *self.counts.entry(decoder.decoder_symbol).or_default() += 1;
+                self.call_owners.insert(
+                    (call.span.start as usize, call.span.end as usize),
+                    decoder.decoder_symbol,
+                );
                 return;
             }
         }
@@ -861,18 +872,75 @@ impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
     }
 }
 
-/// # Errors
-/// Returns `BudgetExceeded` if the configured work budget is exhausted.
-/// Resolve the unique lexical decoder/provider association and only
-/// report callsite replacements for unambiguous symbol bindings.
+struct Base91IterationPlan {
+    decoders: Vec<DecoderCandidate>,
+    replacements: Vec<Replacement>,
+    call_owners: HashMap<(usize, usize), SymbolId>,
+}
+
+struct AppliedDecoderIteration {
+    source: String,
+    proofs: Vec<Base91DecoderProof>,
+    transforms: BTreeMap<String, usize>,
+}
+
+impl Base91IterationPlan {
+    fn apply(
+        self,
+        program: &oxc_ast::ast::Program<'_>,
+        iteration: usize,
+        budget: &WorkBudget,
+    ) -> Result<Option<AppliedDecoderIteration>, BudgetExceeded> {
+        let Some(transaction) = prepare_validated(program, self.replacements, budget)? else {
+            return Ok(None);
+        };
+        let mut committed_calls = HashMap::<SymbolId, usize>::new();
+        for edit in transaction.edits() {
+            if let Some(&symbol) = self.call_owners.get(&(edit.start, edit.end)) {
+                *committed_calls.entry(symbol).or_default() += 1;
+            }
+        }
+        let proofs = self
+            .decoders
+            .iter()
+            .filter_map(|decoder| {
+                let count = committed_calls
+                    .get(&decoder.decoder_symbol)
+                    .copied()
+                    .unwrap_or_default();
+                (count > 0 || iteration == 1).then(|| Base91DecoderProof {
+                    decoder: decoder.decoder.clone(),
+                    provider: decoder.provider.provider.clone(),
+                    transform: decoder.transform.clone(),
+                    rotation: decoder.provider.rotation,
+                    table_entries: decoder.provider.values.len(),
+                    scope_start: decoder.scope_start,
+                    scope_end: decoder.scope_end,
+                    declaration_start: decoder.declaration_start,
+                    replacements: count,
+                    iteration,
+                })
+            })
+            .collect();
+        budget.checkpoint()?;
+        let mut counts = Counts::default();
+        let source = transaction.commit(&mut counts, &mut Vec::new(), iteration);
+        Ok(Some(AppliedDecoderIteration {
+            source,
+            proofs,
+            transforms: counts.into_inner(),
+        }))
+    }
+}
+
+/// Collect callsite edits and their unique lexical decoder associations.
 fn base91_collect_iteration_proofs(
     source: &str,
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
     strings: &StringValueCollector,
-    iteration: usize,
     budget: &WorkBudget,
-) -> Result<(Vec<Replacement>, Vec<Base91DecoderProof>), BudgetExceeded> {
+) -> Result<Base91IterationPlan, BudgetExceeded> {
     let mut function_collector = FunctionCollector {
         scoping,
         functions: Vec::new(),
@@ -911,52 +979,24 @@ fn base91_collect_iteration_proofs(
     };
     let decoders = discover_decoders(&discovery, &provider_collector.providers);
     budget.checkpoint()?;
-    let mut decoder_map = HashMap::new();
-    let mut ambiguous = HashSet::new();
-    for decoder in &decoders {
-        if decoder_map
-            .insert(decoder.decoder_symbol, decoder)
-            .is_some()
-        {
-            ambiguous.insert(decoder.decoder_symbol);
-        }
-    }
-    for symbol in ambiguous {
-        decoder_map.remove(&symbol);
-    }
+    let decoder_map = decoders
+        .iter()
+        .map(|decoder| (decoder.decoder_symbol, decoder))
+        .collect();
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
         arrays: &array_collector.by_symbol,
         replacements: Vec::new(),
-        counts: HashMap::new(),
+        call_owners: HashMap::new(),
     };
     call_collector.visit_program(program);
     budget.checkpoint()?;
-    let mut iteration_proofs = Vec::new();
-    for decoder in &decoders {
-        let count = call_collector
-            .counts
-            .get(&decoder.decoder_symbol)
-            .copied()
-            .unwrap_or(0);
-        if count > 0 || iteration == 1 {
-            iteration_proofs.push(Base91DecoderProof {
-                decoder: decoder.decoder.clone(),
-                provider: decoder.provider.provider.clone(),
-                transform: decoder.transform.clone(),
-                rotation: decoder.provider.rotation,
-                table_entries: decoder.provider.values.len(),
-                scope_start: decoder.scope_start,
-                scope_end: decoder.scope_end,
-                declaration_start: decoder.declaration_start,
-                replacements: count,
-                iteration,
-            });
-        }
-    }
-    let replacements = call_collector.replacements;
-    Ok((replacements, iteration_proofs))
+    Ok(Base91IterationPlan {
+        replacements: call_collector.replacements,
+        call_owners: call_collector.call_owners,
+        decoders,
+    })
 }
 
 /// Recover in the authoritative mode selected before either decoder stage.
@@ -991,32 +1031,21 @@ pub fn recover_base91_strings(
                 return Ok(Some(current.to_owned()));
             }
             budget.checkpoint()?;
-            let (replacements, iteration_proofs) = base91_collect_iteration_proofs(
+            let plan = base91_collect_iteration_proofs(
                 current,
                 program,
                 scoping,
                 &string_collector,
-                iteration,
                 budget,
             )?;
-            let mut counts = Counts::default();
-            let next = if replacements.is_empty() {
-                current.to_owned()
-            } else {
-                let Some(next) = apply(
-                    program,
-                    replacements,
-                    &mut counts,
-                    &mut Vec::new(),
-                    iteration,
-                    budget,
-                )?
-                else {
-                    return Ok(None);
-                };
-                next
+            let Some(AppliedDecoderIteration {
+                source: next,
+                proofs: iteration_proofs,
+                mut transforms,
+            }) = plan.apply(program, iteration, budget)?
+            else {
+                return Ok(None);
             };
-            let mut transforms = counts.into_inner();
             let Some(exposure) = expose_static_strings_validated(&next, source_type, 8, budget)?
             else {
                 return Ok(None);
@@ -1077,6 +1106,121 @@ pub fn recover_base91_strings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decoder_fixture(declarations: &str, initializers: &str, calls: &str) -> String {
+        let alphabet: String = ('!'..='~')
+            .filter(|&ch| !matches!(ch, '\'' | '\\' | '"'))
+            .collect();
+        let encoded = format!(
+            "'{}{}'",
+            alphabet.chars().nth(65).unwrap_or_default(),
+            alphabet.chars().next().unwrap_or_default()
+        );
+        format!(
+            r#"
+            function rotate(a, n) {{
+                for (let i=0; i<n; i++) a.push(a.shift());
+                return a;
+            }}
+            function transform(s) {{
+                const alphabet = '{alphabet}';
+                let v=-1, b=0, n=0, out=[];
+                for (const ch of s) {{
+                    const c=alphabet.indexOf(ch);
+                    if (c<0) continue;
+                    if (v<0) v=c;
+                    else {{
+                        v+=c*91; b|=v<<n; n+=(v&8191)>88?13:14;
+                        while(n>7){{out.push(b&255); b>>=8; n-=8;}}
+                        v=-1;
+                    }}
+                }}
+                if(v>-1) out.push((b|v<<n)&255);
+                return String.fromCharCode(...out);
+            }}
+            let a,b,c;
+            {declarations}
+            {initializers}
+            {calls}
+        "#
+        )
+        .replace("ENCODED", &encoded)
+    }
+
+    fn recover_fixture(source: &str) -> Result<Base91RecoveryResult, BudgetExceeded> {
+        let budget = WorkBudget::unlimited("base91-association");
+        let result = recover_base91_strings(source, 4, SourceType::mjs(), &budget)?;
+        Ok(result.unwrap_or_else(|| unreachable!("fixture must parse")))
+    }
+
+    #[test]
+    fn ambiguous_provider_associations_do_not_publish_proofs_or_calls() -> Result<(), BudgetExceeded>
+    {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i])+transform(b[i]);}
+             function independent(i){if(typeof i==='number')return transform(c[i]);}",
+            "a=rotate([ENCODED],0); b=rotate([ENCODED],0); c=rotate([ENCODED],0);",
+            "sink(decode(0), independent(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        assert!(
+            recovered.source.contains(r#"sink(decode(0), "A");"#),
+            "{}",
+            recovered.source
+        );
+        assert!(
+            recovered
+                .decoders
+                .iter()
+                .all(|proof| proof.decoder == "independent")
+        );
+        assert_eq!(
+            recovered
+                .decoders
+                .iter()
+                .map(|proof| proof.replacements)
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_or_unrecognized_provider_writes_do_not_look_unique() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for initializers in [
+            "a=rotate([ENCODED],0); a=rotate(['AA'],0);",
+            "a=rotate([ENCODED],0); a=['AA'];",
+        ] {
+            let source = decoder_fixture(declaration, initializers, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(recovered.decoders.is_empty(), "{:?}", recovered.decoders);
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        }
+        let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let recovered = recover_fixture(&source)?;
+        assert!(
+            recovered.source.contains(r#"sink("A");"#),
+            "{}",
+            recovered.source
+        );
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        assert_eq!(
+            recovered
+                .decoders
+                .iter()
+                .map(|proof| proof.replacements)
+                .sum::<usize>(),
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn affine_signature_requires_unique_expected_constants() {

@@ -404,15 +404,27 @@ impl<'a> Visit<'a> for BoundaryCollector<'a> {
 
 pub fn apply(
     program: &Program<'_>,
-    mut replacements: Vec<Replacement>,
+    replacements: Vec<Replacement>,
     counts: &mut Counts,
     arithmetic_state_proofs: &mut Vec<ArithmeticStateProof>,
     iteration: usize,
     budget: &WorkBudget,
 ) -> Result<Option<String>, BudgetExceeded> {
+    Ok(prepare_validated(program, replacements, budget)?
+        .map(|transaction| transaction.commit(counts, arithmetic_state_proofs, iteration)))
+}
+
+/// Validate the exact edit transaction before any transformation evidence
+/// becomes observable. Specialized consumers may attribute the accepted edits
+/// to their own proof records before committing the common counters.
+pub(super) fn prepare_validated(
+    program: &Program<'_>,
+    mut replacements: Vec<Replacement>,
+    budget: &WorkBudget,
+) -> Result<Option<RewriteTransaction>, BudgetExceeded> {
     budget.checkpoint()?;
     if replacements.is_empty() {
-        return Ok(Some(program.source_text.to_owned()));
+        return Ok(Some(RewriteTransaction::unchanged(program.source_text)));
     }
     let mut collector = BoundaryCollector {
         source: program.source_text,
@@ -429,7 +441,7 @@ pub fn apply(
         .protect(program.source_text, &mut replacements);
     budget.checkpoint()?;
     if replacements.is_empty() {
-        return Ok(Some(program.source_text.to_owned()));
+        return Ok(Some(RewriteTransaction::unchanged(program.source_text)));
     }
     let transaction = RewriteTransaction::prepare(program.source_text, replacements);
     budget.checkpoint()?;
@@ -447,19 +459,26 @@ pub fn apply(
     if !valid {
         return Ok(None);
     }
-    Ok(Some(transaction.commit(
-        counts,
-        arithmetic_state_proofs,
-        iteration,
-    )))
+    Ok(Some(transaction))
 }
 
-struct RewriteTransaction {
+pub(super) struct RewriteTransaction {
     source: String,
     edits: Vec<Replacement>,
 }
 
 impl RewriteTransaction {
+    fn unchanged(source: &str) -> Self {
+        Self {
+            source: source.to_owned(),
+            edits: Vec::new(),
+        }
+    }
+
+    pub(super) fn edits(&self) -> &[Replacement] {
+        &self.edits
+    }
+
     fn prepare(source: &str, replacements: Vec<Replacement>) -> Option<Self> {
         // Validate every candidate before span-width subtraction or overlap
         // arbitration. A malformed candidate must not panic or silently vanish
@@ -497,7 +516,7 @@ impl RewriteTransaction {
         })
     }
 
-    fn commit(
+    pub(super) fn commit(
         self,
         counts: &mut Counts,
         arithmetic_state_proofs: &mut Vec<ArithmeticStateProof>,
