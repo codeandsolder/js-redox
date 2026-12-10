@@ -6,6 +6,7 @@
 //! delete, typeof, call and tagged-template references must retain the comma's
 //! value barrier. No temporary binding is introduced.
 
+use super::StatementPlacement;
 use crate::{
     effectful_constant, fragment,
     trivial_loops::inherently_value,
@@ -30,15 +31,6 @@ impl TerminalExit {
             Self::Throw => "throw",
         }
     }
-}
-
-/// Whether the replacement occupies a statement-list entry or a single
-/// syntactic body (including concise arrows). A list can accept the emitted
-/// statements directly: the plan introduces no bindings or directives.
-#[derive(Clone, Copy)]
-pub enum TerminalPlacement {
-    StatementList,
-    SingleBody,
 }
 
 #[derive(Clone, Copy)]
@@ -340,7 +332,7 @@ pub fn lower_terminal(
     exit: TerminalExit,
     source: &str,
     comments: &[Comment],
-    placement: TerminalPlacement,
+    placement: StatementPlacement,
 ) -> Option<String> {
     if !may_recover(expr, false) {
         return None;
@@ -350,15 +342,12 @@ pub fn lower_terminal(
     if (plan.prefixes == 0 && plan.branches <= 1) || !plan.preserves_comments(span, comments) {
         return None;
     }
-    Some(match placement {
-        TerminalPlacement::StatementList => plan.text,
-        TerminalPlacement::SingleBody => format!("{{\n{}}}", plan.text),
-    })
+    Some(placement.render(plan.text))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TerminalExit, TerminalPlacement, lower_terminal};
+    use super::{StatementPlacement, TerminalExit, lower_terminal};
     use crate::{completion_runtime::verify_runtime_cases, deobfuscate, parse_as};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;
@@ -697,7 +686,7 @@ mod tests {
                 TerminalExit::Throw,
                 source,
                 &program.comments,
-                TerminalPlacement::SingleBody,
+                StatementPlacement::SingleBody,
             );
             assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
             if let Some(output) = result {

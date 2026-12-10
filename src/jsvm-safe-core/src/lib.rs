@@ -481,11 +481,11 @@ impl Collector<'_, '_> {
         self.may_remove_dead_numeric_writes = enclosing_safe;
     }
 
-    fn terminal_placement(&self, span: Span) -> effect_statements::TerminalPlacement {
+    fn statement_placement(&self, span: Span) -> effect_statements::StatementPlacement {
         if self.list_entry == Some(span) {
-            effect_statements::TerminalPlacement::StatementList
+            effect_statements::StatementPlacement::StatementList
         } else {
-            effect_statements::TerminalPlacement::SingleBody
+            effect_statements::StatementPlacement::SingleBody
         }
     }
 
@@ -1270,7 +1270,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                     effect_statements::TerminalExit::Return,
                     visitor.source,
                     visitor.comments,
-                    effect_statements::TerminalPlacement::SingleBody,
+                    effect_statements::StatementPlacement::SingleBody,
                 )
             {
                 visitor.push(expr.span(), text, "terminal_arrow_lowering");
@@ -1375,7 +1375,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 effect_statements::TerminalExit::Return,
                 self.source,
                 self.comments,
-                self.terminal_placement(it.span),
+                self.statement_placement(it.span),
             )
         {
             self.push(it.span, text, "terminal_return_lowering");
@@ -1409,7 +1409,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 effect_statements::TerminalExit::Throw,
                 self.source,
                 self.comments,
-                self.terminal_placement(it.span),
+                self.statement_placement(it.span),
             )
         {
             self.push(it.span, text, "terminal_throw_lowering");
@@ -1572,7 +1572,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             return;
         }
         // Preserve the demanded terminal value while lowering discarded
-        // prefixes. The lowered block introduces no bindings.
+        // prefixes. The plan introduces no bindings or directives.
         if self.allow_effect_statements
             && effectful_constant::fold(&it.expression, self.source).is_none()
         {
@@ -1586,6 +1586,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 self.scoping,
                 &self.constants.initialization,
                 live,
+                self.statement_placement(it.span),
             ) {
                 self.push(it.span, replacement, "effect_statement_lowering");
                 return;
@@ -1612,7 +1613,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 .map(|expr| format!("({});", fragment(self.source, expr.span())))
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.push(it.span, format!("{{\n{text}\n}}"), "split_sequence");
+            self.push(
+                it.span,
+                self.statement_placement(it.span).render(text),
+                "split_sequence",
+            );
         }
         walk::walk_expression_statement(self, it);
     }
