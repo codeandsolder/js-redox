@@ -4,34 +4,11 @@
 //! values remain conditional; this is not an executable equivalence proof.
 
 use super::{
-    BindingIdentity, Constants, ResolvedPlace, argument::FirstArgument, binary,
+    BindingIdentity, Constants, EvidenceStrength, ResolvedPlace, argument::FirstArgument, binary,
     input::has_assignment_witness, lookup::ReceiverAliases,
 };
 use oxc_ast::ast::{Expression, Function};
 use oxc_span::Span;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceOriginEvidence {
-    DirectFormal,
-    ConditionalArgumentFlow,
-}
-
-impl SourceOriginEvidence {
-    #[must_use = "Use the evidence name when reporting the decoder input origin"]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::DirectFormal => "direct_transform_first_formal",
-            Self::ConditionalArgumentFlow => "conditional_transform_argument_flow",
-        }
-    }
-
-    pub(super) const fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::DirectFormal, Self::DirectFormal) => Self::DirectFormal,
-            _ => Self::ConditionalArgumentFlow,
-        }
-    }
-}
 
 fn first_place(first: FirstArgument) -> ResolvedPlace {
     match first {
@@ -78,12 +55,12 @@ pub(super) fn recognize(
     source: &ResolvedPlace,
     first: FirstArgument,
     input_span: Span,
-) -> Option<SourceOriginEvidence> {
+) -> Option<EvidenceStrength> {
     let first_place = first_place(first);
     if *source == first_place {
         return Some(match first {
-            FirstArgument::Formal(_) => SourceOriginEvidence::DirectFormal,
-            FirstArgument::Rest(_) => SourceOriginEvidence::ConditionalArgumentFlow,
+            FirstArgument::Formal(_) => EvidenceStrength::Direct,
+            FirstArgument::Rest(_) => EvidenceStrength::Conditional,
         });
     }
     has_assignment_witness(
@@ -94,5 +71,5 @@ pub(super) fn recognize(
         input_span,
         |constants, value| from_argument(constants, value, &first_place),
     )?;
-    Some(SourceOriginEvidence::ConditionalArgumentFlow)
+    Some(EvidenceStrength::Conditional)
 }

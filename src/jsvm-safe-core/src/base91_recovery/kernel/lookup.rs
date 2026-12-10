@@ -5,7 +5,7 @@
 //! in the evidence published by the decoder model.
 
 use super::{
-    BindingIdentity, Constants, ResolvedPlace, StatePlace,
+    BindingIdentity, Constants, EvidenceStrength, ResolvedPlace, StatePlace,
     input::{InputLoop, InputMatch, LookupInput},
     lexical_symbol, method,
 };
@@ -314,33 +314,9 @@ impl ReceiverAliases {
     }
 }
 
-/// A direct assignment witness or a conditional with-receiver candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LookupEvidence {
-    AssignedDigit,
-    ConditionalReceiverAlias,
-}
-
-impl LookupEvidence {
-    #[must_use = "Use the evidence name when reporting the lookup association"]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::AssignedDigit => "assigned_lookup_digit",
-            Self::ConditionalReceiverAlias => "conditional_lookup_receiver_alias",
-        }
-    }
-
-    pub(super) const fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::AssignedDigit, Self::AssignedDigit) => Self::AssignedDigit,
-            _ => Self::ConditionalReceiverAlias,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupMatch {
-    pub lookup: LookupEvidence,
+    pub lookup: EvidenceStrength,
     pub alphabet: String,
     pub(super) input: InputMatch,
 }
@@ -557,7 +533,7 @@ impl LookupAssignments {
                 .as_ref()
                 == Some(digit)
             {
-                LookupEvidence::AssignedDigit
+                EvidenceStrength::Direct
             } else if let (BindingIdentity::Dynamic(scope, name), None) = digit
                 && assignment
                     .qualified
@@ -566,7 +542,7 @@ impl LookupAssignments {
                         aliases.may_supply(constants, *scope, name, path, *reference_scope)
                     })
             {
-                LookupEvidence::ConditionalReceiverAlias
+                EvidenceStrength::Conditional
             } else {
                 continue;
             };

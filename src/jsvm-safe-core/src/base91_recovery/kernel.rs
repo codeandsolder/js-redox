@@ -8,16 +8,12 @@ mod argument;
 mod final_byte;
 mod initialization;
 mod input;
-pub use initialization::InitializationEvidence;
 mod lookup;
 mod source_origin;
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
-pub use final_byte::FinalEmissionEvidence;
 pub use input::InputEvidence;
 use input::InputLoop;
-pub use source_origin::SourceOriginEvidence;
 
-pub use lookup::LookupEvidence;
 use lookup::{AlphabetAssignments, LookupAssignments, ReceiverAliases};
 
 use crate::numeric::exact_i64;
@@ -40,6 +36,61 @@ use std::{
     collections::{HashMap, HashSet},
 };
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
+
+/// Strength of an individual structural witness, not a proof of the
+/// complete decoder. The report field identifies the associated claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceStrength {
+    Direct,
+    Conditional,
+}
+
+impl EvidenceStrength {
+    #[must_use = "Report whether this structural witness is direct or conditional"]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Conditional => "conditional",
+        }
+    }
+
+    #[must_use = "Combined witnesses retain the weakest strength"]
+    pub const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Direct, Self::Direct) => Self::Direct,
+            _ => Self::Conditional,
+        }
+    }
+}
+
+// One traversal policy for function-local evidence scans. Deliberately
+// ignore nested callable bodies and share the latched recognition budget.
+macro_rules! local_scan {
+    ($a:lifetime) => {
+        fn visit_function(
+            &mut self,
+            _: &oxc_ast::ast::Function<$a>,
+            _: oxc_syntax::scope::ScopeFlags,
+        ) {
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _: &oxc_ast::ast::ArrowFunctionExpression<$a>,
+        ) {
+        }
+        fn visit_statement(&mut self, statement: &oxc_ast::ast::Statement<$a>) {
+            if self.constants.budget.poll(1) {
+                oxc_ast_visit::walk::walk_statement(self, statement);
+            }
+        }
+        fn visit_expression(&mut self, expression: &oxc_ast::ast::Expression<$a>) {
+            if self.constants.budget.poll(1) {
+                oxc_ast_visit::walk::walk_expression(self, expression);
+            }
+        }
+    };
+}
+use local_scan;
 
 // A single latched budget shared by the structural recognizer, alias
 // inventory, and argument-origin hypotheses. Cloning a candidate's affine
@@ -725,12 +776,12 @@ enum FunctionWitness {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KernelEvidence {
-    pub lookup: LookupEvidence,
+    pub lookup: EvidenceStrength,
     pub alphabet: String,
-    pub final_emission: FinalEmissionEvidence,
+    pub final_emission: EvidenceStrength,
     pub input: InputEvidence,
-    pub initialization: InitializationEvidence,
-    pub source_origin: SourceOriginEvidence,
+    pub initialization: EvidenceStrength,
+    pub source_origin: EvidenceStrength,
 }
 
 struct KernelMatch {

@@ -7,13 +7,11 @@ use super::{
     initialization::target_matches, lookup::ReceiverAliases,
 };
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, Expression, ForOfStatement, ForStatement,
-    ForStatementInit, ForStatementLeft, Function, SimpleAssignmentTarget, Statement,
-    VariableDeclarator,
+    AssignmentExpression, Expression, ForOfStatement, ForStatement, ForStatementInit,
+    ForStatementLeft, Function, SimpleAssignmentTarget, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::scope::ScopeFlags;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvidence {
@@ -73,7 +71,7 @@ fn is_source_length(
         oxc_ast::ast::MemberExpression::StaticMemberExpression(member) => {
             member.property.name == "length"
         }
-        _ => false,
+        oxc_ast::ast::MemberExpression::PrivateFieldExpression(_) => false,
     };
     length && matches_place(constants, member.object(), source)
 }
@@ -92,7 +90,7 @@ impl<F> AssignmentWitness<'_, F>
 where
     F: Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
 {
-    fn outside_loop(&self, span: Span) -> bool {
+    const fn outside_loop(&self, span: Span) -> bool {
         span.end <= self.loop_span.start || (!self.direct_loop && span.start >= self.loop_span.end)
     }
 
@@ -107,20 +105,7 @@ impl<'a, F> Visit<'a> for AssignmentWitness<'_, F>
 where
     F: Fn(&mut Constants<'_>, &Expression<'_>) -> bool,
 {
-    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
-    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
-
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if !self.matched && self.constants.budget.poll(1) {
-            walk::walk_statement(self, statement);
-        }
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if !self.matched && self.constants.budget.poll(1) {
-            walk::walk_expression(self, expression);
-        }
-    }
+    super::local_scan!('a);
 
     fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
         if self.outside_loop(declaration.span)

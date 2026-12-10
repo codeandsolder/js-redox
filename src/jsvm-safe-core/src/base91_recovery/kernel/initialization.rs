@@ -3,39 +3,15 @@
 //! inventory does not establish that those cases are reached.
 
 use super::{
-    BindingIdentity, Constants, ResolvedPlace, StatePlace, StateRole, lookup::ReceiverAliases,
+    BindingIdentity, Constants, EvidenceStrength, ResolvedPlace, StatePlace, StateRole,
+    lookup::ReceiverAliases,
 };
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, Expression, Function,
-    Statement, VariableDeclarator,
+    AssignmentExpression, AssignmentTarget, Expression, Function, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::scope::ScopeFlags;
 use std::collections::{HashMap, HashSet};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InitializationEvidence {
-    BeforeLoop,
-    ConditionalControlFlow,
-}
-
-impl InitializationEvidence {
-    #[must_use = "Use the initialization evidence when reporting the decoder association"]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::BeforeLoop => "initial_values_before_loop",
-            Self::ConditionalControlFlow => "conditional_initial_value_control_flow",
-        }
-    }
-
-    pub(super) const fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::BeforeLoop, Self::BeforeLoop) => Self::BeforeLoop,
-            _ => Self::ConditionalControlFlow,
-        }
-    }
-}
 
 const INITIAL_ROLES: [StateRole; 4] = [
     StateRole::Pending,
@@ -60,16 +36,16 @@ pub(super) fn target_matches(
     aliases: &ReceiverAliases,
     target: &AssignmentTarget<'_>,
     expected: &ResolvedPlace,
-) -> Option<InitializationEvidence> {
+) -> Option<EvidenceStrength> {
     if let Some(place) = constants.target(target)
         && place.binding == expected.0
     {
         if let Some(resolved) = constants.resolved_place(&place) {
             return (resolved == *expected).then_some(
                 if matches!(resolved.0, BindingIdentity::Dynamic(..)) {
-                    InitializationEvidence::ConditionalControlFlow
+                    EvidenceStrength::Conditional
                 } else {
-                    InitializationEvidence::BeforeLoop
+                    EvidenceStrength::Direct
                 },
             );
         }
@@ -77,12 +53,12 @@ pub(super) fn target_matches(
             (target, &expected.1)
             && constants.require_property_key(&member.expression, key)
         {
-            return Some(InitializationEvidence::ConditionalControlFlow);
+            return Some(EvidenceStrength::Conditional);
         }
     }
     aliases
         .target_may_supply(constants, target, expected)
-        .then_some(InitializationEvidence::ConditionalControlFlow)
+        .then_some(EvidenceStrength::Conditional)
 }
 
 struct InitializerScanner<'s> {
@@ -92,7 +68,7 @@ struct InitializerScanner<'s> {
     input_loop: Span,
     direct_loop: bool,
     direct_prefix: bool,
-    matched: HashMap<StateRole, InitializationEvidence>,
+    matched: HashMap<StateRole, EvidenceStrength>,
     // Exact writes with noninitial values in the straight-line prefix
     // prevent us from claiming that the prefix supplied the expected value.
     // Other control paths remain conditional.
@@ -100,54 +76,35 @@ struct InitializerScanner<'s> {
 }
 
 impl InitializerScanner<'_> {
-    fn outside_loop(&self, span: Span) -> bool {
+    const fn outside_loop(&self, span: Span) -> bool {
         span.end <= self.input_loop.start
             || (!self.direct_loop && span.start >= self.input_loop.end)
     }
 
-    fn record(
-        &mut self,
-        role: StateRole,
-        value: bool,
-        mut evidence: InitializationEvidence,
-        span: Span,
-    ) {
+    fn record(&mut self, role: StateRole, value: bool, mut evidence: EvidenceStrength, span: Span) {
         if !self.direct_prefix || span.end > self.input_loop.start {
-            evidence = InitializationEvidence::ConditionalControlFlow;
+            evidence = EvidenceStrength::Conditional;
         }
         if value {
             self.matched
                 .entry(role)
                 .and_modify(|previous| {
-                    if evidence == InitializationEvidence::BeforeLoop {
+                    if evidence == EvidenceStrength::Direct {
                         *previous = evidence;
                     }
                 })
                 .or_insert(evidence);
-            if evidence == InitializationEvidence::BeforeLoop {
+            if evidence == EvidenceStrength::Direct {
                 self.conflicting_prefix.remove(&role);
             }
-        } else if evidence == InitializationEvidence::BeforeLoop {
+        } else if evidence == EvidenceStrength::Direct {
             self.conflicting_prefix.insert(role);
         }
     }
 }
 
 impl<'a> Visit<'a> for InitializerScanner<'_> {
-    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
-    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
-
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if self.constants.budget.poll(1) {
-            walk::walk_statement(self, statement);
-        }
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.constants.budget.poll(1) {
-            walk::walk_expression(self, expression);
-        }
-    }
+    super::local_scan!('a);
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if self.outside_loop(declarator.span)
@@ -165,12 +122,7 @@ impl<'a> Visit<'a> for InitializerScanner<'_> {
                 for role in INITIAL_ROLES {
                     if self.states.get(&role) == Some(&resolved) {
                         let value = initial_value(&mut self.constants.clone(), role, initializer);
-                        self.record(
-                            role,
-                            value,
-                            InitializationEvidence::BeforeLoop,
-                            declarator.span,
-                        );
+                        self.record(role, value, EvidenceStrength::Direct, declarator.span);
                     }
                 }
             }
@@ -206,7 +158,7 @@ pub(super) fn recognize(
     aliases: &ReceiverAliases,
     states: &HashMap<StateRole, ResolvedPlace>,
     input_loop: Span,
-) -> Option<InitializationEvidence> {
+) -> Option<EvidenceStrength> {
     let body = function.body.as_ref()?;
     let direct_loop = body
         .statements
@@ -236,5 +188,5 @@ pub(super) fn recognize(
     scanner
         .matched
         .into_values()
-        .reduce(InitializationEvidence::combine)
+        .reduce(EvidenceStrength::combine)
 }

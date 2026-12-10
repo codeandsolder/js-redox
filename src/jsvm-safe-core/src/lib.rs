@@ -96,9 +96,8 @@ pub use value_eval::{
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub use base91_recovery::{
-    Base91Completion, Base91DecoderProof, Base91FinalEmissionEvidence, Base91IndexEvidence,
-    Base91InitializationEvidence, Base91InputEvidence, Base91Iteration, Base91IterationAnalysis,
-    Base91LookupEvidence, Base91RecoveryResult, Base91SourceOriginEvidence,
+    Base91Completion, Base91DecoderProof, Base91EvidenceStrength, Base91IndexEvidence,
+    Base91InputEvidence, Base91Iteration, Base91IterationAnalysis, Base91RecoveryResult,
 };
 
 #[must_use = "Use the decoded string only when decoding proves valid ASCII"]

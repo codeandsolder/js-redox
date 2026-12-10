@@ -1,8 +1,7 @@
 mod kernel;
 pub use kernel::{
-    FinalEmissionEvidence as Base91FinalEmissionEvidence, IndexEvidence as Base91IndexEvidence,
-    InitializationEvidence as Base91InitializationEvidence, InputEvidence as Base91InputEvidence,
-    LookupEvidence as Base91LookupEvidence, SourceOriginEvidence as Base91SourceOriginEvidence,
+    EvidenceStrength as Base91EvidenceStrength, IndexEvidence as Base91IndexEvidence,
+    InputEvidence as Base91InputEvidence,
 };
 
 use crate::base91::Base91Alphabet;
@@ -44,11 +43,11 @@ pub struct Base91DecoderProof {
     pub replacements: usize,
     pub iteration: usize,
     pub index_evidence: Base91IndexEvidence,
-    pub lookup_evidence: Base91LookupEvidence,
-    pub final_emission_evidence: Base91FinalEmissionEvidence,
+    pub lookup_evidence: Base91EvidenceStrength,
+    pub final_emission_evidence: Base91EvidenceStrength,
     pub input_evidence: Base91InputEvidence,
-    pub source_origin_evidence: Base91SourceOriginEvidence,
-    pub initialization_evidence: Base91InitializationEvidence,
+    pub source_origin_evidence: Base91EvidenceStrength,
+    pub initialization_evidence: Base91EvidenceStrength,
 }
 
 /// Per-pass accounting: preflight-skipped passes cannot claim rewrites.
@@ -411,11 +410,11 @@ struct DecoderCandidate {
     scope_start: usize,
     scope_end: usize,
     index_evidence: kernel::IndexEvidence,
-    lookup_evidence: kernel::LookupEvidence,
-    final_emission_evidence: kernel::FinalEmissionEvidence,
+    lookup_evidence: kernel::EvidenceStrength,
+    final_emission_evidence: kernel::EvidenceStrength,
     input_evidence: kernel::InputEvidence,
-    source_origin_evidence: kernel::SourceOriginEvidence,
-    initialization_evidence: kernel::InitializationEvidence,
+    source_origin_evidence: kernel::EvidenceStrength,
+    initialization_evidence: kernel::EvidenceStrength,
 }
 
 struct DecoderDiscoveryContext<'a> {
@@ -1596,7 +1595,7 @@ mod tests {
                 recovered
                     .decoders
                     .iter()
-                    .all(|decoder| decoder.lookup_evidence == Base91LookupEvidence::AssignedDigit)
+                    .all(|decoder| decoder.lookup_evidence == Base91EvidenceStrength::Direct)
             );
         }
         Ok(())
@@ -1639,8 +1638,7 @@ mod tests {
             recovered
                 .decoders
                 .iter()
-                .all(|decoder| decoder.initialization_evidence
-                    == Base91InitializationEvidence::BeforeLoop)
+                .all(|decoder| decoder.initialization_evidence == Base91EvidenceStrength::Direct)
         );
         for invalid in [
             source.replace("let v=-1, b=0", "let v=0, b=0"),
@@ -1763,11 +1761,8 @@ mod tests {
             "const text=''+(s||''); for (const ch of text)",
         );
         for (valid, evidence) in [
-            (&source, Base91SourceOriginEvidence::DirectFormal),
-            (
-                &normalized,
-                Base91SourceOriginEvidence::ConditionalArgumentFlow,
-            ),
+            (&source, Base91EvidenceStrength::Direct),
+            (&normalized, Base91EvidenceStrength::Conditional),
         ] {
             let recovered = recover_fixture(valid)?;
             assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
@@ -1828,8 +1823,7 @@ mod tests {
             recovered
                 .decoders
                 .iter()
-                .all(|decoder| decoder.final_emission_evidence
-                    == Base91FinalEmissionEvidence::Guarded)
+                .all(|decoder| decoder.final_emission_evidence == Base91EvidenceStrength::Direct)
         );
         Ok(())
     }
