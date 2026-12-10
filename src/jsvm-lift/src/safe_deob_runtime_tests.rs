@@ -3501,7 +3501,7 @@ console.log(JSON.stringify([run(false), run(true)]));
         &budget("if-guard-binary-left-sequence-runtime"),
     )?;
     assert!(
-        count(&result.report, "if_guard_binary_left_sequence_lowering") >= 1,
+        count(&result.report, "if_guard_sequence_lowering") >= 1,
         "{:?}",
         result.report.transforms
     );
@@ -3545,7 +3545,7 @@ console.log(JSON.stringify([execute(false), execute(true)]));
         &budget("if-guard-member-prefix-runtime"),
     )?;
     assert!(
-        count(&result.report, "if_guard_member_prefix_lowering") >= 1,
+        count(&result.report, "if_guard_sequence_lowering") >= 1,
         "{:?}",
         result.report.transforms
     );
@@ -3602,7 +3602,7 @@ console.log(JSON.stringify(run(false)));
         &budget("member-object-sequence-runtime"),
     )?;
     assert!(
-        count(&result.report, "member_object_sequence_lowering") >= 2,
+        count(&result.report, "expression_prefix_lowering") >= 2,
         "{:?}",
         result.report.transforms
     );

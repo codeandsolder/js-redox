@@ -594,13 +594,7 @@ pub fn inert_literal_facts(expr: &Expression<'_>) -> Option<ResultFacts> {
         Expression::TemplateLiteral(template) => template
             .expressions
             .iter()
-            .all(|expression| {
-                inert_literal_facts(expression).is_some_and(|facts| {
-                    facts
-                        .types
-                        .subset_of(ResultTypes::ORDINARY_PRIMITIVE.union(ResultTypes::BIGINT))
-                })
-            })
+            .all(inert_primitive_string_conversion)
             .then_some(ResultFacts::of_type(ResultTypes::STRING)),
         Expression::ArrayExpression(array) => array
             .elements
@@ -719,18 +713,27 @@ fn logical_literal_facts(logical: &LogicalExpression<'_>) -> Option<ResultFacts>
     }
 }
 
+/// No observable evaluation or user-defined primitive/string coercion.
+pub fn inert_primitive_string_conversion(expression: &Expression<'_>) -> bool {
+    inert_literal_facts(expression).is_some_and(|facts| {
+        facts
+            .types
+            .subset_of(ResultTypes::ORDINARY_PRIMITIVE.union(ResultTypes::BIGINT))
+    })
+}
+
 /// Constructing a property of a fresh ordinary object does not invoke
 /// inherited setters. Computed keys must be primitive to avoid user-defined
 /// `ToPrimitive`; spread can invoke arbitrary getters and is not covered.
-fn inert_object_property(property: &ObjectPropertyKind<'_>) -> bool {
+pub fn inert_object_property(property: &ObjectPropertyKind<'_>) -> bool {
     let Some(key) = property.key() else {
         return false;
     };
-    if let Some(expression) = key.as_expression() {
-        let primitive = ResultTypes::ORDINARY_PRIMITIVE.union(ResultTypes::BIGINT);
-        if !inert_literal_facts(expression).is_some_and(|facts| facts.types.subset_of(primitive)) {
-            return false;
-        }
+    if key
+        .as_expression()
+        .is_some_and(|expression| !inert_primitive_string_conversion(expression))
+    {
+        return false;
     }
     match property {
         ObjectPropertyKind::ObjectProperty(property) => inert_literal_value(&property.value),
@@ -740,7 +743,7 @@ fn inert_object_property(property: &ObjectPropertyKind<'_>) -> bool {
     }
 }
 
-fn inert_array_element(element: &ArrayExpressionElement<'_>) -> bool {
+pub fn inert_array_element(element: &ArrayExpressionElement<'_>) -> bool {
     match element {
         ArrayExpressionElement::Elision(_) => true,
         ArrayExpressionElement::SpreadElement(_) => false,

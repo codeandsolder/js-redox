@@ -467,19 +467,19 @@ Helper files are navigation views, not independently runnable modules.
 The original enclosing source remains available because captured variables,
 later reassignments, and top-level side effects can change their behavior.
 
-The safe static statement pass also separates a comma-expression prefix
-used as the **object of a property-assignment target**, when that entire
-assignment occupies a sibling statement slot inside a function or existing
-block. For example, `((setup(), object).field = value)` may become
-`(setup()); (object).field = value`: every prefix still performs GetValue
-before the property reference is created, and the original assignment RHS,
-computed property key, receiver and anonymous-function name inference stay
-in their original evaluation positions. The rewrite never adds an inner
-lexical block, applies to unbraced conditional/loop/label bodies or alters
-script/eval completion values. Ambiguous operand comments and nested
-assignments without a safe statement slot remain untouched. The
-`member_object_sequence_lowering` counter records these semantic rewrites,
-distinct from whitespace-only `expression-layouts/` navigation views.
+The shared first-observable operand proof also separates guaranteed
+comma prefixes in expression statements. For example,
+`((setup(), object).field = value)` becomes
+`(setup()); ((object).field = value);`. Each prefix still performs GetValue
+before the same property reference is created. The original assignment RHS,
+computed key, receiver and anonymous-function name inference remain in
+their evaluation positions. The proof also handles call and member reads,
+inert preceding operands, and selected literal branches. It emits directly
+in an existing statement list, or retains single-body grammar with a block.
+The residual expression supplies the original script/eval completion;
+ambiguous comment boundaries and effects behind observable evaluation
+remain untouched. The `expression_prefix_lowering` counter records these
+semantic rewrites, distinct from whitespace-only navigation views.
 
 Nested property assignments use a separate
 `member_target_comma_reassociation` pass: `((prepare(), object).field = rhs)`
@@ -495,27 +495,19 @@ sequence are not moved. This semantic pass can expose initialization
 effects within heavily nested RHS expressions, including Knitsail's
 `Hm` initializer, without hoisting across the enclosing target lookup.
 
-An analogous `if_guard_member_prefix_lowering` pass handles a comma
-sequence in a property object that is **guaranteed to be evaluated first**
-within a function/block sibling `if` test. For example,
-`if (((prepare(), object).length < bound)) {...}` can evaluate
-`(prepare());` before the same comparison using `(object).length`.
-Only the test's unconditional leftmost evaluation path is eligible:
-binary/logical left operands, conditional tests, unary operands and
-nonoptional property objects. Guarded branches, right operands, call
-callees, computed keys, optional chains and ambiguous inter-operand
-comments cannot be hoisted. The property access and branch bodies keep their
-original evaluation context. In source-tree mode, captured source and the
-protected executable are stored independently of rewritten helper views.
-
-The related `if_guard_binary_left_sequence_lowering` extracts a comma
-prefix which is the **entire first operand of a binary expression** in
-a sibling `if` test. Unlike a comma on the comparison's right, these
-effects are unconditionally evaluated before the second operand.
-The original second operand, getter order and branch semantics
-remain intact; only a syntactically first sequence with unambiguous
-comment boundaries is eligible. This exposes initializer effects
-hidden inside comparisons without guessing assigned values.
+The shared `if_guard_sequence_lowering` proof extracts comma prefixes
+from a sibling if guard's first potentially observable evaluation edge.
+For example, `if (((prepare(), object).length < bound)) {...}` evaluates
+`(prepare());` before the same comparison using `(object).length`. It also
+handles reference-sensitive callees, unary and optional-chain operands,
+computed keys in fresh object literals, and later array elements or template
+substitutions preceded only by inert evaluations. Reference and anonymous
+definition name inference barriers are retained where needed. It never
+moves effects across an observable reference, iterator operation, coercion,
+or conditionally evaluated branch, and preserves AST comment ownership.
+The same operand proof serves return, throw and concise arrow recovery;
+none of these transformations introduces temporary bindings. The original
+if branches, lexical context and normal/jump completion are preserved.
 
 The new if_binary_rhs_effect_lifting pass recovers comma effects on the
 **right** side of nested binary comparisons, where hoisting without

@@ -75,15 +75,15 @@ const BASES: &[(&str, &str)] = &[
         "choice?(emit('yes',2),-0):(emit('no',3),void 0);",
     ),
     (
-        "if_test_sequence_lowering",
+        "if_guard_sequence_lowering",
         "if((emit('test',0),choice)){emit('body',2);}",
     ),
     (
-        "if_guard_binary_left_sequence_lowering",
+        "if_guard_sequence_lowering",
         "if((emit('left',0),choice)===true){emit('body',2);}",
     ),
     (
-        "if_guard_member_prefix_lowering",
+        "if_guard_sequence_lowering",
         "if((emit('object',0),{ value: choice }).value){emit('body',2);}",
     ),
     (
@@ -95,7 +95,7 @@ const BASES: &[(&str, &str)] = &[
         "{let q=0;q=choice?(emit('yes',2),4):(emit('no',3),5);}",
     ),
     (
-        "member_object_sequence_lowering",
+        "expression_prefix_lowering",
         "{let obj={};(emit('object',0),obj).value=emit('assigned',7);}",
     ),
     ("empty_iife_eliminated", "(function(){})(emit('arg',9));"),
@@ -194,6 +194,62 @@ const BASES: &[(&str, &str)] = &[
     (
         "effect_statement_lowering",
         "let q=0;(q=(emit('before',choice),emit('assigned',-0)));",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if((emit('prefix',choice),emit)('test',choice))emit('yes',-0);else emit('no',0);",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if([1,(emit('prefix',choice),choice)][1])emit('yes',-0);else emit('no',0);",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if(({a:1,b:(emit('prefix',choice),choice)}).b)emit('yes',-0);else emit('no',0);",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if(1+(emit('prefix',choice),choice)>1)emit('yes',-0);else emit('no',0);",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let obj={m(){'use strict';emit('receiver',this===undefined);return -0;}};(emit('prefix',choice),obj.m)();",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let obj={m(){emit('receiver',this===obj);return -0;}};(emit('prefix',choice),obj).m();",
+    ),
+    (
+        "expression_prefix_lowering",
+        "function f(){let local=7;(emit('prefix',choice),eval)('typeof local');}f();",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let obj={x:7};delete (emit('prefix',choice),obj.x);emit('retained',obj.x);",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let obj={tag(){'use strict';emit('receiver',this===undefined);return -0;}};(emit('prefix',choice),obj.tag)`tag`;",
+    ),
+    (
+        "expression_prefix_lowering",
+        "if(choice) ((a,b)=>b)(1,(emit('arg',choice),-0));else emit('other',0);",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let i=0;while(i++<2) ({x:7})[(emit('key',i),'x')];",
+    ),
+    (
+        "expression_prefix_lowering",
+        "17;try{null[(emit('key',choice),'x')];}catch(e){emit('caught',e.name);}",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let obj={get x(){emit('get',choice);return 1;},set x(v){emit('set',v);}};(emit('prefix',choice),obj).x+=emit('rhs',2);",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let obj={x:0};(emit('prefix',choice),obj).x=emit('assigned',-0);",
     ),
 ];
 
