@@ -2680,9 +2680,15 @@ mod tests {
     #[test]
     fn non_inert_array_truthiness_keeps_observable_effects_and_tdz_reads() {
         for (source, required) in [
-            ("function f(log){let n=0;while(![log.push('tick')]==0){if(++n==2)break;}return log;}", "log.push('tick')"),
+            (
+                "function f(log){let n=0;while(![log.push('tick')]==0){if(++n==2)break;}return log;}",
+                "log.push('tick')",
+            ),
             ("function f(iter){while(![...iter]==0){break;}}", "...iter"),
-            ("function f(){try{while(![later]==0){break;}}catch(e){return e.name;}let later=1;}", "[later]"),
+            (
+                "function f(){try{while(![later]==0){break;}}catch(e){return e.name;}let later=1;}",
+                "[later]",
+            ),
         ] {
             let result = deobfuscate(source, 12);
             let output = result.map_or_else(|| source.to_owned(), |result| result.source);

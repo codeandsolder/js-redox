@@ -413,22 +413,14 @@ impl ResultTypes {
     /// result to refine, so retain the numeric domain.
     pub const fn numeric_result(self) -> Self {
         let types = self.numeric_conversion();
-        if types.0 == 0 {
-            Self::NUMERIC
-        } else {
-            types
-        }
+        if types.0 == 0 { Self::NUMERIC } else { types }
     }
 
     pub const fn numeric_pair(self, other: Self) -> Self {
         let types = self
             .numeric_conversion()
             .intersection(other.numeric_conversion());
-        if types.0 == 0 {
-            Self::NUMERIC
-        } else {
-            types
-        }
+        if types.0 == 0 { Self::NUMERIC } else { types }
     }
 
     /// Addition first performs `ToPrimitive`, then either string concatenation
@@ -1012,7 +1004,7 @@ mod tests {
 
     #[test]
     fn legacy_falsy_reference_is_not_nullish_or_undefined() {
-        use super::{logical_evaluates_right, ResultFacts, ResultTypes};
+        use super::{ResultFacts, ResultTypes, logical_evaluates_right};
         // Web compatibility: document.all is an object with exceptional
         // ToBoolean and typeof behavior, not an actual undefined value.
         let legacy = ResultFacts::of_type(ResultTypes::HTMLDDA);

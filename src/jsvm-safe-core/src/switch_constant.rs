@@ -3,7 +3,7 @@
 
 use crate::{effectful_constant, fragment, value_eval::eval};
 use oxc_ast::ast::{Statement, SwitchStatement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
 /// A discarded switch arm can still declare bindings for the entire switch or
@@ -372,8 +372,8 @@ mod tests {
     }
 
     #[test]
-    fn restructures_boolean_switch_with_reversed_cases_fallthrough_and_callbacks(
-    ) -> Result<(), BudgetExceeded> {
+    fn restructures_boolean_switch_with_reversed_cases_fallthrough_and_callbacks()
+    -> Result<(), BudgetExceeded> {
         let source = r#"
             function f(value, events) {
                 switch (!(value === 3)) {
@@ -404,8 +404,8 @@ mod tests {
     }
 
     #[test]
-    fn retains_switch_when_boolean_rewrite_cannot_preserve_bindings_or_breaks(
-    ) -> Result<(), BudgetExceeded> {
+    fn retains_switch_when_boolean_rewrite_cannot_preserve_bindings_or_breaks()
+    -> Result<(), BudgetExceeded> {
         for source in [
             "function f(v){switch(!v){case true:var x=1;break;case false: return typeof x;}}",
             "function f(v){switch(!v){case true:let x=1;break;case false: return 2;}}",
@@ -421,8 +421,8 @@ mod tests {
     }
 
     #[test]
-    fn dynamically_evaluated_case_after_known_boolean_case_preserves_order(
-    ) -> Result<(), BudgetExceeded> {
+    fn dynamically_evaluated_case_after_known_boolean_case_preserves_order()
+    -> Result<(), BudgetExceeded> {
         let source = r#"
             function f(flag, log) {
                 switch (!flag) {
@@ -448,8 +448,8 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_first_case_stays_a_switch_without_a_proven_branch_partition(
-    ) -> Result<(), BudgetExceeded> {
+    fn dynamic_first_case_stays_a_switch_without_a_proven_branch_partition()
+    -> Result<(), BudgetExceeded> {
         let source = r#"
             function f(flag, log) {
                 switch (!flag) {
@@ -464,8 +464,8 @@ mod tests {
     }
 
     #[test]
-    fn known_effectful_case_label_preserves_evaluation_and_avoids_body_duplication(
-    ) -> Result<(), BudgetExceeded> {
+    fn known_effectful_case_label_preserves_evaluation_and_avoids_body_duplication()
+    -> Result<(), BudgetExceeded> {
         let source = r#"
             function f(flag, events) {
                 switch (!(flag == 1)) {
@@ -497,8 +497,8 @@ mod tests {
     }
 
     #[test]
-    fn effectful_boolean_case_handles_default_position_and_sequence_effects(
-    ) -> Result<(), BudgetExceeded> {
+    fn effectful_boolean_case_handles_default_position_and_sequence_effects()
+    -> Result<(), BudgetExceeded> {
         let source = r#"
             function f(flag, events) {
                 switch (!flag) {
@@ -523,8 +523,8 @@ mod tests {
     }
 
     #[test]
-    fn effectful_result_proof_does_not_merge_positive_and_negative_zero(
-    ) -> Result<(), BudgetExceeded> {
+    fn effectful_result_proof_does_not_merge_positive_and_negative_zero()
+    -> Result<(), BudgetExceeded> {
         let source = r#"
             function f(flag, events) {
                 switch (!flag) {
