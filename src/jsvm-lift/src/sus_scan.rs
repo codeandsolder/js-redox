@@ -22,13 +22,16 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 use crate::structural_signals::{self as structures, apiish_name};
-use work_budget::WorkBudget;
+use work_budget::{BudgetPoller, WorkBudget};
+
+mod clustering;
+use clustering::{cluster_signals, normalize_signals};
 
 #[derive(Debug, Clone)]
 pub struct SusScanOptions {
@@ -184,6 +187,7 @@ struct Collector<'s> {
     decoder_candidates: structures::DecoderCandidates,
     selector_candidates: structures::SelectorCandidates,
     signals: Vec<RawSignal>,
+    poller: BudgetPoller,
 }
 
 impl Collector<'_> {
@@ -728,6 +732,12 @@ impl Collector<'_> {
 }
 
 impl<'a> Visit<'a> for Collector<'_> {
+    fn visit_statement(&mut self, statement: &oxc_ast::ast::Statement<'a>) {
+        if self.poller.poll(1) {
+            walk::walk_statement(self, statement);
+        }
+    }
+
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         self.record_structural_function(it);
         self.decoder_candidates
@@ -755,6 +765,9 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_expression(&mut self, it: &Expression<'a>) {
+        if !self.poller.poll(1) {
+            return;
+        }
         match it {
             Expression::StringLiteral(value) => {
                 if let Some(text) = value.value.as_str() {
@@ -1105,239 +1118,6 @@ fn is_actionable_signal(kind: &str) -> bool {
             | "string_timer_call"
     )
 }
-fn normalize_signals(raw: Vec<RawSignal>) -> Vec<RawSignal> {
-    // Left-associative string concatenation is represented as nested BinaryExpression
-    // nodes. Without normalization, one ordinary long expression such as
-    // `a + b + c + ...` produces O(n) overlapping string_plus_chain signals and can
-    // dominate a cluster by itself. Keep only the outermost chain for each contained
-    // region; its weight/detail already encode the operand count.
-    let mut order = (0..raw.len()).collect::<Vec<_>>();
-    order.sort_by_key(|&index| {
-        let signal = &raw[index];
-        (signal.start, std::cmp::Reverse(signal.end))
-    });
-
-    let mut keep = vec![true; raw.len()];
-    let mut outer_string_chains: Vec<(u32, u32)> = Vec::new();
-    for index in order {
-        let signal = &raw[index];
-        if signal.kind != "string_plus_chain" {
-            continue;
-        }
-        if outer_string_chains
-            .iter()
-            .any(|&(start, end)| start <= signal.start && end >= signal.end)
-        {
-            keep[index] = false;
-            continue;
-        }
-        outer_string_chains.push((signal.start, signal.end));
-    }
-
-    raw.into_iter()
-        .enumerate()
-        .filter_map(|(index, signal)| keep[index].then_some(signal))
-        .collect()
-}
-
-#[derive(Debug, Clone)]
-struct ClusterCandidate {
-    score: u32,
-    density_per_kib: f64,
-    start: u32,
-    end: u32,
-    left: usize,
-    right: usize,
-}
-
-fn score_cluster_candidates(
-    signals: &[RawSignal],
-    window_bytes: usize,
-    min_score: u32,
-    min_signals: usize,
-) -> Vec<ClusterCandidate> {
-    let mut candidates = Vec::with_capacity(signals.len().min(4096));
-    let mut right = 0usize;
-    let mut weight_sum = 0u32;
-    let mut kind_counts: HashMap<&'static str, usize> = HashMap::new();
-    let mut subject_counts: HashMap<String, usize> = HashMap::new();
-
-    for left in 0..signals.len() {
-        if right < left {
-            right = left;
-        }
-        while right < signals.len()
-            && signals[right].start.saturating_sub(signals[left].start) as usize <= window_bytes
-        {
-            let signal = &signals[right];
-            weight_sum += signal.weight;
-            *kind_counts.entry(signal.kind).or_default() += 1;
-            if let Some(subject) = &signal.subject {
-                *subject_counts.entry(subject.clone()).or_default() += 1;
-            }
-            right += 1;
-        }
-
-        let count = right.saturating_sub(left);
-        if count >= min_signals || weight_sum >= min_score {
-            let repeated_bonus = subject_counts
-                .values()
-                .filter(|&&count| count >= 3)
-                .map(|&count| 3_u32.saturating_add(saturating_u32(count.saturating_sub(3))))
-                .sum::<u32>();
-            let mut score = weight_sum
-                .saturating_add(
-                    saturating_u32(kind_counts.len().saturating_sub(1)).saturating_mul(2),
-                )
-                .saturating_add(repeated_bonus);
-            let start = signals[left].start;
-            let end = signals[right - 1].end;
-            let span = end.saturating_sub(start).max(1);
-            if span as usize <= window_bytes / 4 {
-                score += 3;
-            } else if span as usize <= window_bytes / 2 {
-                score += 1;
-            }
-            if score >= min_score {
-                candidates.push(ClusterCandidate {
-                    score,
-                    density_per_kib: f64::from(score) * 1024.0 / f64::from(span),
-                    start,
-                    end,
-                    left,
-                    right,
-                });
-            }
-        }
-
-        if left < right {
-            let signal = &signals[left];
-            weight_sum = weight_sum.saturating_sub(signal.weight);
-            if let Some(count) = kind_counts.get_mut(signal.kind) {
-                *count -= 1;
-                if *count == 0 {
-                    kind_counts.remove(signal.kind);
-                }
-            }
-            if let Some(subject) = &signal.subject
-                && let Some(count) = subject_counts.get_mut(subject)
-            {
-                *count -= 1;
-                if *count == 0 {
-                    subject_counts.remove(subject);
-                }
-            }
-        }
-    }
-    candidates
-}
-
-fn suppress_overlapping_candidates(
-    mut candidates: Vec<ClusterCandidate>,
-    max_clusters: usize,
-) -> Vec<ClusterCandidate> {
-    candidates.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.density_per_kib.total_cmp(&a.density_per_kib))
-            .then_with(|| a.start.cmp(&b.start))
-    });
-    let mut selected: Vec<ClusterCandidate> = Vec::with_capacity(max_clusters);
-    'candidate: for candidate in candidates {
-        for existing in &selected {
-            let overlap_start = candidate.start.max(existing.start);
-            let overlap_end = candidate.end.min(existing.end);
-            let overlap = overlap_end.saturating_sub(overlap_start);
-            let shorter = candidate
-                .end
-                .saturating_sub(candidate.start)
-                .min(existing.end.saturating_sub(existing.start))
-                .max(1);
-            if overlap * 100 >= shorter * 60 {
-                continue 'candidate;
-            }
-        }
-        selected.push(candidate);
-        if selected.len() >= max_clusters {
-            break;
-        }
-    }
-    selected
-}
-
-fn materialize_clusters(
-    source: &str,
-    signals: &[RawSignal],
-    candidates: Vec<ClusterCandidate>,
-    lines: &SourceLineIndex,
-) -> Vec<SusCluster> {
-    let mut selected = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let window = &signals[candidate.left..candidate.right];
-        let mut kinds = BTreeMap::new();
-        let mut repeated_counts: HashMap<String, usize> = HashMap::new();
-        for signal in window {
-            *kinds.entry(signal.kind.to_string()).or_default() += 1;
-            if let Some(subject) = &signal.subject {
-                *repeated_counts.entry(subject.clone()).or_default() += 1;
-            }
-        }
-        let mut repeated_subjects = repeated_counts
-            .into_iter()
-            .filter(|(_, count)| *count >= 3)
-            .map(|(subject, count)| RepeatedSubject { subject, count })
-            .collect::<Vec<_>>();
-        repeated_subjects.sort_by(|a, b| {
-            b.count
-                .cmp(&a.count)
-                .then_with(|| a.subject.cmp(&b.subject))
-        });
-        selected.push(SusCluster {
-            score: candidate.score,
-            density_per_kib: candidate.density_per_kib,
-            start: candidate.start,
-            end: candidate.end,
-            start_line: lines.byte_line_column(candidate.start as usize).0,
-            end_line: lines
-                .byte_line_column(candidate.end.saturating_sub(1) as usize)
-                .0,
-            signal_count: window.len(),
-            kinds,
-            repeated_subjects,
-            signals: window
-                .iter()
-                .map(|signal| materialize_signal(signal, lines))
-                .collect(),
-            snippet: compact_snippet(source, candidate.start as usize, candidate.end as usize),
-        });
-    }
-    selected.sort_by_key(|cluster| std::cmp::Reverse(cluster.score));
-    selected
-}
-
-fn cluster_signals(
-    source: &str,
-    raw: &[RawSignal],
-    options: &SusScanOptions,
-    lines: &SourceLineIndex,
-) -> Vec<SusCluster> {
-    let SusScanOptions {
-        window_bytes,
-        min_score,
-        min_signals,
-        max_clusters,
-        ..
-    } = *options;
-    if raw.is_empty() || max_clusters == 0 {
-        return Vec::new();
-    }
-    let mut signals = raw.to_vec();
-    signals.sort_by_key(|signal| (signal.start, signal.end));
-    let candidates = score_cluster_candidates(&signals, window_bytes, min_score, min_signals);
-    let selected = suppress_overlapping_candidates(candidates, max_clusters);
-    materialize_clusters(source, &signals, selected, lines)
-}
-
 fn overlaps_opaque_span(signal: &RawSignal, opaque_spans: &[SusOpaqueParseSpan]) -> bool {
     opaque_spans
         .iter()
@@ -1376,15 +1156,17 @@ fn analyze_program(
         decoder_candidates: structures::DecoderCandidates::default(),
         selector_candidates: structures::SelectorCandidates::default(),
         signals: Vec::new(),
+        poller: BudgetPoller::new(budget, 256),
     };
     if !fatal_error {
         collector.visit_program(program);
-        budget.checkpoint()?;
+        collector.poller.finish()?;
         for signal in structures::semantic_structural_signals(
             program,
             &collector.decoder_candidates,
             &collector.selector_candidates,
-        ) {
+            budget,
+        )? {
             collector.push(
                 signal.kind,
                 signal.weight,
@@ -1401,13 +1183,13 @@ fn analyze_program(
     }
 
     budget.checkpoint()?;
-    let signals = normalize_signals(collector.signals);
+    let signals = normalize_signals(collector.signals, budget)?;
     let mut signal_kinds = BTreeMap::new();
     for signal in &signals {
         *signal_kinds.entry(signal.kind.to_string()).or_default() += 1;
     }
     let lines = SourceLineIndex::new(source);
-    let clusters = cluster_signals(source, &signals, options, &lines);
+    let clusters = cluster_signals(source, &signals, options, &lines, budget)?;
     budget.checkpoint()?;
     let top_score = clusters.first().map_or(0, |cluster| cluster.score);
     let actionable_signals = signals
@@ -1421,7 +1203,8 @@ fn analyze_program(
             .entry(signal.kind.to_string())
             .or_default() += 1;
     }
-    let actionable_clusters = cluster_signals(source, &actionable_signals, options, &lines);
+    let actionable_clusters =
+        cluster_signals(source, &actionable_signals, options, &lines, budget)?;
     let actionable_top_score = actionable_clusters
         .first()
         .map_or(0, |cluster| cluster.score);
