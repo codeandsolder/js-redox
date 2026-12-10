@@ -769,7 +769,7 @@ mod tests {
     fn rewritten(input: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(input, 12, &WorkBudget::unlimited("statement-lowering"))?
-                .map_or_else(|| input.to_owned(), |result| result.source),
+                .map_or_else(|_| input.to_owned(), |result| result.source),
         )
     }
 
@@ -782,7 +782,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("script-completion-dead"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             lowered
                 .transforms
@@ -804,7 +804,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("script-completion-live"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert_eq!(
             preserved.transforms.get("effect_statement_lowering"),
             Some(&1),
@@ -823,7 +823,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-if-completion-dead"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result
                 .transforms
@@ -839,7 +839,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-if-completion-live"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result.transforms.contains_key("if_test_sequence_lowering"),
             "{:?}: {}",
@@ -853,7 +853,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-assignment-completion-dead"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result
                 .transforms
@@ -869,7 +869,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-assignment-completion-live"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result
                 .transforms
@@ -963,7 +963,7 @@ mod tests {
                 16,
                 &WorkBudget::unlimited("live-statement-lowering"),
             )?
-            .unwrap_or_else(|| unreachable!());
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert_eq!(
                 result.transforms.contains_key(kind),
                 expected,
@@ -1062,8 +1062,7 @@ try {
 
         let mut lowered = 0;
         for &source in LIVE_COMPLETION_FIXTURES {
-            let result = deobfuscate(source, 16, &WorkBudget::unlimited("script-eval-oracle"))?
-                .ok_or_else(|| std::io::Error::other("valid input must produce recovery"))?;
+            let result = deobfuscate(source, 16, &WorkBudget::unlimited("script-eval-oracle"))??;
             lowered += result
                 .transforms
                 .get("effect_statement_lowering")

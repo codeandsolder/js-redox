@@ -1035,7 +1035,7 @@ fn normalized_initializer_proof(
     budget: &WorkBudget,
 ) -> Result<Option<NormalizedInitializerProof>, BudgetExceeded> {
     budget.checkpoint()?;
-    let Some(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
+    let Ok(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
         return Ok(None);
     };
     let jsvm_safe_core::SafeTransformOutcome::Validated { source_type, .. } = normalized.outcome

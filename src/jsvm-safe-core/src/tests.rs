@@ -1,9 +1,10 @@
 use super::{
-    SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, SafeTransformResult,
-    StaticDecoderRecoveryResult, StaticStringExposureResult, deobfuscate as deobfuscate_budgeted,
+    SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, SafeTransformRejection,
+    SafeTransformResult, StaticDecoderRecoveryResult, StaticStringExposureResult,
+    deobfuscate as deobfuscate_budgeted,
     deobfuscate_with_source_mode as deobfuscate_with_source_mode_budgeted,
     expose_static_strings as expose_static_strings_budgeted,
-    recover_static_decoders as recover_static_decoders_budgeted, safe_source_rejection,
+    recover_static_decoders as recover_static_decoders_budgeted,
 };
 
 use work_budget::WorkBudget;
@@ -14,8 +15,8 @@ fn test_budget() -> WorkBudget {
 
 fn deobfuscate(source: &str, max_iterations: usize) -> Option<SafeTransformResult> {
     deobfuscate_budgeted(source, max_iterations, &test_budget())
+        .unwrap_or_else(|error| unreachable!("{error}"))
         .ok()
-        .flatten()
 }
 
 fn deobfuscate_with_source_mode(
@@ -24,8 +25,8 @@ fn deobfuscate_with_source_mode(
     source_mode: SafeSourceMode,
 ) -> Option<SafeTransformResult> {
     deobfuscate_with_source_mode_budgeted(source, max_iterations, source_mode, &test_budget())
+        .unwrap_or_else(|error| unreachable!("{error}"))
         .ok()
-        .flatten()
 }
 
 fn recover_static_decoders(
@@ -5077,10 +5078,10 @@ fn computed_property_rewrite_parenthesizes_numeric_receiver() {
     let result = result.unwrap_or_else(|| unreachable!());
     assert_eq!(result.source, r"sink((1).fetchLater, (1.5).toString);");
     assert_eq!(result.transforms.get("computed_property"), Some(&2));
-    assert_eq!(
-        safe_source_rejection(&result.source, SafeSourceMode::Auto),
-        None
-    );
+    assert!(matches!(
+        deobfuscate_budgeted(&result.source, 0, &test_budget()),
+        Ok(Ok(_))
+    ));
 }
 
 #[test]
@@ -6888,23 +6889,33 @@ fn semantic_rewrites_precede_presentation_on_shared_source_snapshot() {
 
 #[test]
 fn safe_source_rejection_distinguishes_dynamic_scope_from_parse_failure() {
-    assert_eq!(
-        safe_source_rejection("with (scope) { value; }", SafeSourceMode::CommonJs),
-        Some(SafeSourceRejection::DynamicWithScope)
-    );
-    assert_eq!(
-        safe_source_rejection("(1 + 2) = 3;", SafeSourceMode::CommonJs),
-        Some(SafeSourceRejection::ParseFailure)
-    );
-    assert_eq!(
-        safe_source_rejection("const value = 1;", SafeSourceMode::CommonJs),
-        None
-    );
+    for (source, reason) in [
+        (
+            "with (scope) { value; }",
+            SafeSourceRejection::DynamicWithScope,
+        ),
+        ("(1 + 2) = 3;", SafeSourceRejection::ParseFailure),
+    ] {
+        let result = deobfuscate_with_source_mode_budgeted(
+            source,
+            0,
+            SafeSourceMode::CommonJs,
+            &test_budget(),
+        );
+        assert!(
+            matches!(result, Ok(Err(SafeTransformRejection::Source(rejection))) if rejection == reason)
+        );
+    }
+    assert!(matches!(
+        deobfuscate_with_source_mode_budgeted(
+            "const value = 1;",
+            0,
+            SafeSourceMode::CommonJs,
+            &test_budget()
+        ),
+        Ok(Ok(_))
+    ));
     let legacy = "function target() {} target() = 1;";
-    assert_eq!(
-        safe_source_rejection(legacy, SafeSourceMode::CommonJs),
-        None
-    );
     let result = deobfuscate_with_source_mode(legacy, 16, SafeSourceMode::CommonJs);
     assert!(
         result.is_some(),

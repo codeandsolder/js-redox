@@ -1,10 +1,10 @@
-use super::{SafeSourceMode, deobfuscate, safe_source_rejection};
+use super::deobfuscate;
 use work_budget::WorkBudget;
 
 fn checked(source: &str) -> super::SafeTransformResult {
     let result = deobfuscate(source, 16, &WorkBudget::unlimited("fixture-regression"))
         .ok()
-        .flatten();
+        .and_then(Result::ok);
     assert!(
         result.is_some(),
         "fixture should be accepted by safe deobfuscation"
@@ -12,9 +12,15 @@ fn checked(source: &str) -> super::SafeTransformResult {
     let Some(result) = result else {
         unreachable!();
     };
-    assert_eq!(
-        safe_source_rejection(&result.source, SafeSourceMode::Auto),
-        None,
+    assert!(
+        matches!(
+            deobfuscate(
+                &result.source,
+                0,
+                &WorkBudget::unlimited("validate-fixture-output")
+            ),
+            Ok(Ok(_))
+        ),
         "transformed fixture must remain parser-valid"
     );
     result

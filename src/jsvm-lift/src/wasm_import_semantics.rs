@@ -844,7 +844,7 @@ fn collect_proof_normalized_handler_semantics(
     source: &str,
     budget: &WorkBudget,
 ) -> Result<Vec<WasmImportHandlerShape>, BudgetExceeded> {
-    let Some(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
+    let Ok(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
         return Ok(Vec::new());
     };
     let jsvm_safe_core::SafeTransformOutcome::Validated { source_type, .. } = normalized.outcome

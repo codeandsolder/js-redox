@@ -268,8 +268,7 @@ fn recover(fixture: &Fixture) -> Result<SafeTransformResult, Box<dyn std::error:
         fixture.source,
         12,
         &WorkBudget::unlimited("exception-entry-fixture"),
-    )?
-    .ok_or("valid fixture rejected")?;
+    )??;
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, &output.source, SourceType::cjs());
     assert!(!parsed.fatal_error, "{}", output.source);

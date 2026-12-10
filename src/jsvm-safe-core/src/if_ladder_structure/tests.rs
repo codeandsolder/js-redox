@@ -28,8 +28,7 @@ seen.join('|');";
         source,
         12,
         &WorkBudget::unlimited("signed-zero-state-original-expression"),
-    )?
-    .ok_or_else(|| std::io::Error::other("valid source did not recover"))?;
+    )??;
     assert!(
         recovered
             .transforms
@@ -127,8 +126,7 @@ try {
                     &source,
                     12,
                     &WorkBudget::unlimited("composed-dispatcher-completion-matrix"),
-                )?
-                .ok_or_else(|| std::io::Error::other("valid JS must recover"))?;
+                )??;
                 transformations += recovered
                     .transforms
                     .get("if_ladder_structured")
@@ -189,9 +187,10 @@ try{
 }
 ";
     for (source, negative) in sources {
-        let recovered =
-            deobfuscate(source, 12, &WorkBudget::unlimited("signed-zero-loop-exit"))?
-                .ok_or_else(|| std::io::Error::other("valid signed-zero loop must recover"))?;
+        let recovered = deobfuscate(source, 12, &WorkBudget::unlimited("signed-zero-loop-exit"))?
+            .map_err(|_rejection| {
+            std::io::Error::other("valid signed-zero loop must recover")
+        })?;
         assert!(
             recovered
                 .transforms
@@ -643,7 +642,7 @@ fn reaches_shared_graph_nodes_through_while_initializer_proof() {
             }
         "#;
     let result = deobfuscate(source, 12, &WorkBudget::unlimited("shared-dag-while"));
-    let recovered = result.ok().flatten();
+    let recovered = result.ok().and_then(Result::ok);
     assert!(
         recovered
             .as_ref()
@@ -701,7 +700,7 @@ fn finds_simple_reducible_loops_and_preserves_effectful_test() {
     assert!(!parse_program(&allocator, &restored, SourceType::cjs()).fatal_error);
     let result = deobfuscate(original, 4, &WorkBudget::unlimited("if-ladder-test"));
     assert!(result.is_ok(), "unlimited budget should complete");
-    let recovered = result.ok().flatten();
+    let recovered = result.ok().and_then(Result::ok);
     assert!(recovered.is_some(), "valid source should rewrite");
     if let Some(fully) = recovered {
         assert_eq!(fully.transforms.get("if_ladder_structured"), Some(&1));
@@ -859,7 +858,7 @@ fn live_expression_state_loops_retain_the_numeric_exit_completion() {
             &WorkBudget::unlimited("numeric-loop-script-completion"),
         );
         assert!(result.is_ok(), "{result:?}");
-        let Some(recovered) = result.ok().flatten() else {
+        let Some(recovered) = result.ok().and_then(Result::ok) else {
             unreachable!()
         };
         assert!(
@@ -898,7 +897,7 @@ fn live_statement_dispatchers_preserve_if_update_empty_values() {
             &WorkBudget::unlimited("statement-loop-script-completion"),
         );
         assert!(recovered.is_ok(), "{recovered:?}");
-        let Some(recovered) = recovered.ok().flatten() else {
+        let Some(recovered) = recovered.ok().and_then(Result::ok) else {
             unreachable!()
         };
         assert!(
@@ -1093,7 +1092,7 @@ fn declaration_state_successors_refuse_global_getters_after_write() {
         &WorkBudget::unlimited("global-getter-state-write"),
     );
     assert!(result.is_ok(), "{result:?}");
-    if let Some(recovered) = result.ok().flatten() {
+    if let Some(recovered) = result.ok().and_then(Result::ok) {
         assert!(
             !recovered.transforms.contains_key("if_ladder_structured"),
             "{:?}: {}",
@@ -1113,7 +1112,7 @@ fn declaration_state_successors_refuse_global_getters_after_write() {
             &WorkBudget::unlimited("inert-state-write-tail"),
         );
         assert!(result.is_ok(), "{result:?}");
-        let recovered = result.ok().flatten();
+        let recovered = result.ok().and_then(Result::ok);
         assert!(
             recovered
                 .as_ref()
@@ -1149,7 +1148,7 @@ fn live_loop_proof_refuses_unmodeled_statement_and_binding_completions() {
             &WorkBudget::unlimited("unproven-live-loop-completion"),
         );
         assert!(recovered.is_ok(), "{recovered:?}");
-        if let Some(recovered) = recovered.ok().flatten() {
+        if let Some(recovered) = recovered.ok().and_then(Result::ok) {
             assert!(
                 !recovered.transforms.contains_key("if_ladder_structured"),
                 "{source}: {:?}: {}",
@@ -1228,8 +1227,7 @@ fn recover_live_loop(
         source,
         12,
         &WorkBudget::unlimited("live-loop-runtime-oracle"),
-    )?
-    .ok_or_else(|| std::io::Error::other("valid source not recovered"))?;
+    )??;
     assert_eq!(
         recovered.transforms.contains_key("if_ladder_structured"),
         should_structure,
@@ -1406,8 +1404,7 @@ try{
             &source,
             12,
             &WorkBudget::unlimited("global-getter-transition-differential"),
-        )?
-        .ok_or_else(|| std::io::Error::other("valid source must recover"))?;
+        )??;
         for mode in ["script", "eval"] {
             let observe = |code: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
                 let output = Command::new("node")
@@ -1461,8 +1458,7 @@ function dispatch(input, log) {
         source,
         16,
         &WorkBudget::unlimited("resolved-local-state-suffix"),
-    )?
-    .ok_or_else(|| std::io::Error::other("valid local source must recover"))?;
+    )??;
     assert!(
         result
             .transforms
@@ -1480,7 +1476,7 @@ fn dead_numeric_state_writes_removed_only_when_unobserved() {
     let source = "function f(n){var s,sum=0;for(s=3;s!=9;)s==3?(s=n?4:9):s==4?(sum++,s=3):s==9&&(s=9);return sum;}";
     let result = deobfuscate(source, 12, &WorkBudget::unlimited("dead-state"));
     assert!(result.is_ok());
-    if let Some(value) = result.ok().flatten() {
+    if let Some(value) = result.ok().and_then(Result::ok) {
         assert!(value.source.contains("while (n)"), "{}", value.source);
         assert!(!value.source.contains("s = 4"), "{}", value.source);
         assert!(!value.source.contains("s = 9"), "{}", value.source);
@@ -1490,21 +1486,21 @@ fn dead_numeric_state_writes_removed_only_when_unobserved() {
     let live = "function f(n){var s=0;for(s=3;s!=9;)s==3?(s=n?9:3):s==9&&(s=9);return s;}";
     let result = deobfuscate(live, 12, &WorkBudget::unlimited("live-state"));
     assert!(result.is_ok());
-    if let Some(value) = result.ok().flatten() {
+    if let Some(value) = result.ok().and_then(Result::ok) {
         assert!(value.source.contains("s = 3"), "{}", value.source);
     }
 
     let aliased = "function f(s){for(s=3;s!=9;)s==3?(s=9):s==9&&(s=9);return arguments[0];}";
     let result = deobfuscate(aliased, 12, &WorkBudget::unlimited("aliased-state"));
     assert!(result.is_ok());
-    if let Some(value) = result.ok().flatten() {
+    if let Some(value) = result.ok().and_then(Result::ok) {
         assert!(value.source.contains("s = 9"), "{}", value.source);
     }
 
     let captured = "function f(){var s=0;const read=()=>s;for(s=3;s!=9;)s==3?(s=9):s==9&&(s=9);return read();}";
     let result = deobfuscate(captured, 12, &WorkBudget::unlimited("captured-state"));
     assert!(result.is_ok());
-    if let Some(value) = result.ok().flatten() {
+    if let Some(value) = result.ok().and_then(Result::ok) {
         assert!(value.source.contains("s = 9"), "{}", value.source);
     }
 }
@@ -1514,7 +1510,7 @@ fn preserves_observable_const_assignment_exception() {
     let original = "function f(){const s=3;s=9;return 1;}";
     let result = deobfuscate(original, 12, &WorkBudget::unlimited("const-write"));
     assert!(result.is_ok());
-    if let Some(value) = result.ok().flatten() {
+    if let Some(value) = result.ok().and_then(Result::ok) {
         assert!(value.source.contains("s=9"), "{}", value.source);
     }
 }
@@ -1541,7 +1537,7 @@ fn structures_reducible_cycle_with_mid_body_break_and_effects() {
         "#;
     let result = deobfuscate(source, 12, &WorkBudget::unlimited("mid-body-break"));
     assert!(result.is_ok(), "{result:?}");
-    let Ok(Some(value)) = result else {
+    let Ok(Ok(value)) = result else {
         unreachable!()
     };
     assert_eq!(
@@ -1570,7 +1566,7 @@ fn structures_alternate_exit_from_inside_single_entry_cycle() {
         ";
     let result = deobfuscate(source, 12, &WorkBudget::unlimited("multiple-cycle-exits"));
     assert!(result.is_ok(), "{result:?}");
-    let Ok(Some(value)) = result else {
+    let Ok(Ok(value)) = result else {
         unreachable!()
     };
     assert_eq!(
@@ -1597,7 +1593,7 @@ fn rejects_irreducible_cycle_with_multiple_entry_states() {
         ";
     let result = deobfuscate(source, 12, &WorkBudget::unlimited("multiple-cycle-entries"));
     assert!(result.is_ok(), "{result:?}");
-    let Ok(Some(value)) = result else {
+    let Ok(Ok(value)) = result else {
         unreachable!()
     };
     assert!(
@@ -1690,7 +1686,7 @@ fn reconstructs_known_reachable_states_despite_unmodelled_dead_dispatch_cases() 
         &WorkBudget::unlimited("dead-unmodelled-state"),
     );
     assert!(result.is_ok(), "deobfuscation should succeed");
-    let Ok(Some(value)) = result else {
+    let Ok(Ok(value)) = result else {
         unreachable!();
     };
     assert!(
@@ -1721,7 +1717,7 @@ fn does_not_claim_a_reachable_unmodelled_state_is_recoverable() {
         &WorkBudget::unlimited("live-unmodelled-state"),
     );
     assert!(result.is_ok(), "deobfuscation should succeed");
-    let Ok(Some(value)) = result else {
+    let Ok(Ok(value)) = result else {
         unreachable!();
     };
     assert!(
@@ -1741,7 +1737,7 @@ fn reconstructs_for_dispatcher_with_dead_unsupported_branch() {
         }";
     let result = deobfuscate(source, 12, &WorkBudget::unlimited("for-dead-unknown"));
     assert!(result.is_ok(), "deobfuscation should succeed");
-    let Ok(Some(value)) = result else {
+    let Ok(Ok(value)) = result else {
         unreachable!();
     };
     assert!(
@@ -1787,8 +1783,7 @@ try {
             source,
             12,
             &WorkBudget::unlimited("adjacent-while-lexical-binding-lifetime"),
-        )?
-        .ok_or_else(|| std::io::Error::other("valid source must recover"))?;
+        )??;
         if matches!(index, 0 | 2) {
             assert!(
                 recovered
@@ -1830,7 +1825,7 @@ fn reconstructs_while_with_adjacent_variable_or_assignment_initializer() {
     ] {
         let outcome = deobfuscate(source, 12, &WorkBudget::unlimited("while-recovery"));
         assert!(outcome.is_ok());
-        if let Some(value) = outcome.ok().flatten() {
+        if let Some(value) = outcome.ok().and_then(Result::ok) {
             assert!(value.source.contains("if (n)"), "{}", value.source);
             assert!(!value.source.contains("while(s!=76)"), "{}", value.source);
             assert_eq!(value.transforms.get("if_ladder_structured"), Some(&1));
@@ -1839,7 +1834,7 @@ fn reconstructs_while_with_adjacent_variable_or_assignment_initializer() {
     let separated = "function f(n){let s=41;sideEffect();while(s!=76)s==41?(s=n?91:76):s==91&&(s=76);return s;}";
     let outcome = deobfuscate(separated, 12, &WorkBudget::unlimited("while-separation"));
     assert!(outcome.is_ok());
-    if let Some(value) = outcome.ok().flatten() {
+    if let Some(value) = outcome.ok().and_then(Result::ok) {
         assert!(value.source.contains("if (n)"), "{}", value.source);
         assert!(!value.source.contains("while(s!=76)"), "{}", value.source);
     }
@@ -1864,7 +1859,7 @@ fn reconstructs_cross_block_and_nonadjacent_while_with_preserved_side_effects() 
         "#;
     let result = deobfuscate(source, 12, &WorkBudget::unlimited("cross-block-state"));
     assert!(result.is_ok());
-    let recovered = result.ok().flatten().map(|value| value.source);
+    let recovered = result.ok().and_then(Result::ok).map(|value| value.source);
     assert!(recovered.is_some());
     if let Some(output) = recovered {
         assert!(output.contains("while (n--)"), "{output}");
@@ -1895,7 +1890,7 @@ fn rejects_nonadjacent_state_with_intervening_or_captured_clobber() {
     for source in fixtures {
         let outcome = deobfuscate(source, 12, &WorkBudget::unlimited("state-clobber"));
         assert!(outcome.is_ok());
-        if let Some(value) = outcome.ok().flatten() {
+        if let Some(value) = outcome.ok().and_then(Result::ok) {
             assert!(
                 !value.source.contains("if_ladder_structured"),
                 "unexpected textual marker: {}",

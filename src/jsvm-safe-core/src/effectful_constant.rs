@@ -114,7 +114,7 @@ mod tests {
     fn rewritten(source: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(source, 12, &WorkBudget::unlimited("effectful-constant"))?
-                .map_or_else(|| source.to_owned(), |result| result.source),
+                .map_or_else(|_| source.to_owned(), |result| result.source),
         )
     }
 

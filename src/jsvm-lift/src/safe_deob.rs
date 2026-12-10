@@ -1,8 +1,6 @@
 use crate::{forwarding_alias, js_format::format_source_as, sha256_hex};
-use anyhow::{Result, anyhow};
-use jsvm_safe_core::{
-    RewriteCompletion, SafeSourceMode, SafeSourceRejection, SafeTransformOutcome,
-};
+use anyhow::Result;
+use jsvm_safe_core::{RewriteCompletion, SafeSourceMode, SafeTransformOutcome};
 use oxc_span::SourceType;
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
@@ -259,12 +257,7 @@ pub fn deobfuscate_source(
 ) -> Result<SafeDeobOutcome> {
     let safe_mode = source_mode.safe_mode();
     let result =
-        jsvm_safe_core::deobfuscate_with_source_mode(original, max_iterations, safe_mode, budget)?
-            .ok_or_else(|| {
-                let reason = jsvm_safe_core::safe_source_rejection(original, safe_mode)
-                    .map_or("rewrite-validation-failure", SafeSourceRejection::as_str);
-                anyhow!("source rejected by safe deobfuscation: {reason}")
-            })?;
+        jsvm_safe_core::deobfuscate_with_source_mode(original, max_iterations, safe_mode, budget)??;
 
     let arithmetic_state_proofs = result
         .arithmetic_state_proofs
@@ -355,6 +348,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_rejection_retains_original_typed_reason() {
+        use jsvm_safe_core::{SafeSourceRejection, SafeTransformRejection};
+        let budget = WorkBudget::unlimited("typed-source-rejection");
+        let result = deobfuscate_source(
+            "with (scope) { value; }",
+            "fixture.cjs",
+            SourceMode::CommonJs,
+            0,
+            false,
+            &budget,
+        );
+        let Err(error) = result else {
+            unreachable!("dynamic scope must be rejected");
+        };
+        assert_eq!(
+            error.downcast_ref::<SafeTransformRejection>(),
+            Some(&SafeTransformRejection::Source(
+                SafeSourceRejection::DynamicWithScope
+            ))
+        );
+    }
+
+    #[test]
     fn source_mode_follows_logical_suffix() {
         assert_eq!(
             SourceMode::for_path(Path::new("app.mjs")),
@@ -414,7 +430,7 @@ mod tests {
             .report
             .analysis
             .structure()
-            .ok_or_else(|| anyhow!("missing structure"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing structure"))?;
         assert_eq!(structure.resolved_source_mode, "module");
         assert_eq!(structure.original.block_statements, 2);
         assert_eq!(structure.analysis.block_statements, 0);

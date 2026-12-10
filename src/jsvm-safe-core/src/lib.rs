@@ -69,9 +69,7 @@ pub use selector::{
     SelectorStructure, arrow_selector_structure, function_selector_structure,
     selector_formal_bindings, selector_literal_comparison,
 };
-pub use source_validation::{
-    SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, safe_source_rejection,
-};
+pub use source_validation::{SafeSourceMode, SafeSourceRecovery, SafeSourceRejection};
 use source_validation::{
     SourceDisposition, classify_source, parse_as, semantically_valid_source_type,
 };
@@ -1914,7 +1912,7 @@ fn recover_static_decoders_with_mode(
     budget: &WorkBudget,
 ) -> Result<Option<StaticDecoderRecoveryResult>, BudgetExceeded> {
     budget.checkpoint()?;
-    let Some(source_type) = semantically_valid_source_type(source, source_mode) else {
+    let Some(source_type) = semantically_valid_source_type(source, source_mode, budget)? else {
         return Ok(None);
     };
     budget.checkpoint()?;
@@ -2012,25 +2010,44 @@ pub struct SafeTransformResult {
     pub outcome: SafeTransformOutcome,
 }
 
+/// Distinguish invalid or unsupported input from a failed rewrite validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeTransformRejection {
+    Source(SafeSourceRejection),
+    RewriteValidationFailure,
+}
+
+impl std::fmt::Display for SafeTransformRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self {
+            Self::Source(reason) => reason.as_str(),
+            Self::RewriteValidationFailure => "rewrite-validation-failure",
+        };
+        write!(formatter, "source rejected by safe deobfuscation: {reason}")
+    }
+}
+
+impl std::error::Error for SafeTransformRejection {}
+
 fn deobfuscate_with_mode(
     source: &str,
     max_iterations: usize,
     source_mode: SafeSourceMode,
     budget: &WorkBudget,
-) -> Result<Option<SafeTransformResult>, BudgetExceeded> {
+) -> Result<Result<SafeTransformResult, SafeTransformRejection>, BudgetExceeded> {
     budget.checkpoint()?;
     // Select a source mode only after both parsing and semantic validation. Some
     // legacy browser scripts parse as modules but are invalid under module
     // strictness (for example duplicate top-level function declarations) while
     // remaining valid classic scripts/CommonJS. Preserve that distinction.
-    let source_type = match classify_source(source, source_mode) {
+    let source_type = match classify_source(source, source_mode, budget)? {
         Ok(SourceDisposition::Transformable(source_type)) => source_type,
         Ok(SourceDisposition::Preserve(recovery)) => {
             // The masked recovery is analysis-only. Until the proof engine can
             // model the legacy assignment target directly, preserving the exact
             // original source is the only semantics-preserving transform.
             budget.checkpoint()?;
-            return Ok(Some(SafeTransformResult {
+            return Ok(Ok(SafeTransformResult {
                 source: source.to_string(),
                 iterations: 0,
                 transforms: BTreeMap::new(),
@@ -2038,7 +2055,7 @@ fn deobfuscate_with_mode(
                 outcome: SafeTransformOutcome::Preserved(recovery),
             }));
         }
-        Err(_) => return Ok(None),
+        Err(reason) => return Ok(Err(SafeTransformRejection::Source(reason))),
     };
     budget.checkpoint()?;
 
@@ -2063,10 +2080,10 @@ fn deobfuscate_with_mode(
         },
     )?
     else {
-        return Ok(None);
+        return Ok(Err(SafeTransformRejection::RewriteValidationFailure));
     };
 
-    Ok(Some(SafeTransformResult {
+    Ok(Ok(SafeTransformResult {
         source: run.source,
         iterations: run.iterations,
         transforms: counts.into_inner(),
@@ -2080,11 +2097,12 @@ fn deobfuscate_with_mode(
 
 /// # Errors
 /// Returns `BudgetExceeded` if the configured work budget is exhausted.
+/// The inner result distinguishes a successful rewrite from source or rewrite rejection.
 pub fn deobfuscate(
     source: &str,
     max_iterations: usize,
     budget: &WorkBudget,
-) -> Result<Option<SafeTransformResult>, BudgetExceeded> {
+) -> Result<Result<SafeTransformResult, SafeTransformRejection>, BudgetExceeded> {
     deobfuscate_with_mode(source, max_iterations, SafeSourceMode::Auto, budget)
 }
 
@@ -2092,12 +2110,13 @@ pub fn deobfuscate(
 /// Use this when filename semantics make module/CommonJS mode authoritative.
 /// # Errors
 /// Returns `BudgetExceeded` if the configured work budget is exhausted.
+/// The inner result distinguishes a successful rewrite from source or rewrite rejection.
 pub fn deobfuscate_with_source_mode(
     source: &str,
     max_iterations: usize,
     source_mode: SafeSourceMode,
     budget: &WorkBudget,
-) -> Result<Option<SafeTransformResult>, BudgetExceeded> {
+) -> Result<Result<SafeTransformResult, SafeTransformRejection>, BudgetExceeded> {
     deobfuscate_with_mode(source, max_iterations, source_mode, budget)
 }
 

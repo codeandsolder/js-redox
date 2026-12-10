@@ -447,7 +447,7 @@ mod tests {
     fn transformed(input: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(input, 12, &WorkBudget::unlimited("constant-switch"))?
-                .map_or_else(|| input.to_owned(), |r| r.source),
+                .map_or_else(|_| input.to_owned(), |r| r.source),
         )
     }
 

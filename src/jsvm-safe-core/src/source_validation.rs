@@ -8,6 +8,7 @@ use oxc_ast_visit::Visit;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
+use work_budget::{BudgetExceeded, WorkBudget};
 
 pub fn parse_as<'a>(
     allocator: &'a Allocator,
@@ -85,7 +86,8 @@ pub const fn source_type_candidates(mode: SafeSourceMode) -> [Option<SourceType>
 fn validate_source_type(
     source: &str,
     mode: SafeSourceMode,
-) -> Result<SourceType, SafeSourceRejection> {
+    budget: &WorkBudget,
+) -> Result<Result<SourceType, SafeSourceRejection>, BudgetExceeded> {
     // Browser-captured `.js` is normally either a classic Script or an ES
     // Module. Let Oxc resolve that from syntax first, then pin the resolved
     // Program source type for every rewrite iteration. Explicit `.mjs`/`.cjs`
@@ -95,33 +97,43 @@ fn validate_source_type(
     let mut saw_with = false;
     let mut saw_semantic_failure = false;
     for source_type in candidates.into_iter().flatten() {
+        budget.checkpoint()?;
         let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, source, source_type) else {
+        let program = parse_as(&allocator, source, source_type);
+        budget.checkpoint()?;
+        let Some(program) = program else {
             continue;
         };
-        if contains_with_statement(&program) {
+        let contains_with = contains_with_statement(&program);
+        budget.checkpoint()?;
+        if contains_with {
             saw_with = true;
             continue;
         }
         let semantic_ret = SemanticBuilder::new()
             .with_check_syntax_error(true)
             .build(&program);
+        budget.checkpoint()?;
         if semantic_ret.diagnostics.is_empty() {
-            return Ok(program.source_type);
+            return Ok(Ok(program.source_type));
         }
         saw_semantic_failure = true;
     }
-    if saw_with {
-        Err(SafeSourceRejection::DynamicWithScope)
+    Ok(Err(if saw_with {
+        SafeSourceRejection::DynamicWithScope
     } else if saw_semantic_failure {
-        Err(SafeSourceRejection::SemanticFailure)
+        SafeSourceRejection::SemanticFailure
     } else {
-        Err(SafeSourceRejection::ParseFailure)
-    }
+        SafeSourceRejection::ParseFailure
+    }))
 }
 
-pub fn semantically_valid_source_type(source: &str, mode: SafeSourceMode) -> Option<SourceType> {
-    validate_source_type(source, mode).ok()
+pub fn semantically_valid_source_type(
+    source: &str,
+    mode: SafeSourceMode,
+    budget: &WorkBudget,
+) -> Result<Option<SourceType>, BudgetExceeded> {
+    Ok(validate_source_type(source, mode, budget)?.ok())
 }
 
 /// A transformable source or an exact, opaque browser-legacy pass-through.
@@ -133,73 +145,81 @@ pub enum SourceDisposition {
 pub fn classify_source(
     source: &str,
     mode: SafeSourceMode,
-) -> Result<SourceDisposition, SafeSourceRejection> {
-    match validate_source_type(source, mode) {
-        Ok(source_type) => return Ok(SourceDisposition::Transformable(source_type)),
+    budget: &WorkBudget,
+) -> Result<Result<SourceDisposition, SafeSourceRejection>, BudgetExceeded> {
+    match validate_source_type(source, mode, budget)? {
+        Ok(source_type) => return Ok(Ok(SourceDisposition::Transformable(source_type))),
         Err(SafeSourceRejection::ParseFailure) => {}
-        Err(rejection) => return Err(rejection),
+        Err(rejection) => return Ok(Err(rejection)),
     }
     let mut saw_with = false;
     for source_type in source_type_candidates(mode).into_iter().flatten() {
-        let Some(recovery) = recover_browser_legacy_call_assignments(source, source_type) else {
+        budget.checkpoint()?;
+        let recovery = recover_browser_legacy_call_assignments(source, source_type);
+        budget.checkpoint()?;
+        let Some(recovery) = recovery else {
             continue;
         };
         let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &recovery.source, source_type) else {
+        let program = parse_as(&allocator, &recovery.source, source_type);
+        budget.checkpoint()?;
+        let Some(program) = program else {
             continue;
         };
-        if contains_with_statement(&program) {
+        let contains_with = contains_with_statement(&program);
+        budget.checkpoint()?;
+        if contains_with {
             saw_with = true;
             continue;
         }
         let semantic = SemanticBuilder::new()
             .with_check_syntax_error(true)
             .build(&program);
+        budget.checkpoint()?;
         if semantic.diagnostics.is_empty() {
-            return Ok(SourceDisposition::Preserve(
+            return Ok(Ok(SourceDisposition::Preserve(
                 SafeSourceRecovery::BrowserLegacyCallAssignment,
-            ));
+            )));
         }
     }
-    if saw_with {
-        Err(SafeSourceRejection::DynamicWithScope)
+    Ok(Err(if saw_with {
+        SafeSourceRejection::DynamicWithScope
     } else {
-        Err(SafeSourceRejection::ParseFailure)
-    }
-}
-
-#[must_use = "Inspect the rejection before attempting a safe rewrite"]
-pub fn safe_source_rejection(source: &str, mode: SafeSourceMode) -> Option<SafeSourceRejection> {
-    classify_source(source, mode).err()
+        SafeSourceRejection::ParseFailure
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deobfuscate_with_source_mode;
-    use work_budget::WorkBudget;
+    use crate::{SafeTransformRejection, deobfuscate_with_source_mode};
 
     #[test]
-    fn legacy_assignment_does_not_bypass_dynamic_scope_rejection()
-    -> Result<(), work_budget::BudgetExceeded> {
+    fn legacy_assignment_does_not_bypass_dynamic_scope_rejection() -> Result<(), BudgetExceeded> {
         for source in [
             "with (scope) { target() = 1; }",
             "target() = 1; with (scope) { value; }",
         ] {
-            assert_eq!(
-                safe_source_rejection(source, SafeSourceMode::CommonJs),
-                Some(SafeSourceRejection::DynamicWithScope)
-            );
-            assert!(
-                deobfuscate_with_source_mode(
-                    source,
-                    16,
-                    SafeSourceMode::CommonJs,
-                    &WorkBudget::unlimited("legacy-with")
-                )?
-                .is_none()
-            );
+            let result = deobfuscate_with_source_mode(
+                source,
+                16,
+                SafeSourceMode::CommonJs,
+                &WorkBudget::unlimited("legacy-with"),
+            )?;
+            assert!(matches!(
+                result,
+                Err(SafeTransformRejection::Source(
+                    SafeSourceRejection::DynamicWithScope
+                ))
+            ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn cancelled_classification_does_not_return_a_parse_rejection() {
+        let budget = WorkBudget::unlimited("cancelled-classification");
+        budget.cancel();
+        assert!(classify_source("not valid JS !", SafeSourceMode::Auto, &budget).is_err());
     }
 }

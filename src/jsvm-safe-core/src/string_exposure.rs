@@ -228,7 +228,7 @@ fn expose_static_strings_with_mode(
     budget: &WorkBudget,
 ) -> Result<Option<StaticStringExposureResult>, BudgetExceeded> {
     budget.checkpoint()?;
-    let Some(source_type) = semantically_valid_source_type(source, source_mode) else {
+    let Some(source_type) = semantically_valid_source_type(source, source_mode, budget)? else {
         return Ok(None);
     };
     budget.checkpoint()?;

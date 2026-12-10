@@ -2060,8 +2060,7 @@ mod arithmetic_entry_tests {
             &source,
             12,
             &WorkBudget::unlimited("arithmetic-entry-proof"),
-        )?
-        .ok_or_else(|| std::io::Error::other("valid source not recovered"))?;
+        )??;
         assert_eq!(
             recovered
                 .transforms
@@ -2266,8 +2265,7 @@ mod live_arithmetic_tests {
         source: &str,
         expected: bool,
     ) -> Result<SafeTransformResult, Box<dyn std::error::Error>> {
-        let recovered = deobfuscate(source, 16, &WorkBudget::unlimited("live-arithmetic-proof"))?
-            .ok_or_else(|| std::io::Error::other("valid source not recovered"))?;
+        let recovered = deobfuscate(source, 16, &WorkBudget::unlimited("live-arithmetic-proof"))??;
         assert_eq!(
             recovered
                 .transforms
