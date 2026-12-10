@@ -308,6 +308,91 @@ fn summarize_call_graph(
     })
 }
 
+#[derive(Default)]
+struct ModuleInventory {
+    sections: SectionCounts,
+    imports: Vec<ImportSummary>,
+    exports: Vec<ExportSummary>,
+    custom_sections: Vec<String>,
+    function_exports: BTreeMap<u32, Vec<String>>,
+    functions: Vec<FunctionSummary>,
+}
+
+impl ModuleInventory {
+    fn record_section(&mut self, payload: Payload<'_>, budget: &WorkBudget) -> Result<()> {
+        match payload {
+            Payload::ImportSection(reader) => {
+                for group in reader {
+                    budget.consume(1)?;
+                    for import in group.context("parse import group")? {
+                        budget.consume(1)?;
+                        let (_, import) = import.context("parse import")?;
+                        let kind = import_kind(import.ty);
+                        if kind == ExternalItemKind::Function {
+                            self.sections.imported_functions = self
+                                .sections
+                                .imported_functions
+                                .checked_add(1)
+                                .context("imported function count overflow")?;
+                        }
+                        self.imports.push(ImportSummary {
+                            module: import.module.to_owned(),
+                            name: import.name.to_owned(),
+                            kind,
+                        });
+                    }
+                }
+            }
+            Payload::FunctionSection(reader) => {
+                self.sections.defined_functions = reader.count();
+            }
+            Payload::TableSection(reader) => self.sections.tables = reader.count(),
+            Payload::MemorySection(reader) => self.sections.memories = reader.count(),
+            Payload::GlobalSection(reader) => self.sections.globals = reader.count(),
+            Payload::ElementSection(reader) => self.sections.elements = reader.count(),
+            Payload::DataSection(reader) => self.sections.data_segments = reader.count(),
+            Payload::ExportSection(reader) => {
+                for export in reader {
+                    budget.consume(1)?;
+                    let export = export.context("parse export")?;
+                    let kind = export_kind(export.kind);
+                    if kind == ExternalItemKind::Function {
+                        self.function_exports
+                            .entry(export.index)
+                            .or_default()
+                            .push(export.name.to_owned());
+                    }
+                    self.exports.push(ExportSummary {
+                        name: export.name.to_owned(),
+                        kind,
+                        index: export.index,
+                    });
+                }
+            }
+            Payload::CustomSection(reader) => {
+                self.custom_sections.push(reader.name().to_owned());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, bytes: &[u8], sha256: String, budget: &WorkBudget) -> Result<ModuleReport> {
+        let call_graph = summarize_call_graph(&mut self.functions, &self.exports, budget)?;
+        Ok(ModuleReport {
+            sha256,
+            byte_len: bytes.len(),
+            sections: self.sections,
+            imports: self.imports,
+            exports: self.exports,
+            functions: self.functions,
+            call_graph,
+            custom_sections: self.custom_sections,
+            strings: extract_ascii_strings(bytes, budget)?,
+        })
+    }
+}
+
 /// Validate and inventory a WebAssembly module without executing it.
 ///
 /// # Errors
@@ -326,12 +411,7 @@ pub fn analyze<'a>(bytes: &'a [u8], budget: &WorkBudget) -> Result<AnalyzedModul
         digest.update(chunk);
     }
     let digest = digest.finalize();
-    let mut sections = SectionCounts::default();
-    let mut imports = Vec::new();
-    let mut exports = Vec::new();
-    let mut custom_sections = Vec::new();
-    let mut function_exports: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let mut functions = Vec::new();
+    let mut inventory = ModuleInventory::default();
     for payload in parser.parse_all(bytes) {
         budget.consume(1)?;
         let payload = payload.context("parse WebAssembly payload")?;
@@ -350,10 +430,13 @@ pub fn analyze<'a>(bytes: &'a [u8], budget: &WorkBudget) -> Result<AnalyzedModul
             .context("validate WebAssembly payload")?
         {
             ValidPayload::Func(func, body) => {
-                let export_names = function_exports.remove(&func.index).unwrap_or_default();
+                let export_names = inventory
+                    .function_exports
+                    .remove(&func.index)
+                    .unwrap_or_default();
                 let mut function_validator =
                     func.into_validator(std::mem::take(&mut validation_allocations));
-                functions.push(summarize_function_body(
+                inventory.functions.push(summarize_function_body(
                     &body,
                     &mut function_validator,
                     &mut reader_allocations,
@@ -363,78 +446,16 @@ pub fn analyze<'a>(bytes: &'a [u8], budget: &WorkBudget) -> Result<AnalyzedModul
                 validation_allocations = function_validator.into_allocations();
                 continue;
             }
-            ValidPayload::End(types) => sections.types = types.as_ref().core_type_count_in_module(),
+            ValidPayload::End(types) => {
+                inventory.sections.types = types.as_ref().core_type_count_in_module()
+            }
             ValidPayload::Parser(_) => anyhow::bail!("unexpected nested WebAssembly parser"),
             ValidPayload::Ok => {}
         }
-        match payload {
-            Payload::ImportSection(reader) => {
-                for group in reader {
-                    budget.consume(1)?;
-                    for import in group.context("parse import group")? {
-                        budget.consume(1)?;
-                        let (_, import) = import.context("parse import")?;
-                        let kind = import_kind(import.ty);
-                        if kind == ExternalItemKind::Function {
-                            sections.imported_functions = sections
-                                .imported_functions
-                                .checked_add(1)
-                                .context("imported function count overflow")?;
-                        }
-                        imports.push(ImportSummary {
-                            module: import.module.to_owned(),
-                            name: import.name.to_owned(),
-                            kind,
-                        });
-                    }
-                }
-            }
-            Payload::FunctionSection(reader) => {
-                sections.defined_functions = reader.count();
-            }
-            Payload::TableSection(reader) => sections.tables = reader.count(),
-            Payload::MemorySection(reader) => sections.memories = reader.count(),
-            Payload::GlobalSection(reader) => sections.globals = reader.count(),
-            Payload::ElementSection(reader) => sections.elements = reader.count(),
-            Payload::DataSection(reader) => sections.data_segments = reader.count(),
-            Payload::ExportSection(reader) => {
-                for export in reader {
-                    budget.consume(1)?;
-                    let export = export.context("parse export")?;
-                    let kind = export_kind(export.kind);
-                    if kind == ExternalItemKind::Function {
-                        function_exports
-                            .entry(export.index)
-                            .or_default()
-                            .push(export.name.to_owned());
-                    }
-                    exports.push(ExportSummary {
-                        name: export.name.to_owned(),
-                        kind,
-                        index: export.index,
-                    });
-                }
-            }
-            Payload::CustomSection(reader) => {
-                custom_sections.push(reader.name().to_owned());
-            }
-            _ => {}
-        }
+        inventory.record_section(payload, budget)?;
     }
 
-    let call_graph = summarize_call_graph(&mut functions, &exports, budget)?;
-
-    let report = ModuleReport {
-        sha256: lowercase_hex(digest.as_ref()),
-        byte_len: bytes.len(),
-        sections,
-        imports,
-        exports,
-        functions,
-        call_graph,
-        custom_sections,
-        strings: extract_ascii_strings(bytes, budget)?,
-    };
+    let report = inventory.finish(bytes, lowercase_hex(digest.as_ref()), budget)?;
     budget.checkpoint()?;
     Ok(AnalyzedModule { bytes, report })
 }
@@ -583,7 +604,10 @@ mod tests {
             ["entry", "alias"]
         );
         assert_eq!(report.functions[1].reachable_from_exports, ["entry"]);
-        assert!(report.functions[2].reachable_from_exports.is_empty());
+        assert_eq!(
+            report.functions[2].reachable_from_exports,
+            Vec::<String>::new()
+        );
         assert_eq!(report.imports[0].kind, ExternalItemKind::Function);
         Ok(())
     }
