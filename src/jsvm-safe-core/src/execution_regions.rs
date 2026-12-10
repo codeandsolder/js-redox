@@ -5,13 +5,12 @@
 
 use crate::{
     BindingFacts,
-    completion::CompletionLiveness,
+    completion::discarded_value_roots,
     control_flow::assignment_identifier,
     empty_iife::{empty_body, immediate_empty_function, simple_parameters},
 };
 use oxc_ast::ast::{
-    CallExpression, Expression, ExpressionStatement, ForStatement, ForStatementInit, Function,
-    FunctionType, Program, Statement,
+    CallExpression, Expression, ForStatementInit, Function, FunctionType, Program, Statement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -226,7 +225,7 @@ struct DiscardedValues<'s> {
     scoping: &'s Scoping,
     facts: &'s BindingFacts,
     sinks: HashSet<SymbolId>,
-    completion: CompletionLiveness,
+    discarded_roots: HashSet<Span>,
     wanted: &'s HashSet<Span>,
     discarded: HashSet<Span>,
 }
@@ -264,42 +263,11 @@ impl DiscardedValues<'_> {
 }
 
 impl<'a> Visit<'a> for DiscardedValues<'_> {
-    fn visit_expression_statement(&mut self, statement: &ExpressionStatement<'a>) {
-        if !self.completion.needs_value(statement.span) {
-            self.discard(&statement.expression);
-        }
-        walk::walk_expression_statement(self, statement);
-    }
-
     fn visit_expression(&mut self, expression: &Expression<'a>) {
-        match expression {
-            Expression::SequenceExpression(sequence) => {
-                if let Some((_, prefix)) = sequence.expressions.split_last() {
-                    for operand in prefix {
-                        self.discard(operand);
-                    }
-                }
-            }
-            Expression::UnaryExpression(unary) if unary.operator.as_str() == "void" => {
-                self.discard(&unary.argument);
-            }
-            _ => {}
-        }
-        walk::walk_expression(self, expression);
-    }
-
-    fn visit_for_statement(&mut self, statement: &ForStatement<'a>) {
-        if let Some(expression) = statement
-            .init
-            .as_ref()
-            .and_then(|init| init.as_expression())
-        {
+        if self.discarded_roots.contains(&expression.span()) {
             self.discard(expression);
         }
-        if let Some(update) = &statement.update {
-            self.discard(update);
-        }
-        walk::walk_for_statement(self, statement);
+        walk::walk_expression(self, expression);
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
@@ -330,7 +298,7 @@ pub fn collect_discarded_values(
         scoping,
         facts,
         sinks: sinks.symbols,
-        completion: CompletionLiveness::analyze(program),
+        discarded_roots: discarded_value_roots(program),
         wanted,
         discarded: HashSet::new(),
     };
