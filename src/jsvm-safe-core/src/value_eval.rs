@@ -502,7 +502,7 @@ impl ResultFacts {
         };
         Self {
             types,
-            truthiness: truthiness.or(types.truthiness()),
+            truthiness: truthiness.or_else(|| types.truthiness()),
         }
     }
 
@@ -512,7 +512,7 @@ impl ResultFacts {
         let truthiness = self.truthiness.or(other.truthiness);
         Self {
             types,
-            truthiness: truthiness.or(types.truthiness()),
+            truthiness: truthiness.or_else(|| types.truthiness()),
         }
     }
 
@@ -527,7 +527,7 @@ impl ResultFacts {
         let types = self.types.without(excluded);
         (types.0 != 0).then_some(Self {
             types,
-            truthiness: truthiness.or(types.truthiness()),
+            truthiness: truthiness.or_else(|| types.truthiness()),
         })
     }
 
@@ -1009,6 +1009,41 @@ where
 #[cfg(test)]
 mod tests {
     use super::{Value, eval_binary};
+
+    #[test]
+    fn legacy_falsy_reference_is_not_nullish_or_undefined() {
+        use super::{logical_evaluates_right, ResultFacts, ResultTypes};
+        // Web compatibility: document.all is an object with exceptional
+        // ToBoolean and typeof behavior, not an actual undefined value.
+        let legacy = ResultFacts::of_type(ResultTypes::HTMLDDA);
+        assert_eq!(legacy.types.typeof_name(), Some("undefined"));
+        assert_eq!(legacy.truthiness, Some(false));
+        assert_eq!(legacy.nullish(), Some(false));
+        assert!(legacy.unique_value().is_none());
+        assert!(legacy.disjoint(ResultFacts::exact(&Value::Undefined)));
+        assert_eq!(
+            logical_evaluates_right("&&", legacy.truthiness, legacy.nullish()),
+            Some(false)
+        );
+        assert_eq!(
+            logical_evaluates_right("||", legacy.truthiness, legacy.nullish()),
+            Some(true)
+        );
+        assert_eq!(
+            logical_evaluates_right("??", legacy.truthiness, legacy.nullish()),
+            Some(false)
+        );
+        let mixed = legacy.join(ResultFacts::exact(&Value::Undefined));
+        assert_eq!(mixed.types.typeof_name(), Some("undefined"));
+        assert_eq!(mixed.truthiness, Some(false));
+        assert_eq!(mixed.nullish(), None);
+        assert!(mixed.unique_value().is_none());
+        let skipped = mixed
+            .short_circuit_left("??")
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(skipped.nullish(), Some(false));
+        assert!(skipped.disjoint(ResultFacts::exact(&Value::Undefined)));
+    }
 
     #[test]
     fn exact_property_keys_do_not_confuse_literal_names_and_computed_coercion() {

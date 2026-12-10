@@ -41,12 +41,10 @@ impl Evaluation {
     fn opaque(expr: &Expression<'_>, mut facts: ResultFacts) -> Self {
         // Reuse the independent inert-literal proof; a fact about normal
         // results alone is never permission to discard evaluation.
-        let inert = if let Some(inert_facts) = inert_literal_facts(expr) {
+        let inert = inert_literal_facts(expr).is_some_and(|inert_facts| {
             facts = facts.refine(inert_facts);
             true
-        } else {
-            false
-        };
+        });
         if let Some(value) = facts.unique_value() {
             return Self::exact(value, if inert { Vec::new() } else { vec![expr.span()] });
         }
@@ -314,7 +312,9 @@ pub fn evaluate(expr: &Expression<'_>) -> Evaluation {
         Expression::UnaryExpression(unary) => evaluate_unary(expr, unary),
         Expression::ArrayExpression(_)
         | Expression::ObjectExpression(_)
-        | Expression::RegExpLiteral(_) => {
+        | Expression::RegExpLiteral(_)
+        | Expression::ImportExpression(_)
+        | Expression::ImportMeta(_) => {
             Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::OBJECT))
         }
         Expression::FunctionExpression(_)
@@ -345,9 +345,6 @@ pub fn evaluate(expr: &Expression<'_>) -> Evaluation {
         }
         Expression::NewExpression(_) => {
             Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::REFERENCE))
-        }
-        Expression::ImportExpression(_) | Expression::ImportMeta(_) => {
-            Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::OBJECT))
         }
         Expression::NewTarget(_) => Evaluation::opaque(
             expr,
