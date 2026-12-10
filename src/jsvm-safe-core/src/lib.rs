@@ -489,7 +489,7 @@ impl Collector<'_, '_> {
         self.may_remove_dead_numeric_writes = enclosing_safe;
     }
 
-    fn operand_order(&self) -> effect_statements::OperandOrder<'_> {
+    const fn operand_order(&self) -> effect_statements::OperandOrder<'_> {
         effect_statements::OperandOrder {
             scoping: self.scoping,
             bindings: &self.constants.initialization,

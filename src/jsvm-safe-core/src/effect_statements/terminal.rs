@@ -367,7 +367,7 @@ struct Plan<'s> {
 }
 
 impl<'s> Plan<'s> {
-    fn new(order: OperandOrder<'s>) -> Self {
+    const fn new(order: OperandOrder<'s>) -> Self {
         Self {
             order,
             text: String::new(),
@@ -1543,7 +1543,7 @@ mod tests {
                 true,
             ),
             (
-                "function f(){let x;throw ({x}=(emit('prefix',0),{x:7}));}",
+                "function f(){let x;throw ({x}=(emit('prefix',0),{x: 7}));}",
                 true,
             ),
             (
