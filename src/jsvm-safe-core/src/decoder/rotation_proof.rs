@@ -628,7 +628,7 @@ pub(super) fn simple_parameters(function: &Function<'_>) -> Option<Vec<SymbolId>
 /// Recognize a bounded, ordinary function returning its rotated input array.
 /// The full body must consist of the induction loop and the return; text
 /// fragments in comments, dead branches, or unrelated scopes are not evidence.
-pub(crate) fn prove_returning_rotation(
+pub fn prove_returning_rotation(
     function: &Function<'_>,
     scoping: &Scoping,
     facts: &BindingFacts,

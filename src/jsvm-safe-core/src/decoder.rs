@@ -30,7 +30,7 @@ use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
-pub(crate) use rotation_proof::prove_returning_rotation;
+pub use rotation_proof::prove_returning_rotation;
 use rotation_proof::{ChecksumExpression, prove_checksum_rotation, prove_fixed_rotation};
 use std::{
     collections::{HashMap, HashSet, VecDeque},

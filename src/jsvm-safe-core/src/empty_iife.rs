@@ -8,13 +8,13 @@ use oxc_ast::ast::{
 };
 use oxc_span::GetSpan;
 
-pub(super) fn empty_body(body: &FunctionBody<'_>) -> bool {
+pub fn empty_body(body: &FunctionBody<'_>) -> bool {
     body.statements
         .iter()
         .all(|stmt| matches!(stmt, Statement::EmptyStatement(_)))
 }
 
-pub(super) fn simple_parameters(params: &FormalParameters<'_>) -> bool {
+pub fn simple_parameters(params: &FormalParameters<'_>) -> bool {
     params.items.iter().all(|item| {
         item.initializer.is_none() && matches!(item.pattern, BindingPattern::BindingIdentifier(_))
     }) && params
@@ -23,7 +23,7 @@ pub(super) fn simple_parameters(params: &FormalParameters<'_>) -> bool {
         .is_none_or(|rest| matches!(rest.rest.argument, BindingPattern::BindingIdentifier(_)))
 }
 
-pub(super) fn immediate_empty_function(callee: &Expression<'_>) -> bool {
+pub fn immediate_empty_function(callee: &Expression<'_>) -> bool {
     match callee {
         Expression::ParenthesizedExpression(paren) => immediate_empty_function(&paren.expression),
         Expression::FunctionExpression(function) => {

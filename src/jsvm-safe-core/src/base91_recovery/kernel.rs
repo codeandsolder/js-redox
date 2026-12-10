@@ -29,11 +29,11 @@ fn lexical_symbol(expression: &Expression<'_>, scoping: &Scoping) -> Option<Symb
         .symbol_id()
 }
 
-fn literal_number(value: Value) -> Option<i64> {
+fn literal_number(value: &Value) -> Option<i64> {
     let Value::Number(number) = value else {
         return None;
     };
-    exact_i64(number)
+    exact_i64(*number)
 }
 
 #[derive(Clone)]
@@ -77,7 +77,7 @@ impl<'s> Constants<'s> {
             return None;
         };
         let state = lexical_symbol(&binary.left, self.scoping)?;
-        let offset = literal_number(self.value(&binary.right)?)?;
+        let offset = literal_number(&self.value(&binary.right)?)?;
         match binary.operator.as_str() {
             "+" => Some((state, offset)),
             "-" => Some((state, offset.checked_neg()?)),
@@ -88,7 +88,7 @@ impl<'s> Constants<'s> {
     fn require(&mut self, expression: &Expression<'_>, expected: i64) -> bool {
         if let Some(value) = self.value(expression) {
             // In particular, a string "13" is not a numeric increment.
-            return literal_number(value) == Some(expected);
+            return literal_number(&value) == Some(expected);
         }
         match expression.without_parentheses() {
             Expression::UnaryExpression(unary) if unary.operator.as_str() == "-" => expected
@@ -283,13 +283,18 @@ impl<'a> Visit<'a> for Kernel<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FunctionWitness {
+    Kernel,
+    FinalCheck,
+    Typeof,
+    Return,
+}
+
 #[derive(Default)]
 struct FunctionEvidence {
     symbol: Option<SymbolId>,
-    kernel: bool,
-    final_check: bool,
-    typeof_expression: bool,
-    returned: bool,
+    witnesses: HashSet<FunctionWitness>,
 }
 
 #[derive(Default)]
@@ -306,7 +311,11 @@ struct Collector<'s> {
 
 impl Collector<'_> {
     fn inspect_loop(&mut self, body: &Statement<'_>) {
-        if self.frames.last().is_none_or(|frame| frame.kernel) {
+        if self
+            .frames
+            .last()
+            .is_none_or(|frame| frame.witnesses.contains(&FunctionWitness::Kernel))
+        {
             return;
         }
         let mut kernel = Kernel {
@@ -317,7 +326,7 @@ impl Collector<'_> {
         if kernel.recognized()
             && let Some(frame) = self.frames.last_mut()
         {
-            frame.kernel = true;
+            frame.witnesses.insert(FunctionWitness::Kernel);
         }
     }
 
@@ -325,7 +334,9 @@ impl Collector<'_> {
         let Some(frame) = self.frames.pop() else {
             return;
         };
-        if frame.kernel && frame.final_check {
+        if frame.witnesses.contains(&FunctionWitness::Kernel)
+            && frame.witnesses.contains(&FunctionWitness::FinalCheck)
+        {
             self.recognition.transforms.extend(frame.symbol);
             // Flattened transforms may delegate the loop to a nested
             // generator. Keep this as recognition, not reachability proof.
@@ -333,12 +344,17 @@ impl Collector<'_> {
                 .transforms
                 .extend(self.frames.iter().filter_map(|frame| frame.symbol));
         }
-        if frame.typeof_expression && frame.returned {
+        if frame.witnesses.contains(&FunctionWitness::Typeof)
+            && frame.witnesses.contains(&FunctionWitness::Return)
+        {
             self.recognition.wrappers.extend(frame.symbol);
         }
         if let Some(parent) = self.frames.last_mut() {
-            parent.typeof_expression |= frame.typeof_expression;
-            parent.returned |= frame.returned;
+            parent
+                .witnesses
+                .extend(frame.witnesses.into_iter().filter(|witness| {
+                    matches!(witness, FunctionWitness::Typeof | FunctionWitness::Return)
+                }));
         }
     }
 }
@@ -374,11 +390,12 @@ impl<'a> Visit<'a> for Collector<'_> {
             && self
                 .constants
                 .value(&expression.right)
+                .as_ref()
                 .and_then(literal_number)
                 == Some(-1)
             && let Some(frame) = self.frames.last_mut()
         {
-            frame.final_check = true;
+            frame.witnesses.insert(FunctionWitness::FinalCheck);
         }
         walk::walk_binary_expression(self, expression);
     }
@@ -387,7 +404,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         if expression.operator.as_str() == "typeof"
             && let Some(frame) = self.frames.last_mut()
         {
-            frame.typeof_expression = true;
+            frame.witnesses.insert(FunctionWitness::Typeof);
         }
         walk::walk_unary_expression(self, expression);
     }
@@ -396,7 +413,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         if statement.argument.is_some()
             && let Some(frame) = self.frames.last_mut()
         {
-            frame.returned = true;
+            frame.witnesses.insert(FunctionWitness::Return);
         }
         walk::walk_return_statement(self, statement);
     }

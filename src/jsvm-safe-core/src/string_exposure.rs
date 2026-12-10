@@ -70,7 +70,7 @@ struct ArrayReadSite {
 }
 
 #[derive(Default)]
-pub(super) struct ArrayUseInventory {
+pub struct ArrayUseInventory {
     references: HashMap<ReferenceId, ArrayReadSite>,
     receiver_escapes: HashSet<ReferenceId>,
 }
@@ -230,7 +230,7 @@ pub fn static_readonly_arrays(
 /// Candidate constant tables for conditional Base91 recognition. The
 /// recognizer must not mistake the lexical initializer for a reaching
 /// value; runtime array/prototype and dynamic-scope assumptions remain explicit.
-pub(super) fn conditional_constant_tables(
+pub fn conditional_constant_tables(
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
     facts: &BindingFacts,
@@ -243,7 +243,7 @@ pub(super) fn conditional_constant_tables(
 /// stage's ordinary array/prototype assumption. Unknown keys participate in
 /// confinement only; dynamic lookup, initialization, out-of-bounds indices,
 /// escapes and writes never produce a value.
-pub(super) fn confined_array_read_values(
+pub fn confined_array_read_values(
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
     facts: &BindingFacts,

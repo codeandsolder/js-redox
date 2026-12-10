@@ -417,7 +417,7 @@ pub fn apply(
 /// Validate the exact edit transaction before any transformation evidence
 /// becomes observable. Specialized consumers may attribute the accepted edits
 /// to their own proof records before committing the common counters.
-pub(super) fn prepare_validated(
+pub fn prepare_validated(
     program: &Program<'_>,
     mut replacements: Vec<Replacement>,
     budget: &WorkBudget,
@@ -462,7 +462,7 @@ pub(super) fn prepare_validated(
     Ok(Some(transaction))
 }
 
-pub(super) struct RewriteTransaction {
+pub struct RewriteTransaction {
     source: String,
     edits: Vec<Replacement>,
 }

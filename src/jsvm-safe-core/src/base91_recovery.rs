@@ -578,8 +578,8 @@ impl Base91CallCollector<'_, '_> {
         let decoder = *self.decoders.get(&symbol)?;
         let raw = raw_argument(argument, self.array_reads)?;
         let encoded = decoder.provider.values.get(raw)?;
-        let decoded = decoder.alphabet.decode_ascii(encoded)?;
-        let text = serde_json::to_string(&decoded).ok()?;
+        let plaintext = decoder.alphabet.decode_ascii(encoded)?;
+        let text = serde_json::to_string(&plaintext).ok()?;
         Some((decoder, reference, text))
     }
 
@@ -907,7 +907,7 @@ mod tests {
             alphabet.chars().next().unwrap_or_default()
         );
         format!(
-            r#"
+            r"
             function rotate(a, n) {{
                 for (let i=0; i<n; i++) a.push(a.shift());
                 return a;
@@ -932,7 +932,7 @@ mod tests {
             {declarations}
             {initializers}
             {calls}
-        "#
+        "
         )
         .replace("ENCODED", &encoded)
     }
@@ -1074,7 +1074,7 @@ mod tests {
             "sink(decode(0));",
         );
         let recovered = recover_fixture(&source)?;
-        assert!(recovered.source.contains(r#"sink(decode(0)); a=rotate("#));
+        assert!(recovered.source.contains("sink(decode(0)); a=rotate("));
         assert!(recovered.source.contains(r#"sink("A");"#));
         assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
         for initializer in [
@@ -1156,6 +1156,41 @@ mod tests {
             );
             assert!(!recovered.transforms.contains_key("base91_decoder_call"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn intercepted_reads_are_possible_observations_not_binding_writes() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let initializers = "function ignore(){ignore=function(){};} ignore(a=rotate([ENCODED],0));";
+        let source = decoder_fixture(
+            declaration,
+            initializers,
+            "function later(){with(obj){ignore();}sink(decode(0));} later();",
+        );
+        let budget = WorkBudget::unlimited("possible-observations");
+        let source = format!("function outer(){{{source}}} outer();");
+        let result = recover_base91_strings(&source, 4, SourceType::cjs(), &budget)?;
+        let recovered = result.unwrap_or_else(|| unreachable!("classic source"));
+        assert!(
+            recovered.source.contains(r#"sink("A");"#),
+            "{}",
+            recovered.source
+        );
+        let source = decoder_fixture(
+            declaration,
+            initializers,
+            "with(obj){ignore=observe;} sink(decode(0));",
+        );
+        let source = format!("function outer(){{{source}}} outer();");
+        let result = recover_base91_strings(&source, 4, SourceType::cjs(), &budget)?;
+        let recovered = result.unwrap_or_else(|| unreachable!("classic source"));
+        assert!(
+            !recovered.transforms.contains_key("base91_decoder_call"),
+            "{}",
+            recovered.source
+        );
         Ok(())
     }
 
@@ -1295,9 +1330,7 @@ mod tests {
             affine.replace("8191,13", "8191,'13'"),
             affine.replace("v&table[offset+3]", "v&table[offset+2]"),
             affine.replace("let offset=0;", "let offset=0; table[3]=8190;"),
-            affine
-                .replace("v&table[offset+3]", "v&table[offset+3]")
-                .replace("else {", "else { const table=[8,255,7,8190,13];"),
+            affine.replace("else {", "else { const table=[8,255,7,8190,13];"),
         ] {
             let recovered = recover_fixture(&broken)?;
             assert!(

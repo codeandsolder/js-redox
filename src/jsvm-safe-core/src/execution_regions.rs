@@ -21,7 +21,7 @@ use oxc_syntax::symbol::SymbolId;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CompletionRegion {
+pub struct CompletionRegion {
     pub owner: ScopeId,
     pub after: Span,
 }
@@ -51,7 +51,7 @@ fn guaranteed_expression<'a>(expression: &Expression<'a>, visit: &mut impl FnMut
         }
         Expression::LogicalExpression(logical) => guaranteed_expression(&logical.left, visit),
         Expression::ConditionalExpression(conditional) => {
-            guaranteed_expression(&conditional.test, visit)
+            guaranteed_expression(&conditional.test, visit);
         }
         Expression::AssignmentExpression(assignment) if !assignment.operator.is_logical() => {
             guaranteed_expression(&assignment.right, visit);
@@ -72,13 +72,13 @@ fn guaranteed_initializers<'a>(
     }
 }
 
-pub(crate) fn guaranteed_statement_expressions<'a>(
+pub fn guaranteed_statement_expressions<'a>(
     statement: &Statement<'a>,
     visit: &mut impl FnMut(&Expression<'a>),
 ) {
     match statement {
         Statement::ExpressionStatement(expression) => {
-            guaranteed_expression(&expression.expression, visit)
+            guaranteed_expression(&expression.expression, visit);
         }
         Statement::VariableDeclaration(declaration) => guaranteed_initializers(declaration, visit),
         Statement::ForStatement(statement) => {
@@ -92,7 +92,7 @@ pub(crate) fn guaranteed_statement_expressions<'a>(
         }
         Statement::IfStatement(statement) => guaranteed_expression(&statement.test, visit),
         Statement::SwitchStatement(statement) => {
-            guaranteed_expression(&statement.discriminant, visit)
+            guaranteed_expression(&statement.discriminant, visit);
         }
         _ => {}
     }
@@ -136,7 +136,7 @@ impl<'a> Visit<'a> for RegionCollector<'_> {
     }
 }
 
-pub(crate) fn collect_completion_regions(
+pub fn collect_completion_regions(
     program: &Program<'_>,
     wanted: &HashSet<Span>,
 ) -> HashMap<Span, CompletionRegion> {
@@ -204,10 +204,10 @@ impl ArgumentSinks<'_> {
             .iter()
             .all(|&reference| {
                 let info = self.scoping.get_reference(reference);
-                reference == installation
-                    || (info.is_read()
-                        && !info.is_write()
-                        && self.facts.resolved_symbol(self.scoping, reference) == Some(symbol))
+                // A possibly intercepted read cannot assign the private
+                // lexical cell. Require exact identity at the sink invocation,
+                // not at every other observation of the binding.
+                reference == installation || (info.is_read() && !info.is_write())
             })
             .then_some(symbol)
     }
@@ -314,7 +314,7 @@ impl<'a> Visit<'a> for DiscardedValues<'_> {
     }
 }
 
-pub(crate) fn collect_discarded_values(
+pub fn collect_discarded_values(
     program: &Program<'_>,
     scoping: &Scoping,
     facts: &BindingFacts,
