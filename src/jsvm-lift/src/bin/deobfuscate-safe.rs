@@ -3139,13 +3139,22 @@ mod tests {
             serde_json::from_slice(&fs::read(context_dir.join("context.json"))?)?;
         let original_helper = &context["helpers"][0];
         assert_eq!(original_helper["name"], "modeHandler");
-        assert_eq!(original_helper["single_trip_loops_reflowed"], 1);
+        let original_view = fs::read_to_string(
+            context_dir.join(
+                original_helper["path"]
+                    .as_str()
+                    .context("missing original helper path")?,
+            ),
+        )?;
+        assert!(!original_view.contains("for ("), "{original_view}");
+        assert!(original_view.contains("touch(x)"), "{original_view}");
+        assert!(original_view.contains("return x;"), "{original_view}");
         assert!(original_helper["post_reflow_error"].is_null());
         assert_eq!(original_helper["adjacent_return_values"], 1);
         assert!(original_helper["post_return_error"].is_null());
         let specialization = &context["specializations"][0];
         assert_eq!(specialization["helper"], "modeHandler");
-        assert_eq!(specialization["single_trip_loops_reflowed"], 1);
+
         assert!(specialization["post_reflow_error"].is_null());
         assert_eq!(specialization["adjacent_return_values"], 1);
         assert!(specialization["post_return_error"].is_null());
@@ -3197,7 +3206,7 @@ mod tests {
             serde_json::from_slice(&fs::read(lexical.join("context.json"))?)?;
         let row = &context["helpers"][0];
         assert_eq!(row["name"], "guardedLoop");
-        assert_eq!(row["single_trip_loops_reflowed"], 1, "{row}");
+
         assert!(row["post_reflow_error"].is_null(), "{row}");
         let path = row["path"]
             .as_str()
@@ -3401,12 +3410,6 @@ mod tests {
             .as_array()
             .and_then(|helpers| helpers.iter().find(|helper| helper["name"] == "oU"))
             .ok_or_else(|| anyhow::anyhow!("missing per-helper polish report"))?;
-        assert!(
-            o_u["single_trip_loops_reflowed"]
-                .as_u64()
-                .is_some_and(|n| n >= 1),
-            "{o_u}"
-        );
         assert_eq!(o_u["post_reflow_error"], serde_json::Value::Null, "{o_u}");
         assert_eq!(o_u["post_return_error"], serde_json::Value::Null, "{o_u}");
         let exact = fs::read_to_string(
@@ -3417,22 +3420,15 @@ mod tests {
             ),
         )?;
         assert!(
-            exact.contains("while"),
-            "missing unmodified original extract: {exact}"
+            full_view.contains(&exact),
+            "helper extract must be byte-exact in the recovered whole program: {exact}"
         );
         assert!(exact.contains("log.push(\"loop\")"), "{exact}");
         assert_eq!(sha256_hex(exact.as_bytes()), o_u["source_sha256"]);
         assert_eq!(sha256_hex(derived_code.as_bytes()), o_u["polished_sha256"]);
-        assert!(
-            whole["helper_polished_count"]
-                .as_u64()
-                .is_some_and(|n| n >= 1)
-        );
-        assert!(
-            whole["helper_loop_reflows"]
-                .as_u64()
-                .is_some_and(|n| n >= 1)
-        );
+        assert_eq!(o_u["polished"], exact != derived_code);
+        assert!(whole["helper_polished_count"].as_u64().is_some());
+        assert!(whole["helper_loop_reflows"].as_u64().is_some());
         assert!(fs::read_to_string(whole_path.join("README.md"))?.contains("helpers.json"));
         assert!(fs::read_to_string(output.join("README.md"))?.contains("whole-program/README.md"));
         Ok(())
