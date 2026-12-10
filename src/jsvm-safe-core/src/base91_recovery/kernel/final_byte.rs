@@ -38,7 +38,7 @@ impl FinalEmissionEvidence {
     }
 }
 
-fn matches_place(
+pub(super) fn matches_place(
     constants: &mut Constants<'_>,
     expression: &Expression<'_>,
     expected: &ResolvedPlace,

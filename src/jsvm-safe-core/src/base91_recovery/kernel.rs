@@ -6,9 +6,16 @@
 
 mod argument;
 mod final_byte;
+mod initialization;
+mod input;
+pub use initialization::InitializationEvidence;
 mod lookup;
+mod source_origin;
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
 pub use final_byte::FinalEmissionEvidence;
+pub use input::InputEvidence;
+use input::InputLoop;
+pub use source_origin::SourceOriginEvidence;
 
 pub use lookup::LookupEvidence;
 use lookup::{AlphabetAssignments, LookupAssignments, ReceiverAliases};
@@ -23,7 +30,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
@@ -546,7 +553,12 @@ impl Kernel<'_> {
         Some(roles)
     }
 
-    fn evidence(&self, alphabets: &AlphabetAssignments, loop_end: u32) -> Option<KernelMatch> {
+    fn evidence(
+        &self,
+        alphabets: &AlphabetAssignments,
+        input_loop: &InputLoop<'_, '_>,
+        input_span: Span,
+    ) -> Option<KernelMatch> {
         if !self.constants.unique()
             || ![
                 Operation::InvalidDigitGuard,
@@ -571,11 +583,12 @@ impl Kernel<'_> {
             self.aliases,
             alphabets,
             states.get(&StateRole::Digit)?,
+            input_loop,
         )?;
         Some(KernelMatch {
             evidence,
             states,
-            loop_end,
+            input_span,
         })
     }
 }
@@ -715,17 +728,21 @@ pub(super) struct KernelEvidence {
     pub lookup: LookupEvidence,
     pub alphabet: String,
     pub final_emission: FinalEmissionEvidence,
+    pub input: InputEvidence,
+    pub initialization: InitializationEvidence,
+    pub source_origin: SourceOriginEvidence,
 }
 
 struct KernelMatch {
     evidence: lookup::LookupMatch,
     states: HashMap<StateRole, ResolvedPlace>,
-    loop_end: u32,
+    input_span: Span,
 }
 
 #[derive(Default)]
 struct FunctionEvidence {
     symbol: Option<SymbolId>,
+    first_argument: Option<FirstArgument>,
     kernel: Option<KernelMatch>,
     witnesses: HashSet<FunctionWitness>,
 }
@@ -737,8 +754,35 @@ pub(super) struct Recognition {
     pub(super) wrappers: HashSet<SymbolId>,
 }
 
+impl Recognition {
+    fn insert_transform(&mut self, symbol: SymbolId, evidence: KernelEvidence) {
+        if self.ambiguous_transforms.contains(&symbol) {
+            return;
+        }
+        match self.transforms.entry(symbol) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(evidence);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let previous = entry.get_mut();
+                if previous.alphabet != evidence.alphabet {
+                    entry.remove();
+                    self.ambiguous_transforms.insert(symbol);
+                    return;
+                }
+                previous.lookup = previous.lookup.combine(evidence.lookup);
+                previous.input = previous.input.combine(evidence.input);
+                previous.initialization = previous.initialization.combine(evidence.initialization);
+                previous.final_emission = previous.final_emission.combine(evidence.final_emission);
+                previous.source_origin = previous.source_origin.combine(evidence.source_origin);
+            }
+        }
+    }
+}
+
 struct Collector<'s> {
     constants: Constants<'s>,
+    facts: &'s crate::BindingFacts,
     aliases: ReceiverAliases,
     alphabets: AlphabetAssignments,
     frames: Vec<FunctionEvidence>,
@@ -746,7 +790,12 @@ struct Collector<'s> {
 }
 
 impl Collector<'_> {
-    fn inspect_loop(&mut self, body: &Statement<'_>, loop_end: u32) {
+    fn inspect_loop(
+        &mut self,
+        body: &Statement<'_>,
+        input_loop: &InputLoop<'_, '_>,
+        input_span: Span,
+    ) {
         if self
             .frames
             .last()
@@ -762,53 +811,80 @@ impl Collector<'_> {
             aliases: &self.aliases,
         };
         kernel.visit_statement(body);
-        if let Some(evidence) = kernel.evidence(&self.alphabets, loop_end)
+        if let Some(evidence) = kernel.evidence(&self.alphabets, input_loop, input_span)
             && let Some(frame) = self.frames.last_mut()
         {
             frame.kernel = Some(evidence);
         }
     }
 
+    fn publish_kernel(
+        &mut self,
+        function: &Function<'_>,
+        frame: &FunctionEvidence,
+        kernel: &KernelMatch,
+    ) -> Option<()> {
+        let final_emission = final_byte::recognize(
+            function,
+            &self.constants,
+            &kernel.states,
+            kernel.input_span.end,
+        )?;
+        let input = kernel.evidence.input.validated(
+            function,
+            &self.constants,
+            &self.aliases,
+            kernel.input_span,
+        )?;
+        let initialization = initialization::recognize(
+            function,
+            &self.constants,
+            &self.aliases,
+            &kernel.states,
+            kernel.input_span,
+        )?;
+        // Only associate the candidate with a callable whose own first
+        // argument supplies this input. A nested generator can capture
+        // the outer formal, but unrelated enclosing functions do not
+        // inherit its decoder evidence.
+        for candidate in std::iter::once(frame).chain(&self.frames) {
+            if !self.constants.budget.poll(1) {
+                return None;
+            }
+            let Some((symbol, first)) = candidate.symbol.zip(candidate.first_argument) else {
+                continue;
+            };
+            let Some(source_origin) = source_origin::recognize(
+                function,
+                &self.constants,
+                &self.aliases,
+                &kernel.evidence.input.source,
+                first,
+                kernel.input_span,
+            ) else {
+                continue;
+            };
+            let evidence = KernelEvidence {
+                lookup: kernel.evidence.lookup,
+                alphabet: kernel.evidence.alphabet.clone(),
+                final_emission,
+                input,
+                initialization,
+                source_origin,
+            };
+            self.recognition.insert_transform(symbol, evidence);
+        }
+        Some(())
+    }
+
     fn leave_function(&mut self, function: Option<&Function<'_>>) {
         let Some(frame) = self.frames.pop() else {
             return;
         };
-        if let Some(kernel) = frame.kernel
+        if let Some(kernel) = &frame.kernel
             && let Some(function) = function
-            && let Some(final_emission) =
-                final_byte::recognize(function, &self.constants, &kernel.states, kernel.loop_end)
         {
-            let evidence = KernelEvidence {
-                lookup: kernel.evidence.lookup,
-                alphabet: kernel.evidence.alphabet,
-                final_emission,
-            };
-            // Flattened transforms may delegate the loop to a nested
-            // generator. Keep this as recognition, not reachability proof.
-            for symbol in frame
-                .symbol
-                .into_iter()
-                .chain(self.frames.iter().filter_map(|frame| frame.symbol))
-            {
-                if self.recognition.ambiguous_transforms.contains(&symbol) {
-                    continue;
-                }
-                match self.recognition.transforms.entry(symbol) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(evidence.clone());
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        if entry.get().alphabet == evidence.alphabet {
-                            entry.get_mut().lookup = entry.get().lookup.combine(evidence.lookup);
-                            entry.get_mut().final_emission =
-                                entry.get().final_emission.combine(evidence.final_emission);
-                        } else {
-                            entry.remove();
-                            self.recognition.ambiguous_transforms.insert(symbol);
-                        }
-                    }
-                }
-            }
+            let _ = self.publish_kernel(function, &frame, kernel);
         }
         if frame.witnesses.contains(&FunctionWitness::Typeof)
             && frame.witnesses.contains(&FunctionWitness::Return)
@@ -841,6 +917,7 @@ impl<'a> Visit<'a> for Collector<'_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         self.frames.push(FunctionEvidence {
             symbol: function.id.as_ref().and_then(|id| id.symbol_id.get()),
+            first_argument: first_argument(function, self.constants.scoping, self.facts),
             ..FunctionEvidence::default()
         });
         walk::walk_function(self, function, flags);
@@ -854,12 +931,20 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_for_statement(&mut self, statement: &ForStatement<'a>) {
-        self.inspect_loop(&statement.body, statement.span().end);
+        self.inspect_loop(
+            &statement.body,
+            &InputLoop::For(statement),
+            statement.span(),
+        );
         walk::walk_for_statement(self, statement);
     }
 
     fn visit_for_of_statement(&mut self, statement: &ForOfStatement<'a>) {
-        self.inspect_loop(&statement.body, statement.span().end);
+        self.inspect_loop(
+            &statement.body,
+            &InputLoop::ForOf(statement),
+            statement.span(),
+        );
         walk::walk_for_of_statement(self, statement);
     }
 
@@ -886,6 +971,7 @@ pub(super) fn recognize(
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
     tables: &Tables,
+    facts: &crate::BindingFacts,
     budget: &RecognitionBudget,
 ) -> Recognition {
     let constants = Constants::new(scoping, tables, budget);
@@ -895,6 +981,7 @@ pub(super) fn recognize(
         aliases,
         alphabets,
         constants,
+        facts,
         frames: Vec::new(),
         recognition: Recognition::default(),
     };
