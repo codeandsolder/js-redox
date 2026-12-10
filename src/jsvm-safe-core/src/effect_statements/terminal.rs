@@ -910,6 +910,86 @@ mod tests {
             "function f(){switch(choice){case true:if((emit('prefix',choice),choice))emit('yes',-0);break;default:emit('no',0)}}f()",
             false,
         ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:7})[(emit('key',choice),'x')];}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:-0})?.[(emit('key',choice),'x')];}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return null[(emit('key',choice),'x')];}try{f()}catch(e){emit('error',e.name)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (function(a,b){emit('first',a);return b})(1,(emit('argument',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ((a,b)=>{emit('first',a);return b})?.(1,(emit('argument',choice),-0));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return null((emit('argument',choice),0));}try{f()}catch(e){emit('error',e.name)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return new (function(a,b){emit('first',a);this.x=b})(1,(emit('argument',choice),-0));}emit('result',f().x)",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return new (null)((emit('argument',choice),0));}try{f()}catch(e){emit('error',e.name)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let iterable={*[Symbol.iterator](){emit('iterator',choice);yield -0;}};return ((a,b,c)=>{emit('last',c);return b})(1,...(emit('prefix',choice),iterable),emit('last-arg',7));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return (function(strings,a,b){emit('first',a);return b})`a${1}b${(emit('tag-value',choice),-0)}`;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:-0})[(emit('key',choice),'x')]++;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ({x:0})[(emit('key',choice),'x')]=emit('rhs',-0);}f()",
+            false,
+        ),
+        (
+            "terminal_arrow_lowering",
+            "const f=()=>((a,b)=>b)(1,(emit('arg',choice),-0));f()",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "try{throw ((a,b)=>b)(1,(emit('arg',choice),-0))}catch(e){emit('caught',e)}",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){if(((a,b)=>b)(1,(emit('arg',choice),choice)))emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
+        (
+            "if_guard_sequence_lowering",
+            "function f(){if(({yes:true,no:false})[(emit('key',choice),choice?'yes':'no')])emit('yes',-0);else emit('no',0);}f()",
+            false,
+        ),
     ];
 
     #[test]
