@@ -10,6 +10,7 @@ use super::{
     initialization::target_matches,
     input::{declaration_place, update_place},
     lookup::ReceiverAliases,
+    source_origin::from_argument,
 };
 use crate::execution_regions::guaranteed_statement_expressions;
 use oxc_ast::ast::{
@@ -24,7 +25,10 @@ use std::collections::HashSet;
 pub(super) enum WitnessPolicy<'s> {
     AtEntry,
     StableInput,
-    StableDependentInput(&'s ResolvedPlace),
+    StableDependentInput {
+        source: &'s ResolvedPlace,
+        argument: &'s ResolvedPlace,
+    },
 }
 
 struct AssignmentWitness<'s, F> {
@@ -37,6 +41,7 @@ struct AssignmentWitness<'s, F> {
     policy: WitnessPolicy<'s>,
     guaranteed: HashSet<Span>,
     matched: bool,
+    dependency_matches: bool,
     invalid_in_loop: bool,
 }
 
@@ -63,6 +68,7 @@ where
             policy,
             guaranteed: HashSet::new(),
             matched: false,
+            dependency_matches: matches!(policy, WitnessPolicy::StableDependentInput { source, argument } if source == argument),
             invalid_in_loop: false,
         }
     }
@@ -103,7 +109,9 @@ where
         mut constants: Constants<'_>,
         direct: bool,
     ) {
-        let matches = (self.predicate)(&mut constants, value) && constants.unique();
+        let matches = (self.dependency().is_none() || self.dependency_matches)
+            && (self.predicate)(&mut constants, value)
+            && constants.unique();
         self.record(span, matches, direct);
     }
 
@@ -119,9 +127,7 @@ where
             return self
                 .constants
                 .resolved_place(&place)
-                .is_none_or(|resolved| {
-                    resolved == *expected || (resolved.1.is_none() && expected.1.is_some())
-                });
+                .is_none_or(|resolved| Self::may_rebind(&resolved, expected));
         }
         let SimpleAssignmentTarget::ComputedMemberExpression(member) = target else {
             return false;
@@ -132,9 +138,11 @@ where
                 if self.constants.binding(identifier).as_ref() == Some(&expected.0))
     }
 
-    fn dependency(&self) -> Option<&ResolvedPlace> {
+    const fn dependency(&self) -> Option<(&ResolvedPlace, &ResolvedPlace)> {
         match self.policy {
-            WitnessPolicy::StableDependentInput(place) if self.direct_loop => Some(place),
+            WitnessPolicy::StableDependentInput { source, argument } if self.direct_loop => {
+                Some((source, argument))
+            }
             _ => None,
         }
     }
@@ -143,17 +151,56 @@ where
         place.0 == expected.0 && (place.1.is_none() || place.1 == expected.1)
     }
 
+    fn record_dependency(&mut self, span: Span, value_matches: bool, direct: bool) {
+        if span.start >= self.loop_span.start {
+            self.invalid_in_loop = true;
+        } else if !value_matches {
+            self.dependency_matches = false;
+        } else if direct && self.guaranteed.contains(&span) {
+            self.dependency_matches = true;
+        }
+        // A length known to describe the original argument stays valid
+        // even while its source cell temporarily holds another value.
+        // At entry both cells must describe the original argument.
+    }
+
+    fn dependency_value(&self, value: &Expression<'_>, constants: &mut Constants<'_>) -> bool {
+        let Some((source, argument)) = self.dependency() else {
+            return false;
+        };
+        from_argument(constants, value, argument)
+            || (self.dependency_matches
+                && super::final_byte::matches_place(constants, value, source))
+    }
+
     fn dependency_write(&mut self, span: Span, target: &SimpleAssignmentTarget<'_>) {
         if self.relevant(span)
             && self
                 .dependency()
-                .is_some_and(|place| self.matches_simple_target(target, place))
+                .is_some_and(|(source, _)| self.matches_simple_target(target, source))
         {
-            // A length witness belongs to the source version at the time
-            // of computation, not just its syntactic binding. A later
-            // write requires another guaranteed length computation.
-            self.record(span, false, false);
+            self.record_dependency(span, false, false);
         }
+    }
+
+    fn dependency_assignment(&mut self, assignment: &AssignmentExpression<'_>) {
+        let Some((source, _)) = self.dependency() else {
+            return;
+        };
+        let Some(target) = assignment.left.as_simple_assignment_target() else {
+            return;
+        };
+        if !self.matches_simple_target(target, source) {
+            return;
+        }
+        let mut constants = self.constants.clone();
+        let direct = target_matches(&mut constants, self.aliases, &assignment.left, source)
+            == Some(EvidenceStrength::Direct);
+        let matches = direct
+            && assignment.operator.as_str() == "="
+            && self.dependency_value(&assignment.right, &mut constants)
+            && constants.unique();
+        self.record_dependency(assignment.span, matches, direct);
     }
 }
 
@@ -170,11 +217,14 @@ where
                 .and_then(|place| self.constants.resolved_place(&place))
             && let Some(value) = &declaration.init
         {
-            if self
-                .dependency()
-                .is_some_and(|dependency| Self::may_rebind(&place, dependency))
+            if let Some((source, _)) = self.dependency()
+                && Self::may_rebind(&place, source)
             {
-                self.record(declaration.span, false, false);
+                let exact = &place == source;
+                let mut constants = self.constants.clone();
+                let matches =
+                    exact && self.dependency_value(value, &mut constants) && constants.unique();
+                self.record_dependency(declaration.span, matches, exact);
             }
             if &place == self.target {
                 self.observe(declaration.span, value, self.constants.clone(), true);
@@ -196,10 +246,8 @@ where
             self.visit_expression(&assignment.right);
             self.visit_assignment_target(&assignment.left);
         }
-        if let Some(target) = assignment.left.as_simple_assignment_target() {
-            self.dependency_write(assignment.span, target);
-        }
         if ordinary_target && self.relevant(assignment.span) {
+            self.dependency_assignment(assignment);
             let mut constants = self.constants.clone();
             if let Some(strength) =
                 target_matches(&mut constants, self.aliases, &assignment.left, self.target)
@@ -244,19 +292,20 @@ where
         if self.direct_loop
             && expression.operator.as_str() == "delete"
             && self.relevant(expression.span)
-            && self
+            && let Some(place) = self
                 .constants
                 .place(&expression.argument)
                 .and_then(|place| self.constants.resolved_place(&place))
-                .as_ref()
-                .is_some_and(|place| {
-                    Self::may_rebind(place, self.target)
-                        || self
-                            .dependency()
-                            .is_some_and(|dependency| Self::may_rebind(place, dependency))
-                })
         {
-            self.record(expression.span, false, false);
+            if self
+                .dependency()
+                .is_some_and(|(source, _)| Self::may_rebind(&place, source))
+            {
+                self.record_dependency(expression.span, false, false);
+            }
+            if Self::may_rebind(&place, self.target) {
+                self.record(expression.span, false, false);
+            }
         }
     }
 }
@@ -302,11 +351,14 @@ pub(super) fn assignment_witness(
         scanner.visit_statement(statement);
         scanner.guaranteed.clear();
     }
-    (scanner.matched && !scanner.invalid_in_loop).then_some(if scanner.direct_loop {
-        EvidenceStrength::Direct
-    } else {
-        EvidenceStrength::Conditional
-    })
+    (scanner.matched
+        && !scanner.invalid_in_loop
+        && (scanner.dependency().is_none() || scanner.dependency_matches))
+        .then_some(if scanner.direct_loop {
+            EvidenceStrength::Direct
+        } else {
+            EvidenceStrength::Conditional
+        })
 }
 
 /// Check that the input iteration body does not explicitly change any of

@@ -1891,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_length_must_reach_the_same_source_version() -> Result<(), BudgetExceeded> {
+    fn cached_length_must_describe_the_original_argument_value() -> Result<(), BudgetExceeded> {
         let source = decoder_fixture(
             "function decode(i){if(typeof i==='number')return transform(a[i]);}",
             "a=rotate([ENCODED],0);",
@@ -1901,6 +1901,9 @@ mod tests {
         .replace("alphabet.indexOf(ch)", "alphabet.indexOf(text[i])");
         for prefix in [
             "let text=s, len=text.length;",
+            "let text=s, len=text.length; text=s;",
+            "let text=s, len=text.length; text=''; text=s;",
+            "let text=s, len=text.length; if(flag) text=s;",
             "let text='', len=text.length; text=s; len=text.length;",
             "let text=s, len=text.length; text=''; text=s; len=text.length;",
         ] {
@@ -1914,6 +1917,8 @@ mod tests {
         }
         for prefix in [
             "let text='', len=text.length; text=s;",
+            "let text=s, len=text.length; text=''; len=text.length; text=s;",
+            "let text=s, len=text.length; if(flag) text=''; len=text.length; text=s;",
             "let text='', len=text.length; [text]=[s];",
             "let text='', len=text.length; text=s; if(flag) len=text.length;",
         ] {

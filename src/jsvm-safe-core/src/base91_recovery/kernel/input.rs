@@ -4,10 +4,12 @@
 
 use super::{
     BindingIdentity, Constants, ResolvedPlace, StatePlace,
+    argument::FirstArgument,
     assignment_witness::{WitnessPolicy, assignment_witness, body_preserves},
     binary,
     final_byte::matches_place,
     lookup::ReceiverAliases,
+    source_origin::first_place,
 };
 use oxc_ast::ast::{
     Expression, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, Function,
@@ -85,21 +87,26 @@ impl InputMatch {
         constants: &Constants<'_>,
         aliases: &ReceiverAliases,
         loop_span: Span,
+        first: FirstArgument,
     ) -> Option<InputEvidence> {
         let Some(bound) = &self.length_cell else {
             return Some(self.evidence);
         };
+        let argument = first_place(first);
         assignment_witness(
             function,
             constants,
             aliases,
             bound,
             loop_span,
-            WitnessPolicy::StableDependentInput(&self.source),
+            WitnessPolicy::StableDependentInput {
+                source: &self.source,
+                argument: &argument,
+            },
             |constants, value| is_source_length(constants, value, &self.source),
         )?;
-        // An observed cached-length assignment is not a reaching-value
-        // proof, so even a lexical cached bound remains conditional.
+        // Explicit reaching writes are tracked for direct loops. The
+        // cached-length witness remains conditional on call/receiver effects.
         Some(InputEvidence::ConditionalIndexedCharacter)
     }
 }

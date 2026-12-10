@@ -882,12 +882,6 @@ impl Collector<'_> {
             &kernel.states,
             kernel.input_span.end,
         )?;
-        let input = kernel.evidence.input.validated(
-            function,
-            &self.constants,
-            &self.aliases,
-            kernel.input_span,
-        )?;
         let initialization = initialization::recognize(
             function,
             &self.constants,
@@ -913,6 +907,15 @@ impl Collector<'_> {
                 &kernel.evidence.input.source,
                 first,
                 kernel.input_span,
+            ) else {
+                continue;
+            };
+            let Some(input) = kernel.evidence.input.validated(
+                function,
+                &self.constants,
+                &self.aliases,
+                kernel.input_span,
+                first,
             ) else {
                 continue;
             };
