@@ -483,8 +483,7 @@ impl Calls<'_> {
                 let positional = !prior_spread && !spread;
                 prior_spread |= spread;
                 let arg_span = arg.span();
-                let mut forward = None;
-                if let Some(Expression::Identifier(value)) = positional
+                let forward = if let Some(Expression::Identifier(value)) = positional
                     .then(|| arg.as_expression())
                     .flatten()
                     .map(unparen)
@@ -494,12 +493,14 @@ impl Calls<'_> {
                         .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
                     && let Some(original) = self.original_symbol(symbol)
                 {
-                    forward = stable_parameter_index(
+                    stable_parameter_index(
                         self.scoping,
                         original,
                         origin_definition.params.iter().map(|(_, symbol)| *symbol),
-                    );
-                }
+                    )
+                } else {
+                    None
+                };
                 ArgumentLink {
                     expression: fragment(self.source, arg_span).to_owned(),
                     positional,
