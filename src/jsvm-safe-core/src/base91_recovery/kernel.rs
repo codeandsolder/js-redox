@@ -5,9 +5,11 @@
 //! establish compatible constant-table values, not reaching state.
 
 mod argument;
+mod final_byte;
 mod lookup;
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
-pub(super) use lookup::KernelEvidence;
+pub use final_byte::FinalEmissionEvidence;
+
 pub use lookup::LookupEvidence;
 use lookup::{AlphabetAssignments, LookupAssignments, ReceiverAliases};
 
@@ -21,6 +23,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
+use oxc_span::GetSpan;
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
@@ -100,9 +103,11 @@ enum StateRole {
     Pending,
     Accumulator,
     BitCount,
+    Output,
 }
 
 type Witness = (StateRole, StatePlace);
+type ResolvedPlace = (BindingIdentity, Option<String>);
 
 #[derive(Clone)]
 struct Constants<'s> {
@@ -321,7 +326,7 @@ impl<'s> Constants<'s> {
         }
     }
 
-    fn resolved_place(&self, place: &StatePlace) -> Option<(BindingIdentity, Option<String>)> {
+    fn resolved_place(&self, place: &StatePlace) -> Option<ResolvedPlace> {
         let key = match &place.key {
             None => None,
             Some(StateKey::Exact(key)) => Some(key.clone()),
@@ -523,7 +528,7 @@ impl Kernel<'_> {
         }
     }
 
-    fn digit_identity(&self) -> Option<(BindingIdentity, Option<String>)> {
+    fn state_identities(&self) -> Option<HashMap<StateRole, ResolvedPlace>> {
         let mut roles = HashMap::new();
         for (role, witness) in &self.witnesses {
             let place = self.constants.resolved_place(witness)?;
@@ -535,13 +540,13 @@ impl Kernel<'_> {
         }
         // The digit and three independent state cells cannot share a
         // property or variable, even if the operations look plausible.
-        if roles.len() != 4 || roles.values().collect::<HashSet<_>>().len() != roles.len() {
+        if roles.len() != 5 || roles.values().collect::<HashSet<_>>().len() != roles.len() {
             return None;
         }
-        roles.remove(&StateRole::Digit)
+        Some(roles)
     }
 
-    fn evidence(&self, alphabets: &AlphabetAssignments) -> Option<KernelEvidence> {
+    fn evidence(&self, alphabets: &AlphabetAssignments, loop_end: u32) -> Option<KernelMatch> {
         if !self.constants.unique()
             || ![
                 Operation::InvalidDigitGuard,
@@ -560,12 +565,18 @@ impl Kernel<'_> {
         {
             return None;
         }
-        self.lookups.evidence(
+        let states = self.state_identities()?;
+        let evidence = self.lookups.evidence(
             &self.constants,
             self.aliases,
             alphabets,
-            &self.digit_identity()?,
-        )
+            states.get(&StateRole::Digit)?,
+        )?;
+        Some(KernelMatch {
+            evidence,
+            states,
+            loop_end,
+        })
     }
 }
 
@@ -595,10 +606,21 @@ impl<'a> Visit<'a> for Kernel<'_> {
             && method(call, "push")
         {
             self.observe(Operation::Emit, |constants| {
-                Some(vec![(
-                    StateRole::Accumulator,
-                    masked_place(constants, argument, 255)?,
-                )])
+                Some(vec![
+                    (
+                        StateRole::Accumulator,
+                        masked_place(constants, argument, 255)?,
+                    ),
+                    (
+                        StateRole::Output,
+                        constants.place(
+                            call.callee
+                                .without_parentheses()
+                                .as_member_expression()?
+                                .object(),
+                        )?,
+                    ),
+                ])
             });
         }
         walk::walk_call_expression(self, call);
@@ -684,15 +706,27 @@ impl<'a> Visit<'a> for Kernel<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum FunctionWitness {
-    FinalCheck,
     Typeof,
     Return,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct KernelEvidence {
+    pub lookup: LookupEvidence,
+    pub alphabet: String,
+    pub final_emission: FinalEmissionEvidence,
+}
+
+struct KernelMatch {
+    evidence: lookup::LookupMatch,
+    states: HashMap<StateRole, ResolvedPlace>,
+    loop_end: u32,
 }
 
 #[derive(Default)]
 struct FunctionEvidence {
     symbol: Option<SymbolId>,
-    kernel: Option<KernelEvidence>,
+    kernel: Option<KernelMatch>,
     witnesses: HashSet<FunctionWitness>,
 }
 
@@ -712,7 +746,7 @@ struct Collector<'s> {
 }
 
 impl Collector<'_> {
-    fn inspect_loop(&mut self, body: &Statement<'_>) {
+    fn inspect_loop(&mut self, body: &Statement<'_>, loop_end: u32) {
         if self
             .frames
             .last()
@@ -728,20 +762,27 @@ impl Collector<'_> {
             aliases: &self.aliases,
         };
         kernel.visit_statement(body);
-        if let Some(evidence) = kernel.evidence(&self.alphabets)
+        if let Some(evidence) = kernel.evidence(&self.alphabets, loop_end)
             && let Some(frame) = self.frames.last_mut()
         {
             frame.kernel = Some(evidence);
         }
     }
 
-    fn leave_function(&mut self) {
+    fn leave_function(&mut self, function: Option<&Function<'_>>) {
         let Some(frame) = self.frames.pop() else {
             return;
         };
-        if let Some(evidence) = frame.kernel
-            && frame.witnesses.contains(&FunctionWitness::FinalCheck)
+        if let Some(kernel) = frame.kernel
+            && let Some(function) = function
+            && let Some(final_emission) =
+                final_byte::recognize(function, &self.constants, &kernel.states, kernel.loop_end)
         {
+            let evidence = KernelEvidence {
+                lookup: kernel.evidence.lookup,
+                alphabet: kernel.evidence.alphabet,
+                final_emission,
+            };
             // Flattened transforms may delegate the loop to a nested
             // generator. Keep this as recognition, not reachability proof.
             for symbol in frame
@@ -759,6 +800,8 @@ impl Collector<'_> {
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
                         if entry.get().alphabet == evidence.alphabet {
                             entry.get_mut().lookup = entry.get().lookup.combine(evidence.lookup);
+                            entry.get_mut().final_emission =
+                                entry.get().final_emission.combine(evidence.final_emission);
                         } else {
                             entry.remove();
                             self.recognition.ambiguous_transforms.insert(symbol);
@@ -801,38 +844,23 @@ impl<'a> Visit<'a> for Collector<'_> {
             ..FunctionEvidence::default()
         });
         walk::walk_function(self, function, flags);
-        self.leave_function();
+        self.leave_function(Some(function));
     }
 
     fn visit_arrow_function_expression(&mut self, function: &ArrowFunctionExpression<'a>) {
         self.frames.push(FunctionEvidence::default());
         walk::walk_arrow_function_expression(self, function);
-        self.leave_function();
+        self.leave_function(None);
     }
 
     fn visit_for_statement(&mut self, statement: &ForStatement<'a>) {
-        self.inspect_loop(&statement.body);
+        self.inspect_loop(&statement.body, statement.span().end);
         walk::walk_for_statement(self, statement);
     }
 
     fn visit_for_of_statement(&mut self, statement: &ForOfStatement<'a>) {
-        self.inspect_loop(&statement.body);
+        self.inspect_loop(&statement.body, statement.span().end);
         walk::walk_for_of_statement(self, statement);
-    }
-
-    fn visit_binary_expression(&mut self, expression: &BinaryExpression<'a>) {
-        if expression.operator.as_str() == ">"
-            && self
-                .constants
-                .value(&expression.right)
-                .as_ref()
-                .and_then(literal_number)
-                == Some(-1)
-            && let Some(frame) = self.frames.last_mut()
-        {
-            frame.witnesses.insert(FunctionWitness::FinalCheck);
-        }
-        walk::walk_binary_expression(self, expression);
     }
 
     fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {

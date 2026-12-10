@@ -144,6 +144,7 @@ impl Base91Recovery {
                     "status": "conditional",
                     "index_evidence": decoder.index_evidence.name(),
                     "lookup_evidence": decoder.lookup_evidence.name(),
+                    "final_emission_evidence": decoder.final_emission_evidence.name(),
                     "assumptions": ["ordinary_array_intrinsics_and_prototype_reads", "recognized_base91_transform_semantics"],
                 })
             })
@@ -208,7 +209,7 @@ pub fn recover_static_strings(
     let classic_replacements = classic.replacements();
     let recovered = Base91Recovery::from_result(classic.source, stages.base91);
     let report = json!({
-        "schema": "js-static-string-recovery/v9",
+        "schema": "js-static-string-recovery/v10",
         "safe_static_only": true,
         "resolved_source_mode": resolved_source_mode,
         "changed": recovered.source != original,

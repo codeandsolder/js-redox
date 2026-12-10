@@ -1,5 +1,8 @@
 mod kernel;
-pub use kernel::{IndexEvidence as Base91IndexEvidence, LookupEvidence as Base91LookupEvidence};
+pub use kernel::{
+    FinalEmissionEvidence as Base91FinalEmissionEvidence, IndexEvidence as Base91IndexEvidence,
+    LookupEvidence as Base91LookupEvidence,
+};
 
 use crate::base91::Base91Alphabet;
 use crate::binding_facts::BindingFacts;
@@ -38,6 +41,7 @@ pub struct Base91DecoderProof {
     pub iteration: usize,
     pub index_evidence: Base91IndexEvidence,
     pub lookup_evidence: Base91LookupEvidence,
+    pub final_emission_evidence: Base91FinalEmissionEvidence,
 }
 
 /// Per-pass accounting: preflight-skipped passes cannot claim rewrites.
@@ -401,6 +405,7 @@ struct DecoderCandidate {
     scope_end: usize,
     index_evidence: kernel::IndexEvidence,
     lookup_evidence: kernel::LookupEvidence,
+    final_emission_evidence: kernel::FinalEmissionEvidence,
 }
 
 struct DecoderDiscoveryContext<'a> {
@@ -509,6 +514,7 @@ fn discover_decoder_candidate(
         scope_end,
         index_evidence,
         lookup_evidence,
+        final_emission_evidence: evidence.final_emission,
     })
 }
 
@@ -711,6 +717,7 @@ impl Base91IterationPlan {
                     iteration,
                     index_evidence: decoder.index_evidence,
                     lookup_evidence: decoder.lookup_evidence,
+                    final_emission_evidence: decoder.final_emission_evidence,
                 })
             })
             .collect();
@@ -1548,6 +1555,41 @@ mod tests {
         ));
         let recovered = recover_fixture(&source)?;
         assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn final_byte_and_return_must_use_the_recognized_kernel_cells() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("if(v>-1)", "if(b>-1)"),
+            original.replace("if(v>-1)", "if(v>0)"),
+            original.replace("(b|v<<n)&255", "(b|v<<n)&127"),
+            original.replace("(b|v<<n)&255", "(b|v<<b)&255"),
+            original.replace("if(v>-1) out.push", "if(v>-1) other.push"),
+            original.replace(
+                "return String.fromCharCode(...out);",
+                "return String.fromCharCode(...other);",
+            ),
+            original.replace("if(v>-1) out.push((b|v<<n)&255);", "if(v>-1) effect();"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let recovered = recover_fixture(&original)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        assert!(
+            recovered
+                .decoders
+                .iter()
+                .all(|decoder| decoder.final_emission_evidence
+                    == Base91FinalEmissionEvidence::Guarded)
+        );
         Ok(())
     }
 

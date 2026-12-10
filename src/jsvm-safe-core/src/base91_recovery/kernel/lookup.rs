@@ -310,7 +310,7 @@ impl LookupEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KernelEvidence {
+pub struct LookupMatch {
     pub lookup: LookupEvidence,
     pub alphabet: String,
 }
@@ -506,8 +506,8 @@ impl LookupAssignments {
         aliases: &ReceiverAliases,
         alphabets: &AlphabetAssignments,
         digit: &(BindingIdentity, Option<String>),
-    ) -> Option<KernelEvidence> {
-        let mut evidence: Option<KernelEvidence> = None;
+    ) -> Option<LookupMatch> {
+        let mut evidence: Option<LookupMatch> = None;
         for assignment in &self.assignments {
             if !constants.budget.poll(1) {
                 return None;
@@ -539,7 +539,7 @@ impl LookupAssignments {
                 }
                 previous.lookup = previous.lookup.combine(lookup);
             } else {
-                evidence = Some(KernelEvidence { lookup, alphabet });
+                evidence = Some(LookupMatch { lookup, alphabet });
             }
         }
         evidence
