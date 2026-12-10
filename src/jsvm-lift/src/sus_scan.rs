@@ -2229,15 +2229,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn generated_corpus_keeps_detector_controls_discriminative() -> Result<()> {
-        let options = options();
-        let load = |name: &str| -> Result<SusFileReport> {
-            let path = fixture(name)?;
-            scan_file(&path, &options).with_context(|| format!("scanning {}", path.display()))
-        };
+    fn load_detector_fixture(name: &str) -> Result<SusFileReport> {
+        let path = fixture(name)?;
+        scan_file(&path, &options()).with_context(|| format!("scanning {}", path.display()))
+    }
 
-        let dense = load("dense-obfuscation.js")?;
+    #[test]
+    fn dense_signals_distinguish_ordinary_and_module_loader_controls() -> Result<()> {
+        let dense = load_detector_fixture("dense-obfuscation.js")?;
         assert!(!dense.clusters.is_empty());
         assert!(dense.top_score >= 30);
         assert!(!dense.actionable_clusters.is_empty());
@@ -2256,28 +2255,33 @@ mod tests {
                 .any(|item| matches!(item.subject.as_str(), "pool" | "chars") && item.count >= 3)
         }));
 
-        let clean = load("clean-control.js")?;
+        let clean = load_detector_fixture("clean-control.js")?;
         assert!(clean.clusters.is_empty());
         assert_eq!(clean.top_score, 0);
         assert!(clean.actionable_clusters.is_empty());
         assert_eq!(clean.actionable_top_score, 0);
 
-        let module_loader = load("module-loader-control.js")?;
+        let module_loader = load_detector_fixture("module-loader-control.js")?;
         assert!(kind_count(&module_loader, "numeric_decoder_call_candidate") >= 4);
         assert!(module_loader.top_score > 0);
         assert_eq!(module_loader.actionable_top_score, 0);
         assert!(module_loader.actionable_clusters.is_empty());
 
-        let asset = load("asset-control.js")?;
+        let asset = load_detector_fixture("asset-control.js")?;
         assert!(asset.clusters.is_empty());
         assert_eq!(kind_count(&asset, "base64_blob"), 0);
 
-        let long_string = load("long-string-control.js")?;
+        let long_string = load_detector_fixture("long-string-control.js")?;
         assert!(long_string.clusters.is_empty());
         assert_eq!(long_string.top_score, 0);
         assert_eq!(kind_count(&long_string, "string_plus_chain"), 1);
 
-        let rotation = load("array-rotation.js")?;
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_signals_distinguish_control_and_bootstrap_patterns() -> Result<()> {
+        let rotation = load_detector_fixture("array-rotation.js")?;
         assert!(!rotation.clusters.is_empty());
         assert_eq!(kind_count(&rotation, "array_rotation"), 2);
         assert!(
@@ -2289,21 +2293,26 @@ mod tests {
                 .filter(|signal| signal.kind == "array_rotation")
                 .all(|signal| signal.subject.as_deref() == Some("table"))
         );
-        let rotation_control = load("array-rotation-control.js")?;
+        let rotation_control = load_detector_fixture("array-rotation-control.js")?;
         assert!(rotation_control.clusters.is_empty());
         assert_eq!(kind_count(&rotation_control, "array_rotation"), 1);
 
-        let bootstrap = load("rotation-bootstrap.js")?;
+        let bootstrap = load_detector_fixture("rotation-bootstrap.js")?;
         assert_eq!(kind_count(&bootstrap, "array_rotation"), 2);
         assert_eq!(kind_count(&bootstrap, "rotation_checksum_iife"), 1);
         assert_eq!(
             kind_count(
-                &load("rotation-bootstrap-control.js")?,
+                &load_detector_fixture("rotation-bootstrap-control.js")?,
                 "rotation_checksum_iife"
             ),
             0
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn paired_corpus_controls_discriminate_specialized_detectors() -> Result<()> {
         for (positive, control, kind, expected) in [
             (
                 "operator-proxy-table.js",
@@ -2336,8 +2345,16 @@ mod tests {
                 1,
             ),
         ] {
-            assert_eq!(kind_count(&load(positive)?, kind), expected, "{positive}");
-            assert_eq!(kind_count(&load(control)?, kind), 0, "{control}");
+            assert_eq!(
+                kind_count(&load_detector_fixture(positive)?, kind),
+                expected,
+                "{positive}"
+            );
+            assert_eq!(
+                kind_count(&load_detector_fixture(control)?, kind),
+                0,
+                "{control}"
+            );
         }
         Ok(())
     }
