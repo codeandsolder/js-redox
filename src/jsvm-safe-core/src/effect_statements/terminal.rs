@@ -295,11 +295,31 @@ impl Plan {
     }
 
     fn emit_prefix(&mut self, prefix: &Expression<'_>, source: &str, comments: &[Comment]) {
+        self.emit_discarded(prefix, source, comments, 0);
+    }
+
+    fn emit_discarded(
+        &mut self,
+        prefix: &Expression<'_>,
+        source: &str,
+        comments: &[Comment],
+        depth: usize,
+    ) {
         self.prefixes += 1;
-        if !has_comment(comments, prefix.span())
-            && (inert_literal_value(prefix) || eval(prefix).is_some())
-        {
-            return;
+        if !has_comment(comments, prefix.span()) {
+            if let Expression::SequenceExpression(sequence) = prefix.without_parentheses()
+                && depth < MAX_DEPTH
+            {
+                // All operands already undergo GetValue, and the outer
+                // continuation discards this entire sequence's result.
+                for expression in &sequence.expressions {
+                    self.emit_discarded(expression, source, comments, depth + 1);
+                }
+                return;
+            }
+            if inert_literal_value(prefix) || eval(prefix).is_some() {
+                return;
+            }
         }
         self.text.push('(');
         self.original(source, prefix.span());
@@ -336,59 +356,76 @@ impl Plan {
         self.text.push_str(");\n");
     }
 
-    /// Extract effects before reconstructing the operand. The edit describes
-    /// only original source fragments and the necessary comma-value barrier.
+    /// Extract an entire chain of guaranteed-first comma operands in
+    /// evaluation order. Each edit is nested in its predecessor's retained
+    /// last operand. In particular a comma-valued last operand must inherit
+    /// the original consumer's Reference/name barrier obligation.
     fn lift_first_sequence(
         &mut self,
-        expr: &Expression<'_>,
-        consumer: Consumer,
+        mut expr: &Expression<'_>,
+        mut consumer: Consumer,
         source: &str,
         comments: &[Comment],
-    ) -> Option<ResidualEdit> {
-        let (sequence, consumer, wrapper) = first_sequence(expr, consumer)?;
-        let (last, prefixes) = sequence.expressions.split_last()?;
-        let barrier = consumer.needs_barrier(last);
-        // Keep annotations belonging to the original comma wrapper.
-        if has_comment(comments, Span::new(wrapper.start, sequence.span.start))
-            || has_comment(comments, Span::new(sequence.span.end, wrapper.end))
-            // A canonical (0, reference) value barrier must not produce an
-            // identical rewrite in every fixed-point iteration.
-            || (barrier && prefixes.iter().all(|prefix| {
-                !has_comment(comments, prefix.span())
-                    && (inert_literal_value(prefix) || eval(prefix).is_some())
-            }))
-        {
-            return None;
+    ) -> Vec<ResidualEdit> {
+        let mut edits = Vec::new();
+        for _ in 0..MAX_DEPTH {
+            let Some((sequence, next_consumer, wrapper)) = first_sequence(expr, consumer) else {
+                break;
+            };
+            let Some((last, prefixes)) = sequence.expressions.split_last() else {
+                break;
+            };
+            let barrier = next_consumer.needs_barrier(last);
+            // Keep annotations belonging to the original comma wrapper.
+            if has_comment(comments, Span::new(wrapper.start, sequence.span.start))
+                || has_comment(comments, Span::new(sequence.span.end, wrapper.end))
+                // A canonical (0, reference) value barrier must not produce an
+                // identical rewrite in every fixed-point iteration.
+                || (barrier && prefixes.iter().all(|prefix| {
+                    !has_comment(comments, prefix.span())
+                        && (inert_literal_value(prefix) || eval(prefix).is_some())
+                }))
+            {
+                break;
+            }
+            for prefix in prefixes {
+                self.emit_prefix(prefix, source, comments);
+            }
+            edits.push(ResidualEdit {
+                sequence: sequence.span,
+                last: last.span(),
+                needs_group: wrapper == sequence.span,
+                barrier,
+            });
+            expr = last;
+            consumer = next_consumer;
         }
-        for prefix in prefixes {
-            self.emit_prefix(prefix, source, comments);
-        }
-        Some(ResidualEdit {
-            sequence: sequence.span,
-            last: last.span(),
-            needs_group: wrapper == sequence.span,
-            barrier,
-        })
+        edits
     }
 
-    fn residual(&mut self, expr: &Expression<'_>, edit: Option<ResidualEdit>, source: &str) {
-        let Some(edit) = edit else {
-            self.original(source, expr.span());
-            return;
-        };
-        self.original(source, Span::new(expr.span().start, edit.sequence.start));
-        // Reuse explicit grouping in the original surrounding fragments.
-        if edit.needs_group {
-            self.text.push('(');
+    fn residual(&mut self, expr: &Expression<'_>, edits: Vec<ResidualEdit>, source: &str) {
+        let mut span = expr.span();
+        for edit in &edits {
+            self.original(source, Span::new(span.start, edit.sequence.start));
+            // Reuse explicit grouping in the original surrounding fragments.
+            if edit.needs_group {
+                self.text.push('(');
+            }
+            if edit.barrier {
+                self.text.push_str("0, ");
+            }
+            span = edit.last;
         }
-        if edit.barrier {
-            self.text.push_str("0, ");
+        self.original(source, span);
+        for (index, edit) in edits.iter().enumerate().rev() {
+            if edit.needs_group {
+                self.text.push(')');
+            }
+            let container = index
+                .checked_sub(1)
+                .map_or(expr.span(), |parent| edits[parent].last);
+            self.original(source, Span::new(edit.sequence.end, container.end));
         }
-        self.original(source, edit.last);
-        if edit.needs_group {
-            self.text.push(')');
-        }
-        self.original(source, Span::new(edit.sequence.end, expr.span().end));
     }
 
     fn leaf(
@@ -576,19 +613,20 @@ pub fn lower_declaration_prefix(
     }
     let mut plan = Plan::default();
     for declarator in &declaration.declarations {
-        let edit =
-            declarator
-                .init
-                .as_ref()
-                .zip(consumer(declarator))
-                .and_then(|(init, consumer)| {
-                    plan.lift_first_sequence(init, consumer, source, comments)
-                });
+        let edit = declarator
+            .init
+            .as_ref()
+            .zip(consumer(declarator))
+            .map_or_else(Vec::new, |(init, consumer)| {
+                plan.lift_first_sequence(init, consumer, source, comments)
+            });
         plan.text.push_str(declaration.kind.as_str());
         plan.text.push(' ');
-        if let (Some(init), Some(edit)) = (&declarator.init, edit) {
+        if let Some(init) = &declarator.init
+            && !edit.is_empty()
+        {
             plan.original(source, Span::new(declarator.span.start, init.span().start));
-            plan.residual(init, Some(edit), source);
+            plan.residual(init, edit, source);
             plan.original(source, Span::new(init.span().end, declarator.span.end));
         } else {
             plan.original(source, declarator.span);
@@ -1064,6 +1102,56 @@ mod tests {
             "function f(){if(({yes:true,no:false})[(emit('key',choice),choice?'yes':'no')])emit('yes',-0);else emit('no',0);}f()",
             false,
         ),
+        (
+            "terminal_return_lowering",
+            "function f(){let obj={m(){'use strict';emit('receiver',this===undefined);return -0;}};return (emit('a',choice),(emit('b',choice),obj.m))();}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let obj={m(){emit('receiver',this===obj);return -0;}};return (emit('a',choice),(emit('b',choice),obj)).m();}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let x=7;return (emit('a',choice),(emit('b',choice),eval))('typeof x');}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let obj={x:7};return [delete (emit('a',choice),(emit('b',choice),obj.x)),obj.x];}let a=f();emit('delete',a[0]);a[1]",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return typeof (emit('a',choice),(emit('b',choice),unresolvedName));}try{f()}catch(e){emit('caught',e.name)}",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ((emit('a',choice),emit('b',choice)),(emit('c',choice),({x:-0})[(emit('d',choice),'x')]));}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o={tag(){'use strict';emit('receiver',this===undefined);return -0;}};return (emit('a',choice),(emit('b',choice),o.tag))`a`;}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){let o=choice?null:{m(){emit('call',choice);return -0;}};return (emit('a',choice),(emit('b',choice),o))?.m();}f()",
+            false,
+        ),
+        (
+            "terminal_return_lowering",
+            "function f(){return ((emit('a',choice),(emit('b',choice),()=>-0)))();}f()",
+            false,
+        ),
+        (
+            "terminal_throw_lowering",
+            "try{throw ((emit('a',choice),emit('b',choice)),(emit('c',choice),-0))}catch(e){emit('caught',e)}",
+            false,
+        ),
     ];
 
     #[test]
@@ -1098,6 +1186,51 @@ mod tests {
                 SafeSourceRejection::DynamicWithScope
             )))
         ));
+    }
+
+    #[test]
+    fn nested_first_operands_reach_the_reference_barrier_in_one_rewrite() {
+        let source = "throw ((a(),b()),(c(),(d(),obj.m)))();";
+        let allocator = Allocator::default();
+        let program = parse_as(&allocator, source, SourceType::cjs())
+            .unwrap_or_else(|| unreachable!("valid nested operand fixture"));
+        let [Statement::ThrowStatement(statement)] = program.body.as_slice() else {
+            unreachable!("expected throw statement");
+        };
+        let recovered = lower_terminal(
+            &statement.argument,
+            statement.span,
+            TerminalExit::Throw,
+            source,
+            &program.comments,
+            StatementPlacement::StatementList,
+        )
+        .unwrap_or_else(|| unreachable!("nested operand can be recovered"));
+        let output_allocator = Allocator::default();
+        let output = parse_as(&output_allocator, &recovered, SourceType::cjs())
+            .unwrap_or_else(|| unreachable!("valid recovered statement list"));
+        let [
+            Statement::ExpressionStatement(_),
+            Statement::ExpressionStatement(_),
+            Statement::ExpressionStatement(_),
+            Statement::ExpressionStatement(_),
+            Statement::ThrowStatement(exit),
+        ] = output.body.as_slice()
+        else {
+            unreachable!("four ordered effects and one exit: {recovered}");
+        };
+        assert!(
+            lower_terminal(
+                &exit.argument,
+                exit.span,
+                TerminalExit::Throw,
+                &recovered,
+                &output.comments,
+                StatementPlacement::StatementList,
+            )
+            .is_none(),
+            "{recovered}"
+        );
     }
 
     #[test]
