@@ -113,6 +113,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "base64-simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195"
+dependencies = [
+ "outref",
+ "vsimd",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1176,6 +1186,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "outref"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+
+[[package]]
 name = "oxc-browserslist"
 version = "5.0.1"
 source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fcompression-backend#efa30be0466d991ea47b82bcc7d98aa25a037ec7"
@@ -1191,8 +1207,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_allocator"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "allocator-api2",
  "hashbrown",
@@ -1202,8 +1218,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "bitflags",
  "oxc_allocator",
@@ -1219,8 +1235,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_macros"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "phf",
  "proc-macro2",
@@ -1230,8 +1246,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_visit"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1241,8 +1257,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_cfg"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "bitflags",
  "itertools",
@@ -1254,8 +1270,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_codegen"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "bitflags",
  "cow-utils",
@@ -1275,8 +1291,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_compat"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "cow-utils",
  "oxc-browserslist",
@@ -1287,13 +1303,13 @@ dependencies = [
 
 [[package]]
 name = "oxc_data_structures"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 
 [[package]]
 name = "oxc_diagnostics"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "bytecount",
  "cow-utils",
@@ -1309,8 +1325,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ecmascript"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "itoa",
  "memchr",
@@ -1318,6 +1334,7 @@ dependencies = [
  "num-traits",
  "oxc_allocator",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_compat",
  "oxc_data_structures",
  "oxc_regular_expression",
@@ -1329,8 +1346,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_estree"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 
 [[package]]
 name = "oxc_index"
@@ -1344,8 +1361,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_parser"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "bitflags",
  "cow-utils",
@@ -1363,12 +1380,13 @@ dependencies = [
  "oxc_syntax",
  "rustc-hash",
  "seq-macro",
+ "simdutf8",
 ]
 
 [[package]]
 name = "oxc_regular_expression"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "bitflags",
  "oxc_allocator",
@@ -1384,8 +1402,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_semantic"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "itertools",
  "memchr",
@@ -1407,10 +1425,11 @@ dependencies = [
 
 [[package]]
 name = "oxc_sourcemap"
-version = "10.0.1"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fjs-redox-deps#ffa385e7115a36f68be8887285eb8bcd8d9338cf"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7b84f2c93265466ba1945dc76bde5b54ebd14e160a8f483a84a740b06a8397f"
 dependencies = [
- "base64",
+ "base64-simd",
  "json-escape-simd",
  "rustc-hash",
  "serde",
@@ -1419,8 +1438,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_span"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "oxc_allocator",
  "oxc_ast_macros",
@@ -1429,8 +1448,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_str"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "compact_str",
  "hashbrown",
@@ -1442,8 +1461,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_syntax"
-version = "0.160.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=0b4ff571638f15be2d82b70bc8621744219641c1#0b4ff571638f15be2d82b70bc8621744219641c1"
+version = "0.161.0"
+source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 dependencies = [
  "bitflags",
  "cow-utils",
@@ -1644,7 +1663,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rolldown_redox"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=63a0cb86c905016d77d9c93efb2be2c45715a5cf#63a0cb86c905016d77d9c93efb2be2c45715a5cf"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=a2767e141f91eed5f24600a185212e6282f1397e#a2767e141f91eed5f24600a185212e6282f1397e"
 dependencies = [
  "memchr",
  "oxc_allocator",
@@ -1870,7 +1889,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "string_wizard"
 version = "1.2.12-redox.1"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=63a0cb86c905016d77d9c93efb2be2c45715a5cf#63a0cb86c905016d77d9c93efb2be2c45715a5cf"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=a2767e141f91eed5f24600a185212e6282f1397e#a2767e141f91eed5f24600a185212e6282f1397e"
 dependencies = [
  "memchr",
  "regex",
@@ -2173,6 +2192,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vsimd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "waffle"
@@ -2507,3 +2532,8 @@ name = "zmij_ecma"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "458b3e7a977f14499066b6bdb63d69da30ce337d6c160f077e6c575c82a44db9"
+
+[[patch.unused]]
+name = "oxc_sourcemap"
+version = "10.0.1"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fjs-redox-deps#ffa385e7115a36f68be8887285eb8bcd8d9338cf"
