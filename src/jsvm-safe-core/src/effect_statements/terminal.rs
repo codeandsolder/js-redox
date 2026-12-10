@@ -1582,7 +1582,7 @@ mod tests {
 
     #[test]
     fn semantic_order_distinguishes_stable_values_and_reference_acquisition() {
-        for (source, recover) in [
+        assert_semantic_order(&[
             (
                 "function f(){const a=emit('initial',1);throw a+(emit('prefix',0),7);}",
                 true,
@@ -1637,6 +1637,12 @@ mod tests {
                 "function f(){const x=emit('initial',null);throw x?.((emit('prefix',0),7));}",
                 false,
             ),
+        ]);
+    }
+
+    #[test]
+    fn semantic_order_composes_inert_allocations_and_coercion_barriers() {
+        assert_semantic_order(&[
             (
                 "function f(){const x=emit('stable',{});throw [x,(emit('prefix',0),7)];}",
                 true,
@@ -1669,7 +1675,11 @@ mod tests {
                 "function f(){const x=emit('stable',{});throw x+1+(emit('prefix',0),7);}",
                 false,
             ),
-        ] {
+        ]);
+    }
+
+    fn assert_semantic_order(cases: &[(&str, bool)]) {
+        for &(source, recover) in cases {
             let allocator = Allocator::default();
             let program = parse_as(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid semantic operand fixture"));

@@ -803,7 +803,7 @@ where
 }
 
 /// No observable evaluation or user-defined primitive/string coercion.
-/// ToString throws for Symbol, unlike ToPropertyKey.
+/// `ToString` throws for Symbol, unlike `ToPropertyKey`.
 pub fn inert_primitive_string_conversion<'a, F>(expression: &Expression<'a>, resolve: &F) -> bool
 where
     F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
