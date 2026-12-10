@@ -3602,7 +3602,7 @@ console.log(JSON.stringify(run(false)));
         &budget("member-object-sequence-runtime"),
     )?;
     assert!(
-        count(&result.report, "member_object_sequence_lowering") >= 2,
+        count(&result.report, "expression_prefix_lowering") >= 2,
         "{:?}",
         result.report.transforms
     );

@@ -467,19 +467,19 @@ Helper files are navigation views, not independently runnable modules.
 The original enclosing source remains available because captured variables,
 later reassignments, and top-level side effects can change their behavior.
 
-The safe static statement pass also separates a comma-expression prefix
-used as the **object of a property-assignment target**, when that entire
-assignment occupies a sibling statement slot inside a function or existing
-block. For example, `((setup(), object).field = value)` may become
-`(setup()); (object).field = value`: every prefix still performs GetValue
-before the property reference is created, and the original assignment RHS,
-computed property key, receiver and anonymous-function name inference stay
-in their original evaluation positions. The rewrite never adds an inner
-lexical block, applies to unbraced conditional/loop/label bodies or alters
-script/eval completion values. Ambiguous operand comments and nested
-assignments without a safe statement slot remain untouched. The
-`member_object_sequence_lowering` counter records these semantic rewrites,
-distinct from whitespace-only `expression-layouts/` navigation views.
+The shared first-observable operand proof also separates guaranteed
+comma prefixes in expression statements. For example,
+`((setup(), object).field = value)` becomes
+`(setup()); ((object).field = value);`. Each prefix still performs GetValue
+before the same property reference is created. The original assignment RHS,
+computed key, receiver and anonymous-function name inference remain in
+their evaluation positions. The proof also handles call and member reads,
+inert preceding operands, and selected literal branches. It emits directly
+in an existing statement list, or retains single-body grammar with a block.
+The residual expression supplies the original script/eval completion;
+ambiguous comment boundaries and effects behind observable evaluation
+remain untouched. The `expression_prefix_lowering` counter records these
+semantic rewrites, distinct from whitespace-only navigation views.
 
 Nested property assignments use a separate
 `member_target_comma_reassociation` pass: `((prepare(), object).field = rhs)`

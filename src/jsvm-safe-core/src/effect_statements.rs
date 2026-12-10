@@ -8,7 +8,7 @@
 //! literals valid statement syntax. Dynamic branches run exactly once.
 mod terminal;
 
-pub use terminal::{TerminalExit, lower_guard, lower_terminal};
+pub use terminal::{TerminalExit, lower_expression_prefix, lower_guard, lower_terminal};
 
 use crate::{
     binding_facts::BindingFacts,
@@ -20,7 +20,6 @@ use oxc_ast::ast::{
 };
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
-use std::fmt::Write as _;
 
 /// Placement in the original syntax. Only plans which introduce no new
 /// lexical bindings or directive prologue entries may emit directly into
@@ -441,70 +440,6 @@ pub fn lower_conditional_assignment(
     conditional_assignment_branch(&assignment.right, target, source, 0)
 }
 
-/// Peel a comma sequence off the object *of an assignment target* when
-/// the entire assignment is a sibling expression statement. Its final
-/// assignment expression still supplies the original completion value.
-///
-/// `((first(), second(), object).field = rhs)` evaluates each prefix and
-/// performs `GetValue` before it obtains the object used for the property
-/// reference. Emitting those prefixes as preceding sibling statements keeps
-/// exactly that ordering, without moving a member/element lookup past the
-/// RHS or changing the assignment's `this`/name-inference context.
-///
-/// This is deliberately **not** generic RHS-assignment decomposition: the
-/// target reference must be evaluated before the RHS, and its object/key can
-/// run arbitrary user code (including proxy traps, getters and direct eval).
-/// Call only for an expression already occupying a function/block statement
-/// list, never an unbraced if/loop/label.
-pub fn lower_member_object_sequence(
-    statement: &ExpressionStatement<'_>,
-    source: &str,
-) -> Option<String> {
-    let assign = assignment_rhs(&statement.expression)?;
-    let object = match &assign.left {
-        AssignmentTarget::StaticMemberExpression(member) => &member.object,
-        AssignmentTarget::ComputedMemberExpression(member) => &member.object,
-        AssignmentTarget::PrivateFieldExpression(member) => &member.object,
-        _ => return None,
-    };
-    let sequence = sequence_rhs(object)?;
-    let (last, prefixes) = sequence.expressions.split_last()?;
-    if prefixes.is_empty() {
-        return None;
-    }
-    let object_span = object.span();
-    let mut previous_end = object_span.start as usize;
-    for operand in &sequence.expressions {
-        let start = operand.span().start as usize;
-        let gap = source.get(previous_end..start)?;
-        if gap.contains("/*") || gap.contains("//") {
-            return None;
-        }
-        previous_end = operand.span().end as usize;
-    }
-    let tail = source.get(previous_end..object_span.end as usize)?;
-    if tail.contains("/*") || tail.contains("//") {
-        return None;
-    }
-
-    let mut text = String::new();
-    for prefix in prefixes {
-        // Parentheses retain expression syntax (including anonymous function,
-        // object literal and strings that must not become directives).
-        // Each operand still performs GetValue, including direct eval/getters.
-        writeln!(&mut text, "({});", fragment(source, prefix.span())).ok()?;
-    }
-    let statement_span = statement.span;
-    text.push_str(source.get(statement_span.start as usize..object_span.start as usize)?);
-    // The final comma operand produced a value, not an assignable reference.
-    // It remains in the same object-position context after the prefix.
-    text.push('(');
-    text.push_str(fragment(source, last.span()));
-    text.push(')');
-    text.push_str(source.get(object_span.end as usize..statement_span.end as usize)?);
-    Some(text)
-}
-
 /// Reassociate a member assignment's object comma prefix without escaping
 /// the assignment expression that contains it. Unlike sibling-statement
 /// extraction this works even inside another assignment with an unresolved
@@ -785,7 +720,7 @@ mod tests {
             ),
             (
                 "let obj={};((emit('P'),obj).value=emit('V'));",
-                "member_object_sequence_lowering",
+                "expression_prefix_lowering",
                 true,
             ),
             (

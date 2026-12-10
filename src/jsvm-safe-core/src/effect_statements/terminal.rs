@@ -527,6 +527,31 @@ pub fn lower_guard(
         .then_some(plan.text)
 }
 
+/// Extract an initial sequence from an expression statement without changing
+/// its value-producing completion. The last expression always executes on a
+/// normal path; its value replaces the preceding prefix completion. The
+/// enclosing parentheses prevent directive promotion and declaration syntax.
+pub fn lower_expression_prefix(
+    statement: &oxc_ast::ast::ExpressionStatement<'_>,
+    source: &str,
+    comments: &[Comment],
+    placement: StatementPlacement,
+) -> Option<String> {
+    let mut plan = Plan::default();
+    let expr = plan.peel(&statement.expression, source, comments)?;
+    let edit = plan.lift_first_sequence(expr, source, comments);
+    if plan.prefixes == 0 {
+        return None;
+    }
+    plan.text.push('(');
+    plan.residual(expr, edit, source);
+    plan.text.push_str(");");
+    if !plan.preserves_comments(statement.span, comments) {
+        return None;
+    }
+    Some(placement.render(plan.text))
+}
+
 /// Recover terminal sequencing and nested decision structure. A single
 /// ordinary ternary or short-circuit expression is already idiomatic; do not
 /// expand it unless doing so exposes sequencing or another control decision.
@@ -1044,6 +1069,43 @@ mod tests {
                 .contains_key("remove_empty_function_statement")
         );
         Ok(())
+    }
+
+    #[test]
+    fn expression_prefix_preserves_completion_and_comment_boundaries() {
+        use super::lower_expression_prefix;
+        for (source, recover) in [
+            ("(emit('prefix',0),obj.m)();", true),
+            ("(emit('prefix',0),obj).m();", true),
+            ("(emit('prefix',0),eval)('value');", true),
+            ("delete (emit('prefix',0),obj.x);", true),
+            ("(emit('prefix',0),obj.tag)`tag`;", true),
+            ("((a,b)=>b)(1,(emit('prefix',0),7));", true),
+            ("(emit('prefix',0),obj).x=2;", true),
+            ("(emit('prefix',0),obj).x+=2;", true),
+            ("(emit(/* inside */ 'prefix',0),obj).x=2;", true),
+            ("(emit('prefix',0),/* wrapper */ obj).x=2;", false),
+            ("(emit('prefix',0),obj/* attachment */).x=2;", false),
+            ("obj.x=(emit('later',0),7);", false),
+            ("obj[(emit('later',0),'x')];", false),
+            ("callee((emit('later',0),7));", false),
+            ("gate&&((emit('later',0),obj).x=2);", false),
+            ("(0,eval)('value');", false),
+        ] {
+            let allocator = Allocator::default();
+            let program = parse_as(&allocator, source, SourceType::cjs())
+                .unwrap_or_else(|| unreachable!("valid expression fixture"));
+            let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
+                unreachable!("expected expression statement");
+            };
+            let result = lower_expression_prefix(
+                statement,
+                source,
+                &program.comments,
+                StatementPlacement::StatementList,
+            );
+            assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
+        }
     }
 
     #[test]

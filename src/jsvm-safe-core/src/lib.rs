@@ -495,8 +495,7 @@ impl Collector<'_, '_> {
         }
         for statement in statements {
             if let Statement::ExpressionStatement(expression) = statement {
-                // Each selected assignment arm is value-producing; member
-                // prefix extraction also retains the final assignment.
+                // Each selected assignment arm is value-producing.
                 if let Some(code) = effect_statements::lower_conditional_assignment(
                     expression,
                     self.source,
@@ -504,10 +503,6 @@ impl Collector<'_, '_> {
                     &self.constants.initialization,
                 ) {
                     self.push(expression.span, code, "assignment_conditional_lowering");
-                } else if let Some(code) =
-                    effect_statements::lower_member_object_sequence(expression, self.source)
-                {
-                    self.push(expression.span, code, "member_object_sequence_lowering");
                 }
             }
         }
@@ -1570,6 +1565,15 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 self.statement_placement(it.span),
             ) {
                 self.push(it.span, replacement, "effect_statement_lowering");
+                return;
+            }
+            if let Some(replacement) = effect_statements::lower_expression_prefix(
+                it,
+                self.source,
+                self.comments,
+                self.statement_placement(it.span),
+            ) {
+                self.push(it.span, replacement, "expression_prefix_lowering");
                 return;
             }
         }

@@ -3672,7 +3672,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing helper path"))?;
         let readable = fs::read_to_string(folder.join(path))?;
         assert!(
-            helper["transforms"]["member_object_sequence_lowering"]
+            helper["transforms"]["expression_prefix_lowering"]
                 .as_u64()
                 .is_some_and(|count| count >= 1),
             "{helper}"
