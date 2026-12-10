@@ -22,7 +22,7 @@ function encode(value) {
   }
 }
 
-function observe(source, choice, mode) {
+async function observe(source, choice, mode, awaitCompletion) {
   const events = [];
   const context = {
     choice,
@@ -37,6 +37,7 @@ function observe(source, choice, mode) {
   let value;
   try {
     value = vm.runInNewContext(code, context, options);
+    if (awaitCompletion) value = await value;
   } catch (error) {
     if (error?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
       throw new Error("Unexpected timeout in bounded fixture: " + source);
@@ -51,11 +52,12 @@ function observe(source, choice, mode) {
 
 const failures = [];
 let comparisons = 0;
-for (const [family, original, rewritten] of cases) {
+async function main() {
+for (const [family, original, rewritten, awaitCompletion] of cases) {
   for (const choice of [false, true]) {
     for (const mode of ["script", "eval"]) {
-      const before = observe(original, choice, mode);
-      const after = observe(rewritten, choice, mode);
+      const before = await observe(original, choice, mode, awaitCompletion);
+      const after = await observe(rewritten, choice, mode, awaitCompletion);
       comparisons++;
       if (JSON.stringify(before) !== JSON.stringify(after)) {
         failures.push({ family, original, rewritten, choice, mode, before, after });
@@ -64,3 +66,5 @@ for (const [family, original, rewritten] of cases) {
   }
 }
 process.stdout.write(JSON.stringify({ comparisons, failures }));
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -6,6 +6,10 @@
 //! directive prologue (and to preserve dangling-else grammar). Atomically
 //! retained expressions remain wrapped so object/function literals are valid
 //! statement syntax. Dynamic branches are evaluated exactly once.
+mod terminal;
+
+pub use terminal::{lower_terminal, TerminalExit};
+
 use crate::{
     binding_facts::BindingFacts,
     fragment,

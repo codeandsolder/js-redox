@@ -1,0 +1,439 @@
+//! Recover explicit control flow at a value-consuming terminal expression.
+//!
+//! Return, throw and concise arrow bodies perform `GetValue` on their result,
+//! so their selected terminal operand need not retain comma-reference identity.
+//! Prefix lifting from an inner operand instead tracks that operand's consumer:
+//! delete, typeof, call and tagged-template references must retain the comma's
+//! value barrier. No temporary binding is introduced.
+
+use crate::{
+    effectful_constant, fragment,
+    trivial_loops::inherently_value,
+    value_eval::{eval, inert_literal_value},
+};
+use oxc_ast::ast::{ChainElement, Comment, Expression, SequenceExpression};
+use oxc_span::{GetSpan, Span};
+use std::fmt::Write as _;
+
+const MAX_DEPTH: usize = 96;
+
+#[derive(Clone, Copy)]
+pub enum TerminalExit {
+    Return,
+    Throw,
+}
+
+impl TerminalExit {
+    const fn keyword(self) -> &'static str {
+        match self {
+            Self::Return => "return",
+            Self::Throw => "throw",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Consumer {
+    Value,
+    ReferenceSensitive,
+}
+
+type Operand<'a, 'e> = (&'e Expression<'a>, Consumer);
+
+/// Follow only operands which are evaluated before every other potentially
+/// observable part of the expression. In particular do not visit arguments,
+/// computed keys, guarded RHS operands or destructuring assignment targets.
+fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
+    let value = |expr| Some((expr, Consumer::Value));
+    let reference = |expr| Some((expr, Consumer::ReferenceSensitive));
+    if let Some(member) = expr.as_member_expression() {
+        return value(member.object());
+    }
+    match expr {
+        Expression::BinaryExpression(binary) => value(&binary.left),
+        Expression::LogicalExpression(logical) => value(&logical.left),
+        Expression::ConditionalExpression(conditional) => value(&conditional.test),
+        Expression::UnaryExpression(unary) => {
+            if matches!(unary.operator.as_str(), "delete" | "typeof") {
+                reference(&unary.argument)
+            } else {
+                value(&unary.argument)
+            }
+        }
+        Expression::CallExpression(call) => reference(&call.callee),
+        Expression::TaggedTemplateExpression(template) => reference(&template.tag),
+        Expression::NewExpression(new) => value(&new.callee),
+        Expression::AwaitExpression(awaited) => value(&awaited.argument),
+        Expression::YieldExpression(yielded) => value(yielded.argument.as_ref()?),
+        Expression::PrivateInExpression(private) => value(&private.right),
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::CallExpression(call) => reference(&call.callee),
+            member => value(member.as_member_expression()?.object()),
+        },
+        Expression::AssignmentExpression(assignment) => {
+            value(assignment.left.as_member_expression()?.object())
+        }
+        Expression::UpdateExpression(update) => {
+            value(update.argument.as_member_expression()?.object())
+        }
+        _ => None,
+    }
+}
+
+fn first_sequence<'a, 'e>(
+    mut expr: &'e Expression<'a>,
+) -> Option<(&'e SequenceExpression<'a>, Consumer)> {
+    let mut consumer = Consumer::Value;
+    for _ in 0..MAX_DEPTH {
+        match expr.without_parentheses() {
+            Expression::SequenceExpression(sequence) => return Some((sequence, consumer)),
+            inner => (expr, consumer) = first_operand(inner)?,
+        }
+    }
+    None
+}
+
+/// Cheap structural prefilter: ordinary terminal expressions should not
+/// allocate a copy of their source or invoke the result evaluator.
+fn may_recover(expr: &Expression<'_>, nested: bool) -> bool {
+    match expr.without_parentheses() {
+        Expression::SequenceExpression(_) => true,
+        Expression::ConditionalExpression(conditional) => {
+            nested
+                || first_sequence(&conditional.test).is_some()
+                || may_recover(&conditional.consequent, true)
+                || may_recover(&conditional.alternate, true)
+        }
+        Expression::LogicalExpression(logical) => {
+            nested || first_sequence(&logical.left).is_some() || may_recover(&logical.right, true)
+        }
+        _ => first_sequence(expr).is_some(),
+    }
+}
+
+fn has_comment(comments: &[Comment], span: Span) -> bool {
+    let index = comments.partition_point(|comment| comment.span.end <= span.start);
+    comments
+        .get(index)
+        .is_some_and(|comment| comment.span.start < span.end)
+}
+
+#[derive(Default)]
+struct Plan {
+    text: String,
+    retained: Vec<Span>,
+    prefixes: usize,
+    branches: usize,
+}
+
+impl Plan {
+    fn original(&mut self, source: &str, span: Span) {
+        self.retained.push(span);
+        self.text.push_str(fragment(source, span));
+    }
+
+    fn emit_prefix(&mut self, prefix: &Expression<'_>, source: &str, comments: &[Comment]) {
+        self.prefixes += 1;
+        if !has_comment(comments, prefix.span())
+            && (inert_literal_value(prefix) || eval(prefix).is_some())
+        {
+            return;
+        }
+        self.text.push('(');
+        self.original(source, prefix.span());
+        self.text.push_str(");\n");
+    }
+
+    /// A root comma or a test's comma already supplies `GetValue`. Its final
+    /// operand can be passed directly to the value-consuming continuation.
+    fn peel<'a, 'e>(
+        &mut self,
+        mut expr: &'e Expression<'a>,
+        source: &str,
+        comments: &[Comment],
+    ) -> Option<&'e Expression<'a>> {
+        for _ in 0..MAX_DEPTH {
+            let Expression::SequenceExpression(sequence) = expr.without_parentheses() else {
+                return Some(expr);
+            };
+            let (last, prefixes) = sequence.expressions.split_last()?;
+            for prefix in prefixes {
+                self.emit_prefix(prefix, source, comments);
+            }
+            expr = last;
+        }
+        None
+    }
+
+    fn start_exit(&mut self, exit: TerminalExit) {
+        self.text.push_str(exit.keyword());
+        self.text.push_str(" (");
+    }
+
+    fn end_exit(&mut self) {
+        self.text.push_str(");\n");
+    }
+
+    fn leaf(
+        &mut self,
+        expr: &Expression<'_>,
+        exit: TerminalExit,
+        source: &str,
+        comments: &[Comment],
+    ) -> Option<()> {
+        if let Some((sequence, consumer)) = first_sequence(expr) {
+            let (last, prefixes) = sequence.expressions.split_last()?;
+            // A canonical (0, reference) value barrier must not generate
+            // another identical barrier each fixed-point iteration.
+            if prefixes.iter().any(|prefix| {
+                has_comment(comments, prefix.span())
+                    || !(inert_literal_value(prefix) || eval(prefix).is_some())
+            }) {
+                for prefix in prefixes {
+                    self.emit_prefix(prefix, source, comments);
+                }
+                self.start_exit(exit);
+                self.original(source, Span::new(expr.span().start, sequence.span.start));
+                self.text.push('(');
+                if matches!(consumer, Consumer::ReferenceSensitive) && !inherently_value(last) {
+                    self.text.push_str("0, ");
+                }
+                self.original(source, last.span());
+                self.text.push(')');
+                self.original(source, Span::new(sequence.span.end, expr.span().end));
+                self.end_exit();
+                return Some(());
+            }
+        }
+        self.start_exit(exit);
+        self.original(source, expr.span());
+        self.end_exit();
+        Some(())
+    }
+
+    fn emit(
+        &mut self,
+        expr: &Expression<'_>,
+        exit: TerminalExit,
+        source: &str,
+        comments: &[Comment],
+        depth: usize,
+    ) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let expr = self.peel(expr, source, comments)?;
+        match expr.without_parentheses() {
+            Expression::ConditionalExpression(conditional) => {
+                self.branches += 1;
+                let test = self.peel(&conditional.test, source, comments)?;
+                self.text.push_str("if (");
+                self.original(source, test.span());
+                self.text.push_str(") {\n");
+                self.emit(&conditional.consequent, exit, source, comments, depth + 1)?;
+                self.text.push_str("} else {\n");
+                self.emit(&conditional.alternate, exit, source, comments, depth + 1)?;
+                self.text.push_str("}\n");
+                Some(())
+            }
+            Expression::LogicalExpression(logical) => {
+                let op = logical.operator.as_str();
+                let Some(skipped) = effectful_constant::evaluate(&logical.left)
+                    .short_circuit_value(op)
+                    .and_then(|value| value.render())
+                else {
+                    return self.leaf(expr, exit, source, comments);
+                };
+                self.branches += 1;
+                let test = self.peel(&logical.left, source, comments)?;
+                self.text.push_str("if (");
+                if op == "&&" {
+                    self.text.push_str("!(");
+                    self.original(source, test.span());
+                    self.text.push(')');
+                } else if op == "||" {
+                    self.original(source, test.span());
+                } else {
+                    self.text.push('(');
+                    self.original(source, test.span());
+                    write!(self.text, ") === ({skipped})").ok()?;
+                }
+                self.text.push_str(") {\n");
+                self.start_exit(exit);
+                self.text.push_str(&skipped);
+                self.end_exit();
+                self.text.push_str("} else {\n");
+                self.emit(&logical.right, exit, source, comments, depth + 1)?;
+                self.text.push_str("}\n");
+                Some(())
+            }
+            _ => self.leaf(expr, exit, source, comments),
+        }
+    }
+
+    fn preserves_comments(&mut self, span: Span, comments: &[Comment]) -> bool {
+        // Original fragments are copied verbatim. Reject comments in removed
+        // punctuation/keyword/parenthesis gaps rather than reattaching them
+        // to a different expression. Strings and regexps are not comments.
+        self.retained
+            .sort_unstable_by_key(|fragment| fragment.start);
+        let index = comments.partition_point(|comment| comment.span.end <= span.start);
+        let mut fragments = self.retained.iter().peekable();
+        comments[index..]
+            .iter()
+            .take_while(|comment| comment.span.start < span.end)
+            .all(|comment| {
+                while fragments
+                    .peek()
+                    .is_some_and(|part| part.end <= comment.span.start)
+                {
+                    fragments.next();
+                }
+                fragments.peek().is_some_and(|part| {
+                    part.start <= comment.span.start && part.end >= comment.span.end
+                })
+            })
+    }
+}
+
+/// Recover terminal sequencing and nested decision structure. A single
+/// ordinary ternary or short-circuit expression is already idiomatic; do not
+/// expand it unless doing so exposes sequencing or another control decision.
+pub fn lower_terminal(
+    expr: &Expression<'_>,
+    span: Span,
+    exit: TerminalExit,
+    source: &str,
+    comments: &[Comment],
+) -> Option<String> {
+    if !may_recover(expr, false) {
+        return None;
+    }
+    let mut plan = Plan::default();
+    plan.emit(expr, exit, source, comments, 0)?;
+    if (plan.prefixes == 0 && plan.branches <= 1) || !plan.preserves_comments(span, comments) {
+        return None;
+    }
+    Some(format!("{{\n{}}}", plan.text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lower_terminal, TerminalExit};
+    use crate::{completion_runtime::verify_runtime_cases, deobfuscate, parse_as};
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::Statement;
+    use oxc_span::SourceType;
+    use serde_json::json;
+    use work_budget::WorkBudget;
+
+    const CASES: &[(&str, &str, bool)] = &[
+        ("terminal_return_lowering", "function f(){return (emit('first',choice),emit('last',-0));}f()", false),
+        ("terminal_return_lowering", "function f(){return (eval('var local=7'),emit('local',local));}f()", false),
+        ("terminal_return_lowering", "function f(){return choice?(emit('yes',choice),-0):(emit('no',choice),void 0);}f()", false),
+        ("terminal_return_lowering", "function f(){return (emit('test',choice),choice)?emit('yes',-0):emit('no',0);}f()", false),
+        ("terminal_return_lowering", "function f(){return choice?emit('first',-0):emit('second',choice)?emit('third',7):emit('fourth',0);}f()", false),
+        ("terminal_return_lowering", "function f(){if(choice)return (emit('yes',1),-0);return (emit('no',2),0);}f()", false),
+        ("terminal_return_lowering", "function f(){try{return (emit('try',-0),7);}finally{if(choice)return (emit('finally',NaN),void 0);}}f()", false),
+        ("terminal_throw_lowering", "try{throw choice?(emit('yes',7),-0):(emit('no',0),void 0);}catch(e){emit('caught',e);}", false),
+        ("terminal_throw_lowering", "try{throw (emit('prefix',choice),(()=>{if(choice)throw -0;return 7;})());}catch(e){emit('caught',e);}", false),
+        ("terminal_arrow_lowering", "const f=(x)=>(emit('prefix',x),x?emit('yes',-0):emit('no',0));f(choice)", false),
+        ("terminal_arrow_lowering", "function f(x){return (()=>(emit('arg',arguments[0]),this.value))();}f.call({value:-0},choice)", false),
+        ("terminal_arrow_lowering", "const f=(x=emit('default',choice))=>x?(emit('yes',x),-0):(emit('no',x),0);f()", false),
+        ("terminal_return_lowering", "function f(){let o={x:7,m(){emit('this',this.x);return -0;}};return (emit('prefix',choice),o).m();}f()", false),
+        ("terminal_return_lowering", "function f(){let o={m(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.m)();}f()", false),
+        ("terminal_return_lowering", "function f(){let local=9;return (emit('prefix',choice),eval)('typeof local');}f()", false),
+        ("terminal_return_lowering", "function f(){return typeof (emit('prefix',choice),missingName);}try{f();}catch(e){emit('caught',e.name);}", false),
+        ("terminal_return_lowering", "function f(){let o={x:7};let result=(()=>{return delete (emit('prefix',choice),o.x);})();emit('still',o.x);return result;}f()", false),
+        ("terminal_return_lowering", "function f(){let o={tag(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.tag)`x`;}f()", false),
+        ("terminal_return_lowering", "function f(){let o={tag(){emit('bound',this===o);return -0;}};return (emit('prefix',choice),o).tag`x`;}f()", false),
+        ("terminal_return_lowering", "function f(){let o={m(){'use strict';emit('unbound',this===undefined);return -0;}};return (emit('prefix',choice),o.m)?.();}f()", false),
+        ("terminal_return_lowering", "function f(){let o=choice?null:{x:{y:7}};return (emit('prefix',choice),o)?.x[emit('key','y')];}f()", false),
+        ("terminal_return_lowering", "function f(){let o={valueOf(){emit('coerce',choice);return 3;}};return (emit('prefix',choice),o)+emit('right',4);}f()", false),
+        ("terminal_return_lowering", "function f(){let o={get x(){emit('get',7);return 7;},set x(v){emit('set',v);}};return ++(emit('prefix',choice),o).x;}f()", false),
+        ("terminal_return_lowering", "function f(){function C(v){emit('construct',v);this.x=v;}return new (emit('prefix',choice),C)(-0).x;}f()", false),
+        ("terminal_return_lowering", "function f(){return !!emit('left',choice)&&(emit('right',choice),-0);}f()", false),
+        ("terminal_return_lowering", "function f(){return !emit('left',choice)||(emit('right',choice),-0);}f()", false),
+        ("terminal_return_lowering", "function f(){return (emit('left',choice),choice?null:false)??(emit('right',choice),-0);}f()", false),
+        ("terminal_return_lowering", "function f(){return (emit('left',choice),choice?0:-0)&&(emit('right',choice),7);}f()", false),
+        ("terminal_return_lowering", "function* f(){return (emit('before',choice),yield emit('yield',-0),emit('last',NaN));}let it=f();emit('first',it.next().value);let last=it.next(choice);emit('done',last.done);last.value", false),
+        ("terminal_return_lowering", "function* f(){return yield* (emit('prefix',choice),[1,2]);}let it=f();emit('a',it.next().value);emit('b',it.next().value);let end=it.next();emit('done',end.done);end.value", false),
+        ("terminal_return_lowering", "class Base{constructor(){emit('super',7);this.x=-0;}}class Child extends Base{constructor(){return (emit('prefix',choice),super(),this);}}new Child().x", false),
+        ("terminal_return_lowering", "async function f(){return (await Promise.resolve(emit('prefix',choice)),choice?(emit('yes',1),-0):(emit('no',2),void 0));}f()", true),
+        ("terminal_arrow_lowering", "const f=async()=>(emit('prefix',choice),await Promise.resolve(emit('after',-0)));f()", true),
+        ("terminal_return_lowering", "async function* f(){return (await Promise.resolve(emit('before',choice)),yield emit('yield',-0),emit('last',NaN));}(async()=>{let it=f();emit('first',(await it.next()).value);let last=await it.next(choice);emit('done',last.done);return last.value;})()", true),
+        ("terminal_return_lowering", "async function f(){try{return await (emit('prefix',choice),choice?Promise.reject(-0):Promise.resolve(7));}catch(e){emit('caught',e);return e;}}f()", true),
+        ("terminal_throw_lowering", "async function f(){throw (await Promise.resolve(emit('prefix',choice)),-0);}f().catch(e=>emit('caught',e))", true),
+        ("terminal_return_lowering", "function f(){return (emit('prefix',choice),(()=>{})).name;}f()", false),
+        ("terminal_return_lowering", "function f(){return (emit('prefix',choice),(function(){return -0;}))();}f()", false),
+        ("terminal_return_lowering", "function f(){return (emit('prefix',choice),{x:7}).x;}f()", false),
+        ("terminal_return_lowering", "function f(){let o={x:0};return ((emit('prefix',choice),o).x=emit('rhs',-0));}f()", false),
+    ];
+
+    #[test]
+    #[ignore = "requires Node; observes terminal control effects and exact completion"]
+    fn node_confirms_terminal_recovery() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cases = Vec::new();
+        let mut missing = Vec::new();
+        for &(family, source, asynchronous) in CASES {
+            let result = deobfuscate(source, 32, &WorkBudget::unlimited("terminal-recovery"))?
+                .ok_or_else(|| {
+                    std::io::Error::other(format!("valid fixture rejected: {source}"))
+                })?;
+            if !result.transforms.contains_key(family) {
+                missing.push((
+                    family,
+                    source,
+                    result.source.clone(),
+                    result.transforms.clone(),
+                ));
+            }
+            cases.push(json!([family, source, result.source, asynchronous]));
+        }
+        verify_runtime_cases(&cases)?;
+        assert!(missing.is_empty(), "terminal recovery absent: {missing:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_comment_and_reference_boundaries() {
+        for (source, recover) in [
+            ("throw (emit('prefix',0), /* between */ 7);", false),
+            ("throw /* keyword */ (emit('prefix',0),7);", false),
+            ("throw (/* wrapper */ emit('prefix',0),7);", false),
+            ("throw (emit(/* inside */ 'prefix',0),7);", true),
+            ("throw (emit('https://example.test',0),7);", true),
+            ("throw (0,callee)();", false),
+            ("throw choice?1:2;", false),
+            ("throw (emit('prefix',0),callee)();", true),
+            ("throw value&&(emit('right',0),7);", false),
+            ("throw !!value&&(emit('right',0),7);", true),
+            ("throw (choice?null:0)??(emit('right',0),7);", false),
+            ("throw (choice?null:false)??(emit('right',0),7);", true),
+        ] {
+            let allocator = Allocator::default();
+            let program = parse_as(&allocator, source, SourceType::cjs())
+                .unwrap_or_else(|| unreachable!("valid terminal fixture"));
+            let [Statement::ThrowStatement(statement)] = program.body.as_slice() else {
+                unreachable!("expected throw statement");
+            };
+            let result = lower_terminal(
+                &statement.argument,
+                statement.span,
+                TerminalExit::Throw,
+                source,
+                &program.comments,
+            );
+            assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
+            if let Some(output) = result {
+                assert!(
+                    parse_as(&allocator, &output, SourceType::cjs()).is_some(),
+                    "{output}"
+                );
+                if source.contains("/* inside */") {
+                    assert!(output.contains("/* inside */"), "{output}");
+                }
+            }
+        }
+    }
+}

@@ -384,6 +384,7 @@ struct FunctionContext {
 
 struct Collector<'s, 'c> {
     source: &'s str,
+    comments: &'c [oxc_ast::ast::Comment],
     budget: &'c WorkBudget,
     completion: &'c completion::CompletionLiveness,
     scoping: &'c Scoping,
@@ -1243,6 +1244,19 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_arrow_function_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
         self.within_function(it.span, it.scope_id.get(), |visitor| {
+            if visitor.allow_effect_statements {
+                if let Some(expr) = it.get_expression() {
+                    if let Some(text) = effect_statements::lower_terminal(
+                        expr,
+                        expr.span(),
+                        effect_statements::TerminalExit::Return,
+                        visitor.source,
+                        visitor.comments,
+                    ) {
+                        visitor.push(expr.span(), text, "terminal_arrow_lowering");
+                    }
+                }
+            }
             walk::walk_arrow_function_expression(visitor, it);
         });
     }
@@ -1335,6 +1349,20 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_return_statement(&mut self, it: &oxc_ast::ast::ReturnStatement<'a>) {
+        if self.allow_effect_statements {
+            if let Some(expr) = &it.argument {
+                if let Some(text) = effect_statements::lower_terminal(
+                    expr,
+                    it.span,
+                    effect_statements::TerminalExit::Return,
+                    self.source,
+                    self.comments,
+                ) {
+                    self.push(it.span, text, "terminal_return_lowering");
+                    return;
+                }
+            }
+        }
         if let Some(Expression::SequenceExpression(sequence)) = it.argument.as_ref()
             && let Some((last, preceding)) = sequence.expressions.split_last()
             && !preceding.is_empty()
@@ -1353,6 +1381,22 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             return;
         }
         walk::walk_return_statement(self, it);
+    }
+
+    fn visit_throw_statement(&mut self, it: &oxc_ast::ast::ThrowStatement<'a>) {
+        if self.allow_effect_statements {
+            if let Some(text) = effect_statements::lower_terminal(
+                &it.argument,
+                it.span,
+                effect_statements::TerminalExit::Throw,
+                self.source,
+                self.comments,
+            ) {
+                self.push(it.span, text, "terminal_throw_lowering");
+                return;
+            }
+        }
+        walk::walk_throw_statement(self, it);
     }
 
     fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
@@ -1974,7 +2018,6 @@ fn transform_once(
     )?;
     budget.checkpoint()?;
     let reference_spans = &constants.reference_spans;
-    budget.checkpoint()?;
     let decoder_analysis = analyze_decoders(
         source,
         &program,
@@ -2014,6 +2057,7 @@ fn transform_once(
     let completion = completion::CompletionLiveness::analyze(&program);
     let mut collector = Collector {
         source,
+        comments: &program.comments,
         budget,
         completion: &completion,
         scoping,
