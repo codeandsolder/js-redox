@@ -209,17 +209,17 @@ fn evaluate_conditional(
     }
     let consequent = evaluate(&conditional.consequent);
     let alternate = evaluate(&conditional.alternate);
-    if let Some((left, right)) = consequent.exact_value().zip(alternate.exact_value()) {
-        if identical_primitive_value(left, right) {
-            // Only discard the arms themselves if both are inert.
-            // Otherwise retain the original branch-dependent effects.
-            let effects = if consequent.effects.is_empty() && alternate.effects.is_empty() {
-                condition.discarded()
-            } else {
-                vec![expr.span()]
-            };
-            return Evaluation::exact(left.clone(), effects);
-        }
+    if let Some((left, right)) = consequent.exact_value().zip(alternate.exact_value())
+        && identical_primitive_value(left, right)
+    {
+        // Only discard the arms themselves if both are inert.
+        // Otherwise retain the original branch-dependent effects.
+        let effects = if consequent.effects.is_empty() && alternate.effects.is_empty() {
+            condition.discarded()
+        } else {
+            vec![expr.span()]
+        };
+        return Evaluation::exact(left.clone(), effects);
     }
     Evaluation::opaque(expr, consequent.facts().join(alternate.facts()))
 }
