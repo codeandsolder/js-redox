@@ -486,7 +486,9 @@ multi-declarator lists. Extracted effects occur before the corresponding
 initializer, with all original lexical bindings instantiated in the same
 scope and TDZ/name-inference semantics preserved. This pass only runs
 where backward completion demand proves the original declaration's Empty
-completion is unobservable. It never rewrites for-header or resource
+completion is unobservable. Simple var initializers additionally require a certified
+declarative target reference, since their lookup precedes RHS evaluation.
+It never rewrites for-header or resource
 declarations. The counter is `declaration_prefix_lowering`.
 
 Nested property assignments use a separate

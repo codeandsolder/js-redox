@@ -8,6 +8,7 @@
 
 use super::{StatementPlacement, name_inference_hazard};
 use crate::{
+    binding_facts::BindingFacts,
     effectful_constant, fragment,
     rewrite::comments::{has_comment, preserves_comments},
     trivial_loops::inherently_value,
@@ -19,8 +20,9 @@ use crate::{
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, ChainElement, Comment, Expression,
     IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression, VariableDeclaration,
-    VariableDeclarationKind,
+    VariableDeclarationKind, VariableDeclarator,
 };
+use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use std::fmt::Write as _;
 
@@ -531,6 +533,8 @@ pub fn lower_declaration_prefix(
     declaration: &VariableDeclaration<'_>,
     source: &str,
     comments: &[Comment],
+    scoping: &Scoping,
+    bindings: &BindingFacts,
     placement: StatementPlacement,
 ) -> Option<String> {
     if !matches!(
@@ -543,26 +547,43 @@ pub fn lower_declaration_prefix(
     {
         return None;
     }
-    let consumer = |pattern: &BindingPattern<'_>| {
-        if matches!(pattern, BindingPattern::BindingIdentifier(_)) {
-            Consumer::NameInferenceSensitive
+    let consumer = |declarator: &VariableDeclarator<'_>| {
+        if matches!(declarator.id, BindingPattern::BindingIdentifier(_)) {
+            // A simple var initializer resolves its target before evaluating
+            // the RHS. Object-backed globals and ambiguous dynamic/catch
+            // targets cannot move this lookup after extracted effects.
+            if declaration.kind == VariableDeclarationKind::Var
+                && bindings
+                    .var_initializer_target(scoping, declarator)
+                    .is_none()
+            {
+                return None;
+            }
+            Some(Consumer::NameInferenceSensitive)
         } else {
-            Consumer::Value
+            // Destructuring initializes its targets after evaluating the RHS.
+            Some(Consumer::Value)
         }
     };
     if !declaration.declarations.iter().any(|declarator| {
         declarator
             .init
             .as_ref()
-            .is_some_and(|init| first_sequence(init, consumer(&declarator.id)).is_some())
+            .zip(consumer(declarator))
+            .is_some_and(|(init, consumer)| first_sequence(init, consumer).is_some())
     }) {
         return None;
     }
     let mut plan = Plan::default();
     for declarator in &declaration.declarations {
-        let edit = declarator.init.as_ref().and_then(|init| {
-            plan.lift_first_sequence(init, consumer(&declarator.id), source, comments)
-        });
+        let edit =
+            declarator
+                .init
+                .as_ref()
+                .zip(consumer(declarator))
+                .and_then(|(init, consumer)| {
+                    plan.lift_first_sequence(init, consumer, source, comments)
+                });
         plan.text.push_str(declaration.kind.as_str());
         plan.text.push(' ');
         if let (Some(init), Some(edit)) = (&declarator.init, edit) {
@@ -1116,7 +1137,16 @@ mod tests {
                 "17;L:{try{42;}finally{let x=(emit('prefix',choice),7);break L;}}",
                 false,
             ),
-            ("if(choice)var x=(emit('prefix',choice),7);42;", true),
+            ("17;var x=(emit('prefix',choice),7);42;", false),
+            ("if(choice)var x=(emit('prefix',choice),7);42;", false),
+            (
+                "function f(){if(choice)var x=(emit('prefix',choice),7);return x;}f()",
+                true,
+            ),
+            (
+                "function f(){try{throw 0;}catch(x){var x=(emit('prefix',choice),7);emit('catch',x);}return typeof x;}f()",
+                false,
+            ),
             (
                 "17;while(choice){let x=(emit('prefix',choice),7);break;}",
                 false,

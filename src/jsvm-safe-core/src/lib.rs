@@ -1219,6 +1219,8 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 declaration,
                 self.source,
                 self.comments,
+                self.scoping,
+                &self.constants.initialization,
                 self.statement_placement(declaration.span),
             )
         {

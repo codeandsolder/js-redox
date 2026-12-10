@@ -253,7 +253,7 @@ const BASES: &[(&str, &str)] = &[
     ),
     (
         "declaration_prefix_lowering",
-        "var declared=(emit('prefix',choice),-0);",
+        "let declared=(emit('prefix',choice),-0);",
     ),
     (
         "declaration_prefix_lowering",
@@ -285,7 +285,7 @@ const BASES: &[(&str, &str)] = &[
     ),
     (
         "declaration_prefix_lowering",
-        "if(choice)var single=(emit('prefix',choice),-0);42;",
+        "function f(){if(choice)var single=(emit('prefix',choice),-0);return single;}f();",
     ),
     (
         "declaration_prefix_lowering",
