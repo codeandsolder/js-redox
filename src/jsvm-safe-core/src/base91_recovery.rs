@@ -3,7 +3,7 @@ use crate::binding_facts::BindingFacts;
 use crate::decoder::prove_returning_rotation;
 use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
 use crate::rewrite::{Counts, Replacement, prepare_validated};
-use crate::string_exposure::expose_static_strings_validated;
+use crate::string_exposure::{confined_array_read_values, expose_static_strings_validated};
 use crate::value_eval::{Value, string_literal_value};
 use crate::{array_element, statically_resolved_symbol};
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
@@ -790,16 +790,25 @@ fn discover_decoders(
 struct Base91CallCollector<'s, 'd> {
     scoping: &'s Scoping,
     decoders: &'d HashMap<SymbolId, &'d DecoderCandidate>,
+    array_reads: &'d HashMap<Span, Value>,
     replacements: Vec<Replacement>,
     call_owners: HashMap<(usize, usize), SymbolId>,
 }
 
-// Use only an independently inert numeric expression. Member reads are
-// exposed by the shared heap/readonly-array proof in the next phase; treating
-// a syntactic initializer as the value at this call loses intervening writes,
-// property-key identity, initialization, and abrupt completions.
-fn raw_argument(argument: &Argument<'_>) -> Option<usize> {
-    let Value::Number(raw) = crate::value_eval::eval(argument.as_expression()?)? else {
+// A numeric argument may combine literal computations and independently
+// established, initialized own-property reads. The resolver never treats an
+// array declaration as reaching data without its confinement proof.
+fn raw_argument(argument: &Argument<'_>, array_reads: &HashMap<Span, Value>) -> Option<usize> {
+    let Value::Number(raw) =
+        crate::value_eval::eval_with_resolver(argument.as_expression()?, &|expression| {
+            match expression {
+                Expression::ComputedMemberExpression(member) => {
+                    array_reads.get(&member.span).cloned()
+                }
+                _ => None,
+            }
+        })?
+    else {
         return None;
     };
     crate::exact_usize(raw)
@@ -817,7 +826,7 @@ impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
                 .get()
                 .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
             if let Some(decoder) = decoder_symbol.and_then(|symbol| self.decoders.get(&symbol))
-                && let Some(raw) = raw_argument(&call.arguments[0])
+                && let Some(raw) = raw_argument(&call.arguments[0], self.array_reads)
                 && let Some(encoded) = decoder.provider.values.get(raw)
                 && let Some(decoded) = decoder.alphabet.decode_ascii(encoded)
                 && let Ok(text) = serde_json::to_string(&decoded)
@@ -956,9 +965,15 @@ fn base91_collect_iteration_proofs(
         .iter()
         .map(|decoder| (decoder.decoder_symbol, decoder))
         .collect();
+    let array_reads = if decoder_map.is_empty() {
+        HashMap::new()
+    } else {
+        confined_array_read_values(program, scoping, &facts, budget)?
+    };
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
+        array_reads: &array_reads,
         replacements: Vec::new(),
         call_owners: HashMap::new(),
     };
@@ -1242,6 +1257,47 @@ mod tests {
                     recovered.source
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn readonly_table_confinement_keeps_known_reads_without_guessing_unknown_keys()
+    -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for calls in [
+            "const indices=[0]; sink(indices[key]); sink(decode(indices[0]));",
+            "const indices=[0]; sink(indices[key]); sink(decode(indices['0']+0));",
+            "const indices=[0]; function f(key){sink(indices[key]); sink(decode(indices[0]));} f(0);",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{calls}: {}",
+                recovered.source
+            );
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        for calls in [
+            "const indices=[0]; indices[key](); sink(decode(indices[0]));",
+            "const indices=[0]; (indices?.[key])(); sink(decode(indices[0]));",
+            "const indices=[0]; indices[key] = 9; sink(decode(indices[0]));",
+            "const indices=[0]; delete indices[key]; sink(decode(indices[0]));",
+            "const indices=[0]; mutate(indices); sink(decode(indices[0]));",
+            "sink(decode(indices[0])); const indices=[0];",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode("),
+                "{calls}: {}",
+                recovered.source
+            );
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{calls}"
+            );
         }
         Ok(())
     }

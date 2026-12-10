@@ -1,4 +1,5 @@
 use crate::binding_facts::BindingFacts;
+use crate::control_flow::collect_reference_spans;
 use crate::fresh_data::FreshDataReads;
 use crate::iteration_history::{RewriteCompletion, run_validated_rewrites};
 #[cfg(test)]
@@ -18,7 +19,7 @@ use oxc_semantic::SemanticBuilder;
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{SourceType, Span};
 use oxc_syntax::symbol::SymbolId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use work_budget::{BudgetExceeded, WorkBudget};
 
@@ -61,21 +62,131 @@ fn static_array_index(expr: &Expression<'_>) -> Option<usize> {
     usize::try_from(canonical_array_index(&eval(expr)?)?).ok()
 }
 
+#[derive(Clone, Copy)]
+struct ArrayReadSite {
+    member_span: Span,
+    index: Option<usize>,
+    optional: bool,
+}
+
 #[derive(Default)]
 struct StaticArrayReadCollector {
-    references: HashMap<ReferenceId, usize>,
+    references: HashMap<ReferenceId, ArrayReadSite>,
+    receiver_escapes: HashSet<ReferenceId>,
+}
+
+impl StaticArrayReadCollector {
+    fn record_receiver_escape(&mut self, callee: &Expression<'_>) {
+        let callee = callee.without_parentheses();
+        let member = if let Expression::ChainExpression(chain) = callee {
+            chain.expression.as_member_expression()
+        } else {
+            callee.as_member_expression()
+        };
+        if let Some(member) = member
+            && let Expression::Identifier(identifier) = member.object().without_parentheses()
+            && let Some(reference) = identifier.reference_id.get()
+        {
+            self.receiver_escapes.insert(reference);
+        }
+    }
 }
 
 impl<'a> Visit<'a> for StaticArrayReadCollector {
     fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
-        if !member.optional
-            && let (Expression::Identifier(identifier), Some(index)) =
-                (&member.object, static_array_index(&member.expression))
+        if let Expression::Identifier(identifier) = member.object.without_parentheses()
             && let Some(reference_id) = identifier.reference_id.get()
         {
-            self.references.insert(reference_id, index);
+            self.references.insert(
+                reference_id,
+                ArrayReadSite {
+                    member_span: member.span,
+                    index: static_array_index(&member.expression),
+                    optional: member.optional,
+                },
+            );
         }
         walk::walk_computed_member_expression(self, member);
+    }
+
+    fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+        self.record_receiver_escape(&call.callee);
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_tagged_template_expression(
+        &mut self,
+        tagged: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+    ) {
+        self.record_receiver_escape(&tagged.tag);
+        walk::walk_tagged_template_expression(self, tagged);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArrayReadPolicy {
+    // All uses access own, in-range primitive elements. No prototype model
+    // is required to prove that a private array stays confined.
+    OwnElementsOnly,
+    // The Base91 algorithm already depends on ordinary Array intrinsics.
+    // Under the additional ordinary-prototype property-read assumption,
+    // unknown keys cannot invoke a user getter with the array receiver.
+    // Allow such read uses for confinement, never for value substitution.
+    OrdinaryArrayReads,
+}
+
+struct StaticArraySnapshot {
+    arrays: HashMap<SymbolId, Vec<Value>>,
+    reads: StaticArrayReadCollector,
+}
+
+impl StaticArraySnapshot {
+    fn analyze(
+        program: &oxc_ast::ast::Program<'_>,
+        scoping: &Scoping,
+        facts: &BindingFacts,
+        policy: ArrayReadPolicy,
+    ) -> Self {
+        let mut candidates = StaticArrayCandidateCollector::default();
+        candidates.visit_program(program);
+        let mut reads = StaticArrayReadCollector::default();
+        reads.visit_program(program);
+        candidates.arrays.retain(|symbol, values| {
+            facts.is_private(scoping, *symbol)
+                && scoping
+                    .get_resolved_reference_ids(*symbol)
+                    .iter()
+                    .all(|reference| {
+                        let Some(site) = reads.references.get(reference) else {
+                            return false;
+                        };
+                        let info = scoping.get_reference(*reference);
+                        if !info.is_read()
+                            || info.is_write()
+                            || info.flags().is_member_write_target()
+                            || reads.receiver_escapes.contains(reference)
+                        {
+                            return false;
+                        }
+                        match policy {
+                            ArrayReadPolicy::OwnElementsOnly => {
+                                !site.optional
+                                    && site.index.is_some_and(|index| index < values.len())
+                                    && reference_is_statically_resolved_read(
+                                        scoping, *reference, *symbol,
+                                    )
+                            }
+                            // A dynamically intercepted read does not expose
+                            // the lexical array to its interceptor. The actual
+                            // substitution below still proves exact identity.
+                            ArrayReadPolicy::OrdinaryArrayReads => true,
+                        }
+                    })
+        });
+        Self {
+            arrays: candidates.arrays,
+            reads,
+        }
     }
 }
 
@@ -84,25 +195,56 @@ pub fn static_readonly_arrays(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> HashMap<SymbolId, Vec<Value>> {
-    let mut candidate_collector = StaticArrayCandidateCollector::default();
-    candidate_collector.visit_program(program);
-    let mut read_collector = StaticArrayReadCollector::default();
-    read_collector.visit_program(program);
-    let mut out = candidate_collector.arrays;
-    out.retain(|symbol, values| {
-        facts.is_private(scoping, *symbol)
-            && scoping
-                .get_resolved_reference_ids(*symbol)
-                .iter()
-                .all(|reference_id| {
-                    read_collector
-                        .references
-                        .get(reference_id)
-                        .is_some_and(|index| *index < values.len())
-                        && reference_is_statically_resolved_read(scoping, *reference_id, *symbol)
-                })
-    });
-    out
+    StaticArraySnapshot::analyze(program, scoping, facts, ArrayReadPolicy::OwnElementsOnly).arrays
+}
+
+/// Prove exact own-element values at specific read sites, under the Base91
+/// stage's ordinary array/prototype assumption. Unknown keys participate in
+/// confinement only; dynamic lookup, initialization, out-of-bounds indices,
+/// escapes and writes never produce a value.
+pub(super) fn confined_array_read_values(
+    program: &oxc_ast::ast::Program<'_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+    budget: &WorkBudget,
+) -> Result<HashMap<Span, Value>, BudgetExceeded> {
+    let snapshot =
+        StaticArraySnapshot::analyze(program, scoping, facts, ArrayReadPolicy::OrdinaryArrayReads);
+    budget.checkpoint()?;
+    if snapshot.arrays.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let reference_spans = collect_reference_spans(program);
+    let mut values = HashMap::new();
+    for (&symbol, elements) in &snapshot.arrays {
+        for &reference in scoping.get_resolved_reference_ids(symbol) {
+            budget.consume(1)?;
+            let Some(site) = snapshot.reads.references.get(&reference) else {
+                continue;
+            };
+            let Some(element) = site.index.and_then(|index| elements.get(index)) else {
+                continue;
+            };
+            let Some(&span) = reference_spans.get(&reference) else {
+                continue;
+            };
+            if site.optional || facts.resolved_symbol(scoping, reference) != Some(symbol) {
+                continue;
+            }
+            if facts.initialized_reference(scoping, reference, span) == Some(symbol)
+                || facts.initialized_binding_reference(
+                    scoping,
+                    &reference_spans,
+                    reference,
+                    budget,
+                )? == Some(symbol)
+            {
+                values.insert(site.member_span, element.clone());
+            }
+        }
+    }
+    budget.checkpoint()?;
+    Ok(values)
 }
 
 pub fn static_array_lookup_text(
