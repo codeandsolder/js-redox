@@ -1,15 +1,11 @@
 use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
 use crate::rewrite::{Counts, Replacement, apply};
-use crate::source_validation::source_type_candidates;
 use crate::string_exposure::expose_static_strings_validated;
 use crate::value_eval::{Value, string_literal_value};
-use crate::{
-    SafeSourceMode, array_element, decode_base91_ascii, parse_as, statically_resolved_symbol,
-};
-use oxc_allocator::Allocator;
+use crate::{array_element, decode_base91_ascii, statically_resolved_symbol};
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_semantic::Scoping;
 use oxc_span::{SourceType, Span};
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use regex::{Captures, Regex};
@@ -45,13 +41,17 @@ pub struct Base91DecoderProof {
     pub iteration: usize,
 }
 
+/// Per-pass accounting: preflight-skipped passes cannot claim rewrites.
+#[derive(Debug, Clone)]
+pub enum Base91IterationAnalysis {
+    PreflightSkipped,
+    Analyzed(BTreeMap<String, usize>),
+}
+
 #[derive(Debug, Clone)]
 pub struct Base91Iteration {
     pub iteration: usize,
-    pub preflight_skipped: bool,
-    pub decoder_calls: usize,
-    pub immutable_string_table_replacements: usize,
-    pub literal_concat_folds: usize,
+    pub analysis: Base91IterationAnalysis,
 }
 
 /// Convergence of the Base91 pipeline, including its nested exposure run.
@@ -69,7 +69,6 @@ pub struct Base91RecoveryResult {
     pub source: String,
     pub decoders: Vec<Base91DecoderProof>,
     pub iterations: Vec<Base91Iteration>,
-    pub replacements: usize,
     pub transforms: BTreeMap<String, usize>,
     pub completion: Base91Completion,
 }
@@ -328,22 +327,6 @@ impl<'a> Visit<'a> for SimpleArrayCollector {
         }
         walk::walk_variable_declaration(self, declaration);
     }
-}
-
-fn parse_semantically_allow_with(source: &str, mode: SafeSourceMode) -> Option<SourceType> {
-    for source_type in source_type_candidates(mode).into_iter().flatten() {
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, source, source_type) else {
-            continue;
-        };
-        let semantic = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if semantic.diagnostics.is_empty() {
-            return Some(program.source_type);
-        }
-    }
-    None
 }
 
 fn fragment(source: &str, span: Span) -> &str {
@@ -976,44 +959,15 @@ fn base91_collect_iteration_proofs(
     Ok((replacements, iteration_proofs))
 }
 
-/// Sum exactly the static-table and concatenation transformations
-/// separately from the direct decoder calls while preserving count names.
-fn base91_record_exposure(
-    exposure: BTreeMap<String, usize>,
-    decoder_calls: usize,
-    transforms: &mut BTreeMap<String, usize>,
-) -> (usize, usize) {
-    let table_reads = exposure
-        .get("static_string_table_lookup")
-        .copied()
-        .unwrap_or(0);
-    let concat_folds = exposure.get("literal_string_concat").copied().unwrap_or(0);
-    for (kind, count) in exposure {
-        *transforms.entry(kind).or_default() += count;
-    }
-    if decoder_calls > 0 {
-        *transforms.entry("base91_decoder_call".into()).or_default() += decoder_calls;
-    }
-    (table_reads, concat_folds)
-}
-
-/// # Errors
-/// Returns `BudgetExceeded` when the configured bounded work budget is exhausted.
-pub fn recover_base91_strings_with_source_mode(
+/// Recover in the authoritative mode selected before either decoder stage.
+pub fn recover_base91_strings(
     source: &str,
     max_iterations: usize,
-    source_mode: SafeSourceMode,
+    source_type: SourceType,
     budget: &WorkBudget,
 ) -> Result<Option<Base91RecoveryResult>, BudgetExceeded> {
-    budget.checkpoint()?;
-    let Some(source_type) = parse_semantically_allow_with(source, source_mode) else {
-        return Ok(None);
-    };
-    budget.checkpoint()?;
     let mut proofs = Vec::new();
     let mut iterations = Vec::new();
-    let mut transforms = BTreeMap::<String, usize>::new();
-    let mut total_replacements = 0usize;
     let mut exposure_cycle = None;
 
     let Some(run) = run_validated_rewrites(
@@ -1032,10 +986,7 @@ pub fn recover_base91_strings_with_source_mode(
             if !preflight {
                 iterations.push(Base91Iteration {
                     iteration,
-                    preflight_skipped: true,
-                    decoder_calls: 0,
-                    immutable_string_table_replacements: 0,
-                    literal_concat_folds: 0,
+                    analysis: Base91IterationAnalysis::PreflightSkipped,
                 });
                 return Ok(Some(current.to_owned()));
             }
@@ -1065,11 +1016,7 @@ pub fn recover_base91_strings_with_source_mode(
                 };
                 next
             };
-            let decoder_calls = counts
-                .into_inner()
-                .get("base91_decoder_call")
-                .copied()
-                .unwrap_or(0);
+            let mut transforms = counts.into_inner();
             let Some(exposure) = expose_static_strings_validated(&next, source_type, 8, budget)?
             else {
                 return Ok(None);
@@ -1083,16 +1030,13 @@ pub fn recover_base91_strings_with_source_mode(
                 });
                 return Ok(Some(current.to_owned()));
             }
-            let (table_reads, concat_folds) =
-                base91_record_exposure(exposure.transforms, decoder_calls, &mut transforms);
-            total_replacements += decoder_calls + table_reads + concat_folds;
+            for (kind, count) in exposure.transforms {
+                *transforms.entry(kind).or_default() += count;
+            }
             proofs.extend(iteration_proofs);
             iterations.push(Base91Iteration {
                 iteration,
-                preflight_skipped: false,
-                decoder_calls,
-                immutable_string_table_replacements: table_reads,
-                literal_concat_folds: concat_folds,
+                analysis: Base91IterationAnalysis::Analyzed(transforms),
             });
             Ok(Some(exposure.source))
         },
@@ -1101,13 +1045,32 @@ pub fn recover_base91_strings_with_source_mode(
         return Ok(None);
     };
 
+    let completion = exposure_cycle.unwrap_or(Base91Completion::Rewrite(run.completion));
+    // Never publish changes or associated proof counters from an oscillating
+    // stage, including a cycle of its nested string exposure pass.
+    let published = match &completion {
+        Base91Completion::Rewrite(RewriteCompletion::Cycle(_))
+        | Base91Completion::ExposureCycle { .. } => {
+            proofs.clear();
+            iterations.clear();
+            source.to_owned()
+        }
+        Base91Completion::Rewrite(_) => run.source,
+    };
+    let mut transforms = BTreeMap::new();
+    for row in &iterations {
+        if let Base91IterationAnalysis::Analyzed(counts) = &row.analysis {
+            for (kind, count) in counts {
+                *transforms.entry(kind.clone()).or_default() += count;
+            }
+        }
+    }
     Ok(Some(Base91RecoveryResult {
-        source: run.source,
+        source: published,
         decoders: proofs,
         iterations,
-        replacements: total_replacements,
         transforms,
-        completion: exposure_cycle.unwrap_or(Base91Completion::Rewrite(run.completion)),
+        completion,
     }))
 }
 

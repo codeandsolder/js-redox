@@ -83,11 +83,26 @@ pub const fn source_type_candidates(mode: SafeSourceMode) -> [Option<SourceType>
     }
 }
 
-fn validate_source_type(
+/// Dynamic scope is rejected by general semantic rewrites, but independently
+/// proven local string lookups may use a with-aware analysis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DynamicScopePolicy {
+    Reject,
+    AllowProvenReferences,
+}
+
+#[derive(Clone, Copy)]
+pub struct SelectedSource {
+    pub source_type: SourceType,
+    pub has_dynamic_with: bool,
+}
+
+pub fn select_source(
     source: &str,
     mode: SafeSourceMode,
+    dynamic_scope: DynamicScopePolicy,
     budget: &WorkBudget,
-) -> Result<Result<SourceType, SafeSourceRejection>, BudgetExceeded> {
+) -> Result<Result<SelectedSource, SafeSourceRejection>, BudgetExceeded> {
     // Browser-captured `.js` is normally either a classic Script or an ES
     // Module. Let Oxc resolve that from syntax first, then pin the resolved
     // Program source type for every rewrite iteration. Explicit `.mjs`/`.cjs`
@@ -106,7 +121,7 @@ fn validate_source_type(
         };
         let contains_with = contains_with_statement(&program);
         budget.checkpoint()?;
-        if contains_with {
+        if contains_with && dynamic_scope == DynamicScopePolicy::Reject {
             saw_with = true;
             continue;
         }
@@ -115,7 +130,10 @@ fn validate_source_type(
             .build(&program);
         budget.checkpoint()?;
         if semantic_ret.diagnostics.is_empty() {
-            return Ok(Ok(program.source_type));
+            return Ok(Ok(SelectedSource {
+                source_type: program.source_type,
+                has_dynamic_with: contains_with,
+            }));
         }
         saw_semantic_failure = true;
     }
@@ -133,7 +151,11 @@ pub fn semantically_valid_source_type(
     mode: SafeSourceMode,
     budget: &WorkBudget,
 ) -> Result<Option<SourceType>, BudgetExceeded> {
-    Ok(validate_source_type(source, mode, budget)?.ok())
+    Ok(
+        select_source(source, mode, DynamicScopePolicy::Reject, budget)?
+            .ok()
+            .map(|selected| selected.source_type),
+    )
 }
 
 /// A transformable source or an exact, opaque browser-legacy pass-through.
@@ -147,8 +169,8 @@ pub fn classify_source(
     mode: SafeSourceMode,
     budget: &WorkBudget,
 ) -> Result<Result<SourceDisposition, SafeSourceRejection>, BudgetExceeded> {
-    match validate_source_type(source, mode, budget)? {
-        Ok(source_type) => return Ok(Ok(SourceDisposition::Transformable(source_type))),
+    match select_source(source, mode, DynamicScopePolicy::Reject, budget)? {
+        Ok(selected) => return Ok(Ok(SourceDisposition::Transformable(selected.source_type))),
         Err(SafeSourceRejection::ParseFailure) => {}
         Err(rejection) => return Ok(Err(rejection)),
     }

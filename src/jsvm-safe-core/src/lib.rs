@@ -14,6 +14,7 @@ mod constant_environment;
 mod control_flow;
 mod decoder;
 mod decoder_encoding;
+mod decoder_recovery;
 mod effect_statements;
 mod effectful_constant;
 mod empty_iife;
@@ -41,8 +42,12 @@ pub use browser_legacy::{
 };
 pub use constant_environment::ProvenConstantEnvironment;
 use control_flow::collect_reference_spans;
-use decoder::{Decoder, analyze_decoders, decoder_call_rewrite, static_decoder_pass};
+use decoder::{Decoder, analyze_decoders, decoder_call_rewrite};
 pub use decoder_encoding::decode_standard_base64;
+pub use decoder_recovery::{
+    StaticDecoderRecoveryResult, StringRecoveryStages, recover_static_decoders,
+    recover_static_decoders_with_source_mode, recover_string_stages,
+};
 use iteration_history::run_validated_rewrites;
 pub use iteration_history::{IterationCycle, RewriteCompletion};
 pub use numeric::{exact_i64, exact_u32, exact_u64, exact_usize, js_number_equal};
@@ -91,8 +96,8 @@ pub use value_eval::{
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub use base91_recovery::{
-    Base91Completion, Base91DecoderProof, Base91Iteration, Base91RecoveryResult,
-    recover_base91_strings_with_source_mode,
+    Base91Completion, Base91DecoderProof, Base91Iteration, Base91IterationAnalysis,
+    Base91RecoveryResult,
 };
 
 #[must_use = "Use the decoded string only when decoding proves valid ASCII"]
@@ -1894,88 +1899,6 @@ fn transform_once(
         arithmetic_state_proofs,
         iteration,
     )
-}
-
-#[derive(Debug, Clone)]
-pub struct StaticDecoderRecoveryResult {
-    pub source: String,
-    pub iterations: usize,
-    pub transforms: BTreeMap<String, usize>,
-    pub decoder_candidates: usize,
-    pub completion: RewriteCompletion,
-}
-
-fn recover_static_decoders_with_mode(
-    source: &str,
-    max_iterations: usize,
-    source_mode: SafeSourceMode,
-    budget: &WorkBudget,
-) -> Result<Option<StaticDecoderRecoveryResult>, BudgetExceeded> {
-    budget.checkpoint()?;
-    let Some(source_type) = semantically_valid_source_type(source, source_mode, budget)? else {
-        return Ok(None);
-    };
-    budget.checkpoint()?;
-    let mut counts = Counts::default();
-    let mut decoder_candidates = 0usize;
-    let Some(run) = run_validated_rewrites(
-        source,
-        source_type,
-        max_iterations,
-        budget,
-        |program, scoping, iteration| {
-            let reference_spans = collect_reference_spans(program);
-            let pass = static_decoder_pass(
-                program.source_text,
-                program,
-                scoping,
-                &reference_spans,
-                budget,
-            )?;
-            budget.checkpoint()?;
-            decoder_candidates = decoder_candidates.max(pass.decoder_count);
-            apply(
-                program,
-                pass.replacements,
-                &mut counts,
-                &mut Vec::new(),
-                iteration,
-                budget,
-            )
-        },
-    )?
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(StaticDecoderRecoveryResult {
-        source: run.source,
-        iterations: run.iterations,
-        transforms: counts.into_inner(),
-        decoder_candidates,
-        completion: run.completion,
-    }))
-}
-
-/// # Errors
-/// Returns `BudgetExceeded` if the configured work budget is exhausted.
-pub fn recover_static_decoders(
-    source: &str,
-    max_iterations: usize,
-    budget: &WorkBudget,
-) -> Result<Option<StaticDecoderRecoveryResult>, BudgetExceeded> {
-    recover_static_decoders_with_mode(source, max_iterations, SafeSourceMode::Auto, budget)
-}
-
-/// # Errors
-/// Returns `BudgetExceeded` if the configured work budget is exhausted.
-pub fn recover_static_decoders_with_source_mode(
-    source: &str,
-    max_iterations: usize,
-    source_mode: SafeSourceMode,
-    budget: &WorkBudget,
-) -> Result<Option<StaticDecoderRecoveryResult>, BudgetExceeded> {
-    recover_static_decoders_with_mode(source, max_iterations, source_mode, budget)
 }
 
 /// A semantically validated rewrite or exact preservation of opaque syntax.

@@ -6,6 +6,18 @@ use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 use work_budget::WorkBudget;
 
+pub(crate) fn source_mode_name(source_type: SourceType) -> &'static str {
+    if source_type.is_module() {
+        "module"
+    } else if source_type.is_commonjs() {
+        "commonjs"
+    } else if source_type.is_script() {
+        "script"
+    } else {
+        "unambiguous"
+    }
+}
+
 mod source_structure;
 pub use source_structure::{SourceStructure, SourceStructureComparison};
 

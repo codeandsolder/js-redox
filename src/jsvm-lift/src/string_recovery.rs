@@ -1,9 +1,9 @@
 use crate::{
-    safe_deob::{CompletionReport, IterationCycleReport, SourceMode},
+    safe_deob::{CompletionReport, IterationCycleReport, SourceMode, source_mode_name},
     sha256_hex,
 };
 use jsvm_safe_core::{
-    Base91Completion, Base91RecoveryResult, RewriteCompletion, StaticDecoderRecoveryResult,
+    Base91Completion, Base91IterationAnalysis, Base91RecoveryResult, StaticDecoderRecoveryResult,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -47,20 +47,14 @@ impl ClassicRecovery {
                 analysis: RecoveryAnalysis::Rejected,
             };
         };
-        let cyclic = matches!(&result.completion, RewriteCompletion::Cycle(_));
         let analysis = RecoveryAnalysis::Validated {
             completion: result.completion.into(),
         };
-        let (source, transforms) = if cyclic {
-            (original.to_owned(), std::collections::BTreeMap::new())
-        } else {
-            (result.source, result.transforms)
-        };
         Self {
-            source,
+            source: result.source,
             iterations: result.iterations,
             candidates: result.decoder_candidates,
-            transforms,
+            transforms: result.transforms,
             analysis,
         }
     }
@@ -70,6 +64,10 @@ impl ClassicRecovery {
             .get("string_array_decode")
             .copied()
             .unwrap_or(0)
+    }
+
+    fn replacements(&self) -> usize {
+        self.transforms.values().copied().sum()
     }
 
     fn report(&self, original: &str, input_label: &str, mode: SourceMode) -> Value {
@@ -82,7 +80,7 @@ impl ClassicRecovery {
             "changed": self.source != original,
             "iterations": self.iterations,
             "decoder_candidates": self.candidates,
-            "replacements": self.transforms.values().copied().sum::<usize>(),
+            "replacements": self.replacements(),
             "transforms": self.transforms,
             "safe_static_only": true,
             "analysis": self.analysis,
@@ -94,11 +92,7 @@ struct Base91Recovery {
     source: String,
     decoders: Vec<Value>,
     iterations: Vec<Value>,
-    replacements: usize,
     transforms: std::collections::BTreeMap<String, usize>,
-    decoder_calls: usize,
-    table_reads: usize,
-    concat_folds: usize,
     analysis: RecoveryAnalysis,
 }
 
@@ -108,11 +102,7 @@ impl Base91Recovery {
             source,
             decoders: Vec::new(),
             iterations: Vec::new(),
-            replacements: 0,
             transforms: std::collections::BTreeMap::new(),
-            decoder_calls: 0,
-            table_reads: 0,
-            concat_folds: 0,
             analysis,
         }
     }
@@ -122,28 +112,16 @@ impl Base91Recovery {
             return Self::identity(input, RecoveryAnalysis::Rejected);
         };
         let analysis = match result.completion {
-            Base91Completion::Rewrite(completion) => {
-                let cyclic = matches!(&completion, RewriteCompletion::Cycle(_));
-                let analysis = RecoveryAnalysis::Validated {
-                    completion: completion.into(),
-                };
-                if cyclic {
-                    return Self::identity(input, analysis);
-                }
-                analysis
-            }
+            Base91Completion::Rewrite(completion) => RecoveryAnalysis::Validated {
+                completion: completion.into(),
+            },
             Base91Completion::ExposureCycle {
                 outer_iteration,
                 cycle,
-            } => {
-                return Self::identity(
-                    input,
-                    RecoveryAnalysis::ExposureCycle {
-                        outer_iteration,
-                        cycle: cycle.into(),
-                    },
-                );
-            }
+            } => RecoveryAnalysis::ExposureCycle {
+                outer_iteration,
+                cycle: cycle.into(),
+            },
         };
         let decoder_rows = result
             .decoders
@@ -168,37 +146,39 @@ impl Base91Recovery {
             })
             .collect::<Vec<_>>();
         let iteration_rows = result
-                .iterations
-                .iter()
-                .map(|iteration| {
-                    json!({
-                        "iteration": iteration.iteration,
-                        "preflight_skipped": iteration.preflight_skipped,
-                        "decoder_calls": iteration.decoder_calls,
-                        "immutable_string_table_replacements": iteration.immutable_string_table_replacements,
-                        "literal_concat_folds": iteration.literal_concat_folds,
-                    })
+            .iterations
+            .into_iter()
+            .map(|iteration| {
+                let (preflight_skipped, transforms) = match iteration.analysis {
+                    Base91IterationAnalysis::PreflightSkipped => (true, Default::default()),
+                    Base91IterationAnalysis::Analyzed(transforms) => (false, transforms),
+                };
+                json!({
+                    "iteration": iteration.iteration,
+                    "preflight_skipped": preflight_skipped,
+                    "decoder_calls": transforms.get("base91_decoder_call").copied().unwrap_or(0),
+                    "immutable_string_table_replacements": transforms.get("static_string_table_lookup").copied().unwrap_or(0),
+                    "literal_concat_folds": transforms.get("literal_string_concat").copied().unwrap_or(0),
+                    "replacements": transforms.values().copied().sum::<usize>(),
+                    "transforms": transforms,
                 })
-                .collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         Self {
             source: result.source,
             decoders: decoder_rows,
             iterations: iteration_rows,
-            replacements: result.replacements,
             transforms: result.transforms,
-            decoder_calls: result.iterations.iter().map(|row| row.decoder_calls).sum(),
-            table_reads: result
-                .iterations
-                .iter()
-                .map(|row| row.immutable_string_table_replacements)
-                .sum(),
-            concat_folds: result
-                .iterations
-                .iter()
-                .map(|row| row.literal_concat_folds)
-                .sum(),
             analysis,
         }
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.transforms.get(kind).copied().unwrap_or(0)
+    }
+
+    fn replacements(&self) -> usize {
+        self.transforms.values().copied().sum()
     }
 }
 
@@ -216,39 +196,30 @@ pub fn recover_static_strings(
 ) -> Result<StaticStringRecoveryOutcome, BudgetExceeded> {
     let input_label = input_label.into();
     let safe_mode = source_mode.safe_mode();
-    let classic = ClassicRecovery::from_result(
-        original,
-        jsvm_safe_core::recover_static_decoders_with_source_mode(
-            original,
-            max_iterations,
-            safe_mode,
-            budget,
-        )?,
-    );
+    let stages =
+        jsvm_safe_core::recover_string_stages(original, safe_mode, max_iterations, budget)?;
+    let resolved_source_mode = stages.source_type.map(source_mode_name);
+    let classic = ClassicRecovery::from_result(original, stages.classic);
     let classic_report = classic.report(original, &input_label, source_mode);
     let classic_calls = classic.decoder_calls();
-    let base91 = jsvm_safe_core::recover_base91_strings_with_source_mode(
-        &classic.source,
-        4,
-        safe_mode,
-        budget,
-    )?;
-    let recovered = Base91Recovery::from_result(classic.source, base91);
+    let classic_replacements = classic.replacements();
+    let recovered = Base91Recovery::from_result(classic.source, stages.base91);
     let report = json!({
-        "schema": "js-static-string-recovery/v6",
+        "schema": "js-static-string-recovery/v7",
         "safe_static_only": true,
+        "resolved_source_mode": resolved_source_mode,
         "changed": recovered.source != original,
         "input_sha256": sha256_hex(original.as_bytes()),
         "output_sha256": sha256_hex(recovered.source.as_bytes()),
         "classic_decoder_recovery": classic_report,
         "decoders": recovered.decoders,
-        "decoder_call_replacements": classic_calls + recovered.decoder_calls,
-        "immutable_string_table_replacements": recovered.table_reads,
-        "literal_concat_folds": recovered.concat_folds,
+        "decoder_call_replacements": classic_calls + recovered.count("base91_decoder_call"),
+        "immutable_string_table_replacements": recovered.count("static_string_table_lookup"),
+        "literal_concat_folds": recovered.count("literal_string_concat"),
         "base91_analysis": recovered.analysis,
         "base91_iterations": recovered.iterations,
         "base91_transforms": recovered.transforms,
-        "replacements": classic_calls.saturating_add(recovered.replacements),
+        "replacements": classic_replacements + recovered.replacements(),
     });
     Ok(StaticStringRecoveryOutcome {
         source: recovered.source,
@@ -276,6 +247,63 @@ mod tests {
             outcome.report["base91_iterations"][0]["preflight_skipped"],
             true
         );
+        Ok(())
+    }
+
+    #[test]
+    fn report_counts_every_published_transform_in_both_stages() -> Result<()> {
+        // A 91-character literal triggers the Base91 preflight. There is no
+        // decoder, but the nested exposure can still prove these own reads.
+        let alphabet: String = ('!'..='~').take(91).collect();
+        let alphabet = serde_json::to_string(&alphabet)?;
+        let source = format!(
+            "const alphabet={alphabet}; function f(){{const obj={{x:'alpha'}};return obj.x;}}"
+        );
+        let budget = WorkBudget::unlimited("complete-string-counts");
+        let outcome =
+            recover_static_strings(&source, "fixture.mjs", SourceMode::Module, 8, &budget)?;
+        assert!(
+            outcome.source.contains(r#"return "alpha";"#),
+            "{}",
+            outcome.source
+        );
+        assert_eq!(outcome.report["resolved_source_mode"], "module");
+        assert_eq!(outcome.report["base91_transforms"]["fresh_own_member"], 1);
+        assert_eq!(
+            outcome.report["base91_iterations"][0]["transforms"]["fresh_own_member"],
+            1
+        );
+        assert_eq!(outcome.report["base91_iterations"][0]["replacements"], 1);
+        assert_eq!(outcome.report["decoder_call_replacements"], 0);
+        assert_eq!(outcome.report["replacements"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn source_mode_selection_is_shared_by_the_two_decoder_stages() -> Result<()> {
+        let budget = WorkBudget::unlimited("string-recovery-source-mode");
+        for (source, mode, expected) in [
+            ("return 0;", SourceMode::Auto, "commonjs"),
+            ("const x=1;", SourceMode::Module, "module"),
+            ("const x=1;", SourceMode::CommonJs, "commonjs"),
+        ] {
+            let outcome = recover_static_strings(source, "fixture.js", mode, 8, &budget)?;
+            assert_eq!(outcome.source, source);
+            assert_eq!(outcome.report["resolved_source_mode"], expected);
+            assert_eq!(
+                outcome.report["classic_decoder_recovery"]["analysis"]["status"],
+                "validated"
+            );
+            assert_eq!(outcome.report["base91_analysis"]["status"], "validated");
+        }
+        let rejected =
+            recover_static_strings("return 0;", "fixture.mjs", SourceMode::Module, 8, &budget)?;
+        assert!(rejected.report["resolved_source_mode"].is_null());
+        assert_eq!(
+            rejected.report["classic_decoder_recovery"]["analysis"]["status"],
+            "rejected"
+        );
+        assert_eq!(rejected.report["base91_analysis"]["status"], "rejected");
         Ok(())
     }
 
