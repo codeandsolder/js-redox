@@ -2036,20 +2036,16 @@ fn transform_once(
         budget,
     )?;
     budget.checkpoint()?;
-    let reference_spans = &constants.reference_spans;
     let decoder_analysis = analyze_decoders(
         source,
         &program,
         scoping,
         &constants.initialization,
-        reference_spans,
+        &constants.reference_spans,
         budget,
     )?;
     budget.checkpoint()?;
-    let decoders = decoder_analysis.decoders;
-    let protected_spans = decoder_analysis.protected_spans;
     let mut initial_replacements = decoder_analysis.replacements;
-    budget.checkpoint()?;
     let shorthand_spans = collect_shorthand_spans(&program);
     let proxies = collect_proxy_objects(&program, scoping, &constants.initialization);
     budget.checkpoint()?;
@@ -2082,7 +2078,7 @@ fn transform_once(
         scoping,
         arrays: &arrays,
         fresh_data: &fresh_data,
-        decoders: &decoders,
+        decoders: &decoder_analysis.decoders,
         constants: &constants,
         invocation_only_scopes: &invocation_only_scopes,
         shorthand_spans: &shorthand_spans,
@@ -2091,8 +2087,8 @@ fn transform_once(
         from_char_code_aliases: &from_char_code_aliases,
         selector_dispatchers: &selector_dispatchers,
         external_arithmetic_entries: HashMap::new(),
-        reference_spans,
-        protected_spans: &protected_spans,
+        reference_spans: &constants.reference_spans,
+        protected_spans: &decoder_analysis.protected_spans,
         // Only dynamic scopes or arguments aliases in the *relevant lexical
         // function* can expose otherwise dead local state writes. Nonlocal
         // script syntax, including string contents, is not such a hazard.
