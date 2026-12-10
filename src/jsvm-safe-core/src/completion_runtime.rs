@@ -295,6 +295,10 @@ const BASES: &[(&str, &str)] = &[
         "declaration_prefix_lowering",
         "const obj=({yes:true,no:false})[(emit('key',choice),choice?'yes':'no')];obj;",
     ),
+    (
+        "declaration_prefix_lowering",
+        "function f(){try{throw -0;}catch(x){var x=(emit('before',x),emit('prefix',choice),7);emit('catch',x);}return typeof x;}f();",
+    ),
 ];
 
 /// The same transform is observed in a direct statement list, through Empty

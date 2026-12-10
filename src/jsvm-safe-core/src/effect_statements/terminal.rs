@@ -1145,7 +1145,7 @@ mod tests {
             ),
             (
                 "function f(){try{throw 0;}catch(x){var x=(emit('prefix',choice),7);emit('catch',x);}return typeof x;}f()",
-                false,
+                true,
             ),
             (
                 "17;while(choice){let x=(emit('prefix',choice),7);break;}",
