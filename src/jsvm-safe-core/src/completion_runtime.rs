@@ -299,6 +299,26 @@ const BASES: &[(&str, &str)] = &[
         "declaration_prefix_lowering",
         "function f(){try{throw -0;}catch(x){var x=(emit('before',x),emit('prefix',choice),7);emit('catch',x);}return typeof x;}f();",
     ),
+    (
+        "expression_prefix_lowering",
+        "let o={m(){'use strict';emit('receiver',this===undefined);return -0;}};(emit('a',choice),(emit('b',choice),o.m))();",
+    ),
+    (
+        "expression_prefix_lowering",
+        "let o={x:7};delete (emit('a',choice),(emit('b',choice),o.x));emit('kept',o.x);",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "const f=(emit('a',choice),(emit('b',choice),function(){return -0;}));emit('name',f.name);f();",
+    ),
+    (
+        "declaration_prefix_lowering",
+        "const C=(emit('a',choice),(emit('b',choice),class{static recorded=this.name;}));emit('name',C.name);C.recorded;",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if((emit('a',choice),(emit('b',choice),emit))('guard',choice))emit('yes',-0);else emit('no',0);",
+    ),
 ];
 
 /// The same transform is observed in a direct statement list, through Empty
