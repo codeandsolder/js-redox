@@ -611,8 +611,8 @@ mod tests {
         ]);
         let output = run_command(&mut command, &budget)?;
         assert!(output.status.success());
-        assert_eq!(output.stdout, vec![0; 262144]);
-        assert_eq!(output.stderr, vec![0; 262144]);
+        assert_eq!(output.stdout, vec![0; 262_144]);
+        assert_eq!(output.stderr, vec![0; 262_144]);
         Ok(())
     }
 
