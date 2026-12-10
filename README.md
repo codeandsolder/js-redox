@@ -495,27 +495,19 @@ sequence are not moved. This semantic pass can expose initialization
 effects within heavily nested RHS expressions, including Knitsail's
 `Hm` initializer, without hoisting across the enclosing target lookup.
 
-An analogous `if_guard_member_prefix_lowering` pass handles a comma
-sequence in a property object that is **guaranteed to be evaluated first**
-within a function/block sibling `if` test. For example,
-`if (((prepare(), object).length < bound)) {...}` can evaluate
-`(prepare());` before the same comparison using `(object).length`.
-Only the test's unconditional leftmost evaluation path is eligible:
-binary/logical left operands, conditional tests, unary operands and
-nonoptional property objects. Guarded branches, right operands, call
-callees, computed keys, optional chains and ambiguous inter-operand
-comments cannot be hoisted. The property access and branch bodies keep their
-original evaluation context. In source-tree mode, captured source and the
-protected executable are stored independently of rewritten helper views.
-
-The related `if_guard_binary_left_sequence_lowering` extracts a comma
-prefix which is the **entire first operand of a binary expression** in
-a sibling `if` test. Unlike a comma on the comparison's right, these
-effects are unconditionally evaluated before the second operand.
-The original second operand, getter order and branch semantics
-remain intact; only a syntactically first sequence with unambiguous
-comment boundaries is eligible. This exposes initializer effects
-hidden inside comparisons without guessing assigned values.
+The shared `if_guard_sequence_lowering` proof extracts comma prefixes
+from a sibling if guard's first potentially observable evaluation edge.
+For example, `if (((prepare(), object).length < bound)) {...}` evaluates
+`(prepare());` before the same comparison using `(object).length`. It also
+handles reference-sensitive callees, unary and optional-chain operands,
+computed keys in fresh object literals, and later array elements or template
+substitutions preceded only by inert evaluations. Reference and anonymous
+definition name inference barriers are retained where needed. It never
+moves effects across an observable reference, iterator operation, coercion,
+or conditionally evaluated branch, and preserves AST comment ownership.
+The same operand proof serves return, throw and concise arrow recovery;
+none of these transformations introduces temporary bindings. The original
+if branches, lexical context and normal/jump completion are preserved.
 
 The new if_binary_rhs_effect_lifting pass recovers comma effects on the
 **right** side of nested binary comparisons, where hoisting without

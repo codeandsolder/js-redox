@@ -3678,7 +3678,7 @@ mod tests {
             "{helper}"
         );
         assert!(
-            helper["transforms"]["if_guard_member_prefix_lowering"]
+            helper["transforms"]["if_guard_sequence_lowering"]
                 .as_u64()
                 .is_some_and(|count| count >= 1),
             "{helper}"

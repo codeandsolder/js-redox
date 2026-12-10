@@ -75,15 +75,15 @@ const BASES: &[(&str, &str)] = &[
         "choice?(emit('yes',2),-0):(emit('no',3),void 0);",
     ),
     (
-        "if_test_sequence_lowering",
+        "if_guard_sequence_lowering",
         "if((emit('test',0),choice)){emit('body',2);}",
     ),
     (
-        "if_guard_binary_left_sequence_lowering",
+        "if_guard_sequence_lowering",
         "if((emit('left',0),choice)===true){emit('body',2);}",
     ),
     (
-        "if_guard_member_prefix_lowering",
+        "if_guard_sequence_lowering",
         "if((emit('object',0),{ value: choice }).value){emit('body',2);}",
     ),
     (
@@ -194,6 +194,22 @@ const BASES: &[(&str, &str)] = &[
     (
         "effect_statement_lowering",
         "let q=0;(q=(emit('before',choice),emit('assigned',-0)));",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if((emit('prefix',choice),emit)('test',choice))emit('yes',-0);else emit('no',0);",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if([1,(emit('prefix',choice),choice)][1])emit('yes',-0);else emit('no',0);",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if(({a:1,b:(emit('prefix',choice),choice)}).b)emit('yes',-0);else emit('no',0);",
+    ),
+    (
+        "if_guard_sequence_lowering",
+        "if(1+(emit('prefix',choice),choice)>1)emit('yes',-0);else emit('no',0);",
     ),
 ];
 

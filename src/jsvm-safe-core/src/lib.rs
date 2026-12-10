@@ -489,33 +489,6 @@ impl Collector<'_, '_> {
         }
     }
 
-    fn lower_if_test_statements(&mut self, statements: &[Statement<'_>]) {
-        if !self.allow_effect_statements {
-            return;
-        }
-        for statement in statements {
-            if let Statement::IfStatement(branch) = statement {
-                // The retained if supplies UpdateEmpty(undefined), including
-                // jump completions, so test prefixes cannot leak their values.
-                if let Some(code) = effect_statements::lower_if_test(branch, self.source) {
-                    self.push(branch.span, code, "if_test_sequence_lowering");
-                } else if let Some(code) =
-                    effect_statements::lower_if_test_first_binary_left_sequence(branch, self.source)
-                {
-                    self.push(branch.span, code, "if_guard_binary_left_sequence_lowering");
-                } else if let Some(code) =
-                    effect_statements::lower_if_test_first_member_object(branch, self.source)
-                {
-                    self.push(branch.span, code, "if_guard_member_prefix_lowering");
-                } else if let Some(code) =
-                    binary_rhs_reflow::lower_if_binary_rhs_sequences(branch, self.source)
-                {
-                    self.push(branch.span, code, "if_binary_rhs_effect_lifting");
-                }
-            }
-        }
-    }
-
     fn lower_sibling_expression_statements(&mut self, statements: &[Statement<'_>]) {
         if !self.allow_effect_statements {
             return;
@@ -637,7 +610,6 @@ impl Collector<'_, '_> {
         statements: &[Statement<'_>],
         empty_statement_kind: &'static str,
     ) {
-        self.lower_if_test_statements(statements);
         self.lower_sibling_expression_statements(statements);
         self.fold_sibling_state_guards(statements);
         self.reconstruct_while_pairs(statements);
@@ -1237,7 +1209,6 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         // and direct-eval statements may have dead completion values, just
         // like function/block statements; inspect them under the same demand
         // proof instead of excluding the entire top level.
-        self.lower_if_test_statements(&program.body);
         self.lower_sibling_expression_statements(&program.body);
         self.reconstruct_while_pairs(&program.body);
         self.reconstruct_reaching_states(&program.body);
@@ -1439,6 +1410,16 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                     plan.before_statement(replacement, self.source),
                     "dead_branch",
                 );
+            }
+        }
+        if self.allow_effect_statements && self.list_entry == Some(it.span) {
+            if let Some(text) = effect_statements::lower_guard(it, self.source, self.comments) {
+                self.push(it.span, text, "if_guard_sequence_lowering");
+                return;
+            }
+            if let Some(text) = binary_rhs_reflow::lower_if_binary_rhs_sequences(it, self.source) {
+                self.push(it.span, text, "if_binary_rhs_effect_lifting");
+                return;
             }
         }
         walk::walk_if_statement(self, it);
