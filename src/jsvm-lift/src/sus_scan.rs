@@ -188,6 +188,7 @@ struct Collector<'s> {
     selector_candidates: structures::SelectorCandidates,
     signals: Vec<RawSignal>,
     poller: BudgetPoller,
+    direct_plus_operand: bool,
 }
 
 impl Collector<'_> {
@@ -300,7 +301,9 @@ impl Collector<'_> {
         if it.operator.as_str() != "+" {
             return;
         }
-        let (parts, string_literals) = plus_binary_stats(it);
+        let Some((parts, string_literals)) = plus_binary_stats(it, &mut self.poller) else {
+            return;
+        };
         if parts >= 4 && string_literals >= 1 {
             self.push(
                 "string_plus_chain",
@@ -310,6 +313,16 @@ impl Collector<'_> {
                 format!("{parts} '+' operands; {string_literals} literal string(s)"),
             );
         }
+    }
+
+    // A maximal direct plus tree already includes every directly nested
+    // plus expression in its statistics. Other operands may contain new
+    // plus trees (for example arguments or parenthesized expressions).
+    fn visit_plus_operand<'a>(&mut self, operand: &Expression<'a>) {
+        let direct = matches!(operand, Expression::BinaryExpression(binary) if binary.operator.as_str() == "+");
+        let previous = std::mem::replace(&mut self.direct_plus_operand, direct);
+        self.visit_expression(operand);
+        self.direct_plus_operand = previous;
     }
 
     fn record_array(&mut self, it: &ArrayExpression<'_>) {
@@ -788,7 +801,16 @@ impl<'a> Visit<'a> for Collector<'_> {
 
     fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
         self.selector_candidates.comparison(it);
-        self.record_binary_plus(it);
+        if it.operator.as_str() == "+" {
+            if !self.direct_plus_operand {
+                self.record_binary_plus(it);
+            }
+            // Reuse the normal expression visitor for all operands; only
+            // the redundant measurement of direct plus subtrees is skipped.
+            self.visit_plus_operand(&it.left);
+            self.visit_plus_operand(&it.right);
+            return;
+        }
         if matches!(it.operator.as_str(), "^" | "<<" | ">>" | ">>>") {
             self.push(
                 "bitwise_mix",
@@ -995,29 +1017,32 @@ fn looks_opaque_blob(value: &str) -> bool {
     unique >= 32
 }
 
-fn plus_binary_stats(expr: &BinaryExpression<'_>) -> (usize, usize) {
-    fn walk_expr(expr: &Expression<'_>, parts: &mut usize, strings: &mut usize) {
-        if let Expression::BinaryExpression(binary) = expr
-            && binary.operator.as_str() == "+"
-        {
-            walk_expr(&binary.left, parts, strings);
-            walk_expr(&binary.right, parts, strings);
-            return;
-        }
-        *parts += 1;
-        if matches!(
-            expr,
-            Expression::StringLiteral(_) | Expression::TemplateLiteral(_)
-        ) {
-            *strings += 1;
-        }
-    }
-
+fn plus_binary_stats(
+    expr: &BinaryExpression<'_>,
+    poller: &mut BudgetPoller,
+) -> Option<(usize, usize)> {
+    let mut pending = vec![&expr.right, &expr.left];
     let mut parts = 0usize;
     let mut strings = 0usize;
-    walk_expr(&expr.left, &mut parts, &mut strings);
-    walk_expr(&expr.right, &mut parts, &mut strings);
-    (parts, strings)
+    while let Some(operand) = pending.pop() {
+        if !poller.poll(1) {
+            return None;
+        }
+        if let Expression::BinaryExpression(binary) = operand
+            && binary.operator.as_str() == "+"
+        {
+            pending.extend([&binary.right, &binary.left]);
+        } else {
+            parts += 1;
+            if matches!(
+                operand,
+                Expression::StringLiteral(_) | Expression::TemplateLiteral(_)
+            ) {
+                strings += 1;
+            }
+        }
+    }
+    Some((parts, strings))
 }
 
 // Distinguish JavaScript member-name checks from filename extensions.
@@ -1157,6 +1182,7 @@ fn analyze_program(
         selector_candidates: structures::SelectorCandidates::default(),
         signals: Vec::new(),
         poller: BudgetPoller::new(budget, 256),
+        direct_plus_operand: false,
     };
     if !fatal_error {
         collector.visit_program(program);
@@ -1858,6 +1884,32 @@ mod tests {
         assert!(!invalid.analysis_complete);
         assert!(invalid.parse_recovery.is_none());
         assert!(invalid.opaque_parse_spans.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn maximal_plus_chains_preserve_nested_non_plus_operand_evidence() -> Result<()> {
+        let source = "sink('a'+b+c+d+e+f, 1+2+3+helper('b'+g+h+i), 1+2+('c'+j+k+l));";
+        let report = analyze_source(source, Path::new("plus.js"), &options())?;
+        let signals = report.signals.context("included signals")?;
+        let plus = signals
+            .iter()
+            .filter(|signal| signal.kind == "string_plus_chain")
+            .map(|signal| {
+                (
+                    &source[signal.start as usize..signal.end as usize],
+                    signal.detail.as_str(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            plus,
+            std::collections::BTreeMap::from([
+                ("'a'+b+c+d+e+f", "6 '+' operands; 1 literal string(s)"),
+                ("'b'+g+h+i", "4 '+' operands; 1 literal string(s)"),
+                ("'c'+j+k+l", "4 '+' operands; 1 literal string(s)"),
+            ])
+        );
         Ok(())
     }
 
