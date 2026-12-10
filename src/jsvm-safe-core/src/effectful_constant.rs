@@ -3,8 +3,8 @@
 //!
 //! This is deliberately distinct from pure constant folding: the effect list
 //! is emitted in original evaluation order, and unknown operand outcomes
-//! prevent folding the containing operator unless its short-circuit semantics
-//! make the operand unreachable.
+//! prevent folding unless the operator discards the operand value or makes
+//! that operand unreachable.
 use crate::{
     fragment,
     value_eval::{LogicalStep, Value, eval, eval_binary, eval_logical_left, eval_unary_value},
@@ -15,6 +15,16 @@ use oxc_span::GetSpan;
 struct KnownEffects {
     value: Value,
     effects: Vec<String>,
+}
+
+fn collect_discarded_effects(expr: &Expression<'_>, source: &str, effects: &mut Vec<String>) {
+    if let Some(known) = evaluate(expr, source) {
+        effects.extend(known.effects);
+    } else {
+        // Keep the original expression intact: GetValue may run getters,
+        // mutate state or throw even when its result is not used.
+        effects.push(fragment(source, expr.span()).to_owned());
+    }
 }
 
 fn evaluate(expr: &Expression<'_>, source: &str) -> Option<KnownEffects> {
@@ -30,13 +40,7 @@ fn evaluate(expr: &Expression<'_>, source: &str) -> Option<KnownEffects> {
             let (last, prefix) = seq.expressions.split_last()?;
             let mut effects = Vec::new();
             for expression in prefix {
-                if let Some(known) = evaluate(expression, source) {
-                    effects.extend(known.effects);
-                } else {
-                    // The original syntax is kept intact. Evaluation of a
-                    // dynamic prefix can throw, mutate state or run getters.
-                    effects.push(fragment(source, expression.span()).to_owned());
-                }
+                collect_discarded_effects(expression, source, &mut effects);
             }
             let last = evaluate(last, source)?;
             effects.extend(last.effects);
@@ -85,6 +89,17 @@ fn evaluate(expr: &Expression<'_>, source: &str) -> Option<KnownEffects> {
             })
         }
         Expression::UnaryExpression(unary) => {
+            if unary.operator.as_str() == "void" {
+                // Every normal completion of void is undefined. Retaining
+                // the discarded operand as a sequence prefix also preserves
+                // its abrupt completions, without needing its exact value.
+                let mut effects = Vec::new();
+                collect_discarded_effects(&unary.argument, source, &mut effects);
+                return Some(KnownEffects {
+                    value: Value::Undefined,
+                    effects,
+                });
+            }
             let argument = evaluate(&unary.argument, source)?;
             let value = eval_unary_value(unary.operator.as_str(), &argument.value)?;
             Some(KnownEffects {
@@ -110,6 +125,54 @@ pub fn fold(expr: &Expression<'_>, source: &str) -> Option<String> {
 mod tests {
     use crate::deobfuscate;
     use work_budget::{BudgetExceeded, WorkBudget};
+
+    const VOID_COMPLETION_CASES: &[(&str, &str)] = &[
+        ("short-circuit", "emit('result', (void emit('prefix', choice)) && emit('dead-branch', 99));"),
+        ("nullish-coalescing", "emit('result', ((void emit('prefix', choice)) ?? (emit('rhs', 0), 42)) === 42 ? -0 : emit('dead-branch', 99));"),
+        ("conditional-effects", "emit('result', void (choice ? emit('yes', 1) : emit('no', 2)) === void 0 ? 7 : emit('dead-branch', 99));"),
+        ("throwing-getter", "emit('result', void ({get x(){emit('getter', choice);if(choice) throw -0;return 42;}}).x === void 0 ? 3 : emit('dead-branch', 99));"),
+        ("unresolvable-reference", "try {emit('result', void missingBinding === void 0 ? 3 : emit('dead-branch', 99));} catch(e) {emit('caught', e.name);}"),
+        ("direct-eval", "function f(){let x=0;return [void eval('x=7') === void 0 ? 1 : emit('dead-branch', 99), x];} f();"),
+        ("indirect-eval", "function f(){let x=0;return [void (0,eval)('x=7') === void 0 ? 1 : emit('dead-branch', 99), x];} f();"),
+        ("nested-sequence", "emit('result', typeof (void (emit('first',0), choice ? emit('second',0) : emit('third',0))) === 'undefined' ? 1 : emit('dead-branch', 99));"),
+        ("ordered-operands", "emit('result', ((void emit('first', choice)) === (void emit('second', -0))) ? -0 : emit('dead-branch', 99));"),
+    ];
+
+    fn void_completion_cases() -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let mut cases = Vec::new();
+        for &(name, source) in VOID_COMPLETION_CASES {
+            let result = crate::deobfuscate_with_source_mode(
+                source,
+                32,
+                crate::SafeSourceMode::CommonJs,
+                &WorkBudget::unlimited("effectful-void-completion"),
+            )?
+            .ok_or_else(|| std::io::Error::other(format!("valid source rejected: {source}")))?;
+            assert!(
+                !result.source.contains("dead-branch"),
+                "{name}: unreachable branch retained: {}",
+                result.source
+            );
+            assert!(
+                result.analysis_complete,
+                "{name}: analysis did not converge"
+            );
+            cases.push(serde_json::json!([name, source, result.source]));
+        }
+        Ok(cases)
+    }
+
+    #[test]
+    fn recovers_effectful_void_normal_completion() -> Result<(), Box<dyn std::error::Error>> {
+        void_completion_cases()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Node; differential audit of operand evaluation and completion"]
+    fn node_confirms_effectful_void_normal_completion() -> Result<(), Box<dyn std::error::Error>> {
+        crate::completion_runtime::verify_runtime_cases(&void_completion_cases()?)
+    }
 
     fn rewritten(source: &str) -> Result<String, BudgetExceeded> {
         Ok(
