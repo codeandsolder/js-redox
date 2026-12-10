@@ -91,6 +91,12 @@ impl Evaluation {
         .then_some(false)
     }
 
+    /// The actual LHS value on a path that skips the RHS, if the
+    /// restricted result domain contains exactly one primitive.
+    pub fn short_circuit_value(&self, op: &str) -> Option<Value> {
+        self.facts().short_circuit_left(op)?.unique_value()
+    }
+
     pub fn is_boolean(&self) -> bool {
         self.facts().types == ResultTypes::BOOLEAN
     }

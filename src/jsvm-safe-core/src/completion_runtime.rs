@@ -167,6 +167,34 @@ const BASES: &[(&str, &str)] = &[
         "boolean_switch_structured",
         "switch(!choice){case (emit('yes-label',0),true):break;case (emit('no-label',1),false):emit('body',-0);break;case emit('skip',2):;}",
     ),
+    (
+        "effect_statement_lowering",
+        "(emit('prefix',choice),choice?(emit('yes',choice),-0):(emit('no',choice),void 0));",
+    ),
+    (
+        "effect_statement_lowering",
+        "if(choice) (emit('yes',choice),emit('last',-0)); else (emit('no',choice),emit('last',0));",
+    ),
+    (
+        "effect_statement_lowering",
+        "var previous\n(emit('first',1),emit('last',-0));",
+    ),
+    (
+        "effect_statement_lowering",
+        "try{(emit('first',choice),choice?(()=>{throw -0})():emit('normal',7));}catch(e){emit('caught',e);}",
+    ),
+    (
+        "effect_statement_lowering",
+        "switch(choice){case true:(emit('first',1),emit('last',-0));break;default:(emit('first',0),emit('last',0));}",
+    ),
+    (
+        "effect_statement_lowering",
+        "(choice&&(emit('guard',choice),-0),emit('last',NaN));",
+    ),
+    (
+        "effect_statement_lowering",
+        "let q=0;(q=(emit('before',choice),emit('assigned',-0)));",
+    ),
 ];
 
 /// The same transform is observed in a direct statement list, through Empty
