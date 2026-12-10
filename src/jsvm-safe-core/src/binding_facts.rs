@@ -64,6 +64,7 @@ pub struct BindingFacts {
     implicit_arguments_used: HashSet<ScopeId>,
     regions: HashMap<SymbolId, Vec<Span>>,
     node_spans: Vec<Span>,
+    sequence_starts: Vec<u32>,
     instance_initializers: Vec<Span>,
     instance_references: HashMap<ReferenceId, Span>,
     scope_entries: HashMap<ScopeId, u32>,
@@ -166,6 +167,7 @@ impl BindingFacts {
             implicit_arguments_used: HashSet::new(),
             regions: HashMap::new(),
             node_spans: Vec::new(),
+            sequence_starts: Vec::new(),
             instance_initializers: Vec::new(),
             instance_references: HashMap::new(),
             scope_entries: HashMap::new(),
@@ -184,6 +186,7 @@ impl BindingFacts {
             ambient_root: !program.source_type.is_module(),
         };
         facts.visit_program(program);
+        facts.sequence_starts.sort_unstable();
         // A var in a simple catch with the same name writes the catch
         // parameter, but its hoisted binding still belongs to the var scope.
         facts
@@ -246,6 +249,19 @@ impl BindingFacts {
             })
             .collect();
         facts
+    }
+
+    /// Structural prefilter for ordered-operand recovery. A sequence
+    /// descended from an expression must begin within that expression's
+    /// source span. Sequences in unrelated nested scopes are harmless
+    /// positives: only the ordered operand proof authorizes a rewrite.
+    pub(crate) fn may_contain_sequence(&self, span: Span) -> bool {
+        let index = self
+            .sequence_starts
+            .partition_point(|&start| start < span.start);
+        self.sequence_starts
+            .get(index)
+            .is_some_and(|&start| start < span.end)
     }
 
     fn resolve_scope(
@@ -610,9 +626,9 @@ impl BindingFacts {
                 let Some(&span) = reference_spans.get(&reference) else {
                     return Ok(false);
                 };
-                if self.resolved_symbol(scoping, reference) != Some(function) {
-                    return Ok(false);
-                }
+                // An intercepted lexical read is a *possible* observation
+                // of this callable. Account for its earliest evaluation
+                // instead of demanding that every read be definite.
                 if !info.is_read() {
                     if info.is_write() {
                         continue;
@@ -1069,6 +1085,9 @@ impl BindingFacts {
 impl<'a> Visit<'a> for BindingFacts {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         self.node_spans.push(kind.span());
+        if let AstKind::SequenceExpression(sequence) = kind {
+            self.sequence_starts.push(sequence.span.start);
+        }
         if let Some(initializer) = instance_initializer(kind) {
             self.instance_initializers.push(initializer);
         }

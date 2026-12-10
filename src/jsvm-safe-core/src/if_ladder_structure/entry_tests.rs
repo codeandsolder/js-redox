@@ -6,6 +6,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, IfStatement, Statement};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::SourceType;
+use rolldown_redox::ecmascript::parse_program;
 use serde_json::json;
 use work_budget::WorkBudget;
 
@@ -267,10 +268,9 @@ fn recover(fixture: &Fixture) -> Result<SafeTransformResult, Box<dyn std::error:
         fixture.source,
         12,
         &WorkBudget::unlimited("exception-entry-fixture"),
-    )?
-    .ok_or("valid fixture rejected")?;
+    )??;
     let allocator = Allocator::default();
-    let parsed = crate::parse_program(&allocator, &output.source, SourceType::cjs());
+    let parsed = parse_program(&allocator, &output.source, SourceType::cjs());
     assert!(!parsed.fatal_error, "{}", output.source);
     let mut probe = EntryProbe {
         label: fixture.entry,

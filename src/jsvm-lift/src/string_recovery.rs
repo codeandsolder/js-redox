@@ -1,5 +1,11 @@
-use crate::{safe_deob::SourceMode, sha256_hex};
-use jsvm_safe_core::{Base91RecoveryResult, StaticDecoderRecoveryResult};
+use crate::{
+    safe_deob::{CompletionReport, IterationCycleReport, SourceMode, source_mode_name},
+    sha256_hex,
+};
+use jsvm_safe_core::{
+    Base91Completion, Base91IterationAnalysis, Base91RecoveryResult, StaticDecoderRecoveryResult,
+};
+use serde::Serialize;
 use serde_json::{Value, json};
 use work_budget::{BudgetExceeded, WorkBudget};
 
@@ -9,13 +15,25 @@ pub struct StaticStringRecoveryOutcome {
     pub report: Value,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum RecoveryAnalysis {
+    Rejected,
+    Validated {
+        completion: CompletionReport,
+    },
+    ExposureCycle {
+        outer_iteration: usize,
+        cycle: IterationCycleReport,
+    },
+}
+
 struct ClassicRecovery {
     source: String,
     iterations: usize,
     candidates: usize,
     transforms: std::collections::BTreeMap<String, usize>,
-    status: &'static str,
-    cycle: Option<Value>,
+    analysis: RecoveryAnalysis,
 }
 
 impl ClassicRecovery {
@@ -26,32 +44,18 @@ impl ClassicRecovery {
                 iterations: 0,
                 candidates: 0,
                 transforms: std::collections::BTreeMap::new(),
-                status: "parse_or_semantic_rejected",
-                cycle: None,
+                analysis: RecoveryAnalysis::Rejected,
             };
         };
-        let (source, transforms, status, cycle) = if let Some(cycle) = result.iteration_cycle {
-            (
-                original.to_owned(),
-                std::collections::BTreeMap::new(),
-                "iteration_cycle",
-                Some(json!({
-                    "first_seen_iteration": cycle.first_seen_iteration,
-                    "repeated_at_iteration": cycle.repeated_at_iteration,
-                    "period": cycle.period,
-                    "source_sha256": cycle.source_sha256,
-                })),
-            )
-        } else {
-            (result.source, result.transforms, "proven", None)
+        let analysis = RecoveryAnalysis::Validated {
+            completion: result.completion.into(),
         };
         Self {
-            source,
+            source: result.source,
             iterations: result.iterations,
             candidates: result.decoder_candidates,
-            transforms,
-            status,
-            cycle,
+            transforms: result.transforms,
+            analysis,
         }
     }
 
@@ -62,9 +66,13 @@ impl ClassicRecovery {
             .unwrap_or(0)
     }
 
+    fn replacements(&self) -> usize {
+        self.transforms.values().copied().sum()
+    }
+
     fn report(&self, original: &str, input_label: &str, mode: SourceMode) -> Value {
-        let mut report = json!({
-            "schema": "js-static-decoder-recovery/v1",
+        json!({
+            "schema": "js-static-decoder-recovery/v2",
             "source_mode": mode.as_str(),
             "input": input_label,
             "input_sha256": sha256_hex(original.as_bytes()),
@@ -72,15 +80,11 @@ impl ClassicRecovery {
             "changed": self.source != original,
             "iterations": self.iterations,
             "decoder_candidates": self.candidates,
-            "replacements": self.transforms.values().copied().sum::<usize>(),
+            "replacements": self.replacements(),
             "transforms": self.transforms,
             "safe_static_only": true,
-            "status": self.status,
-        });
-        if let Some(cycle) = &self.cycle {
-            report["iteration_cycle"] = cycle.clone();
-        }
-        report
+            "analysis": self.analysis,
+        })
     }
 }
 
@@ -88,29 +92,36 @@ struct Base91Recovery {
     source: String,
     decoders: Vec<Value>,
     iterations: Vec<Value>,
-    replacements: usize,
     transforms: std::collections::BTreeMap<String, usize>,
-    decoder_calls: usize,
-    table_reads: usize,
-    concat_folds: usize,
+    analysis: RecoveryAnalysis,
 }
 
 impl Base91Recovery {
+    const fn identity(source: String, analysis: RecoveryAnalysis) -> Self {
+        Self {
+            source,
+            decoders: Vec::new(),
+            iterations: Vec::new(),
+            transforms: std::collections::BTreeMap::new(),
+            analysis,
+        }
+    }
+
     fn from_result(input: String, result: Option<Base91RecoveryResult>) -> Self {
         let Some(result) = result else {
-            return Self {
-                source: input,
-                decoders: Vec::new(),
-                iterations: vec![json!({
-                    "iteration": 1, "preflight_skipped": true, "decoder_calls": 0,
-                    "immutable_string_table_replacements": 0, "literal_concat_folds": 0,
-                })],
-                replacements: 0,
-                transforms: std::collections::BTreeMap::new(),
-                decoder_calls: 0,
-                table_reads: 0,
-                concat_folds: 0,
-            };
+            return Self::identity(input, RecoveryAnalysis::Rejected);
+        };
+        let analysis = match result.completion {
+            Base91Completion::Rewrite(completion) => RecoveryAnalysis::Validated {
+                completion: completion.into(),
+            },
+            Base91Completion::ExposureCycle {
+                outer_iteration,
+                cycle,
+            } => RecoveryAnalysis::ExposureCycle {
+                outer_iteration,
+                cycle: cycle.into(),
+            },
         };
         let decoder_rows = result
             .decoders
@@ -130,41 +141,48 @@ impl Base91Recovery {
                     "scope_end": decoder.scope_end,
                     "replacements": decoder.replacements,
                     "iteration": decoder.iteration,
-                    "status": "proven",
+                    "status": "conditional",
+                    "index_evidence": decoder.index_evidence.name(),
+                    "lookup_evidence": decoder.lookup_evidence.name(),
+                    "final_emission_evidence": decoder.final_emission_evidence.name(),
+                    "assumptions": ["ordinary_array_intrinsics_and_prototype_reads", "recognized_base91_transform_semantics"],
                 })
             })
             .collect::<Vec<_>>();
         let iteration_rows = result
-                .iterations
-                .iter()
-                .map(|iteration| {
-                    json!({
-                        "iteration": iteration.iteration,
-                        "preflight_skipped": iteration.preflight_skipped,
-                        "decoder_calls": iteration.decoder_calls,
-                        "immutable_string_table_replacements": iteration.immutable_string_table_replacements,
-                        "literal_concat_folds": iteration.literal_concat_folds,
-                    })
+            .iterations
+            .into_iter()
+            .map(|iteration| {
+                let (preflight_skipped, transforms) = match iteration.analysis {
+                    Base91IterationAnalysis::PreflightSkipped => (true, std::collections::BTreeMap::new()),
+                    Base91IterationAnalysis::Analyzed(transforms) => (false, transforms),
+                };
+                json!({
+                    "iteration": iteration.iteration,
+                    "preflight_skipped": preflight_skipped,
+                    "decoder_calls": transforms.get("base91_decoder_call").copied().unwrap_or(0),
+                    "immutable_string_table_replacements": transforms.get("static_string_table_lookup").copied().unwrap_or(0),
+                    "literal_concat_folds": transforms.get("literal_string_concat").copied().unwrap_or(0),
+                    "replacements": transforms.values().copied().sum::<usize>(),
+                    "transforms": transforms,
                 })
-                .collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         Self {
             source: result.source,
             decoders: decoder_rows,
             iterations: iteration_rows,
-            replacements: result.replacements,
             transforms: result.transforms,
-            decoder_calls: result.iterations.iter().map(|row| row.decoder_calls).sum(),
-            table_reads: result
-                .iterations
-                .iter()
-                .map(|row| row.immutable_string_table_replacements)
-                .sum(),
-            concat_folds: result
-                .iterations
-                .iter()
-                .map(|row| row.literal_concat_folds)
-                .sum(),
+            analysis,
         }
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.transforms.get(kind).copied().unwrap_or(0)
+    }
+
+    fn replacements(&self) -> usize {
+        self.transforms.values().copied().sum()
     }
 }
 
@@ -182,38 +200,30 @@ pub fn recover_static_strings(
 ) -> Result<StaticStringRecoveryOutcome, BudgetExceeded> {
     let input_label = input_label.into();
     let safe_mode = source_mode.safe_mode();
-    let classic = ClassicRecovery::from_result(
-        original,
-        jsvm_safe_core::recover_static_decoders_with_source_mode(
-            original,
-            max_iterations,
-            safe_mode,
-            budget,
-        )?,
-    );
+    let stages =
+        jsvm_safe_core::recover_string_stages(original, safe_mode, max_iterations, budget)?;
+    let resolved_source_mode = stages.source_type.map(source_mode_name);
+    let classic = ClassicRecovery::from_result(original, stages.classic);
     let classic_report = classic.report(original, &input_label, source_mode);
     let classic_calls = classic.decoder_calls();
-    let base91 = jsvm_safe_core::recover_base91_strings_with_source_mode(
-        &classic.source,
-        4,
-        safe_mode,
-        budget,
-    )?;
-    let recovered = Base91Recovery::from_result(classic.source, base91);
+    let classic_replacements = classic.replacements();
+    let recovered = Base91Recovery::from_result(classic.source, stages.base91);
     let report = json!({
-        "schema": "js-static-string-recovery/v5",
+        "schema": "js-static-string-recovery/v10",
         "safe_static_only": true,
+        "resolved_source_mode": resolved_source_mode,
         "changed": recovered.source != original,
         "input_sha256": sha256_hex(original.as_bytes()),
         "output_sha256": sha256_hex(recovered.source.as_bytes()),
         "classic_decoder_recovery": classic_report,
         "decoders": recovered.decoders,
-        "decoder_call_replacements": classic_calls + recovered.decoder_calls,
-        "immutable_string_table_replacements": recovered.table_reads,
-        "literal_concat_folds": recovered.concat_folds,
+        "decoder_call_replacements": classic_calls + recovered.count("base91_decoder_call"),
+        "immutable_string_table_replacements": recovered.count("static_string_table_lookup"),
+        "literal_concat_folds": recovered.count("literal_string_concat"),
+        "base91_analysis": recovered.analysis,
         "base91_iterations": recovered.iterations,
         "base91_transforms": recovered.transforms,
-        "replacements": classic_calls.saturating_add(recovered.replacements),
+        "replacements": classic_replacements + recovered.replacements(),
     });
     Ok(StaticStringRecoveryOutcome {
         source: recovered.source,
@@ -245,6 +255,96 @@ mod tests {
     }
 
     #[test]
+    fn report_counts_every_published_transform_in_both_stages() -> Result<()> {
+        // A 91-character literal triggers the Base91 preflight. There is no
+        // decoder, but the nested exposure can still prove these own reads.
+        let alphabet: String = ('!'..='~').take(91).collect();
+        let alphabet = serde_json::to_string(&alphabet)?;
+        let source = format!(
+            "const alphabet={alphabet}; function f(){{const obj={{x:'alpha'}};return obj.x;}}"
+        );
+        let budget = WorkBudget::unlimited("complete-string-counts");
+        let outcome =
+            recover_static_strings(&source, "fixture.mjs", SourceMode::Module, 8, &budget)?;
+        assert!(
+            outcome.source.contains(r#"return "alpha";"#),
+            "{}",
+            outcome.source
+        );
+        assert_eq!(outcome.report["resolved_source_mode"], "module");
+        assert_eq!(outcome.report["base91_transforms"]["fresh_own_member"], 1);
+        assert_eq!(
+            outcome.report["base91_iterations"][0]["transforms"]["fresh_own_member"],
+            1
+        );
+        assert_eq!(outcome.report["base91_iterations"][0]["replacements"], 1);
+        assert_eq!(outcome.report["decoder_call_replacements"], 0);
+        assert_eq!(outcome.report["replacements"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn source_mode_selection_is_shared_by_the_two_decoder_stages() -> Result<()> {
+        let budget = WorkBudget::unlimited("string-recovery-source-mode");
+        for (source, mode, expected) in [
+            ("return 0;", SourceMode::Auto, "commonjs"),
+            ("const x=1;", SourceMode::Module, "module"),
+            ("const x=1;", SourceMode::CommonJs, "commonjs"),
+        ] {
+            let outcome = recover_static_strings(source, "fixture.js", mode, 8, &budget)?;
+            assert_eq!(outcome.source, source);
+            assert_eq!(outcome.report["resolved_source_mode"], expected);
+            assert_eq!(
+                outcome.report["classic_decoder_recovery"]["analysis"]["status"],
+                "validated"
+            );
+            assert_eq!(outcome.report["base91_analysis"]["status"], "validated");
+        }
+        let rejected =
+            recover_static_strings("return 0;", "fixture.mjs", SourceMode::Module, 8, &budget)?;
+        assert!(rejected.report["resolved_source_mode"].is_null());
+        assert_eq!(
+            rejected.report["classic_decoder_recovery"]["analysis"]["status"],
+            "rejected"
+        );
+        assert_eq!(rejected.report["base91_analysis"]["status"], "rejected");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_classic_iterations_report_a_validated_iteration_limit() -> Result<()> {
+        let source = "const answer = 42;";
+        let budget = WorkBudget::unlimited("zero-decoder-iterations");
+        let outcome = recover_static_strings(source, "ordinary.js", SourceMode::Auto, 0, &budget)?;
+        assert_eq!(outcome.source, source);
+        assert_eq!(
+            outcome.report["classic_decoder_recovery"]["analysis"]["completion"]["status"],
+            "iteration_limit"
+        );
+        assert_eq!(
+            outcome.report["base91_analysis"]["completion"]["status"],
+            "fixed_point"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_source_does_not_invent_base91_preflight() -> Result<()> {
+        let source = "let = ;";
+        let budget = WorkBudget::unlimited("invalid-decoder-source");
+        let outcome = recover_static_strings(source, "invalid.js", SourceMode::Auto, 8, &budget)?;
+        assert_eq!(outcome.source, source);
+        assert_eq!(
+            outcome.report["classic_decoder_recovery"]["analysis"]["status"],
+            "rejected"
+        );
+        assert_eq!(outcome.report["base91_analysis"]["status"], "rejected");
+        assert_eq!(outcome.report["base91_iterations"], json!([]));
+        assert_eq!(outcome.report["replacements"], 0);
+        Ok(())
+    }
+
+    #[test]
     fn dynamic_with_without_base91_stays_exact_identity() -> Result<()> {
         let source = "var value = 1; with ({}) { value; }\r\n";
         let budget = WorkBudget::unlimited("with-test");
@@ -253,8 +353,8 @@ mod tests {
         assert_eq!(outcome.report["changed"], false);
         assert_eq!(outcome.report["replacements"], 0);
         assert_eq!(
-            outcome.report["classic_decoder_recovery"]["status"],
-            "parse_or_semantic_rejected"
+            outcome.report["classic_decoder_recovery"]["analysis"]["status"],
+            "rejected"
         );
         assert_eq!(
             outcome.report["base91_iterations"][0]["preflight_skipped"],
@@ -321,6 +421,22 @@ mod tests {
                 "{label}: no generated child with Base91 family ({expected_rotation}, {expected_table_entries})"
             )
         })?;
+        assert_base91_report_contract(
+            &report,
+            label,
+            expected_rotation,
+            expected_table_entries,
+            expected_decoder,
+        )
+    }
+
+    fn assert_base91_report_contract(
+        report: &serde_json::Value,
+        label: &str,
+        expected_rotation: u64,
+        expected_table_entries: u64,
+        expected_decoder: Option<&str>,
+    ) -> Result<()> {
         assert_eq!(report["changed"], true, "{label}");
         assert!(
             report["replacements"].as_u64().unwrap_or_default() >= 100,
@@ -360,24 +476,38 @@ mod tests {
                 .any(|decoder| decoder["replacements"].as_u64().unwrap_or_default() > 0),
             "{label}"
         );
-        if let Some(expected_decoder) = expected_decoder {
-            assert!(
-                base91.iter().any(|decoder| {
-                    decoder["decoder"].as_str() == Some(expected_decoder)
-                        && decoder["scope_start"].as_u64() == Some(0)
-                        && decoder["replacements"].as_u64().unwrap_or_default() >= 400
-                }),
-                "{label}"
-            );
-        } else {
-            assert!(
-                base91.iter().any(|decoder| {
-                    decoder["scope_start"].as_u64().unwrap_or_default() > 0
-                        && decoder["replacements"].as_u64().unwrap_or_default() >= 10
-                }),
-                "{label}"
-            );
-        }
+        let committed_calls = base91
+            .iter()
+            .filter(|decoder| {
+                expected_decoder.map_or_else(
+                    || {
+                        decoder["scope_start"]
+                            .as_u64()
+                            .is_some_and(|start| start > 0)
+                    },
+                    |name| {
+                        decoder["decoder"].as_str() == Some(name)
+                            && decoder["scope_start"].as_u64() == Some(0)
+                    },
+                )
+            })
+            .map(|decoder| decoder["replacements"].as_u64().unwrap_or_default())
+            .sum::<u64>();
+        let minimum = if expected_decoder.is_some() { 400 } else { 10 };
+        assert!(
+            committed_calls >= minimum,
+            "{label}: expected at least {minimum} scoped calls, found {committed_calls}; rows={base91:?}"
+        );
+        assert_eq!(
+            base91
+                .iter()
+                .map(|decoder| decoder["replacements"].as_u64().unwrap_or_default())
+                .sum::<u64>(),
+            report["base91_transforms"]["base91_decoder_call"]
+                .as_u64()
+                .unwrap_or_default(),
+            "{label}: proof rows must account for all committed decoder calls"
+        );
         Ok(())
     }
 

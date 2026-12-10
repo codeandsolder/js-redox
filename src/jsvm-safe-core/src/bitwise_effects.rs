@@ -74,7 +74,7 @@ mod tests {
     fn rewritten(src: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(src, 12, &WorkBudget::unlimited("bitwise-effects"))?
-                .map_or_else(|| src.to_owned(), |value| value.source),
+                .map_or_else(|_| src.to_owned(), |value| value.source),
         )
     }
 

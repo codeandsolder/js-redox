@@ -118,12 +118,10 @@ fn recover_body(
             budget.checkpoint()?;
             let failure_kind = if work_budget::find_budget_exceeded(error.as_ref()).is_some() {
                 "budget_exhausted"
-            } else if jsvm_safe_core::safe_source_rejection(
-                wrapper,
-                SourceMode::CommonJs.safe_mode(),
-            )
-            .is_some()
-            {
+            } else if matches!(
+                error.downcast_ref::<jsvm_safe_core::SafeTransformRejection>(),
+                Some(jsvm_safe_core::SafeTransformRejection::Source(_))
+            ) {
                 "source_rejected"
             } else {
                 "analysis_failed"
@@ -181,7 +179,7 @@ fn recover_body(
         wrapper: wrapper_path,
         safe: safe_path,
         proof: proof_path,
-        analysis_complete: outcome.report.analysis_complete,
+        analysis_complete: outcome.report.analysis.is_fixed_point(),
         readable,
         readable_sha256,
         presentation,

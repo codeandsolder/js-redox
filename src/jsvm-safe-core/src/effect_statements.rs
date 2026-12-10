@@ -9,7 +9,8 @@
 mod terminal;
 
 pub use terminal::{
-    TerminalExit, lower_declaration_prefix, lower_expression_prefix, lower_guard, lower_terminal,
+    OperandOrder, TerminalExit, lower_declaration_prefix, lower_expression_prefix, lower_guard,
+    lower_terminal,
 };
 
 use crate::{
@@ -568,7 +569,7 @@ mod tests {
     fn rewritten(input: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(input, 12, &WorkBudget::unlimited("statement-lowering"))?
-                .map_or_else(|| input.to_owned(), |result| result.source),
+                .map_or_else(|_| input.to_owned(), |result| result.source),
         )
     }
 
@@ -576,8 +577,8 @@ mod tests {
     fn statement_list_recovery_has_no_synthetic_block_cleanup() -> Result<(), BudgetExceeded> {
         let input = "function f(x){(x?(first(),second()):(third(),fourth()));}";
         let result = deobfuscate(input, 8, &WorkBudget::unlimited("direct-statement-list"))?
-            .unwrap_or_else(|| unreachable!("valid program"));
-        assert!(result.analysis_complete);
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+        assert!(result.outcome.is_fixed_point());
         assert!(result.source.contains("if ("));
         assert!(result.source.contains("(first());"));
         assert!(result.source.contains("(fourth());"));
@@ -595,7 +596,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("script-completion-dead"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             lowered
                 .transforms
@@ -617,7 +618,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("script-completion-live"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert_eq!(
             preserved.transforms.get("effect_statement_lowering"),
             Some(&1),
@@ -636,7 +637,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-if-completion-dead"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result
                 .transforms
@@ -652,7 +653,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-if-completion-live"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result.transforms.contains_key("if_guard_sequence_lowering"),
             "{:?}: {}",
@@ -666,7 +667,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-assignment-completion-dead"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result
                 .transforms
@@ -682,7 +683,7 @@ mod tests {
             16,
             &WorkBudget::unlimited("program-assignment-completion-live"),
         )?
-        .unwrap_or_else(|| unreachable!());
+        .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert!(
             result
                 .transforms
@@ -776,7 +777,7 @@ mod tests {
                 16,
                 &WorkBudget::unlimited("live-statement-lowering"),
             )?
-            .unwrap_or_else(|| unreachable!());
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert_eq!(
                 result.transforms.contains_key(kind),
                 expected,
@@ -875,8 +876,7 @@ try {
 
         let mut lowered = 0;
         for &source in LIVE_COMPLETION_FIXTURES {
-            let result = deobfuscate(source, 16, &WorkBudget::unlimited("script-eval-oracle"))?
-                .ok_or_else(|| std::io::Error::other("valid input must produce recovery"))?;
+            let result = deobfuscate(source, 16, &WorkBudget::unlimited("script-eval-oracle"))??;
             lowered += result
                 .transforms
                 .get("effect_statement_lowering")
@@ -962,18 +962,25 @@ try {
     }
 
     #[test]
-    fn retains_anonymous_function_name_inference_and_effectful_member_lhs()
-    -> Result<(), BudgetExceeded> {
+    fn assignment_prefix_recovery_respects_reference_order() -> Result<(), BudgetExceeded> {
         let source =
             "function f(){let assigned;assigned=(sideEffect(),function(){});return assigned.name;}";
-        let output = rewritten(source)?;
+        let result = deobfuscate(source, 12, &WorkBudget::unlimited("assignment-prefix-name"))?
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+        // The shared prefix proof can recover this assignment: a retained
+        // comma-value barrier suppresses anonymous function name inference.
+        // Observe the actual name and side effects in the runtime matrix.
         assert!(
-            output.contains("assigned=(sideEffect(),function(){});"),
-            "{output}"
+            result.transforms.contains_key("expression_prefix_lowering"),
+            "{result:?}"
         );
         let source = "function f(o){o.prop=(sideEffect(),value());}";
-        let output = rewritten(source)?;
-        assert!(output.contains("o.prop=(sideEffect(),value())"), "{output}");
+        let result = deobfuscate(source, 12, &WorkBudget::unlimited("member-reference-order"))?
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+        assert!(
+            !result.transforms.contains_key("expression_prefix_lowering"),
+            "{result:?}"
+        );
         Ok(())
     }
 

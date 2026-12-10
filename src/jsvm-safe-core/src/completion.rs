@@ -6,7 +6,8 @@
 //! empty completion. A break/continue can carry that value to an enclosing
 //! label, loop or switch. This pass tracks demand on normal and jumping paths;
 //! throw and return carry their own explicit values.
-use oxc_ast::ast::{Program, Statement};
+use oxc_ast::ast::{Expression, ExpressionStatement, ForStatement, Program, Statement};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use std::collections::HashSet;
 
@@ -199,6 +200,69 @@ pub fn selected_if_branch(
         _ if completion_live => seed_undefined(text),
         Statement::BlockStatement(_) => text.to_owned(),
         _ => format!("{{\n{text}\n}}"),
+    }
+}
+
+/// Outermost expression sites whose result cannot be observed. A consumer
+/// can recursively account for operands of a discarded sequence; the
+/// inventory also identifies nonfinal operands in otherwise live expressions.
+pub fn discarded_value_roots(program: &Program<'_>) -> HashSet<Span> {
+    let mut collector = DiscardedRootCollector {
+        completion: CompletionLiveness::analyze(program),
+        roots: HashSet::new(),
+    };
+    collector.visit_program(program);
+    collector.roots
+}
+
+struct DiscardedRootCollector {
+    completion: CompletionLiveness,
+    roots: HashSet<Span>,
+}
+
+impl DiscardedRootCollector {
+    fn record(&mut self, expression: &Expression<'_>) {
+        self.roots.insert(expression.without_parentheses().span());
+    }
+}
+
+impl<'a> Visit<'a> for DiscardedRootCollector {
+    fn visit_expression_statement(&mut self, statement: &ExpressionStatement<'a>) {
+        if !self.completion.needs_value(statement.span) {
+            self.record(&statement.expression);
+        }
+        walk::walk_expression_statement(self, statement);
+    }
+
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        match expression {
+            Expression::SequenceExpression(sequence) => {
+                if let Some((_, prefix)) = sequence.expressions.split_last() {
+                    for operand in prefix {
+                        self.record(operand);
+                    }
+                }
+            }
+            Expression::UnaryExpression(unary) if unary.operator.as_str() == "void" => {
+                self.record(&unary.argument);
+            }
+            _ => {}
+        }
+        walk::walk_expression(self, expression);
+    }
+
+    fn visit_for_statement(&mut self, statement: &ForStatement<'a>) {
+        if let Some(expression) = statement
+            .init
+            .as_ref()
+            .and_then(|init| init.as_expression())
+        {
+            self.record(expression);
+        }
+        if let Some(update) = &statement.update {
+            self.record(update);
+        }
+        walk::walk_for_statement(self, statement);
     }
 }
 

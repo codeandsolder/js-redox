@@ -618,8 +618,8 @@ mod tests {
 
     fn recover(source: &str) -> Result<(String, usize), BudgetExceeded> {
         let result = deobfuscate(source, 16, &WorkBudget::unlimited("bitwise-algebra"))?;
-        assert!(result.is_some(), "valid source must be accepted");
-        let Some(result) = result else {
+        assert!(result.is_ok(), "valid source must be accepted");
+        let Ok(result) = result else {
             unreachable!("valid source");
         };
         let count = result
@@ -753,7 +753,7 @@ mod tests {
                 SafeSourceMode::Module,
                 &WorkBudget::unlimited("bitwise-module-cells"),
             )?;
-            let Some(result) = result else {
+            let Ok(result) = result else {
                 unreachable!("valid module");
             };
             assert_eq!(

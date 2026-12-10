@@ -1035,12 +1035,17 @@ fn normalized_initializer_proof(
     budget: &WorkBudget,
 ) -> Result<Option<NormalizedInitializerProof>, BudgetExceeded> {
     budget.checkpoint()?;
-    let Some(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
+    let Ok(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
+        return Ok(None);
+    };
+    let jsvm_safe_core::SafeTransformOutcome::Validated { source_type, .. } = normalized.outcome
+    else {
         return Ok(None);
     };
     budget.checkpoint()?;
     normalized_initializer_proof_from_source(
         &normalized.source,
+        source_type,
         helper_name,
         exports_binding,
         parameter,
@@ -1245,41 +1250,40 @@ impl<'a> Visit<'a> for NormalizedInitializerHelperFinder<'_, '_> {
 
 fn normalized_initializer_proof_from_source(
     source: &str,
+    source_type: SourceType,
     helper_name: &str,
     exports_binding: &str,
     parameter: usize,
     budget: &WorkBudget,
 ) -> Result<Option<NormalizedInitializerProof>, BudgetExceeded> {
-    for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, source_type);
-        if !parsed.is_clean() {
-            continue;
-        }
-        let semantic = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        if !semantic.diagnostics.is_empty() {
-            continue;
-        }
-        let scoping = semantic.semantic.scoping();
-        let global_aliases = collect_global_aliases(&parsed.program, scoping, budget)?;
-        let mut proven = Vec::new();
-        let mut finder = NormalizedInitializerHelperFinder {
-            scoping,
-            helper_name,
-            exports_binding,
-            parameter,
-            global_aliases: &global_aliases,
-            proven: &mut proven,
-        };
-        finder.visit_program(&parsed.program);
-        if let [proof] = proven.as_slice() {
-            return Ok(Some(*proof));
-        }
+    budget.consume(1)?;
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, source_type);
+    if !parsed.is_clean() {
+        return Ok(None);
     }
-    Ok(None)
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    if !semantic.diagnostics.is_empty() {
+        return Ok(None);
+    }
+    let scoping = semantic.semantic.scoping();
+    let global_aliases = collect_global_aliases(&parsed.program, scoping, budget)?;
+    let mut proven = Vec::new();
+    let mut finder = NormalizedInitializerHelperFinder {
+        scoping,
+        helper_name,
+        exports_binding,
+        parameter,
+        global_aliases: &global_aliases,
+        proven: &mut proven,
+    };
+    finder.visit_program(&parsed.program);
+    Ok(match proven.as_slice() {
+        [proof] => Some(*proof),
+        _ => None,
+    })
 }
 
 fn unique_exact_instance_paths(
@@ -1725,6 +1729,7 @@ mod flow_tests {
             let source = format!("var exports_binding; function init(instance) {{ {body} }}");
             let proof = super::normalized_initializer_proof_from_source(
                 &source,
+                SourceType::cjs(),
                 "init",
                 "exports_binding",
                 0,
@@ -1742,6 +1747,34 @@ mod flow_tests {
                 "initializer body: {body}",
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn normalized_initializer_proof_respects_authoritative_parser_mode() -> TestResult {
+        let source = "var exports_binding; function init(instance){exports_binding=instance.exports;return exports_binding;} return 0;";
+        let budget = work_budget::WorkBudget::unlimited("normalized-initializer-source-mode");
+        let script = super::normalized_initializer_proof_from_source(
+            source,
+            SourceType::cjs(),
+            "init",
+            "exports_binding",
+            0,
+            &budget,
+        )
+        .test_value("CommonJS normalized initializer analysis")?
+        .test_value("CommonJS normalized initializer proof")?;
+        assert!(script.write_dominates_normal_exit);
+        let module = super::normalized_initializer_proof_from_source(
+            source,
+            SourceType::mjs(),
+            "init",
+            "exports_binding",
+            0,
+            &budget,
+        )
+        .test_value("module normalized initializer analysis")?;
+        assert!(module.is_none());
         Ok(())
     }
 
