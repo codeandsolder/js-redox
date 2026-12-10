@@ -5,82 +5,13 @@
 use crate::{
     fragment,
     value_eval::{
-        eval, eval_binary, eval_unary_value, identical_primitive_value, inert_result_properties,
-        logical_evaluates_right, strict_primitive_equal, template_element_value, Value,
+        eval, eval_binary, eval_unary_value, identical_primitive_value, inert_literal_facts,
+        logical_evaluates_right, strict_primitive_equal, template_element_value, ResultFacts,
+        ResultTypes, Value,
     },
 };
 use oxc_ast::ast::Expression;
 use oxc_span::{GetSpan, Span};
-
-#[derive(Clone, Copy, Default)]
-struct ResultFacts {
-    truthiness: Option<bool>,
-    nullish: Option<bool>,
-    typeof_name: Option<&'static str>,
-}
-
-impl ResultFacts {
-    fn exact(value: &Value) -> Self {
-        Self {
-            truthiness: Some(value.truthy()),
-            nullish: Some(matches!(value, Value::Null | Value::Undefined)),
-            typeof_name: Some(match value {
-                Value::String(_) => "string",
-                Value::Number(_) => "number",
-                Value::Bool(_) => "boolean",
-                Value::Null => "object",
-                Value::Undefined => "undefined",
-            }),
-        }
-    }
-
-    const fn non_nullish(typeof_name: Option<&'static str>, truthiness: Option<bool>) -> Self {
-        Self {
-            truthiness,
-            nullish: Some(false),
-            typeof_name,
-        }
-    }
-
-    fn join(self, other: Self) -> Self {
-        fn agree<T: Copy + PartialEq>(left: Option<T>, right: Option<T>) -> Option<T> {
-            if left == right {
-                left
-            } else {
-                None
-            }
-        }
-        Self {
-            truthiness: agree(self.truthiness, other.truthiness),
-            nullish: agree(self.nullish, other.nullish),
-            typeof_name: agree(self.typeof_name, other.typeof_name),
-        }
-    }
-
-    // Only the left values which skip the RHS can reach the result here.
-    // Falsy does not imply nullish (including for legacy HTMLDDA objects).
-    fn short_circuit_left(mut self, op: &str) -> Self {
-        match op {
-            "&&" => self.truthiness = Some(false),
-            "||" => {
-                self.truthiness = Some(true);
-                self.nullish = Some(false);
-            }
-            "??" => self.nullish = Some(false),
-            _ => {}
-        }
-        self
-    }
-
-    fn disjoint(self, other: Self) -> bool {
-        fn differ<T: PartialEq>(left: Option<T>, right: Option<T>) -> bool {
-            left.zip(right).is_some_and(|(left, right)| left != right)
-        }
-        differ(self.truthiness, other.truthiness)
-            || differ(self.nullish, other.nullish)
-            || differ(self.typeof_name, other.typeof_name)
-    }
-}
 
 enum ResultValue {
     Exact(Value),
@@ -110,15 +41,15 @@ impl Evaluation {
     fn opaque(expr: &Expression<'_>, mut facts: ResultFacts) -> Self {
         // Reuse the independent inert-literal proof; a fact about normal
         // results alone is never permission to discard evaluation.
-        let inert = if let Some((truthiness, nullish, typeof_name)) = inert_result_properties(expr)
-        {
-            facts.truthiness = truthiness.or(facts.truthiness);
-            facts.nullish = nullish.or(facts.nullish);
-            facts.typeof_name = typeof_name.or(facts.typeof_name);
+        let inert = if let Some(inert_facts) = inert_literal_facts(expr) {
+            facts = facts.refine(inert_facts);
             true
         } else {
             false
         };
+        if let Some(value) = facts.unique_value() {
+            return Self::exact(value, if inert { Vec::new() } else { vec![expr.span()] });
+        }
         Self {
             effects: Vec::new(),
             value: ResultValue::Residual {
@@ -153,11 +84,17 @@ impl Evaluation {
         if let Some((left, right)) = self.exact_value().zip(other.exact_value()) {
             return Some(strict_primitive_equal(left, right));
         }
-        self.facts().disjoint(other.facts()).then_some(false)
+        // NaN is strictly unequal even to itself, regardless of the other
+        // operand's possible types or values.
+        let nan = |value: Option<&Value>| matches!(value, Some(Value::Number(n)) if n.is_nan());
+        (nan(self.exact_value())
+            || nan(other.exact_value())
+            || self.facts().disjoint(other.facts()))
+        .then_some(false)
     }
 
     pub fn is_boolean(&self) -> bool {
-        self.facts().typeof_name == Some("boolean")
+        self.facts().types == ResultTypes::BOOLEAN
     }
 
     /// Render the evaluations needed when the result value is discarded.
@@ -223,14 +160,18 @@ fn evaluate_binary(
         right.discard_into(&mut effects);
         return Evaluation::exact(value, effects);
     }
-    let typeof_name = match op {
+    let types = match op {
         "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "instanceof" => {
-            Some("boolean")
+            ResultTypes::BOOLEAN
         }
-        ">>>" => Some("number"),
-        _ => None,
+        ">>>" => ResultTypes::NUMBER,
+        "+" => left.facts().types.addition(right.facts().types),
+        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | "&" | "|" | "^" => {
+            left.facts().types.numeric_pair(right.facts().types)
+        }
+        _ => ResultTypes::ANY,
     };
-    Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, None))
+    Evaluation::opaque(expr, ResultFacts::of_type(types))
 }
 
 fn evaluate_logical(
@@ -240,12 +181,17 @@ fn evaluate_logical(
     let op = logical.operator.as_str();
     let left = evaluate(&logical.left);
     let facts = left.facts();
-    match logical_evaluates_right(op, facts.truthiness, facts.nullish) {
+    match logical_evaluates_right(op, facts.truthiness, facts.nullish()) {
         Some(true) => evaluate(&logical.right).after(left.discarded()),
         Some(false) => left,
         None => {
-            let right = evaluate(&logical.right);
-            Evaluation::opaque(expr, facts.short_circuit_left(op).join(right.facts()))
+            let right = evaluate(&logical.right).facts();
+            Evaluation::opaque(
+                expr,
+                facts
+                    .short_circuit_left(op)
+                    .map_or(right, |skipped| skipped.join(right)),
+            )
         }
     }
 }
@@ -284,14 +230,17 @@ fn evaluate_unary(expr: &Expression<'_>, unary: &oxc_ast::ast::UnaryExpression<'
     let op = unary.operator.as_str();
     // delete consumes a Reference rather than only its GetValue.
     if op == "delete" {
-        return Evaluation::opaque(expr, ResultFacts::non_nullish(Some("boolean"), None));
+        return Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::BOOLEAN));
     }
     let argument = evaluate(&unary.argument);
     let facts = argument.facts();
     let value = match op {
         "void" => Some(Value::Undefined),
         "!" => facts.truthiness.map(|truthy| Value::Bool(!truthy)),
-        "typeof" => facts.typeof_name.map(|name| Value::String(name.into())),
+        "typeof" => facts
+            .types
+            .typeof_name()
+            .map(|name| Value::String(name.into())),
         _ => argument
             .exact_value()
             .and_then(|value| eval_unary_value(op, value)),
@@ -301,13 +250,14 @@ fn evaluate_unary(expr: &Expression<'_>, unary: &oxc_ast::ast::UnaryExpression<'
     }
     // In particular, keep the complete unresolved typeof expression:
     // evaluating just its operand would introduce ReferenceError.
-    let (typeof_name, truthiness) = match op {
-        "typeof" => (Some("string"), Some(true)),
-        "!" => (Some("boolean"), None),
-        "+" => (Some("number"), None),
-        _ => (None, None),
+    let facts = match op {
+        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
+        "!" => ResultFacts::of_type(ResultTypes::BOOLEAN),
+        "+" => ResultFacts::of_type(ResultTypes::NUMBER),
+        "-" | "~" => ResultFacts::of_type(facts.types.numeric_result()),
+        _ => ResultFacts::default(),
     };
-    Evaluation::opaque(expr, ResultFacts::non_nullish(typeof_name, truthiness))
+    Evaluation::opaque(expr, facts)
 }
 
 fn evaluate_assignment(
@@ -322,16 +272,22 @@ fn evaluate_assignment(
         }
         Evaluation::opaque(expr, right.facts())
     } else if assignment.operator.is_logical() {
-        let right = evaluate(&assignment.right);
+        let right = evaluate(&assignment.right).facts();
         let op = op.trim_end_matches('=');
         Evaluation::opaque(
             expr,
             ResultFacts::default()
                 .short_circuit_left(op)
-                .join(right.facts()),
+                .map_or(right, |skipped| skipped.join(right)),
         )
     } else {
-        Evaluation::opaque(expr, ResultFacts::non_nullish(None, None))
+        let rhs = evaluate(&assignment.right).facts().types;
+        let types = match op {
+            "+=" => ResultTypes::ANY.addition(rhs),
+            ">>>=" => ResultTypes::NUMBER,
+            _ => ResultTypes::ANY.numeric_pair(rhs),
+        };
+        Evaluation::opaque(expr, ResultFacts::of_type(types))
     }
 }
 
@@ -359,12 +315,12 @@ pub fn evaluate(expr: &Expression<'_>) -> Evaluation {
         Expression::ArrayExpression(_)
         | Expression::ObjectExpression(_)
         | Expression::RegExpLiteral(_) => {
-            Evaluation::opaque(expr, ResultFacts::non_nullish(Some("object"), Some(true)))
+            Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::OBJECT))
         }
         Expression::FunctionExpression(_)
         | Expression::ArrowFunctionExpression(_)
         | Expression::ClassExpression(_) => {
-            Evaluation::opaque(expr, ResultFacts::non_nullish(Some("function"), Some(true)))
+            Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::FUNCTION))
         }
         Expression::TemplateLiteral(template) => {
             let truthiness = template
@@ -372,12 +328,31 @@ pub fn evaluate(expr: &Expression<'_>) -> Evaluation {
                 .iter()
                 .any(|quasi| template_element_value(quasi).is_some_and(|value| !value.is_empty()))
                 .then_some(true);
-            Evaluation::opaque(expr, ResultFacts::non_nullish(Some("string"), truthiness))
+            Evaluation::opaque(
+                expr,
+                ResultFacts {
+                    types: ResultTypes::STRING,
+                    truthiness,
+                },
+            )
         }
         Expression::AssignmentExpression(assignment) => evaluate_assignment(expr, assignment),
         Expression::UpdateExpression(_) => {
-            Evaluation::opaque(expr, ResultFacts::non_nullish(None, None))
+            Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::NUMERIC))
         }
+        Expression::PrivateInExpression(_) => {
+            Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::BOOLEAN))
+        }
+        Expression::NewExpression(_) => {
+            Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::REFERENCE))
+        }
+        Expression::ImportExpression(_) | Expression::ImportMeta(_) => {
+            Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::OBJECT))
+        }
+        Expression::NewTarget(_) => Evaluation::opaque(
+            expr,
+            ResultFacts::of_type(ResultTypes::REFERENCE.union(ResultTypes::UNDEFINED)),
+        ),
         _ => unknown(),
     }
 }
@@ -584,6 +559,32 @@ mod tests {
         ("switch-boolean-suffix-unreachable", "17;switch(!choice){case (emit('label1',0),true):emit('yes',-0);break;case (emit('label2',0),false):emit('no',0);break;case emit('dead-branch',0):emit('dead-branch',0);}", Some("dead-branch")),
         ("switch-dynamic-first", "17;switch(1){case emit('label',choice?1:2):emit('yes',-0);break;case 1:emit('no',0);break;}", None),
         ("switch-nested-break", "17;switch((emit('test',choice),1)){case 1:if(choice)break;emit('body',-0);break;case 2:emit('skip',0);}", None),
+        ("type-union-disjoint", "emit('result',(choice?(emit('number',choice),1):(emit('string',choice),'x'))===true?emit('dead-branch',0):emit('selected',-0));", Some("dead-branch")),
+        ("type-union-switch", "17;switch(choice?(emit('number',choice),1):(emit('string',choice),'x')){case true:emit('dead-branch',0);break;case null:emit('dead-branch',1);break;default:emit('selected',-0);}", Some("dead-branch")),
+        ("typeof-union-object", "emit('result',typeof (choice?null:{[emit('key',choice)]:2})==='object'?emit('selected',-0):emit('dead-branch',0));", Some("dead-branch")),
+        ("typeof-union-function", "emit('result',typeof (choice?function(){}:(emit('arrow',choice),()=>{}))==='function'?emit('selected',-0):emit('dead-branch',0));", Some("dead-branch")),
+        ("typeof-union-bigint", "emit('result',typeof (choice?(emit('positive',choice),1n):(emit('negative',choice),-2n))==='bigint'?emit('selected',-0):emit('dead-branch',0));", Some("dead-branch")),
+        ("numeric-result-number", "let v=choice?1n:2;try{emit('result',typeof (v*1)==='number'?emit('selected',-0):emit('dead-branch',0));}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("numeric-result-bigint", "let v=choice?1n:2;try{emit('result',typeof (v*1n)==='bigint'?emit('selected',-0):emit('dead-branch',0));}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("numeric-object-coercion", "let v={valueOf(){emit('coerce',choice);return choice?2n:3;}};try{emit('result',typeof(v-1)==='number'?emit('selected',-0):emit('dead-branch',0));}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("addition-string", "let v={valueOf(){emit('coerce',choice);if(choice)throw -0;return 3;}};try{emit('result',typeof (v+'x')==='string'?emit('selected',-0):emit('dead-branch',0));}catch(e){emit('caught',e);}", Some("dead-branch")),
+        ("addition-mixed-types", "let v=choice?'s':4;emit('result',(v+2)===true?emit('dead-branch',0):emit('selected',-0));", Some("dead-branch")),
+        ("addition-bigint-mixed-throws", "try{emit('result',typeof((choice?2n:3)+1n)==='bigint'?emit('selected',-0):emit('dead-branch',0));}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("compound-string", "let v=choice?2n:3;emit('result',typeof(v+='x')==='string'?emit('selected',-0):emit('dead-branch',0));emit('v',v);", Some("dead-branch")),
+        ("compound-number-setter", "let o={get x(){emit('get',choice);return choice?2n:3;},set x(v){emit('set',v);}};try{emit('result',typeof(o.x*=2)==='number'?emit('selected',-0):emit('dead-branch',0));}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("update-type-disjoint", "let v=choice?1n:2;emit('result',(v++)===false?emit('dead-branch',0):emit('selected',-0));emit('v',v);", Some("dead-branch")),
+        ("singleton-bool-and", "emit('result',((!emit('cond',choice))&&false)===false?emit('selected',-0):emit('dead-branch',0));", Some("dead-branch")),
+        ("singleton-bool-or", "emit('result',((!emit('cond',choice))||true)===true?emit('selected',-0):emit('dead-branch',0));", Some("dead-branch")),
+        ("singleton-string", "emit('result',(choice?(emit('left',choice),''):(emit('right',choice),''))===''?emit('selected',-0):emit('dead-branch',0));", Some("dead-branch")),
+        ("nullish-short-circuit-union", "emit('result',((choice?null:(emit('number',choice),1))??'x')===false?emit('dead-branch',0):emit('selected',-0));", Some("dead-branch")),
+        ("and-short-circuit-type-refine", "emit('result',((choice?0:{[emit('key',choice)]:1})&&'x')===false?emit('dead-branch',0):emit('selected',-0));", Some("dead-branch")),
+        ("nan-strict-match", "emit('result',(0/0===emit('operand',choice))?emit('dead-branch',0):emit('selected',-0));", Some("dead-branch")),
+        ("private-in-type", "class A{#x;static test(o){return typeof(#x in o)==='boolean'?emit('selected',-0):emit('dead-branch',0);}}try{A.test(choice?new A():null);}catch(e){emit('caught',e.name);}", Some("dead-branch")),
+        ("new-result-nonnullish", "function C(){emit('construct',choice);return choice?function(){}:{}}emit('result',(new C()??emit('dead-branch',0))===null);", Some("dead-branch")),
+        ("new-target-disjoint", "function C(){return new.target===7?emit('dead-branch',0):emit('selected',-0);}C();new C();", Some("dead-branch")),
+        ("non-singleton-falsy-number", "emit('result',1/(choice?0:-0));", None),
+        ("overlapping-type-union", "emit('result',(choice?1n:1)===1);", None),
+        ("unknown-symbol-value", "let s=Symbol('x');emit('result',typeof (choice?s:1));", None),
     ];
 
     fn completion_cases() -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
