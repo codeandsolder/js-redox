@@ -232,9 +232,9 @@ pub fn render_value_array(values: &[Value]) -> Option<String> {
 }
 
 /// The first optional member/call in evaluation order. Only ungrouped
-/// contiguous member/call links belong to this chain. A nested ChainExpression
+/// contiguous member/call links belong to this chain. A nested `ChainExpression`
 /// is an ordinary operand, not a short-circuit signal for its parent.
-pub(crate) fn first_optional_operand<'a, 'e>(
+pub fn first_optional_operand<'a, 'e>(
     chain: &'e ChainExpression<'a>,
 ) -> Option<&'e Expression<'a>> {
     let (mut operand, optional) = match &chain.expression {
