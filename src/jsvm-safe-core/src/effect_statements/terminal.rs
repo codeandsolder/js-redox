@@ -1159,8 +1159,8 @@ mod tests {
                 false,
             ),
         ] {
-            let result = deobfuscate(source, 32, &WorkBudget::unlimited("declaration-completion"))?
-                .ok_or("valid declaration fixture rejected")?;
+            let result =
+                deobfuscate(source, 32, &WorkBudget::unlimited("declaration-completion"))??;
             assert_eq!(
                 result
                     .transforms
