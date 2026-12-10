@@ -1,4 +1,3 @@
-
 use super::{
     SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, SafeTransformResult,
     StaticDecoderRecoveryResult, StaticStringExposureResult, deobfuscate as deobfuscate_budgeted,

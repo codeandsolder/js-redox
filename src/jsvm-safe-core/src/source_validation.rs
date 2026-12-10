@@ -74,7 +74,7 @@ impl SafeSourceRejection {
     }
 }
 
-const fn source_type_candidates(mode: SafeSourceMode) -> [Option<SourceType>; 2] {
+pub(super) const fn source_type_candidates(mode: SafeSourceMode) -> [Option<SourceType>; 2] {
     match mode {
         SafeSourceMode::Auto => [Some(SourceType::unambiguous()), Some(SourceType::cjs())],
         SafeSourceMode::Module => [Some(SourceType::mjs()), None],

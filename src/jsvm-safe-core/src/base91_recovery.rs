@@ -1,9 +1,9 @@
 use crate::rewrite::{Counts, Replacement, apply};
+use crate::source_validation::source_type_candidates;
 use crate::string_exposure::static_string_exposure_pass;
 use crate::value_eval::{Value, string_literal_value};
 use crate::{
-    SafeSourceMode, array_element, decode_base91_ascii, parse_as, source_type_candidates,
-    statically_resolved_symbol,
+    SafeSourceMode, array_element, decode_base91_ascii, parse_as, statically_resolved_symbol,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
