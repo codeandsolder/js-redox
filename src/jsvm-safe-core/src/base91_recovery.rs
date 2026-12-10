@@ -24,7 +24,10 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{SourceType, Span};
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+};
 use work_budget::{BudgetExceeded, WorkBudget};
 
 #[derive(Debug, Clone)]
@@ -396,7 +399,7 @@ impl<'a> Visit<'a> for WrapperLinkCollector<'_> {
 struct DecoderCandidate {
     decoder: String,
     decoder_symbol: SymbolId,
-    provider: ProviderTable,
+    provider: Rc<ProviderTable>,
     initialized: CompletionRegion,
     transform: String,
     alphabet: Base91Alphabet,
@@ -423,32 +426,23 @@ struct DecoderDiscoveryContext<'a> {
     budget: &'a kernel::RecognitionBudget,
 }
 
+type InitializedProviders = HashMap<SymbolId, (Rc<ProviderTable>, CompletionRegion)>;
+
 /// Associate a confined provider with a lexical decoder and its reachable transform.
 fn discover_decoder_candidate(
     context: &DecoderDiscoveryContext<'_>,
-    provider: &ProviderTable,
-    initialized: CompletionRegion,
+    providers: &InitializedProviders,
     decoder: &FunctionInfo,
 ) -> Option<DecoderCandidate> {
-    let declaration_start = decoder.span.start as usize;
-    let (scope_start, scope_end) = function_scope_span(
-        context.scoping,
-        context.scope_spans,
-        decoder.owner_scope,
-        context.source.len(),
-    )?;
-    if !scope_is_descendant_of(context.scoping, decoder.owner_scope, provider.owner_scope)
+    if !context.recognition.wrappers.contains(&decoder.symbol)
+        || decoder.span.end.saturating_sub(decoder.span.start) > 4096
         || !context
             .facts
             .binding_has_stable_value(context.scoping, decoder.symbol)
     {
         return None;
     }
-    if decoder.span.end.saturating_sub(decoder.span.start) > 4096
-        || !context.recognition.wrappers.contains(&decoder.symbol)
-    {
-        return None;
-    }
+    let first = decoder.first_argument?;
     let implementation_scopes = reachable_nested_function_scopes(
         context.scoping,
         decoder,
@@ -456,7 +450,6 @@ fn discover_decoder_candidate(
         context.calls,
         context.budget,
     )?;
-    let first = decoder.first_argument?;
     let mut links = Vec::new();
     for scope in implementation_scopes {
         for link in context.wrapper_links.get(&scope).into_iter().flatten() {
@@ -474,9 +467,17 @@ fn discover_decoder_candidate(
     }
     let mut links = links.into_iter();
     let link = links.next()?;
-    if link.provider_symbol != Some(provider.provider_symbol) {
+    let (provider, initialized) = providers.get(&link.provider_symbol?)?;
+    if !scope_is_descendant_of(context.scoping, decoder.owner_scope, provider.owner_scope) {
         return None;
     }
+    let declaration_start = decoder.span.start as usize;
+    let (scope_start, scope_end) = function_scope_span(
+        context.scoping,
+        context.scope_spans,
+        decoder.owner_scope,
+        context.source.len(),
+    )?;
     let transform_symbol = link.transform_symbol;
     let mut index_evidence = context.origins.evidence(first, link.index?)?;
     for link in links {
@@ -500,13 +501,11 @@ fn discover_decoder_candidate(
     let evidence = context.recognition.transforms.get(&transform_fn.symbol)?;
     let lookup_evidence = evidence.lookup;
     let alphabet = Base91Alphabet::parse(&evidence.alphabet)?;
-    let mut rotated = provider.clone();
-    rotated.values.rotate_left(rotated.rotation);
     Some(DecoderCandidate {
         decoder: decoder.name.clone(),
         decoder_symbol: decoder.symbol,
-        provider: rotated,
-        initialized,
+        provider: Rc::clone(provider),
+        initialized: *initialized,
         transform: transform_fn.name.clone(),
         alphabet,
         declaration_start,
@@ -518,52 +517,77 @@ fn discover_decoder_candidate(
     })
 }
 
-fn discover_decoders(
+fn initialized_providers(
     context: &DecoderDiscoveryContext<'_>,
-    providers: &[ProviderTable],
+    providers: Vec<ProviderTable>,
     completion_regions: &HashMap<Span, CompletionRegion>,
     array_uses: &ArrayUseInventory,
-) -> Vec<DecoderCandidate> {
-    let mut out = Vec::new();
-    for provider in providers {
+) -> InitializedProviders {
+    let mut initialized_providers = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for mut provider in providers {
         if !context.budget.poll(1) {
             break;
         }
         let Some(&initialized) = completion_regions.get(&provider.assignment) else {
             continue;
         };
-        if !array_uses.confines_rotated_provider(
-            context.scoping,
-            context.facts,
-            provider.provider_symbol,
-            provider.assignment_reference,
-        ) {
+        if !context.rotation_helpers.contains(&provider.rotator_symbol)
+            || !array_uses.confines_rotated_provider(
+                context.scoping,
+                context.facts,
+                provider.provider_symbol,
+                provider.assignment_reference,
+            )
+        {
             continue;
         }
-        if !context.rotation_helpers.contains(&provider.rotator_symbol) {
+        let symbol = provider.provider_symbol;
+        if ambiguous.contains(&symbol) {
             continue;
         }
-        for decoder in context.functions {
-            if !context.budget.poll(1) {
-                return out;
+        if initialized_providers.remove(&symbol).is_some() {
+            ambiguous.insert(symbol);
+            continue;
+        }
+        if !context
+            .budget
+            .poll(u64::try_from(provider.values.len()).unwrap_or(u64::MAX))
+        {
+            break;
+        }
+        provider.values.rotate_left(provider.rotation);
+        initialized_providers.insert(symbol, (Rc::new(provider), initialized));
+    }
+    initialized_providers
+}
+
+fn discover_decoders(
+    context: &DecoderDiscoveryContext<'_>,
+    providers: Vec<ProviderTable>,
+    completion_regions: &HashMap<Span, CompletionRegion>,
+    array_uses: &ArrayUseInventory,
+) -> Vec<DecoderCandidate> {
+    let providers = initialized_providers(context, providers, completion_regions, array_uses);
+    let mut out = Vec::new();
+    if providers.is_empty() {
+        return out;
+    }
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for decoder in context.functions {
+        if !context.budget.poll(1) {
+            break;
+        }
+        if let Some(candidate) = discover_decoder_candidate(context, &providers, decoder) {
+            if !seen.insert(candidate.decoder_symbol) {
+                ambiguous.insert(candidate.decoder_symbol);
             }
-            out.extend(discover_decoder_candidate(
-                context,
-                provider,
-                initialized,
-                decoder,
-            ));
+            out.push(candidate);
         }
     }
-    // A symbol can be reached through multiple providers or through
-    // multiple initializations of the same provider. Do not deduplicate
-    // these distinct observations into an apparently unique association.
-    let mut frequencies = HashMap::<SymbolId, usize>::new();
-    for candidate in &out {
-        *frequencies.entry(candidate.decoder_symbol).or_default() += 1;
-    }
-    out.retain(|candidate| frequencies.get(&candidate.decoder_symbol) == Some(&1));
-    out.sort_by_key(|decoder| (decoder.declaration_start, decoder.scope_start));
+    out.retain(|candidate| !ambiguous.contains(&candidate.decoder_symbol));
+    out.sort_by_key(|candidate| (candidate.declaration_start, candidate.scope_start));
     out
 }
 
@@ -831,7 +855,7 @@ fn base91_collect_iteration_proofs(
     let completion_regions = collect_completion_regions(program, &discarded);
     let decoders = discover_decoders(
         &discovery,
-        &provider_collector.providers,
+        provider_collector.providers,
         &completion_regions,
         &array_uses,
     );
@@ -1021,6 +1045,36 @@ mod tests {
         let budget = WorkBudget::unlimited("base91-association");
         let result = recover_base91_strings(source, 4, SourceType::mjs(), &budget)?;
         Ok(result.unwrap_or_else(|| unreachable!("fixture must parse")))
+    }
+
+    #[test]
+    fn independent_wrappers_share_the_same_rotated_provider() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}
+             function other(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate(['AA',ENCODED],1);",
+            "sink(decode(0),other(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        let compact: String = recovered.source.split_whitespace().collect();
+        assert!(
+            compact.contains(r#"sink("A","A");"#),
+            "{}",
+            recovered.source
+        );
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&2));
+        let committed = recovered
+            .decoders
+            .iter()
+            .filter(|row| row.replacements > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(committed.len(), 2);
+        assert!(
+            committed
+                .iter()
+                .all(|row| row.provider == "a" && row.rotation == 1)
+        );
+        Ok(())
     }
 
     #[test]
