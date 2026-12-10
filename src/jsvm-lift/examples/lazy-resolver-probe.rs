@@ -147,11 +147,37 @@ impl Probe<'_, '_> {
         Ok((fields.is_some(), per_phase))
     }
 
+    fn phase_candidates(&self, shape: &SlowLazyCellFactoryShape) -> (Vec<i64>, Vec<Value>) {
+        let closures = self
+            .phase_closures
+            .iter()
+            .filter(|closure| closure.phase_binding_symbol == shape.phase_binding_symbol);
+        let mut values = closures
+            .clone()
+            .flat_map(|closure| [closure.equal_value, closure.unequal_value])
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        values.dedup();
+        let evidence = closures
+            .map(|closure| {
+                json!({
+                    "function":[closure.phase_function_start,closure.phase_function_end],
+                    "equal":closure.equal_value,"unequal":closure.unequal_value,
+                    "phase_assignment":[closure.phase_assignment_start,closure.phase_assignment_end],
+                    "method":[closure.method_function_start,closure.method_function_end]
+                })
+            })
+            .collect();
+        (values, evidence)
+    }
+
     fn collect(&self, limit: usize) -> Result<(Vec<Value>, usize)> {
         let mut seen = HashSet::new();
-        let mut reports: Vec<Value> = Vec::new();
+        let mut reports = Vec::new();
         let mut keys = HashSet::new();
-        let mut captured_count = 0usize;
+        if limit == 0 {
+            return Ok((reports, 0));
+        }
         'calls: for call in &self.flow.direct_calls {
             self.budget.consume(1)?;
             let Some(shape) = self.shapes.iter().find(|s| {
@@ -171,28 +197,7 @@ impl Probe<'_, '_> {
                 continue;
             };
             let update = proven_slow_lazy_cell_update_state(self.program, self.semantic, &factory);
-            let possible_phase_closures = self
-                .phase_closures
-                .iter()
-                .filter(|c| c.phase_binding_symbol == shape.phase_binding_symbol)
-                .collect::<Vec<_>>();
-            let mut phase_values = possible_phase_closures
-                .iter()
-                .flat_map(|p| [p.equal_value, p.unequal_value])
-                .collect::<Vec<_>>();
-            phase_values.sort_unstable();
-            phase_values.dedup();
-            let phase_evidence = possible_phase_closures
-                .iter()
-                .map(|p| {
-                    json!({
-                      "function":[p.phase_function_start,p.phase_function_end],
-                      "equal":p.equal_value,"unequal":p.unequal_value,
-                      "phase_assignment":[p.phase_assignment_start,p.phase_assignment_end],
-                      "method":[p.method_function_start,p.method_function_end]
-                    })
-                })
-                .collect::<Vec<_>>();
+            let (phase_values, phase_evidence) = self.phase_candidates(shape);
             for exact in proven_slow_lazy_cell_exact_registry_assignments(
                 self.source,
                 self.program,
@@ -227,7 +232,7 @@ impl Probe<'_, '_> {
                     )) {
                         continue;
                     }
-                    captured_count += 1;
+                    let captured_count = reports.len() + 1;
                     eprintln!(
                         "captured key={key} ({captured_count}/{limit}): evaluating carrier and {} structural phase candidates",
                         phase_values.len()
@@ -243,7 +248,7 @@ impl Probe<'_, '_> {
                     });
                     keys.insert(key);
                     reports.push(report);
-                    if captured_count >= limit {
+                    if reports.len() >= limit {
                         break 'calls;
                     }
                 }
@@ -257,7 +262,7 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let input = args
         .next()
-        .context("usage: lazy-resolver-probe <input.js> [key_limit]")?;
+        .context("usage: lazy-resolver-probe <input.js> [capture_limit]")?;
     let limit: usize = args.next().map_or(Ok(usize::MAX), |s| s.parse())?;
     let source = fs::read_to_string(input)?;
     let alloc = Allocator::default();
