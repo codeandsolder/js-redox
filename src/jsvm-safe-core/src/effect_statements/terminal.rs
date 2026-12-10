@@ -320,6 +320,9 @@ fn first_sequence<'a, 'e>(
     order: OperandOrder<'_>,
 ) -> Option<(&'e SequenceExpression<'a>, Consumer, Span)> {
     for _ in 0..MAX_DEPTH {
+        if !order.bindings.may_contain_sequence(expr.span()) {
+            return None;
+        }
         match expr.without_parentheses() {
             Expression::SequenceExpression(sequence) => {
                 return Some((sequence, consumer, expr.span()));
