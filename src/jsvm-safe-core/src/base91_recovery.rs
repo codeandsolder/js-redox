@@ -177,17 +177,17 @@ impl<'a> Visit<'a> for FunctionCallCollector<'_> {
 fn reachable_nested_function_scopes(
     scoping: &Scoping,
     decoder: &FunctionInfo,
-    functions: &[FunctionInfo],
+    by_symbol: &HashMap<SymbolId, &FunctionInfo>,
     calls: &HashMap<ScopeId, HashSet<SymbolId>>,
-) -> HashSet<ScopeId> {
-    let by_symbol = functions
-        .iter()
-        .map(|function| (function.symbol, function))
-        .collect::<HashMap<_, _>>();
+    budget: &kernel::RecognitionBudget,
+) -> Option<HashSet<ScopeId>> {
     let mut reachable = HashSet::from([decoder.body_scope]);
     let mut pending = vec![decoder.body_scope];
     while let Some(caller) = pending.pop() {
         for symbol in calls.get(&caller).into_iter().flatten() {
+            if !budget.poll(1) {
+                return None;
+            }
             let Some(callee) = by_symbol.get(symbol).copied() else {
                 continue;
             };
@@ -202,7 +202,7 @@ fn reachable_nested_function_scopes(
             }
         }
     }
-    reachable
+    Some(reachable)
 }
 
 #[derive(Debug, Clone)]
@@ -409,11 +409,13 @@ struct DecoderDiscoveryContext<'a> {
     facts: &'a BindingFacts,
     scope_spans: &'a HashMap<ScopeId, Span>,
     functions: &'a [FunctionInfo],
+    functions_by_symbol: &'a HashMap<SymbolId, &'a FunctionInfo>,
     rotation_helpers: &'a HashSet<SymbolId>,
     calls: &'a HashMap<ScopeId, HashSet<SymbolId>>,
-    wrapper_links: &'a [WrapperLink],
+    wrapper_links: &'a HashMap<ScopeId, Vec<WrapperLink>>,
     recognition: &'a kernel::Recognition,
     origins: &'a kernel::ArgumentOrigins<'a>,
+    budget: &'a kernel::RecognitionBudget,
 }
 
 /// Associate a confined provider with a lexical decoder and its reachable transform.
@@ -445,17 +447,27 @@ fn discover_decoder_candidate(
     let implementation_scopes = reachable_nested_function_scopes(
         context.scoping,
         decoder,
-        context.functions,
+        context.functions_by_symbol,
         context.calls,
-    );
+        context.budget,
+    )?;
     let first = decoder.first_argument?;
-    let mut links = context.wrapper_links.iter().filter(|link| {
-        implementation_scopes.contains(&owning_function_scope(context.scoping, link.scope))
-            && context
+    let mut links = Vec::new();
+    for scope in implementation_scopes {
+        for link in context.wrapper_links.get(&scope).into_iter().flatten() {
+            if !context.budget.poll(1) {
+                return None;
+            }
+            if context
                 .recognition
                 .transforms
                 .contains_key(&link.transform_symbol)
-    });
+            {
+                links.push(link);
+            }
+        }
+    }
+    let mut links = links.into_iter();
     let link = links.next()?;
     if link.provider_symbol != Some(provider.provider_symbol) {
         return None;
@@ -470,15 +482,16 @@ fn discover_decoder_candidate(
         }
         index_evidence = index_evidence.combine(context.origins.evidence(first, link.index?)?);
     }
-    let transform_fn = context.functions.iter().find(|function| {
-        function.symbol == transform_symbol
-            && function.ordinary_callable
-            && function.span.start < decoder.span.start
-            && function.owner_scope == decoder.owner_scope
-            && context
-                .facts
-                .binding_has_stable_value(context.scoping, function.symbol)
-    })?;
+    let transform_fn = *context.functions_by_symbol.get(&transform_symbol)?;
+    if !transform_fn.ordinary_callable
+        || transform_fn.span.start >= decoder.span.start
+        || transform_fn.owner_scope != decoder.owner_scope
+        || !context
+            .facts
+            .binding_has_stable_value(context.scoping, transform_fn.symbol)
+    {
+        return None;
+    }
     let evidence = context.recognition.transforms.get(&transform_fn.symbol)?;
     let lookup_evidence = evidence.lookup;
     let alphabet = Base91Alphabet::parse(&evidence.alphabet)?;
@@ -507,6 +520,9 @@ fn discover_decoders(
 ) -> Vec<DecoderCandidate> {
     let mut out = Vec::new();
     for provider in providers {
+        if !context.budget.poll(1) {
+            break;
+        }
         let Some(&initialized) = completion_regions.get(&provider.assignment) else {
             continue;
         };
@@ -521,9 +537,17 @@ fn discover_decoders(
         if !context.rotation_helpers.contains(&provider.rotator_symbol) {
             continue;
         }
-        out.extend(context.functions.iter().filter_map(|decoder| {
-            discover_decoder_candidate(context, provider, initialized, decoder)
-        }));
+        for decoder in context.functions {
+            if !context.budget.poll(1) {
+                return out;
+            }
+            out.extend(discover_decoder_candidate(
+                context,
+                provider,
+                initialized,
+                decoder,
+            ));
+        }
     }
     // A symbol can be reached through multiple providers or through
     // multiple initializations of the same provider. Do not deduplicate
@@ -732,7 +756,9 @@ fn base91_collect_iteration_proofs(
     provider_collector.visit_program(program);
     budget.checkpoint()?;
     let arrays = conditional_constant_tables(program, scoping, &facts);
-    let recognition = kernel::recognize(program, scoping, &arrays);
+    let recognition_budget = kernel::RecognitionBudget::new(budget);
+    let recognition = kernel::recognize(program, scoping, &arrays, &recognition_budget);
+    recognition_budget.finish()?;
     let array_uses = ArrayUseInventory::collect(program);
     let rest_symbols = function_collector
         .functions
@@ -749,25 +775,45 @@ fn base91_collect_iteration_proofs(
         &arrays,
         &array_uses,
         &rest_symbols,
+        &recognition_budget,
     );
+    recognition_budget.finish()?;
     let mut wrapper_collector = WrapperLinkCollector {
         scoping,
         origins: &origins,
         links: Vec::new(),
     };
     wrapper_collector.visit_program(program);
-    budget.checkpoint()?;
+    recognition_budget.finish()?;
+    let functions_by_symbol = function_collector
+        .functions
+        .iter()
+        .map(|function| (function.symbol, function))
+        .collect();
+    let mut wrapper_links = HashMap::<_, Vec<_>>::new();
+    for link in wrapper_collector.links {
+        if !recognition_budget.poll(1) {
+            break;
+        }
+        wrapper_links
+            .entry(owning_function_scope(scoping, link.scope))
+            .or_default()
+            .push(link);
+    }
+    recognition_budget.finish()?;
     let discovery = DecoderDiscoveryContext {
         source,
         scoping,
         facts: &facts,
         scope_spans: &function_collector.scope_spans,
         functions: &function_collector.functions,
+        functions_by_symbol: &functions_by_symbol,
         rotation_helpers: &function_collector.rotation_helpers,
         calls: &call_collector.calls,
-        wrapper_links: &wrapper_collector.links,
+        wrapper_links: &wrapper_links,
         recognition: &recognition,
         origins: &origins,
+        budget: &recognition_budget,
     };
     let assignments = provider_collector
         .providers
@@ -782,7 +828,7 @@ fn base91_collect_iteration_proofs(
         &completion_regions,
         &array_uses,
     );
-    budget.checkpoint()?;
+    recognition_budget.finish()?;
     collect_decoder_rewrites(program, scoping, &facts, decoders, budget)
 }
 
@@ -1479,6 +1525,29 @@ mod tests {
                     .all(|decoder| decoder.lookup_evidence == Base91LookupEvidence::AssignedDigit)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_recognition_rejects_partial_decoder_evidence() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed =
+            rolldown_redox::ecmascript::parse_program(&allocator, &source, SourceType::mjs());
+        assert!(parsed.is_clean());
+        let semantic = oxc_semantic::SemanticBuilder::new()
+            .with_check_syntax_error(true)
+            .build(&parsed.program);
+        assert!(semantic.diagnostics.is_empty());
+        let scoping = semantic.semantic.scoping();
+        let budget = WorkBudget::new("base91-recognition", work_budget::BudgetLimits::work(32));
+        assert!(matches!(
+            base91_collect_iteration_proofs(&source, &parsed.program, scoping, &budget),
+            Err(error) if error.kind() == work_budget::BudgetExceededKind::Work
+        ));
+        let recovered = recover_fixture(&source)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
         Ok(())
     }
 

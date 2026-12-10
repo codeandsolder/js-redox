@@ -122,6 +122,18 @@ struct AliasCollector<'s> {
 }
 
 impl<'a> Visit<'a> for AliasCollector<'_> {
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_expression(self, expression);
+        }
+    }
+
+    fn visit_statement(&mut self, statement: &oxc_ast::ast::Statement<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_statement(self, statement);
+        }
+    }
+
     fn visit_with_statement(&mut self, statement: &WithStatement<'a>) {
         if let Some(scope) = statement.scope_id.get() {
             possible_receivers(
@@ -162,8 +174,14 @@ impl ReceiverAliases {
             let owner = owning_function_scope(constants.scoping, scope);
             let mut queue = paths.iter().cloned().collect::<VecDeque<_>>();
             while let Some(path) = queue.pop_front() {
+                if !constants.budget.poll(1) {
+                    break;
+                }
                 if let Some(sources) = collector.edges.get(&(owner, path)) {
                     for source in sources {
+                        if !constants.budget.poll(1) {
+                            break;
+                        }
                         if paths.insert(source.clone()) {
                             queue.push_back(source.clone());
                         }
@@ -321,6 +339,18 @@ fn literal_alphabet(expression: &Expression<'_>) -> Option<String> {
 }
 
 impl<'a> Visit<'a> for AlphabetCollector<'_> {
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_expression(self, expression);
+        }
+    }
+
+    fn visit_statement(&mut self, statement: &oxc_ast::ast::Statement<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_statement(self, statement);
+        }
+    }
+
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let Some(identifier) = declarator.id.get_binding_identifier()
             && let Some(symbol) = identifier.symbol_id.get()
@@ -479,6 +509,9 @@ impl LookupAssignments {
     ) -> Option<KernelEvidence> {
         let mut evidence: Option<KernelEvidence> = None;
         for assignment in &self.assignments {
+            if !constants.budget.poll(1) {
+                return None;
+            }
             let lookup = if assignment
                 .place
                 .as_ref()

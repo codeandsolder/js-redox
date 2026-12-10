@@ -5,7 +5,7 @@
 //! or have an explicit affine length-write hypothesis. The latter is not
 //! a proof of the reached control state of a flattened wrapper.
 
-use super::{Constants, Tables, lexical_symbol, literal_number};
+use super::{Constants, RecognitionBudget, Tables, lexical_symbol, literal_number};
 use crate::value_eval::Value;
 use crate::{BindingFacts, empty_iife::simple_parameters, string_exposure::ArrayUseInventory};
 use oxc_ast::ast::{AssignmentExpression, AssignmentTarget, Expression, Function};
@@ -225,6 +225,18 @@ impl RestMutations<'_> {
 }
 
 impl<'a> Visit<'a> for RestMutations<'_> {
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_expression(self, expression);
+        }
+    }
+
+    fn visit_statement(&mut self, statement: &oxc_ast::ast::Statement<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_statement(self, statement);
+        }
+    }
+
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         self.observe(assignment);
         walk::walk_assignment_expression(self, assignment);
@@ -245,8 +257,9 @@ impl<'s> ArgumentOrigins<'s> {
         tables: &'s Tables,
         uses: &ArrayUseInventory,
         rest_symbols: &HashSet<SymbolId>,
+        budget: &'s RecognitionBudget,
     ) -> Self {
-        let constants = Constants::new(scoping, tables);
+        let constants = Constants::new(scoping, tables, budget);
         let mut mutations = RestMutations {
             constants: constants.clone(),
             rests: rest_symbols,

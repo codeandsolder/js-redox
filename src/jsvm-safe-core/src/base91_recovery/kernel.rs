@@ -25,7 +25,30 @@ use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
+use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
+
+// A single latched budget shared by the structural recognizer, alias
+// inventory, and argument-origin hypotheses. Cloning a candidate's affine
+// constraints must never reset the work accounting.
+pub struct RecognitionBudget(RefCell<BudgetPoller>);
+
+impl RecognitionBudget {
+    pub fn new(budget: &WorkBudget) -> Self {
+        Self(RefCell::new(BudgetPoller::new(budget, 256)))
+    }
+
+    pub fn poll(&self, units: u64) -> bool {
+        self.0.borrow_mut().poll(units)
+    }
+
+    pub fn finish(&self) -> Result<(), BudgetExceeded> {
+        self.0.borrow_mut().finish()
+    }
+}
 
 type Tables = HashMap<SymbolId, Vec<Value>>;
 
@@ -85,22 +108,30 @@ type Witness = (StateRole, StatePlace);
 struct Constants<'s> {
     scoping: &'s Scoping,
     tables: &'s Tables,
+    budget: &'s RecognitionBudget,
     // Intersect possible affine bases only within the same pair of
     // semantic bindings. Identically spelled shadowed cells never unify.
     bases: HashMap<(SymbolId, SymbolId), HashSet<i64>>,
 }
 
 impl<'s> Constants<'s> {
-    fn new(scoping: &'s Scoping, tables: &'s Tables) -> Self {
+    fn new(scoping: &'s Scoping, tables: &'s Tables, budget: &'s RecognitionBudget) -> Self {
         Self {
             scoping,
             tables,
+            budget,
             bases: HashMap::new(),
         }
     }
 
     fn value(&self, expression: &Expression<'_>) -> Option<Value> {
+        if !self.budget.poll(1) {
+            return None;
+        }
         eval_with_resolver(expression, &|expression| {
+            if !self.budget.poll(1) {
+                return None;
+            }
             let Expression::ComputedMemberExpression(member) = expression else {
                 return None;
             };
@@ -160,6 +191,13 @@ impl<'s> Constants<'s> {
         let Some(values) = self.tables.get(&table) else {
             return false;
         };
+        // Charge every scanned table entry, including failed matches.
+        if !self
+            .budget
+            .poll(u64::try_from(values.len()).unwrap_or(u64::MAX))
+        {
+            return false;
+        }
         let candidates = values
             .iter()
             .enumerate()
@@ -174,6 +212,12 @@ impl<'s> Constants<'s> {
             .bases
             .entry((table, state))
             .or_insert_with(|| candidates.clone());
+        if !self
+            .budget
+            .poll(u64::try_from(entry.len()).unwrap_or(u64::MAX))
+        {
+            return false;
+        }
         entry.retain(|candidate| candidates.contains(candidate));
         !entry.is_empty()
     }
@@ -526,22 +570,36 @@ impl Kernel<'_> {
 }
 
 impl<'a> Visit<'a> for Kernel<'_> {
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_expression(self, expression);
+        }
+    }
+
+    fn visit_statement(&mut self, statement: &Statement<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_statement(self, statement);
+        }
+    }
+
     // Operations in a deferred function are not operations of this loop.
     fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
     fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
 
+    fn visit_for_statement(&mut self, _: &ForStatement<'a>) {}
+    fn visit_for_of_statement(&mut self, _: &ForOfStatement<'a>) {}
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let [argument] = call.arguments.as_slice()
             && let Some(argument) = argument.as_expression()
+            && method(call, "push")
         {
-            if method(call, "push") {
-                self.observe(Operation::Emit, |constants| {
-                    Some(vec![(
-                        StateRole::Accumulator,
-                        masked_place(constants, argument, 255)?,
-                    )])
-                });
-            }
+            self.observe(Operation::Emit, |constants| {
+                Some(vec![(
+                    StateRole::Accumulator,
+                    masked_place(constants, argument, 255)?,
+                )])
+            });
         }
         walk::walk_call_expression(self, call);
     }
@@ -725,6 +783,18 @@ impl Collector<'_> {
 }
 
 impl<'a> Visit<'a> for Collector<'_> {
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_expression(self, expression);
+        }
+    }
+
+    fn visit_statement(&mut self, statement: &Statement<'a>) {
+        if self.constants.budget.poll(1) {
+            walk::walk_statement(self, statement);
+        }
+    }
+
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         self.frames.push(FunctionEvidence {
             symbol: function.id.as_ref().and_then(|id| id.symbol_id.get()),
@@ -788,8 +858,9 @@ pub(super) fn recognize(
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
     tables: &Tables,
+    budget: &RecognitionBudget,
 ) -> Recognition {
-    let constants = Constants::new(scoping, tables);
+    let constants = Constants::new(scoping, tables, budget);
     let aliases = ReceiverAliases::analyze(program, &constants);
     let alphabets = AlphabetAssignments::analyze(program, &constants, &aliases);
     let mut collector = Collector {
