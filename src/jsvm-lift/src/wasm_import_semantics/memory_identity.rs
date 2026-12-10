@@ -1038,9 +1038,14 @@ fn normalized_initializer_proof(
     let Some(normalized) = jsvm_safe_core::deobfuscate(source, 16, budget)? else {
         return Ok(None);
     };
+    let jsvm_safe_core::SafeTransformOutcome::Validated { source_type, .. } = normalized.outcome
+    else {
+        return Ok(None);
+    };
     budget.checkpoint()?;
     normalized_initializer_proof_from_source(
         &normalized.source,
+        source_type,
         helper_name,
         exports_binding,
         parameter,
@@ -1245,41 +1250,40 @@ impl<'a> Visit<'a> for NormalizedInitializerHelperFinder<'_, '_> {
 
 fn normalized_initializer_proof_from_source(
     source: &str,
+    source_type: SourceType,
     helper_name: &str,
     exports_binding: &str,
     parameter: usize,
     budget: &WorkBudget,
 ) -> Result<Option<NormalizedInitializerProof>, BudgetExceeded> {
-    for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, source_type);
-        if !parsed.is_clean() {
-            continue;
-        }
-        let semantic = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        if !semantic.diagnostics.is_empty() {
-            continue;
-        }
-        let scoping = semantic.semantic.scoping();
-        let global_aliases = collect_global_aliases(&parsed.program, scoping, budget)?;
-        let mut proven = Vec::new();
-        let mut finder = NormalizedInitializerHelperFinder {
-            scoping,
-            helper_name,
-            exports_binding,
-            parameter,
-            global_aliases: &global_aliases,
-            proven: &mut proven,
-        };
-        finder.visit_program(&parsed.program);
-        if let [proof] = proven.as_slice() {
-            return Ok(Some(*proof));
-        }
+    budget.consume(1)?;
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, source_type);
+    if !parsed.is_clean() {
+        return Ok(None);
     }
-    Ok(None)
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    if !semantic.diagnostics.is_empty() {
+        return Ok(None);
+    }
+    let scoping = semantic.semantic.scoping();
+    let global_aliases = collect_global_aliases(&parsed.program, scoping, budget)?;
+    let mut proven = Vec::new();
+    let mut finder = NormalizedInitializerHelperFinder {
+        scoping,
+        helper_name,
+        exports_binding,
+        parameter,
+        global_aliases: &global_aliases,
+        proven: &mut proven,
+    };
+    finder.visit_program(&parsed.program);
+    Ok(match proven.as_slice() {
+        [proof] => Some(*proof),
+        _ => None,
+    })
 }
 
 fn unique_exact_instance_paths(
@@ -1725,6 +1729,7 @@ mod flow_tests {
             let source = format!("var exports_binding; function init(instance) {{ {body} }}");
             let proof = super::normalized_initializer_proof_from_source(
                 &source,
+                SourceType::cjs(),
                 "init",
                 "exports_binding",
                 0,

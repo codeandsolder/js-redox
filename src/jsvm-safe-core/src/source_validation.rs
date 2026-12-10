@@ -9,7 +9,7 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 
-pub(super) fn parse_as<'a>(
+pub fn parse_as<'a>(
     allocator: &'a Allocator,
     source: &'a str,
     source_type: SourceType,
@@ -74,7 +74,7 @@ impl SafeSourceRejection {
     }
 }
 
-pub(super) const fn source_type_candidates(mode: SafeSourceMode) -> [Option<SourceType>; 2] {
+pub const fn source_type_candidates(mode: SafeSourceMode) -> [Option<SourceType>; 2] {
     match mode {
         SafeSourceMode::Auto => [Some(SourceType::unambiguous()), Some(SourceType::cjs())],
         SafeSourceMode::Module => [Some(SourceType::mjs()), None],
@@ -120,20 +120,17 @@ fn validate_source_type(
     }
 }
 
-pub(super) fn semantically_valid_source_type(
-    source: &str,
-    mode: SafeSourceMode,
-) -> Option<SourceType> {
+pub fn semantically_valid_source_type(source: &str, mode: SafeSourceMode) -> Option<SourceType> {
     validate_source_type(source, mode).ok()
 }
 
 /// A transformable source or an exact, opaque browser-legacy pass-through.
-pub(super) enum SourceDisposition {
+pub enum SourceDisposition {
     Transformable(SourceType),
     Preserve(SafeSourceRecovery),
 }
 
-pub(super) fn classify_source(
+pub fn classify_source(
     source: &str,
     mode: SafeSourceMode,
 ) -> Result<SourceDisposition, SafeSourceRejection> {
