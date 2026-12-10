@@ -489,6 +489,13 @@ impl Collector<'_, '_> {
         self.may_remove_dead_numeric_writes = enclosing_safe;
     }
 
+    fn operand_order(&self) -> effect_statements::OperandOrder<'_> {
+        effect_statements::OperandOrder {
+            scoping: self.scoping,
+            bindings: &self.constants.initialization,
+        }
+    }
+
     fn statement_placement(&self, span: Span) -> effect_statements::StatementPlacement {
         if self.list_entry == Some(span) {
             effect_statements::StatementPlacement::StatementList
@@ -1227,8 +1234,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 declaration,
                 self.source,
                 self.comments,
-                self.scoping,
-                &self.constants.initialization,
+                self.operand_order(),
                 self.statement_placement(declaration.span),
             )
         {
@@ -1263,6 +1269,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                     effect_statements::TerminalExit::Return,
                     visitor.source,
                     visitor.comments,
+                    visitor.operand_order(),
                     effect_statements::StatementPlacement::SingleBody,
                 )
             {
@@ -1368,6 +1375,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 effect_statements::TerminalExit::Return,
                 self.source,
                 self.comments,
+                self.operand_order(),
                 self.statement_placement(it.span),
             )
         {
@@ -1402,6 +1410,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 effect_statements::TerminalExit::Throw,
                 self.source,
                 self.comments,
+                self.operand_order(),
                 self.statement_placement(it.span),
             )
         {
@@ -1435,7 +1444,9 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             }
         }
         if self.allow_effect_statements && self.list_entry == Some(it.span) {
-            if let Some(text) = effect_statements::lower_guard(it, self.source, self.comments) {
+            if let Some(text) =
+                effect_statements::lower_guard(it, self.source, self.comments, self.operand_order())
+            {
                 self.push(it.span, text, "if_guard_sequence_lowering");
                 return;
             }
@@ -1598,6 +1609,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 it,
                 self.source,
                 self.comments,
+                self.operand_order(),
                 self.statement_placement(it.span),
             ) {
                 self.push(it.span, replacement, "expression_prefix_lowering");

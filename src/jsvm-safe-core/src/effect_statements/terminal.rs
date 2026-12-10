@@ -18,9 +18,9 @@ use crate::{
     },
 };
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BindingPattern, ChainElement, Comment, Expression,
-    IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator,
+    Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, ChainElement, Comment,
+    Expression, IfStatement, MemberExpression, ObjectPropertyKind, SequenceExpression,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -62,33 +62,69 @@ impl Consumer {
 
 type Operand<'a, 'e> = (&'e Expression<'a>, Consumer);
 
+/// The same immutable semantic snapshot used by declaration and assignment
+/// recovery. Reading an initialized stable lexical cell may commute with
+/// later effects; an ordinary mutable/global/import read cannot.
+#[derive(Clone, Copy)]
+pub struct OperandOrder<'s> {
+    pub scoping: &'s Scoping,
+    pub bindings: &'s BindingFacts,
+}
+
+impl OperandOrder<'_> {
+    fn stable_read(self, expression: &Expression<'_>) -> bool {
+        self.bindings
+            .initialized_read(self.scoping, expression.without_parentheses())
+            .is_some_and(|symbol| {
+                self.bindings.has_declarative_storage(self.scoping, symbol)
+                    && self
+                        .bindings
+                        .binding_has_stable_cell_value(self.scoping, symbol)
+            })
+    }
+
+    fn inert_value(self, expression: &Expression<'_>) -> bool {
+        inert_literal_value(expression) || self.stable_read(expression)
+    }
+
+    fn may_cross_base(self, expression: &Expression<'_>, optional: bool) -> bool {
+        inert_literal_facts(expression)
+            .is_some_and(|facts| !optional || facts.nullish() == Some(false))
+            || (!optional && self.stable_read(expression))
+    }
+}
+
 /// Earlier ordinary arguments are evaluated for value only. A spread
 /// starts an observable iterator protocol, so do not cross it.
-fn first_argument<'a, 'e>(arguments: &'e [Argument<'a>]) -> Option<Operand<'a, 'e>> {
+fn first_argument<'a, 'e>(
+    arguments: &'e [Argument<'a>],
+    order: OperandOrder<'_>,
+) -> Option<Operand<'a, 'e>> {
     for argument in arguments {
         let expression = match argument {
             Argument::SpreadElement(spread) => return Some((&spread.argument, Consumer::Value)),
             argument => argument.as_expression()?,
         };
-        if !inert_literal_value(expression) {
+        if !order.inert_value(expression) {
             return Some((expression, Consumer::Value));
         }
     }
     None
 }
 
-/// An inert callee is already a value (not a Reference). Argument
-/// evaluation precedes the callability/constructibility check. Optional
-/// calls can cross this edge only when the nullish test cannot skip it.
+/// Argument evaluation precedes the callability/constructibility check.
+/// A literal callee is already a value; a stable lexical callee has the
+/// same reference and value before and after the arguments' effects.
+/// Optional calls require an independent nonnullish result proof.
 fn first_call_operand<'a, 'e>(
     callee: &'e Expression<'a>,
     arguments: &'e [Argument<'a>],
     optional: bool,
     consumer: Consumer,
+    order: OperandOrder<'_>,
 ) -> Option<Operand<'a, 'e>> {
-    if inert_literal_facts(callee).is_some_and(|facts| !optional || facts.nullish() == Some(false))
-    {
-        first_argument(arguments)
+    if order.may_cross_base(callee, optional) {
+        first_argument(arguments, order)
     } else {
         Some((callee, consumer))
     }
@@ -96,10 +132,12 @@ fn first_call_operand<'a, 'e>(
 
 /// A computed key is evaluated before the ordinary property access
 /// can fail on a nullish base; an optional access instead skips it.
-fn first_member_operand<'a, 'e>(member: &'e MemberExpression<'a>) -> Operand<'a, 'e> {
+fn first_member_operand<'a, 'e>(
+    member: &'e MemberExpression<'a>,
+    order: OperandOrder<'_>,
+) -> Operand<'a, 'e> {
     if let MemberExpression::ComputedMemberExpression(computed) = member
-        && inert_literal_facts(&computed.object)
-            .is_some_and(|facts| !computed.optional || facts.nullish() == Some(false))
+        && order.may_cross_base(&computed.object, computed.optional)
     {
         (&computed.expression, Consumer::Value)
     } else {
@@ -131,17 +169,55 @@ fn first_object_operand<'a, 'e>(
     }
 }
 
+/// A simple lexical assignment resolves its reference before the RHS, but
+/// that acquisition commutes with effects only when the target is certified.
+/// Destructuring has the opposite evaluation order. Compound assignments
+/// still acquire and read their reference before evaluating the RHS.
+fn first_assignment_operand<'a, 'e>(
+    assignment: &'e oxc_ast::ast::AssignmentExpression<'a>,
+    order: OperandOrder<'_>,
+) -> Option<Operand<'a, 'e>> {
+    if assignment.operator.as_str() == "=" {
+        match &assignment.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id)
+                if id.reference_id.get().is_some_and(|reference| {
+                    order
+                        .bindings
+                        .fixed_assignment_reference(order.scoping, reference)
+                        .is_some()
+                }) =>
+            {
+                return Some((&assignment.right, Consumer::NameInferenceSensitive));
+            }
+            AssignmentTarget::ArrayAssignmentTarget(_)
+            | AssignmentTarget::ObjectAssignmentTarget(_) => {
+                // Destructuring evaluates the RHS before any target
+                // reference, iterator operation or property read.
+                return Some((&assignment.right, Consumer::Value));
+            }
+            _ => {}
+        }
+    }
+    Some(first_member_operand(
+        assignment.left.as_member_expression()?,
+        order,
+    ))
+}
+
 /// Follow the first potentially observable evaluation edge. Inert prefix
 /// evaluations may be crossed, but not a reference acquisition, iterator
 /// operation, user-defined coercion, or conditionally evaluated operand.
-fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
+fn first_operand<'a, 'e>(
+    expr: &'e Expression<'a>,
+    order: OperandOrder<'_>,
+) -> Option<Operand<'a, 'e>> {
     let value = |expr| Some((expr, Consumer::Value));
     let reference = |expr| Some((expr, Consumer::ReferenceSensitive));
     if let Some(member) = expr.as_member_expression() {
-        return Some(first_member_operand(member));
+        return Some(first_member_operand(member, order));
     }
     match expr {
-        Expression::BinaryExpression(binary) => value(if inert_literal_value(&binary.left) {
+        Expression::BinaryExpression(binary) => value(if order.inert_value(&binary.left) {
             &binary.right
         } else {
             &binary.left
@@ -178,25 +254,26 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
             &call.arguments,
             call.optional,
             Consumer::ReferenceSensitive,
+            order,
         ),
         // Tagged substitutions pass values directly, without ToString.
         // GetTemplateObject only creates or retrieves the site's immutable
         // template object; it does not call user code.
         Expression::TaggedTemplateExpression(template) => {
-            if inert_literal_value(&template.tag) {
+            if order.inert_value(&template.tag) {
                 value(
                     template
                         .quasi
                         .expressions
                         .iter()
-                        .find(|expression| !inert_literal_value(expression))?,
+                        .find(|expression| !order.inert_value(expression))?,
                 )
             } else {
                 reference(&template.tag)
             }
         }
         Expression::NewExpression(new) => {
-            first_call_operand(&new.callee, &new.arguments, false, Consumer::Value)
+            first_call_operand(&new.callee, &new.arguments, false, Consumer::Value, order)
         }
         Expression::AwaitExpression(awaited) => value(&awaited.argument),
         Expression::YieldExpression(yielded) => value(yielded.argument.as_ref()?),
@@ -207,14 +284,14 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
                 &call.arguments,
                 call.optional,
                 Consumer::ReferenceSensitive,
+                order,
             ),
-            member => Some(first_member_operand(member.as_member_expression()?)),
+            member => Some(first_member_operand(member.as_member_expression()?, order)),
         },
-        Expression::AssignmentExpression(assignment) => Some(first_member_operand(
-            assignment.left.as_member_expression()?,
-        )),
+        Expression::AssignmentExpression(assignment) => first_assignment_operand(assignment, order),
         Expression::UpdateExpression(update) => Some(first_member_operand(
             update.argument.as_member_expression()?,
+            order,
         )),
         Expression::ArrayExpression(array) => {
             match array
@@ -240,13 +317,14 @@ fn first_operand<'a, 'e>(expr: &'e Expression<'a>) -> Option<Operand<'a, 'e>> {
 fn first_sequence<'a, 'e>(
     mut expr: &'e Expression<'a>,
     mut consumer: Consumer,
+    order: OperandOrder<'_>,
 ) -> Option<(&'e SequenceExpression<'a>, Consumer, Span)> {
     for _ in 0..MAX_DEPTH {
         match expr.without_parentheses() {
             Expression::SequenceExpression(sequence) => {
                 return Some((sequence, consumer, expr.span()));
             }
-            inner => (expr, consumer) = first_operand(inner)?,
+            inner => (expr, consumer) = first_operand(inner, order)?,
         }
     }
     None
@@ -254,21 +332,21 @@ fn first_sequence<'a, 'e>(
 
 /// Cheap structural prefilter: ordinary terminal expressions should not
 /// allocate a copy of their source or invoke the result evaluator.
-fn may_recover(expr: &Expression<'_>, nested: bool) -> bool {
+fn may_recover(expr: &Expression<'_>, nested: bool, order: OperandOrder<'_>) -> bool {
     match expr.without_parentheses() {
         Expression::SequenceExpression(_) => true,
         Expression::ConditionalExpression(conditional) => {
             nested
-                || first_sequence(&conditional.test, Consumer::Value).is_some()
-                || may_recover(&conditional.consequent, true)
-                || may_recover(&conditional.alternate, true)
+                || first_sequence(&conditional.test, Consumer::Value, order).is_some()
+                || may_recover(&conditional.consequent, true, order)
+                || may_recover(&conditional.alternate, true, order)
         }
         Expression::LogicalExpression(logical) => {
             nested
-                || first_sequence(&logical.left, Consumer::Value).is_some()
-                || may_recover(&logical.right, true)
+                || first_sequence(&logical.left, Consumer::Value, order).is_some()
+                || may_recover(&logical.right, true, order)
         }
-        _ => first_sequence(expr, Consumer::Value).is_some(),
+        _ => first_sequence(expr, Consumer::Value, order).is_some(),
     }
 }
 
@@ -280,15 +358,25 @@ struct ResidualEdit {
     barrier: bool,
 }
 
-#[derive(Default)]
-struct Plan {
+struct Plan<'s> {
+    order: OperandOrder<'s>,
     text: String,
     retained: Vec<Span>,
     prefixes: usize,
     branches: usize,
 }
 
-impl Plan {
+impl<'s> Plan<'s> {
+    fn new(order: OperandOrder<'s>) -> Self {
+        Self {
+            order,
+            text: String::new(),
+            retained: Vec::new(),
+            prefixes: 0,
+            branches: 0,
+        }
+    }
+
     fn original(&mut self, source: &str, span: Span) {
         self.retained.push(span);
         self.text.push_str(fragment(source, span));
@@ -369,7 +457,9 @@ impl Plan {
     ) -> Vec<ResidualEdit> {
         let mut edits = Vec::new();
         for _ in 0..MAX_DEPTH {
-            let Some((sequence, next_consumer, wrapper)) = first_sequence(expr, consumer) else {
+            let Some((sequence, next_consumer, wrapper)) =
+                first_sequence(expr, consumer, self.order)
+            else {
                 break;
             };
             let Some((last, prefixes)) = sequence.expressions.split_last() else {
@@ -515,8 +605,9 @@ pub fn lower_guard(
     statement: &IfStatement<'_>,
     source: &str,
     comments: &[Comment],
+    order: OperandOrder<'_>,
 ) -> Option<String> {
-    let mut plan = Plan::default();
+    let mut plan = Plan::new(order);
     let test = plan.peel(&statement.test, source, comments)?;
     let edit = plan.lift_first_sequence(test, Consumer::Value, source, comments);
     if plan.prefixes == 0 {
@@ -543,9 +634,10 @@ pub fn lower_expression_prefix(
     statement: &oxc_ast::ast::ExpressionStatement<'_>,
     source: &str,
     comments: &[Comment],
+    order: OperandOrder<'_>,
     placement: StatementPlacement,
 ) -> Option<String> {
-    let mut plan = Plan::default();
+    let mut plan = Plan::new(order);
     let expr = plan.peel(&statement.expression, source, comments)?;
     let edit = plan.lift_first_sequence(expr, Consumer::Value, source, comments);
     if plan.prefixes == 0 {
@@ -570,8 +662,7 @@ pub fn lower_declaration_prefix(
     declaration: &VariableDeclaration<'_>,
     source: &str,
     comments: &[Comment],
-    scoping: &Scoping,
-    bindings: &BindingFacts,
+    order: OperandOrder<'_>,
     placement: StatementPlacement,
 ) -> Option<String> {
     if !matches!(
@@ -590,8 +681,9 @@ pub fn lower_declaration_prefix(
             // the RHS. Object-backed globals and ambiguous dynamic/catch
             // targets cannot move this lookup after extracted effects.
             if declaration.kind == VariableDeclarationKind::Var
-                && bindings
-                    .var_initializer_target(scoping, declarator)
+                && order
+                    .bindings
+                    .var_initializer_target(order.scoping, declarator)
                     .is_none()
             {
                 return None;
@@ -607,11 +699,11 @@ pub fn lower_declaration_prefix(
             .init
             .as_ref()
             .zip(consumer(declarator))
-            .is_some_and(|(init, consumer)| first_sequence(init, consumer).is_some())
+            .is_some_and(|(init, consumer)| first_sequence(init, consumer, order).is_some())
     }) {
         return None;
     }
-    let mut plan = Plan::default();
+    let mut plan = Plan::new(order);
     for declarator in &declaration.declarations {
         let edit = declarator
             .init
@@ -648,12 +740,13 @@ pub fn lower_terminal(
     exit: TerminalExit,
     source: &str,
     comments: &[Comment],
+    order: OperandOrder<'_>,
     placement: StatementPlacement,
 ) -> Option<String> {
-    if !may_recover(expr, false) {
+    if !may_recover(expr, false, order) {
         return None;
     }
-    let mut plan = Plan::default();
+    let mut plan = Plan::new(order);
     plan.emit(expr, exit, source, comments, 0)?;
     if (plan.prefixes == 0 && plan.branches <= 1) || !plan.preserves_comments(span, comments) {
         return None;
@@ -663,10 +756,11 @@ pub fn lower_terminal(
 
 #[cfg(test)]
 mod tests {
-    use super::{StatementPlacement, TerminalExit, lower_terminal};
+    use super::{BindingFacts, OperandOrder, StatementPlacement, TerminalExit, lower_terminal};
     use crate::{completion_runtime::verify_runtime_cases, deobfuscate, parse_as};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;
+    use oxc_semantic::SemanticBuilder;
     use oxc_span::SourceType;
     use serde_json::json;
     use work_budget::WorkBudget;
@@ -1194,6 +1288,16 @@ mod tests {
         let allocator = Allocator::default();
         let program = parse_as(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("valid nested operand fixture"));
+        let semantic = SemanticBuilder::new()
+            .with_check_syntax_error(true)
+            .build(&program);
+        assert!(semantic.diagnostics.is_empty());
+        let scoping = semantic.semantic.scoping();
+        let bindings = BindingFacts::analyze(&program, scoping);
+        let order = OperandOrder {
+            scoping,
+            bindings: &bindings,
+        };
         let [Statement::ThrowStatement(statement)] = program.body.as_slice() else {
             unreachable!("expected throw statement");
         };
@@ -1203,6 +1307,7 @@ mod tests {
             TerminalExit::Throw,
             source,
             &program.comments,
+            order,
             StatementPlacement::StatementList,
         )
         .unwrap_or_else(|| unreachable!("nested operand can be recovered"));
@@ -1219,6 +1324,16 @@ mod tests {
         else {
             unreachable!("four ordered effects and one exit: {recovered}");
         };
+        let semantic = SemanticBuilder::new()
+            .with_check_syntax_error(true)
+            .build(&output);
+        assert!(semantic.diagnostics.is_empty());
+        let scoping = semantic.semantic.scoping();
+        let bindings = BindingFacts::analyze(&output, scoping);
+        let order = OperandOrder {
+            scoping,
+            bindings: &bindings,
+        };
         assert!(
             lower_terminal(
                 &exit.argument,
@@ -1226,6 +1341,7 @@ mod tests {
                 TerminalExit::Throw,
                 &recovered,
                 &output.comments,
+                order,
                 StatementPlacement::StatementList,
             )
             .is_none(),
@@ -1329,6 +1445,16 @@ mod tests {
             let allocator = Allocator::default();
             let program = parse_as(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid expression fixture"));
+            let semantic = SemanticBuilder::new()
+                .with_check_syntax_error(true)
+                .build(&program);
+            assert!(semantic.diagnostics.is_empty());
+            let scoping = semantic.semantic.scoping();
+            let bindings = BindingFacts::analyze(&program, scoping);
+            let order = OperandOrder {
+                scoping,
+                bindings: &bindings,
+            };
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("expected expression statement");
             };
@@ -1336,6 +1462,7 @@ mod tests {
                 statement,
                 source,
                 &program.comments,
+                order,
                 StatementPlacement::StatementList,
             );
             assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
@@ -1391,6 +1518,16 @@ mod tests {
             let allocator = Allocator::default();
             let program = parse_as(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid terminal fixture"));
+            let semantic = SemanticBuilder::new()
+                .with_check_syntax_error(true)
+                .build(&program);
+            assert!(semantic.diagnostics.is_empty());
+            let scoping = semantic.semantic.scoping();
+            let bindings = BindingFacts::analyze(&program, scoping);
+            let order = OperandOrder {
+                scoping,
+                bindings: &bindings,
+            };
             let [Statement::ThrowStatement(statement)] = program.body.as_slice() else {
                 unreachable!("expected throw statement");
             };
@@ -1400,6 +1537,7 @@ mod tests {
                 TerminalExit::Throw,
                 source,
                 &program.comments,
+                order,
                 StatementPlacement::SingleBody,
             );
             assert_eq!(result.is_some(), recover, "{source} -> {result:?}");

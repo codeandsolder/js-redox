@@ -9,7 +9,8 @@
 mod terminal;
 
 pub use terminal::{
-    TerminalExit, lower_declaration_prefix, lower_expression_prefix, lower_guard, lower_terminal,
+    OperandOrder, TerminalExit, lower_declaration_prefix, lower_expression_prefix, lower_guard,
+    lower_terminal,
 };
 
 use crate::{
