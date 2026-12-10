@@ -303,9 +303,9 @@ impl Plan {
         source: &str,
         comments: &[Comment],
     ) {
-        let edit = self.lift_first_sequence(expr, source, comments);
+        let residual = self.lift_first_sequence(expr, source, comments);
         self.start_exit(exit);
-        self.residual(expr, edit, source);
+        self.residual(expr, residual, source);
         self.end_exit();
     }
 
@@ -325,15 +325,14 @@ impl Plan {
             Expression::ConditionalExpression(conditional) => {
                 self.branches += 1;
                 let test = self.peel(&conditional.test, source, comments)?;
-                let edit = self.lift_first_sequence(test, source, comments);
+                let residual = self.lift_first_sequence(test, source, comments);
                 self.text.push_str("if (");
-                self.residual(test, edit, source);
+                self.residual(test, residual, source);
                 self.text.push_str(") {\n");
                 self.emit(&conditional.consequent, exit, source, comments, depth + 1)?;
                 self.text.push_str("} else {\n");
                 self.emit(&conditional.alternate, exit, source, comments, depth + 1)?;
                 self.text.push_str("}\n");
-                Some(())
             }
             Expression::LogicalExpression(logical) => {
                 let op = logical.operator.as_str();
@@ -346,17 +345,17 @@ impl Plan {
                 };
                 self.branches += 1;
                 let test = self.peel(&logical.left, source, comments)?;
-                let edit = self.lift_first_sequence(test, source, comments);
+                let residual = self.lift_first_sequence(test, source, comments);
                 self.text.push_str("if (");
                 if op == "&&" {
                     self.text.push_str("!(");
-                    self.residual(test, edit, source);
+                    self.residual(test, residual, source);
                     self.text.push(')');
                 } else if op == "||" {
-                    self.residual(test, edit, source);
+                    self.residual(test, residual, source);
                 } else {
                     self.text.push('(');
-                    self.residual(test, edit, source);
+                    self.residual(test, residual, source);
                     write!(self.text, ") === ({skipped})").ok()?;
                 }
                 self.text.push_str(") {\n");
@@ -366,13 +365,10 @@ impl Plan {
                 self.text.push_str("} else {\n");
                 self.emit(&logical.right, exit, source, comments, depth + 1)?;
                 self.text.push_str("}\n");
-                Some(())
             }
-            _ => {
-                self.leaf(expr, exit, source, comments);
-                Some(())
-            }
+            _ => self.leaf(expr, exit, source, comments),
         }
+        Some(())
     }
 
     fn preserves_comments(&mut self, span: Span, comments: &[Comment]) -> bool {
