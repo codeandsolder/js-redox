@@ -2788,7 +2788,7 @@ fn prove_rotation_order(
 
 fn retain_unobservable_installations(
     functions: &[FnInfo],
-    program: &oxc_ast::ast::Program<'_>,
+    uses: &CallableUses<'_>,
     decoders: &mut HashMap<SymbolId, Decoder>,
     context: &DecoderBindingContext<'_>,
 ) -> Result<(), BudgetExceeded> {
@@ -2805,7 +2805,6 @@ fn retain_unobservable_installations(
         })
         .collect::<Vec<_>>();
     if !installations.is_empty() {
-        let uses = CallableUses::collect(program, context.scoping, context.facts);
         for (symbol, installation) in installations {
             if !uses.installation_unobservable(symbol, installation, context.budget)? {
                 decoders.remove(&symbol);
@@ -2887,6 +2886,9 @@ fn detect_decoders(
     };
     let name_counts = function_name_counts(functions);
     let providers = decoder_providers(functions);
+    if providers.by_symbol.is_empty() {
+        return Ok((HashMap::new(), Vec::new(), Vec::new()));
+    }
     let mut decoders = functions
         .iter()
         .filter_map(|function| {
@@ -2933,8 +2935,8 @@ fn detect_decoders(
         })
         .collect::<HashMap<_, _>>();
 
-    retain_unobservable_installations(functions, program, &mut decoders, context)?;
     let uses = CallableUses::collect(program, scoping, facts);
+    retain_unobservable_installations(functions, &uses, &mut decoders, context)?;
     let captures = captured_table::recover(program, &providers, context, &uses, &mut decoders)?;
     retain_confined_providers(functions, rotations, &mut decoders, context, &captures);
     prove_rotation_order(functions, rotations, &mut decoders, context, &uses)?;

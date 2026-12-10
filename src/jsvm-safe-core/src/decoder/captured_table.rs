@@ -114,9 +114,6 @@ fn view(function: &Function<'_>, context: &DecoderBindingContext<'_>) -> Option<
     if function.r#type != FunctionType::FunctionDeclaration {
         return None;
     }
-    let parameters = simple_parameters(function)?;
-    let index = *parameters.first()?;
-    let symbol = function.id.as_ref()?.symbol_id.get()?;
     let body = function.body.as_ref()?;
     let [Statement::ReturnStatement(returned)] = body.statements.as_slice() else {
         return None;
@@ -130,6 +127,12 @@ fn view(function: &Function<'_>, context: &DecoderBindingContext<'_>) -> Option<
     };
     let scoping = context.scoping;
     let facts = context.facts;
+    if !facts.inert_function_declaration(scoping, function) {
+        return None;
+    }
+    let parameters = simple_parameters(function)?;
+    let index = *parameters.first()?;
+    let symbol = function.id.as_ref()?.symbol_id.get()?;
     let offset = adjusted_index_offset(adjust, index, scoping, facts)?;
     let (target, read) = assignment_identifier(read)?;
     let value = facts.fixed_assignment_reference(scoping, target.reference_id.get()?)?;
@@ -290,7 +293,7 @@ impl<'a> Visit<'a> for Inventory<'_, '_> {
                     identifier.symbol_id.get()
                 };
                 if let Some(table) = symbol {
-                    self.capture(
+                    let _ = self.capture(
                         table,
                         initializer,
                         None,
@@ -315,6 +318,26 @@ impl<'a> Visit<'a> for Inventory<'_, '_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         self.views.extend(view(function, self.context));
         walk::walk_function(self, function, flags);
+    }
+}
+
+impl Capture {
+    fn confined(self, views: &[View], context: &DecoderBindingContext<'_>) -> bool {
+        let scoping = context.scoping;
+        let facts = context.facts;
+        let capture = self;
+        let table = self.table;
+        let reads: HashSet<_> = views.iter().map(|view| view.reference).collect();
+        let references = scoping.get_resolved_reference_ids(table);
+        references.iter().all(|&reference| {
+            let info = scoping.get_reference(reference);
+            (Some(reference) == capture.write
+                || (reads.contains(&reference)
+                    && info.is_read()
+                    && !info.is_write()
+                    && !info.flags().is_member_write_target()))
+                && facts.resolved_symbol(scoping, reference) == Some(table)
+        })
     }
 }
 
@@ -387,17 +410,7 @@ pub(super) fn recover(
         if region.owner != scoping.symbol_scope_id(table) {
             continue;
         }
-        let reads: HashSet<_> = views.iter().map(|view| view.reference).collect();
-        let references = scoping.get_resolved_reference_ids(table);
-        if !references.iter().all(|&reference| {
-            let info = scoping.get_reference(reference);
-            (Some(reference) == capture.write
-                || (reads.contains(&reference)
-                    && info.is_read()
-                    && !info.is_write()
-                    && !info.flags().is_member_write_target()))
-                && facts.resolved_symbol(scoping, reference) == Some(table)
-        }) {
+        if !capture.confined(&views, context) {
             continue;
         }
         let Some(provider) = providers
