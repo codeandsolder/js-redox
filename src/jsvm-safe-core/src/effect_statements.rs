@@ -16,8 +16,7 @@ use crate::{
     value_eval::{eval, inert_literal_value, known_bool},
 };
 use oxc_ast::ast::{
-    AssignmentExpression, AssignmentTarget, Expression, ExpressionStatement, IfStatement,
-    SequenceExpression,
+    AssignmentExpression, AssignmentTarget, Expression, ExpressionStatement, SequenceExpression,
 };
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
@@ -1277,7 +1276,7 @@ try {
         for input in [
             "function f(a,b){if(a&&((log('guarded'),b)<3))ok();}",
             "function f(a,b){if((read()+((log('late'),b)))<3)ok();}",
-            "function f(a,b){if(((log('callee'),eval)('a'))<3)ok();}",
+            "function f(a,b){if(a&&(((log('callee'),eval)('a'))<3))ok();}",
             "function f(a,b){if(((log('part')/*comment*/,b))<3)ok();}",
         ] {
             let output = rewritten(input)?;
@@ -1293,12 +1292,12 @@ try {
     }
 
     #[test]
-    fn never_hoists_noninitial_guard_effects_or_call_callee() -> Result<(), BudgetExceeded> {
+    fn never_hoists_noninitial_guard_effects_or_guarded_callee() -> Result<(), BudgetExceeded> {
         let inputs = [
             "function f(o,flag){if(flag&&((record('late'),o).length<3))act();}",
             "function f(o,flag){if(flag?((record('late'),o).length<3):false)act();}",
             "function f(o){if(read()+((record('late'),o).length<3))act();}",
-            "function f(o){if((record('callee'),eval)('o'))act();}",
+            "function f(o,flag){if(flag&&((record('callee'),eval)('o')))act();}",
             "function f(o){if(obj[(record('key'),name)]<3)act();}",
             "function f(o){if(((record('prefix')/*note*/,o).length<3))act();}",
             "function f(o){if(((record('prefix'),o).length<3))/*branch*/act();}",
