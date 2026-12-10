@@ -4,6 +4,9 @@
 //! proof of the enclosing decoder. In particular, affine constraints
 //! establish compatible constant-table values, not reaching state.
 
+mod argument;
+pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
+
 use crate::numeric::exact_i64;
 use crate::value_eval::{Value, canonical_array_index, eval_with_resolver};
 use oxc_ast::ast::{
@@ -132,30 +135,52 @@ impl<'s> Constants<'s> {
                 .checked_neg()
                 .is_some_and(|expected| self.require(&unary.argument, expected)),
             Expression::ComputedMemberExpression(member) if !member.optional => {
-                let Some(table) = lexical_symbol(&member.object, self.scoping) else {
-                    return false;
-                };
-                let Some((state, offset)) = self.affine(&member.expression) else {
-                    return false;
-                };
-                let Some(values) = self.tables.get(&table) else {
-                    return false;
-                };
-                let candidates = values.iter().enumerate().filter_map(|(index, value)| {
-                    if !matches!(value, Value::Number(number) if exact_i64(*number) == Some(expected)) {
-                        return None;
-                    }
-                    i64::try_from(index).ok()?.checked_sub(offset)
-                }).collect::<HashSet<_>>();
-                let entry = self
-                    .bases
-                    .entry((table, state))
-                    .or_insert_with(|| candidates.clone());
-                entry.retain(|candidate| candidates.contains(candidate));
-                !entry.is_empty()
+                self.require_member(member, |value| matches!(value, Value::Number(number) if exact_i64(*number) == Some(expected)))
             }
             _ => false,
         }
+    }
+
+    fn require_member(
+        &mut self,
+        member: &ComputedMemberExpression<'_>,
+        accepts: impl Fn(&Value) -> bool,
+    ) -> bool {
+        let Some(table) = lexical_symbol(&member.object, self.scoping) else {
+            return false;
+        };
+        let Some((state, offset)) = self.affine(&member.expression) else {
+            return false;
+        };
+        let Some(values) = self.tables.get(&table) else {
+            return false;
+        };
+        let candidates = values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                if !accepts(value) {
+                    return None;
+                }
+                i64::try_from(index).ok()?.checked_sub(offset)
+            })
+            .collect::<HashSet<_>>();
+        let entry = self
+            .bases
+            .entry((table, state))
+            .or_insert_with(|| candidates.clone());
+        entry.retain(|candidate| candidates.contains(candidate));
+        !entry.is_empty()
+    }
+
+    fn require_property_key(&mut self, expression: &Expression<'_>, expected: &str) -> bool {
+        if let Some(value) = self.value(expression) {
+            return value.js_string() == expected;
+        }
+        let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
+            return false;
+        };
+        !member.optional && self.require_member(member, |value| value.js_string() == expected)
     }
 
     fn binding(&self, identifier: &IdentifierReference<'_>) -> Option<BindingIdentity> {

@@ -1,4 +1,5 @@
 mod kernel;
+pub use kernel::IndexEvidence as Base91IndexEvidence;
 
 use crate::base91::Base91Alphabet;
 use crate::binding_facts::BindingFacts;
@@ -35,6 +36,7 @@ pub struct Base91DecoderProof {
     pub declaration_start: usize,
     pub replacements: usize,
     pub iteration: usize,
+    pub index_evidence: Base91IndexEvidence,
 }
 
 /// Per-pass accounting: preflight-skipped passes cannot claim rewrites.
@@ -94,6 +96,8 @@ struct FunctionInfo {
     span: Span,
     owner_scope: ScopeId,
     body_scope: ScopeId,
+    first_argument: Option<kernel::FirstArgument>,
+    ordinary_callable: bool,
 }
 
 struct FunctionCollector<'s> {
@@ -129,6 +133,8 @@ impl<'a> Visit<'a> for FunctionCollector<'_> {
                         self.scoping.symbol_scope_id(symbol),
                     ),
                     body_scope,
+                    first_argument: kernel::first_argument(function, self.scoping, self.facts),
+                    ordinary_callable: !function.r#async && !function.generator,
                 });
             }
         }
@@ -331,43 +337,59 @@ impl<'a> Visit<'a> for StringValueCollector {
 #[derive(Debug, Clone, Copy)]
 struct WrapperLink {
     scope: ScopeId,
-    provider_symbol: SymbolId,
+    provider_symbol: Option<SymbolId>,
     transform_symbol: SymbolId,
+    index: Option<kernel::IndexOrigin>,
 }
 
 struct WrapperLinkCollector<'s> {
     scoping: &'s Scoping,
+    origins: &'s kernel::ArgumentOrigins<'s>,
     links: Vec<WrapperLink>,
+}
+
+impl WrapperLinkCollector<'_> {
+    fn record_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>) {
+        let Expression::Identifier(transform) = call.callee.without_parentheses() else {
+            return;
+        };
+        let Some(reference) = transform.reference_id.get() else {
+            return;
+        };
+        let info = self.scoping.get_reference(reference);
+        let Some(transform_symbol) = info.symbol_id() else {
+            return;
+        };
+        let mut link = WrapperLink {
+            scope: info.scope_id(),
+            transform_symbol,
+            provider_symbol: None,
+            index: None,
+        };
+        if !call.optional
+            && statically_resolved_symbol(self.scoping, reference) == Some(transform_symbol)
+            && let [argument] = call.arguments.as_slice()
+            && let Some(argument) = argument.as_expression()
+            && let Expression::ComputedMemberExpression(member) = argument.without_parentheses()
+            && !member.optional
+            && let Expression::Identifier(provider) = member.object.without_parentheses()
+        {
+            link.provider_symbol = provider
+                .reference_id
+                .get()
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            link.index = self.origins.candidate(&member.expression);
+        }
+        // Keep malformed or potentially intercepted calls too. Otherwise
+        // a second incompatible invocation silently disappears from the
+        // wrapper's purportedly unique transform association.
+        self.links.push(link);
+    }
 }
 
 impl<'a> Visit<'a> for WrapperLinkCollector<'_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if !call.optional
-            && !call.arguments.is_empty()
-            && let Expression::Identifier(transform) = &call.callee
-            && let Some(Argument::ComputedMemberExpression(member)) = call.arguments.first()
-            && !member.optional
-            && let Expression::Identifier(provider) = &member.object
-        {
-            let transform_reference = transform.reference_id.get();
-            let transform_symbol = transform_reference
-                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
-            let scope = transform_reference
-                .map(|reference| self.scoping.get_reference(reference).scope_id());
-            let provider_symbol = provider
-                .reference_id
-                .get()
-                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
-            if let (Some(transform_symbol), Some(provider_symbol), Some(scope)) =
-                (transform_symbol, provider_symbol, scope)
-            {
-                self.links.push(WrapperLink {
-                    scope,
-                    provider_symbol,
-                    transform_symbol,
-                });
-            }
-        }
+        self.record_call(call);
         walk::walk_call_expression(self, call);
     }
 }
@@ -383,6 +405,7 @@ struct DecoderCandidate {
     declaration_start: usize,
     scope_start: usize,
     scope_end: usize,
+    index_evidence: kernel::IndexEvidence,
 }
 
 struct DecoderDiscoveryContext<'a> {
@@ -396,6 +419,7 @@ struct DecoderDiscoveryContext<'a> {
     wrapper_links: &'a [WrapperLink],
     string_values: &'a [StringValue],
     recognition: &'a kernel::Recognition,
+    origins: &'a kernel::ArgumentOrigins<'a>,
 }
 
 /// Associate a confined provider with a lexical decoder and its reachable transform.
@@ -430,22 +454,31 @@ fn discover_decoder_candidate(
         context.functions,
         context.calls,
     );
-    let transforms = context
-        .wrapper_links
-        .iter()
-        .filter(|link| {
-            link.provider_symbol == provider.provider_symbol
-                && implementation_scopes
-                    .contains(&owning_function_scope(context.scoping, link.scope))
-        })
-        .map(|link| link.transform_symbol)
-        .collect::<HashSet<_>>();
-    if transforms.len() != 1 {
+    let first = decoder.first_argument?;
+    let mut links = context.wrapper_links.iter().filter(|link| {
+        implementation_scopes.contains(&owning_function_scope(context.scoping, link.scope))
+            && context
+                .recognition
+                .transforms
+                .contains(&link.transform_symbol)
+    });
+    let link = links.next()?;
+    if link.provider_symbol != Some(provider.provider_symbol) {
         return None;
     }
-    let transform_symbol = transforms.iter().next().copied()?;
+    let transform_symbol = link.transform_symbol;
+    let mut index_evidence = context.origins.evidence(first, link.index?)?;
+    for link in links {
+        if link.provider_symbol != Some(provider.provider_symbol)
+            || link.transform_symbol != transform_symbol
+        {
+            return None;
+        }
+        index_evidence = index_evidence.combine(context.origins.evidence(first, link.index?)?);
+    }
     let transform_fn = context.functions.iter().find(|function| {
         function.symbol == transform_symbol
+            && function.ordinary_callable
             && function.span.start < decoder.span.start
             && function.owner_scope == decoder.owner_scope
             && context
@@ -487,6 +520,7 @@ fn discover_decoder_candidate(
         declaration_start,
         scope_start,
         scope_end,
+        index_evidence,
     })
 }
 
@@ -676,6 +710,7 @@ impl Base91IterationPlan {
                     declaration_start: decoder.declaration_start,
                     replacements: count,
                     iteration,
+                    index_evidence: decoder.index_evidence,
                 })
             })
             .collect();
@@ -723,8 +758,26 @@ fn base91_collect_iteration_proofs(
     budget.checkpoint()?;
     let arrays = conditional_constant_tables(program, scoping, &facts);
     let recognition = kernel::recognize(program, scoping, &arrays);
+    let array_uses = ArrayUseInventory::collect(program);
+    let rest_symbols = function_collector
+        .functions
+        .iter()
+        .filter_map(|function| match function.first_argument {
+            Some(kernel::FirstArgument::Rest(symbol)) => Some(symbol),
+            _ => None,
+        })
+        .collect();
+    let origins = kernel::ArgumentOrigins::analyze(
+        program,
+        scoping,
+        &facts,
+        &arrays,
+        &array_uses,
+        &rest_symbols,
+    );
     let mut wrapper_collector = WrapperLinkCollector {
         scoping,
+        origins: &origins,
         links: Vec::new(),
     };
     wrapper_collector.visit_program(program);
@@ -740,6 +793,7 @@ fn base91_collect_iteration_proofs(
         wrapper_links: &wrapper_collector.links,
         string_values: &strings.values,
         recognition: &recognition,
+        origins: &origins,
     };
     let assignments = provider_collector
         .providers
@@ -748,7 +802,6 @@ fn base91_collect_iteration_proofs(
         .collect();
     let discarded = collect_discarded_values(program, scoping, &facts, &assignments);
     let completion_regions = collect_completion_regions(program, &discarded);
-    let array_uses = ArrayUseInventory::collect(program);
     let decoders = discover_decoders(
         &discovery,
         &provider_collector.providers,
@@ -1337,6 +1390,54 @@ mod tests {
                 !recovered.transforms.contains_key("base91_decoder_call"),
                 "{}",
                 recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_provider_index_must_derive_from_the_first_argument() -> Result<(), BudgetExceeded> {
+        for declaration in [
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "function decode(...args){args.length=1;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args[1]=7;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{}",
+                recovered.source
+            );
+        }
+        for declaration in [
+            "function decode(i){if(typeof i==='number')return transform(a[0]);}",
+            "function decode(i){if(typeof i==='number')return transform(a[i+1]);}",
+            "function decode(i){if(typeof i==='number')return transform(a[i])+transform('other');}",
+            "function decode(i){if(typeof i==='number')return transform(a[i])+transform(a[0],effect());}",
+            "function decode(i,j){if(typeof i==='number')return transform(a[j]);}",
+            "function decode(i){i=0;if(typeof i==='number')return transform(a[i]);}",
+            "function decode(i,j=effect()){if(typeof i==='number')return transform(a[i]);}",
+            "async function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "function* decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "function decode(...args){if(typeof args[0]==='number')return transform(a[args[1]]);}",
+            "function decode(...args){args[0]=0;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args.length=0;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){mutate(args);if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args.shift();if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){delete args[0];if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args[key]=0;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{declaration}"
             );
         }
         Ok(())

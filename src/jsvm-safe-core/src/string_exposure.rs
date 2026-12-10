@@ -114,6 +114,27 @@ impl ArrayUseInventory {
                 })
     }
 
+    /// The rest array may have explicit index-zero-preserving writes,
+    /// but no receiver calls, escapes, unclassified writes or rebinding.
+    pub(super) fn confines_rest_slot(
+        &self,
+        scoping: &Scoping,
+        symbol: SymbolId,
+        admitted_writes: &HashSet<ReferenceId>,
+    ) -> bool {
+        scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .all(|&reference| {
+                let info = scoping.get_reference(reference);
+                !info.is_write()
+                    && !self.receiver_escapes.contains(&reference)
+                    && (self.confined_read(scoping, reference).is_some()
+                        || (info.flags().is_member_write_target()
+                            && admitted_writes.contains(&reference)))
+            })
+    }
+
     fn record_receiver_escape(&mut self, callee: &Expression<'_>) {
         let callee = callee.without_parentheses();
         let member = if let Expression::ChainExpression(chain) = callee {
@@ -145,6 +166,25 @@ impl<'a> Visit<'a> for ArrayUseInventory {
             );
         }
         walk::walk_computed_member_expression(self, member);
+    }
+
+    fn visit_static_member_expression(
+        &mut self,
+        member: &oxc_ast::ast::StaticMemberExpression<'a>,
+    ) {
+        if let Expression::Identifier(identifier) = member.object.without_parentheses()
+            && let Some(reference) = identifier.reference_id.get()
+        {
+            self.references.insert(
+                reference,
+                ArrayReadSite {
+                    member_span: member.span,
+                    index: None,
+                    optional: member.optional,
+                },
+            );
+        }
+        walk::walk_static_member_expression(self, member);
     }
 
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
