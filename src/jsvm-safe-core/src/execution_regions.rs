@@ -152,13 +152,68 @@ pub fn collect_completion_regions(
 /// reachable binding value. A self-installing empty helper may additionally
 /// change its own binding, but neither the original nor replacement observes
 /// or retains any argument.
-struct ArgumentSinks<'s> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkResolution {
+    Resolved,
+    ConditionalWith,
+}
+
+pub struct ArgumentSinks<'s> {
     scoping: &'s Scoping,
     facts: &'s BindingFacts,
     symbols: HashSet<SymbolId>,
 }
 
 impl ArgumentSinks<'_> {
+    pub(super) fn analyze<'s>(
+        program: &Program<'_>,
+        scoping: &'s Scoping,
+        facts: &'s BindingFacts,
+    ) -> ArgumentSinks<'s> {
+        let mut sinks = ArgumentSinks {
+            scoping,
+            facts,
+            symbols: HashSet::new(),
+        };
+        sinks.visit_program(program);
+        sinks
+    }
+
+    /// The lexical candidate is available to conditional models only.
+    /// Strict discarded-value proofs must require a resolved call.
+    pub(super) fn resolution(&self, call: &CallExpression<'_>) -> Option<SinkResolution> {
+        if call.optional || call.arguments.iter().any(oxc_ast::ast::Argument::is_spread) {
+            return None;
+        }
+        let callee = call.callee.without_parentheses();
+        if immediate_empty_function(callee) {
+            return Some(SinkResolution::Resolved);
+        }
+        let Expression::Identifier(identifier) = callee else {
+            return None;
+        };
+        let reference = identifier.reference_id.get()?;
+        if self
+            .facts
+            .resolved_symbol(self.scoping, reference)
+            .is_some_and(|symbol| self.symbols.contains(&symbol))
+        {
+            return Some(SinkResolution::Resolved);
+        }
+        let reference = self.scoping.get_reference(reference);
+        if reference
+            .symbol_id()
+            .is_some_and(|symbol| self.symbols.contains(&symbol))
+            && self
+                .scoping
+                .scope_ancestors(reference.scope_id())
+                .any(|scope| self.scoping.scope_flags(scope).is_with())
+        {
+            return Some(SinkResolution::ConditionalWith);
+        }
+        None
+    }
+
     fn prove(&self, function: &Function<'_>) -> Option<SymbolId> {
         if function.r#type != FunctionType::FunctionDeclaration
             || function.r#async
@@ -222,9 +277,7 @@ impl<'a> Visit<'a> for ArgumentSinks<'_> {
 }
 
 struct DiscardedValues<'s> {
-    scoping: &'s Scoping,
-    facts: &'s BindingFacts,
-    sinks: HashSet<SymbolId>,
+    sinks: &'s ArgumentSinks<'s>,
     discarded_roots: HashSet<Span>,
     wanted: &'s HashSet<Span>,
     discarded: HashSet<Span>,
@@ -242,24 +295,6 @@ impl DiscardedValues<'_> {
             }
         }
     }
-
-    fn discards_arguments(&self, call: &CallExpression<'_>) -> bool {
-        if call.optional || call.arguments.iter().any(oxc_ast::ast::Argument::is_spread) {
-            return false;
-        }
-        let callee = call.callee.without_parentheses();
-        if immediate_empty_function(callee) {
-            return true;
-        }
-        let Expression::Identifier(identifier) = callee else {
-            return false;
-        };
-        identifier
-            .reference_id
-            .get()
-            .and_then(|reference| self.facts.resolved_symbol(self.scoping, reference))
-            .is_some_and(|symbol| self.sinks.contains(&symbol))
-    }
 }
 
 impl<'a> Visit<'a> for DiscardedValues<'_> {
@@ -271,7 +306,7 @@ impl<'a> Visit<'a> for DiscardedValues<'_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.discards_arguments(call) {
+        if self.sinks.resolution(call) == Some(SinkResolution::Resolved) {
             for argument in &call.arguments {
                 if let Some(expression) = argument.as_expression() {
                     self.discard(expression);
@@ -288,16 +323,9 @@ pub fn collect_discarded_values(
     facts: &BindingFacts,
     wanted: &HashSet<Span>,
 ) -> HashSet<Span> {
-    let mut sinks = ArgumentSinks {
-        scoping,
-        facts,
-        symbols: HashSet::new(),
-    };
-    sinks.visit_program(program);
+    let sinks = ArgumentSinks::analyze(program, scoping, facts);
     let mut values = DiscardedValues {
-        scoping,
-        facts,
-        sinks: sinks.symbols,
+        sinks: &sinks,
         discarded_roots: discarded_value_roots(program),
         wanted,
         discarded: HashSet::new(),

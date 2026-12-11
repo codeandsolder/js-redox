@@ -10,6 +10,7 @@ mod final_byte;
 mod initialization;
 mod input;
 mod lookup;
+mod schedule;
 mod source_origin;
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
 pub use input::InputEvidence;
@@ -17,13 +18,13 @@ use input::InputLoop;
 
 use lookup::{AlphabetAssignments, LookupAssignments, ReceiverAliases};
 
-use crate::numeric::exact_i64;
 use crate::value_eval::{Value, canonical_array_index, eval_with_resolver};
+use crate::{execution_regions::ArgumentSinks, numeric::exact_i64};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BinaryExpression,
-    CallExpression, ComputedMemberExpression, ConditionalExpression, DoWhileStatement, Expression,
-    ForOfStatement, ForStatement, Function, IdentifierReference, IfStatement, ReturnStatement,
-    Statement, StaticMemberExpression, UnaryExpression, VariableDeclarator, WhileStatement,
+    CallExpression, ComputedMemberExpression, ConditionalExpression, Expression, ForOfStatement,
+    ForStatement, Function, IdentifierReference, IfStatement, ReturnStatement, Statement,
+    StaticMemberExpression, UnaryExpression,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -536,23 +537,8 @@ fn target_witness(
     Some(vec![(role, constants.target(&assignment.left)?)])
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Operation {
-    InvalidDigitGuard,
-    FirstDigit,
-    Pair,
-    Pack,
-    Width,
-    Emit,
-    Shift,
-    Decrement,
-    Drain,
-    Reset,
-}
-
 struct Kernel<'s> {
     constants: Constants<'s>,
-    operations: HashSet<Operation>,
     witnesses: Vec<Witness>,
     lookups: LookupAssignments,
     aliases: &'s ReceiverAliases,
@@ -561,30 +547,10 @@ struct Kernel<'s> {
 impl Kernel<'_> {
     fn observe(
         &mut self,
-        operation: Operation,
         check: impl FnOnce(&mut Constants<'_>) -> Option<Vec<Witness>>,
-    ) {
-        if self.operations.contains(&operation) {
-            return;
-        }
-        // A failed alternative must not restrict the accepted witnesses.
-        let mut constants = self.constants.clone();
-        if let Some(witnesses) = check(&mut constants) {
-            self.constants = constants;
-            self.operations.insert(operation);
-            self.witnesses.extend(witnesses);
-        }
-    }
-
-    fn drain_test(&mut self, test: &Expression<'_>) {
-        if let Some(test) = binary(test, ">") {
-            self.observe(Operation::Drain, |constants| {
-                if !constants.require(&test.right, 7) {
-                    return None;
-                }
-                Some(vec![(StateRole::BitCount, constants.place(&test.left)?)])
-            });
-        }
+    ) -> Option<()> {
+        self.witnesses.extend(check(&mut self.constants)?);
+        Some(())
     }
 
     fn state_identities(&self) -> Option<HashMap<StateRole, ResolvedPlace>> {
@@ -610,23 +576,9 @@ impl Kernel<'_> {
         alphabets: &AlphabetAssignments,
         input_loop: &InputLoop<'_, '_>,
         input_span: Span,
+        order: EvidenceStrength,
     ) -> Option<KernelMatch> {
-        if !self.constants.unique()
-            || ![
-                Operation::InvalidDigitGuard,
-                Operation::FirstDigit,
-                Operation::Pair,
-                Operation::Pack,
-                Operation::Width,
-                Operation::Emit,
-                Operation::Shift,
-                Operation::Decrement,
-                Operation::Drain,
-                Operation::Reset,
-            ]
-            .iter()
-            .all(|operation| self.operations.contains(operation))
-        {
+        if !self.constants.unique() {
             return None;
         }
         let states = self.state_identities()?;
@@ -641,131 +593,8 @@ impl Kernel<'_> {
             evidence,
             states,
             input_span,
+            order,
         })
-    }
-}
-
-impl<'a> Visit<'a> for Kernel<'_> {
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.constants.budget.poll(1) {
-            walk::walk_expression(self, expression);
-        }
-    }
-
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if self.constants.budget.poll(1) {
-            walk::walk_statement(self, statement);
-        }
-    }
-
-    // Operations in a deferred function are not operations of this loop.
-    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
-    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
-
-    fn visit_for_statement(&mut self, _: &ForStatement<'a>) {}
-    fn visit_for_of_statement(&mut self, _: &ForOfStatement<'a>) {}
-
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let [argument] = call.arguments.as_slice()
-            && let Some(argument) = argument.as_expression()
-            && method(call, "push")
-        {
-            self.observe(Operation::Emit, |constants| {
-                Some(vec![
-                    (
-                        StateRole::Accumulator,
-                        masked_place(constants, argument, 255)?,
-                    ),
-                    (
-                        StateRole::Output,
-                        constants.place(
-                            call.callee
-                                .without_parentheses()
-                                .as_member_expression()?
-                                .object(),
-                        )?,
-                    ),
-                ])
-            });
-        }
-        walk::walk_call_expression(self, call);
-    }
-
-    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        match assignment.operator.as_str() {
-            "+=" => {
-                if let Some(product) = binary(&assignment.right, "*") {
-                    self.observe(Operation::Pair, |constants| {
-                        if !constants.require(&product.right, 91) {
-                            return None;
-                        }
-                        Some(vec![
-                            (StateRole::Pending, constants.target(&assignment.left)?),
-                            (StateRole::Digit, constants.place(&product.left)?),
-                        ])
-                    });
-                }
-                if let Expression::ConditionalExpression(conditional) =
-                    assignment.right.without_parentheses()
-                {
-                    self.observe(Operation::Width, |constants| {
-                        width_witness(constants, assignment, conditional)
-                    });
-                }
-            }
-            "|=" => {
-                if let Some(shift) = binary(&assignment.right, "<<") {
-                    self.observe(Operation::Pack, |constants| {
-                        Some(vec![
-                            (StateRole::Accumulator, constants.target(&assignment.left)?),
-                            (StateRole::Pending, constants.place(&shift.left)?),
-                            (StateRole::BitCount, constants.place(&shift.right)?),
-                        ])
-                    });
-                }
-            }
-            ">>=" => self.observe(Operation::Shift, |constants| {
-                target_witness(constants, assignment, 8, StateRole::Accumulator)
-            }),
-            "-=" => self.observe(Operation::Decrement, |constants| {
-                target_witness(constants, assignment, 8, StateRole::BitCount)
-            }),
-            "=" => {
-                self.lookups
-                    .assignment(&self.constants, self.aliases, assignment);
-                self.observe(Operation::Reset, |constants| {
-                    target_witness(constants, assignment, -1, StateRole::Pending)
-                });
-            }
-            _ => {}
-        }
-        walk::walk_assignment_expression(self, assignment);
-    }
-
-    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        self.lookups
-            .declaration(&self.constants, self.aliases, declarator);
-        walk::walk_variable_declarator(self, declarator);
-    }
-
-    fn visit_if_statement(&mut self, statement: &IfStatement<'a>) {
-        self.observe(Operation::InvalidDigitGuard, |constants| {
-            invalid_digit_guard(constants, statement)
-        });
-        self.observe(Operation::FirstDigit, |constants| {
-            first_digit_witness(constants, statement)
-        });
-        walk::walk_if_statement(self, statement);
-    }
-
-    fn visit_while_statement(&mut self, statement: &WhileStatement<'a>) {
-        self.drain_test(&statement.test);
-        walk::walk_while_statement(self, statement);
-    }
-
-    fn visit_do_while_statement(&mut self, statement: &DoWhileStatement<'a>) {
-        self.drain_test(&statement.test);
-        walk::walk_do_while_statement(self, statement);
     }
 }
 
@@ -784,12 +613,14 @@ pub(super) struct KernelEvidence {
     pub initialization: EvidenceStrength,
     pub source_origin: EvidenceStrength,
     pub transform_argument: IndexEvidence,
+    pub order: EvidenceStrength,
 }
 
 struct KernelMatch {
     evidence: lookup::LookupMatch,
     states: HashMap<StateRole, ResolvedPlace>,
     input_span: Span,
+    order: EvidenceStrength,
 }
 
 #[derive(Default)]
@@ -824,6 +655,7 @@ impl Recognition {
                     return;
                 }
                 previous.lookup = previous.lookup.combine(evidence.lookup);
+                previous.order = previous.order.combine(evidence.order);
                 previous.input = previous.input.combine(evidence.input);
                 previous.initialization = previous.initialization.combine(evidence.initialization);
                 previous.final_emission = previous.final_emission.combine(evidence.final_emission);
@@ -840,6 +672,7 @@ struct Collector<'s> {
     constants: Constants<'s>,
     facts: &'s crate::BindingFacts,
     origins: &'s ArgumentOrigins<'s>,
+    sinks: ArgumentSinks<'s>,
     aliases: ReceiverAliases,
     alphabets: AlphabetAssignments,
     frames: Vec<FunctionEvidence>,
@@ -862,13 +695,14 @@ impl Collector<'_> {
         }
         let mut kernel = Kernel {
             constants: self.constants.clone(),
-            operations: HashSet::new(),
             witnesses: Vec::new(),
             lookups: LookupAssignments::default(),
             aliases: &self.aliases,
         };
-        kernel.visit_statement(body);
-        if let Some(evidence) = kernel.evidence(&self.alphabets, input_loop, input_span)
+        let Some(order) = schedule::recognize(&mut kernel, &self.sinks, body) else {
+            return;
+        };
+        if let Some(evidence) = kernel.evidence(&self.alphabets, input_loop, input_span, order)
             && let Some(frame) = self.frames.last_mut()
         {
             frame.kernel = Some(evidence);
@@ -935,6 +769,7 @@ impl Collector<'_> {
                 initialization,
                 source_origin,
                 transform_argument,
+                order: kernel.order,
             };
             self.recognition.insert_transform(symbol, evidence);
         }
@@ -1048,6 +883,7 @@ pub(super) fn recognize(
         constants,
         facts,
         origins,
+        sinks: ArgumentSinks::analyze(program, scoping, facts),
         frames: Vec::new(),
         recognition: Recognition::default(),
     };
