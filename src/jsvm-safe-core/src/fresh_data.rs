@@ -39,6 +39,7 @@ mod flow;
 mod heap;
 mod iterators;
 mod loops;
+mod opaque_regions;
 mod origins;
 mod parameters;
 mod patterns;
@@ -460,6 +461,7 @@ struct Analyzer<'c, 'ast> {
     strict_execution: Option<bool>,
     execution_owner: Option<ScopeId>,
     opaque_binding_owners: HashMap<SymbolId, Option<ScopeId>>,
+    opaque_region_writes: HashMap<Span, std::rc::Rc<opaque_regions::RegionWrites>>,
     activation_depth: usize,
     activation_fuel: usize,
     reads: FreshDataReads,
@@ -494,6 +496,7 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             strict_execution: None,
             execution_owner: None,
             opaque_binding_owners: HashMap::new(),
+            opaque_region_writes: HashMap::new(),
             activation_depth: 0,
             activation_fuel: 0,
             reads: FreshDataReads::default(),
@@ -1942,10 +1945,7 @@ impl Analyzer<'_, '_> {
                 self.allocate_callable(function.scope_id.get(), environment)
             }
             _ => eval(expression).map_or_else(
-                || {
-                    self.unobserved(expression.span());
-                    self.barrier(environment)
-                },
+                || self.opaque_expression_effect(expression, environment),
                 |value| Evaluation::primitive(value, true),
             ),
         }
@@ -3664,6 +3664,68 @@ mod tests {
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         Ok(())
+    }
+
+    #[test]
+    fn opaque_source_regions_preserve_only_unwritten_private_cells() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            (
+                "function f(n){let x=2;x=7;while(n--){unknown();}let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){let x=9;unknown(x);}let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;try{while(n--){unknown();}}catch(e){let r=[x*3];return r[0];}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){x=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){var x=2;x=7;while(n--){var x=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){({a:x}=unknown());}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;for(x of n){}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){unknown(()=>{x=9});}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){eval('x=9');}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(x,n){x=7;while(n--){arguments[0]=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;with(n){x=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;unknownTag`value`;let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;unknownTag`value ${x=9}`;let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;class C {static {x=9;}}let r=[x*3];return r[0];}",
+                &[],
+            ),
+        ])
     }
 
     #[test]

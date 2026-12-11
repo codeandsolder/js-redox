@@ -852,6 +852,71 @@ mod tests {
             None,
         ),
         (
+            "opaque-region-loop-private-cell",
+            "function f(n){let x=2;x=7;while(n--){emit('loop',n);}return x*3;}emit('result',f(choice?2:0));",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-shadowed-cell",
+            "function f(n){let x=2;x=7;while(n--){let x=9;emit('loop',x);}return x*3;}emit('result',f(choice?2:0));",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-exception-private-cell",
+            "function f(n){let x=2;x=7;try{while(n--){throw 1;}}catch(e){return x*3;}return 0;}emit('result',f(choice?1:0));",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-written-cell",
+            "function f(n){let x=2;x=7;while(n--){x=9;}return x*3;}emit('result',f(choice?2:0));",
+            None,
+        ),
+        (
+            "opaque-region-hoisted-reinitializer",
+            "function f(n){var x=2;x=7;while(n--){var x=9;}return x*3;}emit('result',f(choice?2:0));",
+            None,
+        ),
+        (
+            "opaque-region-destructuring-target",
+            "function f(n){let x=2;x=7;while(n--){({a:x}={a:9});}return x*3;}emit('result',f(choice?2:0));",
+            None,
+        ),
+        (
+            "opaque-region-iteration-target",
+            "function f(a){let x=2;x=7;for(x of a){}return x*3;}emit('result',f(choice?[9]:[]));",
+            None,
+        ),
+        (
+            "opaque-region-mapped-parameter",
+            "function f(x,n){x=7;while(n--){arguments[0]=9;}return x*3;}emit('result',f(2,choice?1:0));",
+            None,
+        ),
+        (
+            "opaque-region-with-target",
+            "function f(o){let x=2;x=7;with(o){x=9;}return x*3;}emit('result',f(choice?{x:0}:{}));",
+            None,
+        ),
+        (
+            "opaque-region-template-substitution",
+            "function f(){let x=2;x=7;String.raw`a${x=9}`;return x*3;}emit('result',f());",
+            None,
+        ),
+        (
+            "opaque-region-tagged-template",
+            "function f(){let x=2;x=7;String.raw`a`;return x*3;}emit('result',f());",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-class-static-write",
+            "function f(){let x=2;x=7;class C{static{x=9;}}return x*3;}emit('result',f());",
+            None,
+        ),
+        (
+            "opaque-region-catch-var-alias",
+            "function f(n){try{throw 7;}catch(x){while(n--){var x=9;}return x*3;}}emit('result',f(choice?1:0));",
+            None,
+        ),
+        (
             "opaque-exception-private-prefix",
             "function f(){let x=2;x=7;try{JSON.parse('bad');x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
             Some("x*3"),

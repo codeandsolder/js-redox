@@ -298,8 +298,7 @@ impl Analyzer<'_, '_> {
         statement: &Statement<'_>,
         environment: &mut Environment,
     ) -> Flow {
-        self.unobserved(statement.span());
-        self.invalidate(environment);
+        self.opaque_statement_effect(statement, environment);
         Flow::opaque(unmodeled_transfer(statement))
     }
 
