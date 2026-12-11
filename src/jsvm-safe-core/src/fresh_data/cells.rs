@@ -144,24 +144,38 @@ impl CellStore {
             return Ok(false);
         }
         charge(budget, self.instances.capacity())?;
-        for (id, cells) in self.instances.iter() {
-            let Some(previous) = other.instances.get(id) else {
+        for &id in self.instances.keys() {
+            if !other.instances.contains_key(&id) || !self.same_instance(other, id, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn same_instance(
+        &self,
+        other: &Self,
+        id: InstanceId,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        let (left, right) = match (self.instances.get(&id), other.instances.get(&id)) {
+            (Some(left), Some(right)) => (left, right),
+            (Some(cells), None) | (None, Some(cells)) => return Ok(cells.is_empty()),
+            (None, None) => return Ok(true),
+        };
+        if Rc::ptr_eq(left, right) {
+            return Ok(true);
+        }
+        if left.len() != right.len() {
+            return Ok(false);
+        }
+        charge(budget, left.capacity())?;
+        for (key, value) in left.iter() {
+            let Some(old) = right.get(key) else {
                 return Ok(false);
             };
-            if Rc::ptr_eq(cells, previous) {
-                continue;
-            }
-            if cells.len() != previous.len() {
+            if !value.same_fact(old, budget)? {
                 return Ok(false);
-            }
-            charge(budget, cells.capacity())?;
-            for (key, value) in cells.iter() {
-                let Some(old) = previous.get(key) else {
-                    return Ok(false);
-                };
-                if !value.same_fact(old, budget)? {
-                    return Ok(false);
-                }
             }
         }
         Ok(true)

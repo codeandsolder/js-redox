@@ -48,6 +48,42 @@ fn expose_static_strings(
 }
 
 #[test]
+fn exception_dispatcher_stalled_abstract_continuations_are_bounded_by_live_state() {
+    // The unknown calls may either return or throw. Abstract execution
+    // eventually loses the precise state number, but each catch still
+    // creates a fresh lexical scope and the ordinary path can continue.
+    // These retired scopes must not force thousands of speculative passes.
+    let source = r#"
+        function dispatcher() {
+            let state = 1, mode = 0, pending;
+            for (;;) try {
+                if (state == 9) break;
+                else if (state == 1) { probe(); state = 2; }
+                else if (state == 2) { state = choose() ? 3 : 4; }
+                else if (state == 3) { mode = 1; probe(); state = 9; }
+                else if (state == 4) { probe(); state = 9; }
+                else if (state == 5) { throw mode = 0, pending; }
+            } catch (error) {
+                let stamp = 7;
+                if (mode == 0) throw error;
+                if (mode == 1) { pending = error; state = 5; }
+                stamp;
+            }
+        }
+        function witness() { let x = 7; return x * 3; }
+    "#;
+    let budget = WorkBudget::new(
+        "exception-dispatch-stall",
+        work_budget::BudgetLimits::work(500_000),
+    );
+    let output = deobfuscate_budgeted(source, 16, &budget)
+        .unwrap_or_else(|error| panic!("stalled loop exhausted the budget: {error}"))
+        .unwrap_or_else(|error| panic!("valid source rejected: {error}"));
+    assert!(output.outcome.is_fixed_point());
+    assert!(!output.source.contains("x * 3"));
+}
+
+#[test]
 fn exception_dispatcher_composes_guarded_numeric_state_suffix() {
     let source = r#"
             function f(select, log) {

@@ -1,9 +1,11 @@
 //! Shared bounded loop execution and target-aware completion accumulation.
 use super::{
     Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
+    cells::InstanceId,
     flow::{CompletionValue, Flow, Path, Transfer},
-    heap::EnumerationPlan,
+    heap::{AllocationId, EnumerationPlan, charge},
     iterators::{IteratorPath, IteratorRecord},
+    scope_instances::ScopeInstances,
 };
 use oxc_ast::ast::{
     DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
@@ -72,30 +74,69 @@ impl<'a, 'ast> Loop<'a, 'ast> {
 /// termination or divergence.
 struct ProgressProbe {
     checkpoint: Environment,
+    roots: Vec<InstanceId>,
+    entry: AllocationId,
     interval: usize,
     elapsed: usize,
 }
 
 impl ProgressProbe {
-    fn new(environment: &Environment) -> Self {
-        Self {
+    fn new(
+        environment: &Environment,
+        scopes: &ScopeInstances,
+        entry: AllocationId,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        Ok(Self {
             checkpoint: environment.clone(),
+            roots: Self::roots(scopes, budget)?,
+            entry,
             interval: 1,
             elapsed: 0,
-        }
+        })
+    }
+
+    fn roots(
+        scopes: &ScopeInstances,
+        budget: &WorkBudget,
+    ) -> Result<Vec<InstanceId>, BudgetExceeded> {
+        let mut roots = scopes.roots().collect::<Vec<_>>();
+        charge(
+            budget,
+            roots.len().saturating_mul(
+                usize::try_from(roots.len().bit_width())
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1),
+            ),
+        )?;
+        roots.sort_unstable();
+        Ok(roots)
     }
 
     fn stalled(
         &mut self,
         environment: &Environment,
+        scopes: &ScopeInstances,
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
         if self.checkpoint.same_reaching_state(environment, budget)? {
             return Ok(true);
         }
+        let roots = Self::roots(scopes, budget)?;
+        // A lexical for-loop can create a genuinely distinct active
+        // iteration environment. Do not equate its identity with the
+        // checkpoint's, or overlook references capturing the older cell.
+        if roots == self.roots
+            && self
+                .checkpoint
+                .same_live_loop_state(environment, &roots, self.entry, budget)?
+        {
+            return Ok(true);
+        }
         self.elapsed += 1;
         if self.elapsed == self.interval {
             self.checkpoint = environment.clone();
+            self.roots = roots;
             self.interval = self.interval.saturating_mul(2);
             self.elapsed = 0;
         }
@@ -476,7 +517,12 @@ impl Analyzer<'_, '_> {
         // An apparently endless loop may leave through a callee's throw.
         // Progress detection and shared fuel bound speculation instead.
         let mut run = LoopRun::new();
-        let mut progress = ProgressProbe::new(environment);
+        let mut progress = self.heap_result(ProgressProbe::new(
+            environment,
+            &self.scope_instances,
+            self.next_identity,
+            self.budget,
+        ))?;
         while run.flow.normal.is_some() {
             self.consume_iteration()?;
             if !matches!(node, Loop::DoWhile(_)) {
@@ -520,7 +566,11 @@ impl Analyzer<'_, '_> {
                 }
             }
             if !self.collect_heap(environment)
-                || self.heap_result(progress.stalled(environment, self.budget))?
+                || self.heap_result(progress.stalled(
+                    environment,
+                    &self.scope_instances,
+                    self.budget,
+                ))?
             {
                 return None;
             }
