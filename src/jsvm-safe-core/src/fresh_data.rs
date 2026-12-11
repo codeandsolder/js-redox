@@ -42,6 +42,7 @@ mod loops;
 mod origins;
 mod parameters;
 mod patterns;
+mod predicates;
 mod scope_instances;
 mod sequences;
 mod statements;
@@ -1579,9 +1580,8 @@ impl Analyzer<'_, '_> {
             }
             None => {
                 let first_new = self.next_identity;
-                let cell = self.direct_read_cell(&logical.left);
-                let Some((skip, bypass)) = self.split_logical(
-                    cell,
+                let Some((skip, bypass)) = self.split_expression_logical(
+                    &logical.left,
                     left.fact.as_ref(),
                     logical.operator.as_str(),
                     environment,
@@ -1621,8 +1621,8 @@ impl Analyzer<'_, '_> {
             return result;
         }
         let first_new = self.next_identity;
-        let cell = self.direct_read_cell(&conditional.test);
-        let Some((mut other, _)) = self.split_logical(cell, test.fact.as_ref(), "&&", environment)
+        let Some((mut other, _)) =
+            self.split_expression_logical(&conditional.test, test.fact.as_ref(), "&&", environment)
         else {
             return self.barrier(environment);
         };
