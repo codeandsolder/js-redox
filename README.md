@@ -23,32 +23,41 @@ The Rust side is one Cargo workspace with five crates: `jsvm-safe-core`, `jsvm-l
 
 ```sh
 cargo fmt --all -- --check
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 Workspace lints additionally deny unsafe code and Clippy's `unwrap_used`, `expect_used`, `panic`, `todo`, and `unimplemented` classes across every member and target. Detector mismatches are expected to fail closed instead of terminating analysis.
 
-For normal executable builds, use the project helper rather than raw `cargo`:
+Use the managed site `cargo` command (with the workspace's pinned `rust-toolchain.toml`), which executes through the mandatory sccache runtime. Build or run only the tools needed; ordinary builds retain leased intermediates rather than publishing a second target tree:
 
 ```sh
-scripts/build-jsvm-lift.sh
+cargo build --locked -p jsvm-lift -p wasm-redox --bins
+cargo run --locked -p jsvm-lift --bin deobfuscate-safe -- --help
 ```
 
-It uses the machine-pinned Rust 1.100 toolchain, requires the distributed sccache build path, derives build parallelism from live farm capacity, and publishes durable executables under `.cargo-target-nodebug/`. The helper builds the scanner/tooling plus `sourcemaps`, `wasm-redox`, and the `fresh-eval` proof helper, and asks Cargo for the workspace target directory rather than assuming a member-local `target/` layout.
+When native host execution is actually required, explicitly materialize an invocation-owned bundle in a **new** directory and use the managed artifact runner:
+
+```sh
+cargo --destination-artifacts "$HOME/build/js-redox-native" build --locked -p jsvm-lift --bin capture-project
+sccache --cargo-destination-list "$HOME/build/js-redox-native"
+sccache --cargo-destination-exec "$HOME/build/js-redox-native" 0 --host -- capture.har work/capture-project
+```
+
+Use the listed artifact index, and delete the bundle once finished. Do not copy compiler outputs into a second workspace target directory or invoke the raw rustup Cargo binary.
 
 ### Deep lazy-cell handler provenance (on demand)
 
 For source files whose structural scan reports a lazy-registry indirect-call candidate, run the separate Rust proof pass on the **exact original or recovered child bytes**:
 
 ```sh
-.cargo-target-nodebug/debug/lazy-cell-explain path/to/embedded-child.js \
+cargo run --locked -p jsvm-lift --bin lazy-cell-explain -- path/to/embedded-child.js \
   --output work/lazy-cell-explained
 ```
 
-The static-entrypoints command accepts an imported browser capture project and constructs the *initial* HTML script-root graph from captured document markup, including script ordinals, parser-blocking/deferred/async/module classification, first base href and exact candidate captured source bodies matched by URL and SHA-256. For each captured executable script it also builds a reusable source-local direct-call graph from AST-resolved lexical function bindings and immediately invoked function literals, retaining unresolved dynamic calls and possible rather than actual top-level reachability. It never assumes script completion order from HTML ordinals or turns callback arguments into executed calls. Usage: cargo +1.100.0 run --locked -p jsvm-lift --bin static-entrypoints -- path/to/capture-project --output path/to/report.json. The same command composes existing source-index and contextual JS-reference/import-map artifacts to traverse static ESM imports and re-exports across captured modules, retaining all same-URL response versions as candidates and dynamic imports as untraversed candidate edges. JS reference spans are bound to the *formatted* source SHA rather than incorrectly used as original raw script positions. Both SHA identities are reverified, and every traversed imported source is independently checked against its original capture-manifest body SHA and URL. When V8 precise coverage artifacts exist, the same report also joins exact captured HTML script bytes to counter-positive runtime script IDs, CDP sessions, execution contexts and correlated URLs. Positive source bytes do not establish which HTML tag ran or which function/call executed; V8 coverage offsets are UTF-16 and are never silently applied to original/analyzed UTF-8 source-byte spans. The output schema is intentionally v3. It does not prove import-map timing, selected response versions, or runtime dispatch; source-condition-dependent execution is a separate proof stage.
+The static-entrypoints command accepts an imported browser capture project and constructs the *initial* HTML script-root graph from captured document markup, including script ordinals, parser-blocking/deferred/async/module classification, first base href and exact candidate captured source bodies matched by URL and SHA-256. For each captured executable script it also builds a reusable source-local direct-call graph from AST-resolved lexical function bindings and immediately invoked function literals, retaining unresolved dynamic calls and possible rather than actual top-level reachability. It never assumes script completion order from HTML ordinals or turns callback arguments into executed calls. Usage: cargo run --locked -p jsvm-lift --bin static-entrypoints -- path/to/capture-project --output path/to/report.json. The same command composes existing source-index and contextual JS-reference/import-map artifacts to traverse static ESM imports and re-exports across captured modules, retaining all same-URL response versions as candidates and dynamic imports as untraversed candidate edges. JS reference spans are bound to the *formatted* source SHA rather than incorrectly used as original raw script positions. Both SHA identities are reverified, and every traversed imported source is independently checked against its original capture-manifest body SHA and URL. When V8 precise coverage artifacts exist, the same report also joins exact captured HTML script bytes to counter-positive runtime script IDs, CDP sessions, execution contexts and correlated URLs. Positive source bytes do not establish which HTML tag ran or which function/call executed; V8 coverage offsets are UTF-16 and are never silently applied to original/analyzed UTF-8 source-byte spans. The output schema is intentionally v3. It does not prove import-map timing, selected response versions, or runtime dispatch; source-condition-dependent execution is a separate proof stage.
 
-For any JavaScript file, the standalone source-surface command lists exact original-function byte spans when called with only a path. Add one or more --function START:END arguments to inspect calls, external references, member writes, direct eval candidates, dynamic imports, and nested lexical depth for those functions. This is an opt-in and source-independent syntactic inventory, not a runtime-effects analysis; all event offsets are SHA-256-bound to the input. Usage: cargo +1.100.0 run --locked -p jsvm-lift --bin source-surface -- path/to/code.js [--function START:END].
+For any JavaScript file, the standalone source-surface command lists exact original-function byte spans when called with only a path. Add one or more --function START:END arguments to inspect calls, external references, member writes, direct eval candidates, dynamic imports, and nested lexical depth for those functions. This is an opt-in and source-independent syntactic inventory, not a runtime-effects analysis; all event offsets are SHA-256-bound to the input. Usage: cargo run --locked -p jsvm-lift --bin source-surface -- path/to/code.js [--function START:END].
 
 The reusable function-surface API accepts multiple selected function spans and collects evidence in a single AST traversal (scaling with AST size and lexical nesting, rather than rescanning the source once per recovered handler). The singleton API delegates to the same code, with no separate semantics.
 
@@ -57,7 +66,7 @@ The analyst-facing handler project also emits a generic, source-mapped behavior 
 The separate research-grade `lazy-resolver-probe` example can derive *possible* phase values from proven prototype-method phase closures and check each exact handler capture against independently proven state-field, prototype-carrier, and resolver-index semantics. It is intentionally opt-in and keeps its output distinct from the source project:
 
 ```sh
-cargo +1.100.0 run --locked -p jsvm-lift --example lazy-resolver-probe -- \
+cargo run --locked -p jsvm-lift --example lazy-resolver-probe -- \
   path/to/embedded-child.js
 ```
 
@@ -157,7 +166,7 @@ These passes apply to ordinary JS, not a framework or specific obfuscator.
 The original source directory is not modified.
 
 ```sh
-cargo +1.100.0 run --locked -p jsvm-lift --bin deobfuscate-safe -- source-tree   path/to/original-js-tree work/readable-js-tree --max-iterations 12 --format-output
+cargo run --locked -p jsvm-lift --bin deobfuscate-safe -- source-tree   path/to/original-js-tree work/readable-js-tree --max-iterations 12 --format-output
 ```
 
 The output preserves relative source paths and contains linked README.md
@@ -176,7 +185,7 @@ reconstruction does not prove a particular browser execution.
 `corpus-eval` is the single engine-facing evaluator for pinned private/real-world JavaScript corpora. The manifest owns capture hashes and acceptance policy; the evaluator formats, safe-deobfuscates, and structurally scans each raw sample through the Rust library APIs in-process. Node is used only as an independent syntax check for generated analyst/deobfuscated source. Reference samples are hash-verified but never executed.
 
 ```sh
-cargo +1.100.0 run -p jsvm-lift --bin corpus-eval -- \
+cargo run --locked -p jsvm-lift --bin corpus-eval -- \
   path/to/manifest.json --corpus-root /path/to/private/corpus \
   --report /path/to/report.json
 ```
@@ -200,7 +209,7 @@ observed invocation explanations and provenance graph without repeating
 deobfuscation, module recovery, or VM scans:
 
 ~~~sh
-.cargo-target-nodebug/debug/trace-explain path/to/recovered-project
+cargo run --locked -p jsvm-lift --bin trace-explain -- path/to/recovered-project
 ~~~
 
 The invocation path page contains original-source AST guard matches and
@@ -319,17 +328,17 @@ Capture recovery builds the entire project in a private sibling staging director
 
 ### Capture-to-project prototype
 
-Build the Rust tools, then use the one-command driver:
+Run the one-command driver through managed Cargo:
 
 ```sh
-.cargo-target-nodebug/debug/capture-project capture.har work/capture-project
-.cargo-target-nodebug/debug/capture-project "Saved Page.html" work/saved-project
+cargo run --locked -p jsvm-lift --bin capture-project -- capture.har work/capture-project
+cargo run --locked -p jsvm-lift --bin capture-project -- "Saved Page.html" work/saved-project
 # No Chromium needed: fetch the HTML, linked scripts and module dependency graph with HTTP:
-.cargo-target-nodebug/debug/capture-project https://example.org/ work/example-site
+cargo run --locked -p jsvm-lift --bin capture-project -- https://example.org/ work/example-site
 # Tune bounded network acquisition for large sites:
-.cargo-target-nodebug/debug/capture-project https://example.org/ work/example-large --http-max-resources 512 --http-max-resource-mib 32 --http-max-total-mib 256
+cargo run --locked -p jsvm-lift --bin capture-project -- https://example.org/ work/example-large --http-max-resources 512 --http-max-resource-mib 32 --http-max-total-mib 256
 # Large captures / intentional oversubscription of content-only subprocess stages:
-.cargo-target-nodebug/debug/capture-project capture.har work/capture-project --jobs 8
+cargo run --locked -p jsvm-lift --bin capture-project -- capture.har work/capture-project --jobs 8
 ```
 
 The URL form runs an HTTP-only acquisition using a browser-like request and a cookie jar,
@@ -391,8 +400,8 @@ Deep semantic returns and runtime boundaries carry raw structured expression IR 
 After a JSON scan:
 
 ```sh
-.cargo-target-nodebug/debug/debug-utils width-consensus work/scans/taobao.jsonl
-.cargo-target-nodebug/debug/debug-utils dump-linked-bytecode work/scans/taobao.jsonl
+cargo run --locked -p jsvm-lift --bin debug-utils -- width-consensus work/scans/taobao.jsonl
+cargo run --locked -p jsvm-lift --bin debug-utils -- dump-linked-bytecode work/scans/taobao.jsonl
 ```
 
 The bytecode dumper preserves unresolved constant-decoder calls symbolically rather than inventing values.
@@ -450,7 +459,7 @@ The generated source tree can also include real lexical helper implementations f
 the full original JavaScript, without Chromium:
 
 ~~~sh
-cargo +1.100.0 run --locked -p jsvm-lift --bin deobfuscate-safe -- source-tree \
+cargo run --locked -p jsvm-lift --bin deobfuscate-safe -- source-tree \
   path/to/extracted-handlers work/readable-handlers \
   --context-source path/to/original.pretty.js \
   --max-iterations 12 --format-output
@@ -759,7 +768,7 @@ To inspect a standalone source file without reconstructing the full handler
 tree, use the focused caller-view command:
 
 ~~~sh
-cargo +1.100.0 run --locked -p jsvm-lift --bin deobfuscate-safe -- caller-views   path/to/already-formatted-original.js work/caller-views --entry-member someMethod
+cargo run --locked -p jsvm-lift --bin deobfuscate-safe -- caller-views   path/to/already-formatted-original.js work/caller-views --entry-member someMethod
 ~~~
 
 The output includes linked Markdown source excerpts and a machine-readable
@@ -795,7 +804,7 @@ To turn resolved constant selectors into **actual simplified helper bodies**,
 use the same standalone command with `--specialize`:
 
 ~~~sh
-cargo +1.100.0 run --locked -p jsvm-lift --bin deobfuscate-safe -- caller-views \
+cargo run --locked -p jsvm-lift --bin deobfuscate-safe -- caller-views \
   path/to/original.js work/caller-views --entry-member someMethod --specialize
 ~~~
 
@@ -807,7 +816,7 @@ callsite and exact-argument proofs still determine every variant. An example
 using more than one helper:
 
 ~~~sh
-cargo +1.100.0 run --locked -p jsvm-lift --bin deobfuscate-safe -- caller-views \
+cargo run --locked -p jsvm-lift --bin deobfuscate-safe -- caller-views \
   path/to/original.js work/focused-helpers --specialize \
   --only-helper da --only-helper eU
 ~~~
@@ -1086,7 +1095,7 @@ counts are in `lexical-context/context.json` under
 For example:
 
 ```
-cargo +1.100.0 run --locked -p jsvm-lift --bin deobfuscate-safe -- source-tree \
+cargo run --locked -p jsvm-lift --bin deobfuscate-safe -- source-tree \
   path/to/handlers output/tree --context-source path/to/original.js \
   --context-full-iterations 48 --context-guarded-helper mQ \
   --max-iterations 12 --format-output

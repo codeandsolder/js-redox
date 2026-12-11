@@ -1755,7 +1755,7 @@ async function main() {
     `worker CDP sessions attached: ${summary.workerCdpSessionsAttached} (${summary.workerCdpSessionsUnpausedAtAttach} already running)`,
     "",
     "Feed capture.har to the existing js-redox capture pipeline:",
-    `.cargo-target-nodebug/debug/capture-project ${path.relative(ROOT, path.join(out, "capture.har"))} work/capture-project`,
+    `cargo run --locked -p jsvm-lift --bin capture-project -- ${path.relative(ROOT, path.join(out, "capture.har"))} work/capture-project`,
     "",
   ].join("\n"));
 

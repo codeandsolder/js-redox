@@ -82,7 +82,7 @@ If the top page/context/browser target closes itself after acquisition has begun
 ## Feed into js-redox
 
 ```bash
-.cargo-target-nodebug/debug/capture-project \
+cargo run --locked -p jsvm-lift --bin capture-project -- \
   work/captures/example/capture.har \
   work/example-project
 ```
