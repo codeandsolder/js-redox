@@ -138,9 +138,14 @@ pub fn inherently_value(expr: &Expression<'_>) -> bool {
         | Expression::PrivateInExpression(_)
         | Expression::ImportMeta(_)
         | Expression::NewTarget(_) => true,
-        // Identifier, member, super, optional chain and unmodelled syntax
-        // may produce a Reference. Do not turn an indirect eval into direct
-        // eval or change the this-binding of an extracted method.
+        // A chain ending in a call produces a value on both paths:
+        // the call result, or undefined when the chain short-circuits.
+        Expression::ChainExpression(chain) => matches!(
+            chain.expression,
+            oxc_ast::ast::ChainElement::CallExpression(_)
+        ),
+        // Identifier, member, super, member-ending chains and unmodelled
+        // syntax may produce a Reference. Preserve reference consumers.
         _ => false,
     }
 }

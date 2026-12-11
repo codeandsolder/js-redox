@@ -7,11 +7,11 @@ use crate::{
     rewrite::comments::preserves_comments,
     value_eval::{
         ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
-        identical_primitive_value, inert_literal_facts, logical_evaluates_right,
-        strict_primitive_equal, template_element_value,
+        first_optional_operand, identical_primitive_value, inert_literal_facts,
+        logical_evaluates_right, strict_primitive_equal, template_element_value,
     },
 };
-use oxc_ast::ast::{Comment, Expression};
+use oxc_ast::ast::{ChainExpression, Comment, Expression};
 use oxc_span::{GetSpan, Span};
 
 enum ResultValue {
@@ -231,10 +231,27 @@ fn evaluate_conditional(
     Evaluation::opaque(expr, consequent.facts().join(alternate.facts()))
 }
 
+/// A nullish first optional operand skips the rest of the contiguous chain.
+/// Only that operand is evaluated, including all its effects and throws.
+fn short_circuited_operand(chain: &ChainExpression<'_>) -> Option<Evaluation> {
+    let operand = evaluate(first_optional_operand(chain)?);
+    (operand.facts().nullish() == Some(true)).then_some(operand)
+}
+
 fn evaluate_unary(expr: &Expression<'_>, unary: &oxc_ast::ast::UnaryExpression<'_>) -> Evaluation {
     let op = unary.operator.as_str();
-    // delete consumes a Reference rather than only its GetValue.
     if op == "delete" {
+        // A Reference may trigger DeleteBinding, a proxy trap or a property
+        // deletion. A value operand performs its original evaluation, then
+        // delete returns true; preserve every effect and abrupt completion.
+        if let Expression::ChainExpression(chain) = unary.argument.without_parentheses()
+            && let Some(operand) = short_circuited_operand(chain)
+        {
+            return Evaluation::exact(Value::Bool(true), operand.discarded());
+        }
+        if crate::trivial_loops::inherently_value(&unary.argument) {
+            return Evaluation::exact(Value::Bool(true), evaluate(&unary.argument).discarded());
+        }
         return Evaluation::opaque(expr, ResultFacts::of_type(ResultTypes::BOOLEAN));
     }
     let argument = evaluate(&unary.argument);
@@ -316,6 +333,10 @@ pub fn evaluate(expr: &Expression<'_>) -> Evaluation {
         Expression::BinaryExpression(binary) => evaluate_binary(expr, binary),
         Expression::LogicalExpression(logical) => evaluate_logical(expr, logical),
         Expression::ConditionalExpression(conditional) => evaluate_conditional(expr, conditional),
+        Expression::ChainExpression(chain) => short_circuited_operand(chain)
+            .map_or_else(unknown, |operand| {
+                Evaluation::exact(Value::Undefined, operand.discarded())
+            }),
         Expression::UnaryExpression(unary) => evaluate_unary(expr, unary),
         Expression::ArrayExpression(_)
         | Expression::ObjectExpression(_)
@@ -412,6 +433,7 @@ pub fn fold(expr: &Expression<'_>, source: &str, comments: &[Comment]) -> Option
     if !matches!(
         root,
         Expression::SequenceExpression(_)
+            | Expression::ChainExpression(_)
             | Expression::UnaryExpression(_)
             | Expression::BinaryExpression(_)
             | Expression::LogicalExpression(_)
@@ -546,6 +568,156 @@ mod tests {
             "delete-value",
             "let o={x:1};emit('result',delete (void emit('prefix', choice)?emit('dead-branch',0):o.x));emit('still',o.x);",
             Some("dead-branch"),
+        ),
+        (
+            "delete-value-guard",
+            "let o={get x(){emit('getter',choice);if(choice)throw -0;return 1;}};emit('result',delete (0,o.x)?emit('selected',7):emit('dead-branch',0));",
+            Some("dead-branch"),
+        ),
+        (
+            "delete-optional-call",
+            "let o=choice?{m(){emit('call',choice);return 1;}}:null;emit('result',delete o?.m()?emit('selected',7):emit('dead-branch',0));",
+            Some("dead-branch"),
+        ),
+        (
+            "delete-unbound-value",
+            "try{emit('result',delete (0,missingBinding)?7:emit('dead-branch',0));}catch(e){emit('caught',e.name);}",
+            Some("dead-branch"),
+        ),
+        (
+            "delete-optional-member",
+            "let o=choice?{x:1}:null;emit('result',delete o?.x?emit('yes',1):emit('no',0));emit('still',o?.x);",
+            None,
+        ),
+        (
+            "optional-member-skipped-suffix",
+            "emit('result',(void emit('base',choice))?.[emit('dead-key',0)].m(emit('dead-arg',0)));",
+            Some("dead-"),
+        ),
+        (
+            "optional-call-skipped-arguments",
+            "emit('result',(emit('base',choice),null)?.(emit('dead-arg',0)).x);",
+            Some("dead-arg"),
+        ),
+        (
+            "optional-nullish-union",
+            "emit('result',(choice?null:void emit('base',choice))?.[emit('dead-key',0)] ?? emit('fallback',7));",
+            Some("dead-key"),
+        ),
+        (
+            "optional-delete-member",
+            "emit('result',delete (void emit('base',choice))?.[emit('dead-key',0)].x ? 7 : emit('dead-branch',0));",
+            Some("dead-"),
+        ),
+        (
+            "optional-throwing-operand",
+            "try{emit('result',(void (()=>{emit('base',choice);if(choice)throw -0})())?.[emit('dead-key',0)]);}catch(e){emit('caught',e);}",
+            Some("dead-key"),
+        ),
+        (
+            "optional-grouped-chain",
+            "try{emit('result',((void emit('base',choice))?.[emit('dead-key',0)]).x);}catch(e){emit('caught',e.name);}",
+            Some("dead-key"),
+        ),
+        (
+            "optional-grouped-chain-new-optional",
+            "emit('result',((void emit('base',choice))?.[emit('dead-key',0)])?.[emit('dead-outer',0)]);",
+            Some("dead-"),
+        ),
+        (
+            "optional-falsy-not-nullish",
+            "emit('result',false?.toString(emit('arg',choice)));",
+            None,
+        ),
+        (
+            "heap-chain-later-nullish-member",
+            "let a={x:null};let r=a?.x?.[emit('dead-key',choice)].z;emit('result',r);",
+            Some("dead-key"),
+        ),
+        (
+            "heap-chain-later-nullish-call",
+            "let a={x:null};let r=a?.x?.(emit('dead-arg',choice));emit('result',r);",
+            Some("dead-arg"),
+        ),
+        (
+            "heap-chain-delete-later-nullish",
+            "let a={x:null};let r=delete a?.x?.[emit('dead-key',choice)];emit('result',r);",
+            Some("dead-key"),
+        ),
+        (
+            "heap-chain-effectful-getter",
+            "let a={get x(){emit('getter',choice);return null}};emit('result',a?.x?.[emit('skipped',choice)]);",
+            None,
+        ),
+        (
+            "heap-chain-getter-retained",
+            "let n=0,a={get x(){n++;return null}};let r=a?.x?.[emit('dead-getter-key',choice)];emit('count',n);emit('result',r);",
+            Some("dead-getter-key"),
+        ),
+        (
+            "heap-chain-call-retained",
+            "let n=0,a={f(){n++;return null}};let r=a?.f()?.[emit('dead-call-key',choice)];emit('count',n);emit('result',r);",
+            Some("dead-call-key"),
+        ),
+        (
+            "heap-chain-delete-getter-retained",
+            "let n=0,a={get x(){n++;return null}};let r=delete a?.x?.[emit('dead-delete-key',choice)];emit('count',n);emit('result',r);",
+            Some("dead-delete-key"),
+        ),
+        (
+            "heap-chain-alternate-short-circuit-gates",
+            "let n=0,a=null;for(let i=0;i<2;i++){let r=(n++,a)?.x?.[emit('dead-alternate-key',choice)];a={x:null};}emit('count',n);",
+            Some("dead-alternate-key"),
+        ),
+        (
+            "heap-chain-short-or-real-delete",
+            "let n=0,a=null,b={x:{y:7}};for(let i=0;i<2;i++){delete (n++,a)?.x?.y;a=b;}emit('count',n);emit('property',b.x.y);",
+            None,
+        ),
+        (
+            "heap-chain-real-delete",
+            "let a={x:{y:7}};emit('result',delete a?.x?.y);emit('still',a.x.y);",
+            None,
+        ),
+        (
+            "heap-chain-different-iterations",
+            "let a={x:null};for(let i=0;i<2;i++){let r=a?.x?.y;emit('result',r);a.x={y:7};}",
+            None,
+        ),
+        (
+            "heap-chain-later-throw",
+            "let a={x:{y:7}},caught=0;for(let i=0;i<2;i++){try{a?.x.y;}catch(e){caught++;}a.x=null;}emit('caught',caught);",
+            None,
+        ),
+        (
+            "heap-member-later-throw",
+            "let a={x:{y:7}},caught=0;for(let i=0;i<2;i++){try{a.x.y;}catch(e){caught++;}a.x=null;}emit('caught',caught);",
+            None,
+        ),
+        (
+            "heap-comparison-later-throw",
+            "let a={x:{y:7}},caught=0;for(let i=0;i<2;i++){try{a.x.y===7;}catch(e){caught++;}a.x=null;}emit('caught',caught);",
+            None,
+        ),
+        (
+            "heap-chain-grouped-receiver",
+            "let a={x:7,m(){return this.x}};emit('result',(a?.m)());",
+            None,
+        ),
+        (
+            "optional-member-maybe-nullish",
+            "let o=choice?null:{get x(){emit('getter',choice);return 1;}};emit('result',o?.x);",
+            None,
+        ),
+        (
+            "delete-proxy-reference",
+            "let o=new Proxy({x:1},{deleteProperty(t,k){emit('trap',k);return choice;}});emit('result',delete (o.x)?emit('yes',1):emit('no',0));emit('still',o.x);",
+            None,
+        ),
+        (
+            "delete-binding",
+            "function f(){let x=1;emit('result',delete (x)?emit('yes',1):emit('no',0));emit('still',x);}f();",
+            None,
         ),
         (
             "anonymous-function-name",

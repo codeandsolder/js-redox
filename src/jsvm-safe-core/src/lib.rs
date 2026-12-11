@@ -1284,6 +1284,27 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span(), replacement, "effectful_constant_fold");
             return;
         }
+        if matches!(
+            it,
+            Expression::ChainExpression(_) | Expression::UnaryExpression(_)
+        ) && let Some(value) = self.fresh_data.chain_value(it.span())
+        {
+            self.push_primitive(it.span(), value, "reaching_heap_chain");
+            return;
+        }
+        if let Some(replacement) = self
+            .fresh_data
+            .chain_replacement(it, self.source, self.comments)
+        {
+            self.push(it.span(), replacement, "reaching_heap_chain_prefix");
+            return;
+        }
+        if matches!(it, Expression::ChainExpression(_))
+            && let Some(value) = eval(it)
+        {
+            self.push_primitive(it.span(), &value, "constant_fold");
+            return;
+        }
         if let Expression::Identifier(id) = it {
             if self.shorthand_spans.contains(&(id.span.start, id.span.end)) {
                 walk::walk_expression(self, it);

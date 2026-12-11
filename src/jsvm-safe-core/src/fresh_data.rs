@@ -11,7 +11,7 @@ use crate::value_eval::{
     Value, eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter,
 };
 use oxc_ast::ast::{
-    BindingPattern, Expression, ForStatement, IdentifierReference, MemberExpression,
+    BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
     ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
     VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
@@ -174,16 +174,26 @@ impl<T> ReachingObservations<T> {
         observation: Observation<T>,
         equivalent: impl Fn(&T, &T) -> bool,
     ) {
+        self.observe_join(key, observation, |left, right| equivalent(left, right));
+    }
+
+    fn observe_join(
+        &mut self,
+        key: (u32, u32),
+        observation: Observation<T>,
+        combine: impl Fn(&mut T, &T) -> bool,
+    ) {
         use std::collections::hash_map::Entry;
         match self.values.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(observation);
             }
             Entry::Occupied(mut entry) => {
-                if !matches!((entry.get(), &observation),
-                    (Observation::Exact(left), Observation::Exact(right))
-                    if equivalent(left, right))
-                {
+                let agrees = match (entry.get_mut(), &observation) {
+                    (Observation::Exact(left), Observation::Exact(right)) => combine(left, right),
+                    _ => false,
+                };
+                if !agrees {
                     entry.insert(Observation::Unknown);
                 }
             }
@@ -208,6 +218,8 @@ impl<T> ReachingObservations<T> {
 pub struct FreshDataReads {
     members: ReachingObservations<Value>,
     comparisons: ReachingObservations<Value>,
+    chain_values: ReachingObservations<Value>,
+    chain_prefixes: ReachingObservations<Span>,
     dispatches: ReachingObservations<dispatch::DispatchTrace>,
     loop_completions: ReachingObservations<Value>,
     gaps: coverage::CoverageGaps,
@@ -234,6 +246,52 @@ impl FreshDataReads {
         self.comparisons.get(span)
     }
 
+    /// Whole-chain value or delete result, never an individual chain link.
+    pub fn chain_value(&self, span: Span) -> Option<&Value> {
+        self.chain_values.get(span)
+    }
+
+    /// Prefix sufficient to reproduce every short-circuited evaluation.
+    fn chain_prefix(&self, span: Span) -> Option<Span> {
+        self.chain_prefixes.get(span).copied()
+    }
+
+    pub fn chain_replacement(
+        &self,
+        expression: &Expression<'_>,
+        source: &str,
+        comments: &[Comment],
+    ) -> Option<String> {
+        let (chain, delete) = match expression {
+            Expression::ChainExpression(chain) => (chain, false),
+            Expression::UnaryExpression(unary) if unary.operator.as_str() == "delete" => {
+                let Expression::ChainExpression(chain) = unary.argument.without_parentheses()
+                else {
+                    return None;
+                };
+                (chain, true)
+            }
+            _ => return None,
+        };
+        let prefix = self.chain_prefix(chain.span)?;
+        let span = expression.span();
+        if prefix.start < chain.span.start
+            || prefix.end >= chain.span.end
+            || !crate::rewrite::comments::preserves_comments(span, comments, &mut [prefix])
+        {
+            return None;
+        }
+        let text = crate::fragment(source, prefix);
+        let replacement = if delete {
+            format!("({text}, true)")
+        } else {
+            // The retained prefix must perform GetValue, not propagate
+            // a Reference or preserve a null (rather than undefined).
+            format!("(void ({text}))")
+        };
+        (replacement.len() < crate::fragment(source, span).len()).then_some(replacement)
+    }
+
     /// Common exact primitive normal completion across every analyzed execution.
     pub(crate) fn loop_completion(&self, span: Span) -> Option<&Value> {
         self.loop_completions.get(span)
@@ -252,6 +310,14 @@ impl FreshDataReads {
         self.members.merge(other.members, identical_primitive_value);
         self.comparisons
             .merge(other.comparisons, identical_primitive_value);
+        self.chain_values
+            .merge(other.chain_values, identical_primitive_value);
+        for (key, observation) in other.chain_prefixes.values {
+            self.chain_prefixes
+                .observe_join(key, observation, |left, right| {
+                    chains::join_prefix(left, *right)
+                });
+        }
         self.dispatches.merge(other.dispatches, PartialEq::eq);
         self.loop_completions
             .merge(other.loop_completions, identical_primitive_value);
@@ -268,6 +334,8 @@ impl FreshDataReads {
             .values
             .capacity()
             .saturating_add(self.comparisons.values.capacity())
+            .saturating_add(self.chain_values.values.capacity())
+            .saturating_add(self.chain_prefixes.values.capacity())
             .saturating_add(self.dispatches.values.capacity())
             .saturating_add(self.loop_completions.values.capacity())
             .saturating_add(visited.capacity());
@@ -278,6 +346,12 @@ impl FreshDataReads {
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.comparisons
+            .values
+            .retain(|&key, _| !excluded.contains(key));
+        self.chain_values
+            .values
+            .retain(|&key, _| !excluded.contains(key));
+        self.chain_prefixes
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.dispatches
@@ -1398,29 +1472,37 @@ impl Analyzer<'_, '_> {
         evaluation: Evaluation,
         environment: &mut Environment,
     ) -> Evaluation {
-        if !environment.reachable() {
-            return Evaluation::default();
-        }
+        // A reached expression that throws is not an absent observation.
+        // It must invalidate an exact observation from another execution.
+        let reachable = environment.reachable();
         let member = expression.is_member_expression();
         let comparison = matches!(expression, Expression::BinaryExpression(binary)
             if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"));
-        if member || comparison {
+        let chain = matches!(expression, Expression::ChainExpression(_))
+            || matches!(expression, Expression::UnaryExpression(unary)
+                if unary.operator.as_str() == "delete"
+                    && matches!(unary.argument.without_parentheses(), Expression::ChainExpression(_)));
+        if member || comparison || chain {
             if self.heap_result(self.budget.consume(1)).is_none() {
                 return self.barrier(environment);
             }
-            let observation =
-                if let Some(value) = evaluation.primitive_value().filter(|_| evaluation.inert) {
-                    if !self.charge_values([value]) {
-                        return self.barrier(environment);
-                    }
-                    Observation::Exact(value.clone())
-                } else {
-                    Observation::Unknown
-                };
+            let observation = if let Some(value) = evaluation
+                .primitive_value()
+                .filter(|_| reachable && evaluation.inert)
+            {
+                if !self.charge_values([value]) {
+                    return self.barrier(environment);
+                }
+                Observation::Exact(value.clone())
+            } else {
+                Observation::Unknown
+            };
             let observations = if member {
                 &mut self.reads.members
-            } else {
+            } else if comparison {
                 &mut self.reads.comparisons
+            } else {
+                &mut self.reads.chain_values
             };
             let span = expression.span();
             observations.observe(
@@ -1429,7 +1511,11 @@ impl Analyzer<'_, '_> {
                 identical_primitive_value,
             );
         }
-        evaluation
+        if reachable {
+            evaluation
+        } else {
+            Evaluation::default()
+        }
     }
 
     /// `GetValue` on a callee retains its reference receiver until after
@@ -4087,6 +4173,68 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "JavaScript fixture braces are source syntax, not Rust format placeholders"
+    )]
+    fn whole_chain_observations_require_inert_agreeing_completions() -> Result<(), BudgetExceeded> {
+        for (source, target, expected) in [
+            (
+                "let a={x:null};a?.x?.[effect()].y;",
+                "a?.x?.[effect()].y",
+                Some("void 0"),
+            ),
+            (
+                "let a={x:null};a?.x?.(effect());",
+                "a?.x?.(effect())",
+                Some("void 0"),
+            ),
+            ("let a={x:{y:7}};a?.x.y;", "a?.x.y", Some("7")),
+            (
+                "let a={x:null};delete a?.x?.[effect()];",
+                "delete a?.x?.[effect()]",
+                Some("true"),
+            ),
+            (
+                "let a={get x(){effect();return null}};a?.x?.y;",
+                "a?.x?.y",
+                None,
+            ),
+            ("let a={x:{y:7}};delete a?.x?.y;", "delete a?.x?.y", None),
+            (
+                "let a={x:null};for(let i=0;i<2;i++){a?.x?.y;a.x={y:7};}",
+                "a?.x?.y",
+                None,
+            ),
+            (
+                "let a={x:{y:7}};for(let i=0;i<2;i++){try{a?.x.y;}catch(e){}a.x=null;}",
+                "a?.x.y",
+                None,
+            ),
+            (
+                "let a={x:null};for(let i=0;i<2;i++){a?.x?.[effect()];}",
+                "a?.x?.[effect()]",
+                Some("void 0"),
+            ),
+        ] {
+            let start = source.find(target).unwrap_or_default();
+            let span = Span::new(
+                u32::try_from(start).unwrap_or_default(),
+                u32::try_from(start + target.len()).unwrap_or_default(),
+            );
+            let actual = with_analyzer(source, |program, mut analyzer| {
+                analyzer.visit_program(program);
+                analyzer.failure.map_or_else(
+                    || Ok(analyzer.reads.chain_value(span).and_then(Value::render)),
+                    Err,
+                )
+            })?;
+            assert_eq!(actual.as_deref(), expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn optional_chains_preserve_short_circuit_and_reference_receivers() -> Result<(), BudgetExceeded>
     {
         for (source, expected) in [
@@ -5009,6 +5157,25 @@ mod tests {
         let nested =
             "let a=[7];let x=0;for(let i=0;i<2;i++){for(let j=0;j<(i===0?1:flag);j++){x=a[0];}}x;";
         assert_eq!(reads(nested)?, [] as [(String, String); 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn abrupt_executions_invalidate_prior_normal_observations() -> Result<(), BudgetExceeded> {
+        for (expression, comparison) in [("a.x.y", false), ("a.x.y === 7", true)] {
+            let source = format!(
+                "let a={{x:{{y:7}}}}, stable=[9];for(let i=0;i<2;i++){{try{{{expression};}}catch(e){{}}a.x=null;}}stable[0];"
+            );
+            let values = observed(&source, comparison)?;
+            assert!(
+                !values.iter().any(|(text, _)| text == expression),
+                "{source}: {values:?}"
+            );
+            assert!(
+                reads(&source)?.contains(&("stable[0]".into(), "9".into())),
+                "loop simulation did not establish the post-loop witness: {source}"
+            );
+        }
         Ok(())
     }
 
