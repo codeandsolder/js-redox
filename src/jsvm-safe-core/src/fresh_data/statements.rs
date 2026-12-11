@@ -102,7 +102,10 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(Flow::no_paths());
         }
-        let mut flow = if let Some(truthy) = test.fact.as_ref().and_then(super::Fact::truthy) {
+        let mut flow = if let Some(truthy) = self.control_decision(
+            branch.test.span(),
+            test.fact.as_ref().and_then(super::Fact::truthy),
+        ) {
             if truthy {
                 self.statement(&branch.consequent, environment)?
             } else {
@@ -314,7 +317,10 @@ impl Analyzer<'_, '_> {
                 if !environment.reachable() {
                     return Some(Flow::no_paths());
                 }
-                if let Some(truthy) = test.fact.as_ref().and_then(super::Fact::truthy) {
+                if let Some(truthy) = self.control_decision(
+                    branch.test.span(),
+                    test.fact.as_ref().and_then(super::Fact::truthy),
+                ) {
                     let selected = if truthy {
                         &branch.consequent
                     } else {
@@ -349,10 +355,12 @@ impl Analyzer<'_, '_> {
                 if !environment.reachable() {
                     return Some(Flow::no_paths());
                 }
-                let decision = left
-                    .fact
-                    .as_ref()
-                    .and_then(|fact| Self::logical_decision(logical.operator.as_str(), fact));
+                let decision = self.control_decision(
+                    logical.left.span(),
+                    left.fact
+                        .as_ref()
+                        .and_then(|fact| Self::logical_decision(logical.operator.as_str(), fact)),
+                );
                 match decision {
                     Some(true) => self.expression_transfer(&logical.right, kind, environment),
                     Some(false) => Some(self.terminal_flow(

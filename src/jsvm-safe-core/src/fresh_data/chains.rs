@@ -176,7 +176,7 @@ impl Analyzer<'_, '_> {
                 return Some(state);
             }
         };
-        if member.optional() && nullish(&object)? {
+        if member.optional() && self.control_decision(member.object().span(), nullish(&object))? {
             self.skip_chain_member(member);
             return Some(ChainState::ShortCircuited {
                 inert: object.inert,
@@ -214,7 +214,7 @@ impl Analyzer<'_, '_> {
                 return Some(state);
             }
         };
-        if call.optional && nullish(&value)? {
+        if call.optional && self.control_decision(call.callee.span(), nullish(&value))? {
             self.skip_chain_call(call);
             return Some(ChainState::ShortCircuited {
                 inert: value.inert,

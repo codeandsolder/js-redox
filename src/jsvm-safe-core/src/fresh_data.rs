@@ -473,6 +473,8 @@ struct Analyzer<'c, 'ast> {
     next_identity: AllocationId,
     loop_fuel: Option<usize>,
     loop_failed: bool,
+    control_traces: Vec<loops::ControlTrace>,
+    probing_loop_progress: bool,
     opaque_generation: u64,
     exception_generation: u64,
     protected_depth: usize,
@@ -508,6 +510,8 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             next_identity: 0,
             loop_fuel: None,
             loop_failed: false,
+            control_traces: Vec::new(),
+            probing_loop_progress: false,
             opaque_generation: 0,
             exception_generation: 0,
             protected_depth: 0,
@@ -1257,9 +1261,12 @@ impl Analyzer<'_, '_> {
         right: &Expression<'_>,
         environment: &mut Environment,
     ) -> Evaluation {
-        let decision = previous
-            .as_ref()
-            .and_then(|fact| Self::logical_decision(operator, fact));
+        let decision = self.control_decision(
+            right.span(),
+            previous
+                .as_ref()
+                .and_then(|fact| Self::logical_decision(operator, fact)),
+        );
         if decision == Some(false) {
             return Evaluation {
                 fact: previous,
@@ -1571,14 +1578,17 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Evaluation::default();
         }
-        let decision = left
-            .fact
-            .as_ref()
-            .and_then(|fact| Self::logical_decision(logical.operator.as_str(), fact));
+        let decision = self.control_decision(
+            logical.left.span(),
+            left.fact
+                .as_ref()
+                .and_then(|fact| Self::logical_decision(logical.operator.as_str(), fact)),
+        );
         match decision {
             Some(false) => left,
             Some(true) => {
                 let mut right = self.expression(&logical.right, environment);
+                self.control_value(logical.right.span(), &right);
                 right.inert &= left.inert;
                 right
             }
@@ -1593,6 +1603,7 @@ impl Analyzer<'_, '_> {
                     return self.barrier(environment);
                 };
                 let right = self.expression(&logical.right, environment);
+                self.control_value(logical.right.span(), &right);
                 let reached = environment.reachable();
                 if !self.join_heap(environment, &skip, first_new) {
                     return self.barrier(environment);
@@ -1614,13 +1625,17 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Evaluation::default();
         }
-        if let Some(truthy) = test.fact.as_ref().and_then(Fact::truthy) {
+        if let Some(truthy) = self.control_decision(
+            conditional.test.span(),
+            test.fact.as_ref().and_then(Fact::truthy),
+        ) {
             let selected = if truthy {
                 &conditional.consequent
             } else {
                 &conditional.alternate
             };
             let mut result = self.expression(selected, environment);
+            self.control_value(selected.span(), &result);
             result.inert &= test.inert;
             return result;
         }
@@ -1631,7 +1646,9 @@ impl Analyzer<'_, '_> {
             return self.barrier(environment);
         };
         let left = self.expression(&conditional.consequent, environment);
+        self.control_value(conditional.consequent.span(), &left);
         let right = self.expression(&conditional.alternate, &mut other);
+        self.control_value(conditional.alternate.span(), &right);
         let reached = (environment.reachable(), other.reachable());
         if !self.join_heap(environment, &other, first_new) {
             return self.barrier(environment);
@@ -2174,6 +2191,18 @@ mod tests {
             Analyzer<'c, 'ast>,
         ) -> Result<T, BudgetExceeded>,
     ) -> Result<T, BudgetExceeded> {
+        let budget = WorkBudget::unlimited("fresh-data-tests");
+        with_budgeted_analyzer(source, &budget, operation)
+    }
+
+    fn with_budgeted_analyzer<T>(
+        source: &str,
+        budget: &WorkBudget,
+        operation: impl for<'c, 'ast> FnOnce(
+            &Program<'ast>,
+            Analyzer<'c, 'ast>,
+        ) -> Result<T, BudgetExceeded>,
+    ) -> Result<T, BudgetExceeded> {
         let allocator = Allocator::default();
         let program = crate::parse_as(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("{source}"));
@@ -2184,8 +2213,7 @@ mod tests {
         let scoping = semantic.semantic.scoping();
         let bindings = BindingFacts::analyze(&program, scoping);
         let pure_functions = crate::collect_pure_functions(&program, scoping, &bindings);
-        let budget = WorkBudget::unlimited("fresh-data-tests");
-        let analyzer = Analyzer::new(&program, scoping, &bindings, &pure_functions, &budget)?;
+        let analyzer = Analyzer::new(&program, scoping, &bindings, &pure_functions, budget)?;
         operation(&program, analyzer)
     }
 
@@ -3865,6 +3893,71 @@ mod tests {
             (
                 "function f(n){let x=2;x=7;for(x of n){let r=[x*3];let q=r[0];emit(q);}}",
                 &[],
+            ),
+        ])
+    }
+
+    #[test]
+    fn unresolved_loop_controls_do_not_exhaust_the_budget_on_irrelevant_progress()
+    -> Result<(), BudgetExceeded> {
+        for source in [
+            "function f(xs){let i=0,x=7;while(true){switch(xs[i++]){case 0:let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=0,x=7;for(;;){switch(xs[i++]){case 0:let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=0,x=7;do{switch(xs[i++]){case 0:let a=[x*3];emit(a[0]);continue;}break;}while(true);return [x*3][0];}",
+            "function f(xs){let x=7;for(let i=0;;i++){switch(xs[i]){case 0:let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=0,x=7;while(true){if(xs[i++]){let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
+        ] {
+            let budget = WorkBudget::new(
+                "unresolved-loop-progress",
+                work_budget::BudgetLimits::work(80_000),
+            );
+            let analysis = with_budgeted_analyzer(source, &budget, |program, mut analyzer| {
+                analyzer.visit_program(program);
+                analyzer.failure.map_or(Ok(analyzer.reads), Err)
+            })?;
+            for target in ["a[0]", "[x*3][0]"] {
+                let start = source
+                    .find(target)
+                    .unwrap_or_else(|| unreachable!("{source}"));
+                let span = Span::new(
+                    u32::try_from(start).unwrap_or_default(),
+                    u32::try_from(start + target.len()).unwrap_or_default(),
+                );
+                assert!(
+                    matches!(analysis.get(span), Some(Value::Number(21.0))),
+                    "{source}: {target}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn widening_does_not_replace_exact_finite_control_with_unknown() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            (
+                "function f(xs){let i=0,x=0;while(i<10){i++;x=7;if(xs[i])break;}return [x][0];}",
+                &[("[x][0]", "7")],
+            ),
+            (
+                "function f(flag){let i=0,x=0;while(true){i++;x=7;if(flag||i===10)break;}return [x][0];}",
+                &[("[x][0]", "7")],
+            ),
+            (
+                "function f(flag){let x=0;for(let i=0;i<10;i++){x=7;if(flag)break;}return [x][0];}",
+                &[("[x][0]", "7")],
+            ),
+            (
+                "function f(flag){let i=0,x=0;do{i++;x=7;if(flag)break;}while(i<10);return [x][0];}",
+                &[("[x][0]", "7")],
+            ),
+            (
+                "function f(flag){let i=0,x=0;while(true){i++;x=7;switch(i){case 10:break;default:if(flag)break;continue;}break;}return [x][0];}",
+                &[("[x][0]", "7")],
+            ),
+            (
+                "function f(flag){let i=0,x=0;while(true){i++;x=7;try{if(flag||i===10)break;}finally{x=9;}}return [x][0];}",
+                &[("[x][0]", "9")],
             ),
         ])
     }

@@ -8,6 +8,7 @@ use super::{
     predicates::strict_refinement,
 };
 use oxc_ast::ast::SwitchStatement;
+use oxc_span::GetSpan;
 
 struct CaseEntries {
     selected: Vec<(usize, Environment)>,
@@ -98,6 +99,7 @@ impl Analyzer<'_, '_> {
                 }
                 _ => None,
             };
+            let equal = self.control_decision(test.span(), equal);
             if equal != Some(false) {
                 let mut entry = search.clone();
                 if let Some(value) = label.fact.as_ref().and_then(Fact::primitive) {
