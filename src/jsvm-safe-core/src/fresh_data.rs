@@ -8,7 +8,8 @@
 use crate::binding_facts::BindingFacts;
 use crate::pure_function::PureFunction;
 use crate::value_eval::{
-    Value, eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter,
+    ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
+    identical_primitive_value, is_prototype_setter, logical_evaluates_right,
 };
 use oxc_ast::ast::{
     BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
@@ -99,6 +100,7 @@ impl Reference {
                 Some(true)
             }
             Self::Member { receiver, key } => match receiver {
+                Fact::PartialPrimitive(_) => None,
                 Fact::Objects(locations) => {
                     analyzer.write_descriptor(locations, key, value, environment)
                 }
@@ -1000,15 +1002,7 @@ impl Analyzer<'_, '_> {
     }
 
     fn logical_decision(operator: &str, fact: &Fact) -> Option<bool> {
-        match operator {
-            "&&" => Some(fact.truthy()),
-            "||" => Some(!fact.truthy()),
-            "??" => Some(matches!(
-                fact.primitive(),
-                Some(Value::Null | Value::Undefined)
-            )),
-            _ => None,
-        }
+        logical_evaluates_right(operator, fact.truthy(), fact.nullish())
     }
 
     fn assignment(
@@ -1198,6 +1192,7 @@ impl Analyzer<'_, '_> {
         }
         let name = key.primitive_value()?.js_string();
         Some(match object.fact? {
+            Fact::PartialPrimitive(_) => self.opaque_effect(environment),
             Fact::Objects(locations) => self.delete_reference(&locations, &name, environment),
             Fact::Primitive(value) => {
                 let access = self.heap_result(heap::delete_primitive(
@@ -1265,24 +1260,47 @@ impl Analyzer<'_, '_> {
             return Evaluation::primitive(value, argument.inert);
         }
         match operator {
-            "!" => argument.fact.as_ref().map_or(
-                Evaluation {
-                    fact: None,
-                    inert: argument.inert,
-                },
-                |value| Evaluation::primitive(Value::Bool(!value.truthy()), argument.inert),
-            ),
+            "!" => Evaluation {
+                fact: Some(Fact::from_primitive_facts(ResultFacts {
+                    types: ResultTypes::BOOLEAN,
+                    truthiness: argument
+                        .fact
+                        .as_ref()
+                        .and_then(Fact::truthy)
+                        .map(|value| !value),
+                })),
+                inert: argument.inert,
+            },
             "void" => Evaluation::primitive(Value::Undefined, argument.inert),
             "typeof" => {
-                let fact = if let Some(Fact::Objects(locations)) = argument.fact {
-                    self.heap_result(environment.reference_type(&locations, self.budget))
-                        .flatten()
-                        .map(|kind| Fact::Primitive(Value::String(kind.into())))
-                } else {
-                    None
+                let kind = match argument.fact {
+                    Some(Fact::Objects(locations)) => self
+                        .heap_result(environment.reference_type(&locations, self.budget))
+                        .flatten(),
+                    Some(fact) => fact
+                        .primitive_facts()
+                        .and_then(|facts| facts.types.typeof_name()),
+                    None => None,
                 };
+                let fact = Some(kind.map_or_else(
+                    || {
+                        Fact::from_primitive_facts(ResultFacts::with_truthiness(
+                            ResultTypes::STRING,
+                            true,
+                        ))
+                    },
+                    |kind| Fact::Primitive(Value::String(kind.into())),
+                ));
                 Evaluation {
                     fact,
+                    inert: argument.inert,
+                }
+            }
+            "+" | "-" | "~" if argument.fact.as_ref().is_some_and(Fact::is_primitive) => {
+                Evaluation {
+                    fact: Some(Fact::from_primitive_facts(ResultFacts::of_type(
+                        ResultTypes::NUMBER,
+                    ))),
                     inert: argument.inert,
                 }
             }
@@ -1301,7 +1319,8 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Evaluation::default();
         }
-        if matches!(operator, "in" | "instanceof") && matches!(right.fact, Some(Fact::Primitive(_)))
+        if matches!(operator, "in" | "instanceof")
+            && right.fact.as_ref().is_some_and(Fact::is_primitive)
         {
             // Both operands have already been evaluated. The right-hand
             // object check precedes property-key conversion or @@hasInstance.
@@ -1341,6 +1360,21 @@ impl Analyzer<'_, '_> {
                 return Evaluation::primitive(value, left.inert && right.inert);
             }
         }
+        if matches!(operator, "==" | "!=")
+            && let Some(equal) = left
+                .fact
+                .as_ref()
+                .and_then(Fact::primitive_facts)
+                .zip(right.fact.as_ref().and_then(Fact::primitive_facts))
+                .and_then(|(left, right)| {
+                    crate::value_eval::nullish_primitive_equality(left, right)
+                })
+        {
+            return Evaluation::primitive(
+                Value::Bool(equal == (operator == "==")),
+                left.inert && right.inert,
+            );
+        }
         let object_pair = matches!(left.fact, Some(Fact::Objects(_)))
             && matches!(right.fact, Some(Fact::Objects(_)));
         if matches!(operator, "===" | "!==") || (object_pair && matches!(operator, "==" | "!=")) {
@@ -1352,9 +1386,23 @@ impl Analyzer<'_, '_> {
                 None
             };
             Evaluation {
-                fact: equal.map(|equal| {
-                    Fact::Primitive(Value::Bool(equal == matches!(operator, "===" | "==")))
-                }),
+                fact: Some(Fact::from_primitive_facts(ResultFacts {
+                    types: ResultTypes::BOOLEAN,
+                    truthiness: equal.map(|equal| equal == matches!(operator, "===" | "==")),
+                })),
+                inert: left.inert && right.inert,
+            }
+        } else if let Some(types) = left
+            .fact
+            .as_ref()
+            .and_then(Fact::primitive_facts)
+            .zip(right.fact.as_ref().and_then(Fact::primitive_facts))
+            .and_then(|(left, right)| {
+                crate::value_eval::ordinary_binary_result(operator, left.types, right.types)
+            })
+        {
+            Evaluation {
+                fact: Some(Fact::from_primitive_facts(ResultFacts::of_type(types))),
                 inert: left.inert && right.inert,
             }
         } else {
@@ -1386,12 +1434,29 @@ impl Analyzer<'_, '_> {
                 let skip = environment.clone();
                 let first_new = self.next_identity;
                 let right = self.expression(&logical.right, environment);
+                let reached = environment.reachable();
                 if !self.join_heap(environment, &skip, first_new) {
                     return self.barrier(environment);
                 }
+                let bypass = left
+                    .fact
+                    .as_ref()
+                    .and_then(Fact::primitive_facts)
+                    .and_then(|facts| facts.short_circuit_left(logical.operator.as_str()))
+                    .map(Fact::from_primitive_facts);
+                let fact = if reached {
+                    bypass
+                        .as_ref()
+                        .zip(right.fact.as_ref())
+                        .and_then(|(left, right)| {
+                            self.heap_result(left.join(right, self.budget)).flatten()
+                        })
+                } else {
+                    bypass
+                };
                 Evaluation {
-                    fact: None,
-                    inert: left.inert && right.inert,
+                    fact,
+                    inert: reached && left.inert && right.inert,
                 }
             }
         }
@@ -1406,8 +1471,8 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Evaluation::default();
         }
-        if let Some(fact) = &test.fact {
-            let selected = if fact.truthy() {
+        if let Some(truthy) = test.fact.as_ref().and_then(Fact::truthy) {
+            let selected = if truthy {
                 &conditional.consequent
             } else {
                 &conditional.alternate

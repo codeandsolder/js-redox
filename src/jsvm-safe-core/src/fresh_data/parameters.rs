@@ -80,15 +80,24 @@ impl Analyzer<'_, '_> {
             Some(Fact::Primitive(Value::Undefined)) => {
                 self.expression(initializer, environment).fact
             }
-            Some(value) => Some(value),
-            None => {
+            Some(value) if !value.may_be_undefined() => Some(value),
+            possible => {
                 let skip = environment.clone();
                 let first_new = self.next_identity;
-                self.expression(initializer, environment);
+                let initialized = self.expression(initializer, environment);
+                let reached = environment.reachable();
                 if !self.join_heap(environment, &skip, first_new) {
                     self.invalidate(environment);
+                    return None;
                 }
-                None
+                let bypass =
+                    Fact::from_primitive_facts(possible?.primitive_facts()?.without_undefined()?);
+                if reached {
+                    self.heap_result(bypass.join(&initialized.fact?, self.budget))
+                        .flatten()
+                } else {
+                    Some(bypass)
+                }
             }
         }
     }

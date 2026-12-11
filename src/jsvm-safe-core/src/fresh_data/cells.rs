@@ -186,7 +186,7 @@ impl CellStore {
             charge(budget, cells.capacity())?;
             let mut retained = Vec::new();
             for (&binding, fact) in cells.iter() {
-                if matches!(fact, Fact::Primitive(_)) && keep(CellId { instance, binding })? {
+                if fact.is_primitive() && keep(CellId { instance, binding })? {
                     retained.push((binding, fact));
                 }
             }

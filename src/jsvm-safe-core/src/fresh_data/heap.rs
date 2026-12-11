@@ -8,7 +8,8 @@ use super::{
 };
 use crate::numeric::{exact_u32, js_number_from_u64};
 use crate::value_eval::{
-    Value, canonical_array_index_key, identical_primitive_value, strict_primitive_equal,
+    ResultFacts, ResultTypes, Value, canonical_array_index_key, identical_primitive_value,
+    strict_primitive_equal,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -29,6 +30,9 @@ pub(super) type Locations = Rc<[AllocationId]>;
 #[derive(Clone)]
 pub(super) enum Fact {
     Primitive(Value),
+    // Only ordinary primitives: never discard allocation edges to
+    // represent an imprecise reference as a scalar.
+    PartialPrimitive(ResultFacts),
     Objects(Locations),
 }
 
@@ -44,6 +48,7 @@ impl Fact {
                 identical_primitive_value(left, right)
             }
             (Self::Objects(left), Self::Objects(right)) => Rc::ptr_eq(left, right) || left == right,
+            (Self::PartialPrimitive(left), Self::PartialPrimitive(right)) => left == right,
             _ => false,
         })
     }
@@ -65,14 +70,14 @@ impl Fact {
     pub(super) const fn clone_weight(&self) -> usize {
         match self {
             Self::Primitive(value) => value_weight(value),
-            Self::Objects(_) => 1,
+            Self::Objects(_) | Self::PartialPrimitive(_) => 1,
         }
     }
 
     fn merge_weight(&self) -> usize {
         match self {
             Self::Objects(locations) => locations.len().saturating_add(1),
-            Self::Primitive(_) => self.clone_weight(),
+            Self::Primitive(_) | Self::PartialPrimitive(_) => self.clone_weight(),
         }
     }
 
@@ -90,8 +95,8 @@ impl Fact {
 
     fn join_proven(&self, other: &Self) -> Option<Self> {
         match (self, other) {
-            (Self::Primitive(a), Self::Primitive(b)) => {
-                identical_primitive_value(a, b).then(|| self.clone())
+            (Self::Primitive(a), Self::Primitive(b)) if identical_primitive_value(a, b) => {
+                Some(self.clone())
             }
             (Self::Objects(a), Self::Objects(b)) => {
                 if Rc::ptr_eq(a, b) || a == b {
@@ -115,18 +120,51 @@ impl Fact {
                 ids.extend(right);
                 Some(Self::Objects(ids.into()))
             }
-            _ => None,
+            _ => Some(Self::from_primitive_facts(
+                self.primitive_facts()?.join(other.primitive_facts()?),
+            )),
         }
     }
 
-    pub(super) const fn is_nullish(&self) -> bool {
-        matches!(self, Self::Primitive(Value::Null | Value::Undefined))
+    pub(super) fn from_primitive_facts(facts: ResultFacts) -> Self {
+        debug_assert!(facts.types.ordinary_primitive());
+        facts
+            .unique_value()
+            .map_or(Self::PartialPrimitive(facts), Self::Primitive)
     }
 
-    pub(super) fn truthy(&self) -> bool {
+    pub(super) fn primitive_facts(&self) -> Option<ResultFacts> {
         match self {
-            Self::Primitive(value) => value.truthy(),
-            Self::Objects(_) => true,
+            Self::Primitive(value) => Some(ResultFacts::exact(value)),
+            Self::PartialPrimitive(facts) => Some(*facts),
+            Self::Objects(_) => None,
+        }
+    }
+
+    pub(super) const fn is_primitive(&self) -> bool {
+        matches!(self, Self::Primitive(_) | Self::PartialPrimitive(_))
+    }
+
+    pub(super) fn nullish(&self) -> Option<bool> {
+        match self {
+            Self::Objects(_) => Some(false),
+            _ => self.primitive_facts()?.nullish(),
+        }
+    }
+
+    pub(super) fn is_nullish(&self) -> bool {
+        self.nullish() == Some(true)
+    }
+
+    pub(super) fn may_be_undefined(&self) -> bool {
+        self.primitive_facts()
+            .is_some_and(|facts| facts.types.includes(ResultTypes::UNDEFINED))
+    }
+
+    pub(super) fn truthy(&self) -> Option<bool> {
+        match self {
+            Self::Objects(_) => Some(true),
+            _ => self.primitive_facts()?.truthiness,
         }
     }
 
@@ -160,14 +198,18 @@ impl Fact {
                 }
                 Some(false)
             }
-            _ => Some(false),
+            (Self::Objects(_), _) | (_, Self::Objects(_)) => Some(false),
+            _ => self
+                .primitive_facts()
+                .zip(other.primitive_facts())
+                .and_then(|(left, right)| left.disjoint(right).then_some(false)),
         })
     }
 
     pub(super) const fn primitive(&self) -> Option<&Value> {
         match self {
             Self::Primitive(value) => Some(value),
-            Self::Objects(_) => None,
+            Self::Objects(_) | Self::PartialPrimitive(_) => None,
         }
     }
 }
@@ -1106,7 +1148,8 @@ impl OwnData {
         match value {
             Some(Fact::Primitive(Value::Null)) => self.prototype = Prototype::Null,
             Some(Fact::Objects(locations)) => self.prototype = Prototype::Objects(locations),
-            None => self.prototype = Prototype::Unknown,
+            Some(Fact::PartialPrimitive(facts)) if !facts.types.includes(ResultTypes::NULL) => {}
+            None | Some(Fact::PartialPrimitive(_)) => self.prototype = Prototype::Unknown,
             // The special colon form ignores non-object, non-null values.
             Some(Fact::Primitive(_)) => {}
         }
@@ -1558,17 +1601,10 @@ impl LookupValues {
                         union.extend(right.iter().copied());
                         *self = Self::Union(union);
                     }
-                } else if let (Fact::Primitive(left), Fact::Primitive(right)) = (&*previous, value)
-                {
-                    charge(
-                        budget,
-                        value_weight(left).saturating_add(value_weight(right)),
-                    )?;
-                    if !identical_primitive_value(left, right) {
-                        *self = Self::Unknown;
-                    }
                 } else {
-                    *self = Self::Unknown;
+                    *self = previous
+                        .join(value, budget)?
+                        .map_or(Self::Unknown, Self::Single);
                 }
             }
             Self::Union(union) => {
@@ -1779,6 +1815,10 @@ impl MethodCandidateBuilder {
                 self.candidates.missing = true;
             }
             Some(Fact::Primitive(_)) => self.candidates.invalid = true,
+            Some(Fact::PartialPrimitive(facts)) => {
+                self.candidates.missing |= facts.nullish() != Some(false);
+                self.candidates.invalid |= facts.nullish() != Some(true);
+            }
             Some(Fact::Objects(ids)) => {
                 charge(budget, ids.len())?;
                 for &id in ids.iter() {
@@ -2105,7 +2145,7 @@ impl Environment {
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
         match fact {
-            Some(Fact::Primitive(_)) => Ok(true),
+            Some(Fact::Primitive(_) | Fact::PartialPrimitive(_)) => Ok(true),
             Some(Fact::Objects(locations)) => {
                 Ok(self.reference_type(locations, budget)? == Some("object"))
             }
@@ -2531,6 +2571,10 @@ impl Environment {
                 }
                 Ok(Some(properties))
             }
+            Fact::PartialPrimitive(facts) if !facts.types.includes(ResultTypes::STRING) => {
+                Ok(Some(Properties::default()))
+            }
+            Fact::PartialPrimitive(_) => Ok(None),
         }
     }
 
@@ -2769,7 +2813,7 @@ impl Environment {
             Fact::Primitive(Value::String(text)) => {
                 read_string_own(text, key, budget)?.try_map(|fact| Ok(ReadPlan::Value(fact)))
             }
-            Fact::Primitive(_) => Ok(Access::Opaque),
+            Fact::Primitive(_) | Fact::PartialPrimitive(_) => Ok(Access::Opaque),
         }
     }
 

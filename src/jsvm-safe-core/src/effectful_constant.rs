@@ -675,6 +675,86 @@ mod tests {
             None,
         ),
         (
+            "partial-primitive-branch-number",
+            "let x=choice?1:2;let r=typeof x;emit('result',r);",
+            Some("typeof x"),
+        ),
+        (
+            "partial-primitive-branch-truthy",
+            "let x=choice?1:'yes';let r=!x;emit('result',r);",
+            Some("!x"),
+        ),
+        (
+            "partial-primitive-branch-falsy",
+            "let x=choice?0:'';let r=!x;emit('result',r);",
+            Some("!x"),
+        ),
+        (
+            "partial-primitive-nullish-chain",
+            "let x=choice?null:void 0;let r=x?.[emit('dead-joined-key',choice)];emit('result',r);",
+            Some("dead-joined-key"),
+        ),
+        (
+            "partial-primitive-nullish-equality",
+            "let x=choice?null:void 0;let r=x==null;emit('result',r);",
+            Some("x==null"),
+        ),
+        (
+            "partial-primitive-disjoint-strict-equality",
+            "let x=choice?1:2;let r=x==='1';emit('result',r);",
+            Some("x==='1'"),
+        ),
+        (
+            "partial-primitive-arithmetic-type",
+            "let x=choice?1:2;let y=x*3;let r=typeof y;emit('result',r);",
+            Some("typeof y"),
+        ),
+        (
+            "partial-primitive-property-join",
+            "let o={x:1};if(choice)o.x=2;let r=typeof o.x;emit('result',r);",
+            Some("typeof o.x"),
+        ),
+        (
+            "partial-primitive-logical-join",
+            "let x=choice?true:false;let r=!(x||true);emit('result',r);",
+            Some("x||true"),
+        ),
+        (
+            "partial-primitive-default-alternative",
+            "let x=choice?void 0:7,n=0;let [y=(n++,9)]=[x];emit('value',y);emit('count',n);",
+            None,
+        ),
+        (
+            "partial-primitive-mixed-nullish",
+            "let x=choice?null:7;let r=x?.[emit('key',choice)];emit('result',r);",
+            None,
+        ),
+        (
+            "partial-primitive-mixed-truthiness",
+            "let x=choice?0:1;let r=!x;emit('result',r);",
+            None,
+        ),
+        (
+            "partial-primitive-signed-zero",
+            "let x=choice?0:-0;let r=1/x;emit('result',r);",
+            None,
+        ),
+        (
+            "partial-primitive-array-length",
+            "let a=[1,2],x=choice?1:-1;try{a.length=x}catch(e){emit('caught',e.name)}emit('length',a.length);",
+            None,
+        ),
+        (
+            "partial-primitive-prototype-null",
+            "let x=choice?null:1;let o={__proto__:x};emit('prototype',Object.getPrototypeOf(o)===null);",
+            None,
+        ),
+        (
+            "partial-primitive-spread-string",
+            "let x=choice?'ab':7;let o={...x};emit('result',o);",
+            None,
+        ),
+        (
             "opaque-cell-callee-lookup",
             "function f(){let x=2;x=7;emit('result',x+3);}f();",
             Some("x+3"),
