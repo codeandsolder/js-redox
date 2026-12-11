@@ -711,7 +711,7 @@ mod tests {
         ),
         (
             "partial-primitive-property-join",
-            "let o={x:1};if(choice)o.x=2;let r=typeof o.x;emit('result',r);",
+            "let flag=!!choice;let o={x:1};if(flag)o.x=2;let r=typeof o.x;emit('result',r);",
             Some("typeof o.x"),
         ),
         (

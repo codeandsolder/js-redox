@@ -3473,6 +3473,17 @@ mod tests {
         Ok(())
     }
 
+    fn assert_partial_normal(access: Access<Option<Fact>>, expected: ResultFacts) {
+        let Access::Normal(Some(fact)) = access else {
+            unreachable!("expected a proved ordinary data read");
+        };
+        assert!(
+            fact.primitive().is_none(),
+            "read incorrectly claims an exact value"
+        );
+        assert_eq!(fact.primitive_facts(), Some(expected));
+    }
+
     #[test]
     fn rejected_sloppy_writes_keep_unmodified_normal_heaps_and_mapped_cells()
     -> Result<(), BudgetExceeded> {
@@ -3519,11 +3530,11 @@ mod tests {
         assert!(mixed.may_skip);
         assert_eq!(&*mixed.locations, &[1]);
         assert!(heap.apply_write(&mixed, "callee", Some(&value), &budget)?);
-        assert!(heap.get(cell(0)).is_none());
-        assert!(matches!(
-            heap.read(&Rc::from([1]), "callee", &budget)?,
-            Access::Normal(None)
-        ));
+        let expected = ResultFacts::with_truthiness(ResultTypes::NUMBER, true);
+        let binding = heap.get(cell(0)).unwrap_or_else(|| unreachable!());
+        assert!(binding.primitive().is_none());
+        assert_eq!(binding.primitive_facts(), Some(expected));
+        assert_partial_normal(heap.read(&Rc::from([1]), "callee", &budget)?, expected);
         Ok(())
     }
 
@@ -3568,10 +3579,10 @@ mod tests {
         };
         assert_eq!(plan.result, None);
         assert!(sloppy.apply_delete(&plan, "length", &budget)?);
-        assert!(matches!(
+        assert_partial_normal(
             sloppy.read(&Rc::from([1]), "length", &budget)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::of_type(ResultTypes::NUMBER.union(ResultTypes::UNDEFINED)),
+        );
 
         let Access::NormalOrThrow(plan) =
             heap.plan_delete(&mixed, "length", Some(true), &budget)?
@@ -3758,10 +3769,10 @@ mod tests {
         right.insert(cell(0), local.clone(), &budget)?;
         let mut escaped = left.clone();
         escaped.join_activation_exits(&right, Some(&alternative), Some(&local), 1, &budget)?;
-        assert!(matches!(
+        assert_partial_normal(
             escaped.read(&Rc::from([1]), "x", &budget)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::of_type(ResultTypes::NUMBER),
+        );
 
         // A known reference may outlive its invalidated descriptor.
         // Projection must mark it even when no data entry remains.
@@ -3900,10 +3911,10 @@ mod tests {
             Some(&Fact::Primitive(Value::Number(9.0))),
             &bounded
         )?);
-        assert!(matches!(
+        assert_partial_normal(
             heap.read(&locations, "x", &unlimited)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::with_truthiness(ResultTypes::STRING.union(ResultTypes::NUMBER), true),
+        );
         // An opaque path must still reject a write, even when earlier
         // paths have already established unknown ordinary data.
         let mut opaque = OwnData::new(AllocationKind::Ordinary);
@@ -4127,10 +4138,10 @@ mod tests {
             Some(&Fact::Primitive(Value::Number(9.0))),
             &bounded
         )?);
-        assert!(matches!(
+        assert_partial_normal(
             heap.read(&locations, "key0", &unlimited)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::with_truthiness(ResultTypes::NUMBER, true),
+        );
         Ok(())
     }
 
@@ -4219,10 +4230,10 @@ mod tests {
             Access::Normal(Some(Fact::Primitive(Value::Number(7.0))))
         ));
         heap.join(&changed, 1, &budget)?;
-        assert!(matches!(
+        assert_partial_normal(
             heap.read(locations, "x", &budget)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::with_truthiness(ResultTypes::NUMBER, true),
+        );
 
         let mut invalidated = heap.clone();
         invalidated.clear();

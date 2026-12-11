@@ -350,7 +350,7 @@ pub fn inert_literal_value(expr: &Expression<'_>) -> bool {
 /// Possible types of an expression on normal completion. The constructor
 /// refinement is useful to the independent inert-literal proof; membership
 /// in this domain alone never implies a reference was freshly allocated.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResultTypes(u16);
 
 impl ResultTypes {
@@ -504,7 +504,7 @@ impl ResultTypes {
 /// Normal-result type set and independent truthiness refinement. The
 /// inert-literal evaluator returns these facts only with an effect proof;
 /// other consumers must retain evaluation separately.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResultFacts {
     pub types: ResultTypes,
     pub truthiness: Option<bool>,
