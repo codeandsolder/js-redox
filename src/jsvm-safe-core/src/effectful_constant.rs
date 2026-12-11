@@ -675,6 +675,71 @@ mod tests {
             None,
         ),
         (
+            "opaque-cell-callee-lookup",
+            "function f(){let x=2;x=7;emit('result',x+3);}f();",
+            Some("x+3"),
+        ),
+        (
+            "opaque-cell-call",
+            "function f(){let x=2;x=7;emit('before',0);let r=x*3;emit('result',r);}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-cell-getter",
+            "function f(){let x=2;x=7;let o={get p(){emit('getter',choice);return 5}};let k=o[choice?'p':'q'];let r=x+3;emit('result',r);emit('get',k);}f();",
+            Some("x+3"),
+        ),
+        (
+            "opaque-cell-coercion",
+            "function f(){let x=2;x=7;let o={valueOf(){emit('coerce',choice);return 5}};let v=+o;let r=x*3;emit('result',r);emit('coerced',v);}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-cell-argument-write",
+            "function f(){let x=2;x=7;emit('write',x=9);let r=x*3;emit('result',r);}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-cell-closure-writer",
+            "function f(){let x=2;x=7;[0].forEach(()=>{x=9;});let r=x*3;emit('result',r);}f();",
+            None,
+        ),
+        (
+            "opaque-cell-getter-writer",
+            "function f(){let x=2;x=7;let o={get p(){x=9;return 5}};Object.assign({},o);let r=x*3;emit('result',r);}f();",
+            None,
+        ),
+        (
+            "opaque-cell-direct-eval-writer",
+            "function f(){let x=2;x=7;eval('x=9');let r=x*3;emit('result',r);}f();",
+            None,
+        ),
+        (
+            "opaque-cell-mapped-parameter-writer",
+            "function f(x){x=7;let a=arguments;Object.assign(a,{0:9});let r=x*3;emit('result',r);}f(2);",
+            None,
+        ),
+        (
+            "opaque-cell-deferred-field-writer",
+            "function f(){let x=2;class C{field=(x=9)}x=7;new C;let r=x*3;emit('result',r);}f();",
+            None,
+        ),
+        (
+            "opaque-cell-skipped-local-write",
+            "function f(){let x=2;x=7;String.raw`a${x=9}b`;let r=x*3;emit('result',r);}f();",
+            None,
+        ),
+        (
+            "opaque-cell-exception-path",
+            "function f(){let x=2;x=7;try{JSON.parse(choice?'bad':'0');x=9;}catch(e){}let r=x*3;emit('result',r);}f();",
+            None,
+        ),
+        (
+            "opaque-cell-script-root-writer",
+            "var x=2;x=7;Object.assign(globalThis,{x:9});let r=x*3;emit('result',r);",
+            None,
+        ),
+        (
             "heap-value-mutated-arithmetic",
             "let x=2;x=5;let r=x*3;emit('result',r);",
             Some("x*3"),

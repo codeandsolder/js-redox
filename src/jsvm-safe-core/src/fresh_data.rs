@@ -375,6 +375,8 @@ struct Analyzer<'c, 'ast> {
     scope_instances: scope_instances::ScopeInstances,
     lexical_scopes: Vec<Option<scope_instances::ScopeTicket>>,
     strict_execution: Option<bool>,
+    execution_owner: Option<ScopeId>,
+    opaque_binding_owners: HashMap<SymbolId, Option<ScopeId>>,
     activation_depth: usize,
     activation_fuel: usize,
     reads: FreshDataReads,
@@ -406,6 +408,8 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             scope_instances: scope_instances::ScopeInstances::default(),
             lexical_scopes: Vec::new(),
             strict_execution: None,
+            execution_owner: None,
+            opaque_binding_owners: HashMap::new(),
             activation_depth: 0,
             activation_fuel: 0,
             reads: FreshDataReads::default(),
@@ -433,9 +437,12 @@ impl Analyzer<'_, '_> {
         evaluate: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let strict = scope.map(|scope| self.scoping.scope_flags(scope).is_strict_mode());
+        let owner = scope.map(|scope| self.execution_owner_of(scope));
         let previous = std::mem::replace(&mut self.strict_execution, strict);
+        let previous_owner = std::mem::replace(&mut self.execution_owner, owner);
         let result = evaluate(self);
         self.strict_execution = previous;
+        self.execution_owner = previous_owner;
         result
     }
 
@@ -509,6 +516,66 @@ impl Analyzer<'_, '_> {
         Evaluation::default()
     }
 
+    fn execution_owner_of(&self, scope: ScopeId) -> ScopeId {
+        self.scoping
+            .scope_ancestors(scope)
+            .find(|&ancestor| self.scoping.scope_flags(ancestor).is_function())
+            .unwrap_or_else(|| self.scoping.root_scope_id())
+    }
+
+    /// A runtime operation after its source operands have been evaluated
+    /// can run unknown code, but cannot execute an arbitrary statement of
+    /// the current activation. This differs from abandoning AST evaluation.
+    /// Keep primitive cells only when no external writer can reach them.
+    fn opaque_effect(&mut self, environment: &mut Environment) -> Evaluation {
+        if !environment.reachable() {
+            return Evaluation::default();
+        }
+        self.note_exception();
+        self.opaque_generation = self.opaque_generation.saturating_add(1);
+        let budget = self.budget;
+        let result = environment.opaque_effect(|cell| self.opaque_preserves_cell(cell), budget);
+        if self.heap_result(result).is_none() {
+            environment.clear();
+        }
+        Evaluation::default()
+    }
+
+    fn opaque_preserves_cell(&mut self, cell: CellId) -> Result<bool, BudgetExceeded> {
+        let (Some(symbol), Some(execution)) = (cell.symbol_id(), self.execution_owner) else {
+            return Ok(false);
+        };
+        // A lexical symbol can have multiple live cells, including suspended
+        // or recursively entered activations and prior loop iterations.
+        if self.cell_id(symbol) != Some(cell) {
+            return Ok(false);
+        }
+        let owner = if let Some(&cached) = self.opaque_binding_owners.get(&symbol) {
+            cached
+        } else {
+            let references = self.scoping.get_resolved_reference_ids(symbol);
+            self.budget.consume(
+                u64::try_from(references.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+            )?;
+            let scope = self.scoping.symbol_scope_id(symbol);
+            let owner = (self.bindings.is_private(self.scoping, symbol)
+                && self.bindings.has_declarative_storage(self.scoping, symbol)
+                && !self.scoping.symbol_flags(symbol).is_import()
+                && !self
+                    .bindings
+                    .is_mapped_arguments_exposed(self.scoping, symbol)
+                && !self
+                    .bindings
+                    .binding_has_deferred_write(self.scoping, symbol))
+            .then(|| self.execution_owner_of(scope));
+            self.opaque_binding_owners.insert(symbol, owner);
+            owner
+        };
+        Ok(owner == Some(execution))
+    }
+
     fn lexical_reference(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolId> {
         let reference = identifier.reference_id.get()?;
         let symbol = crate::statically_resolved_symbol(self.scoping, reference)?;
@@ -566,7 +633,9 @@ impl Analyzer<'_, '_> {
             .and_then(|symbol| self.cell_id(symbol))
             .or_else(|| self.implicit_arguments_cell(identifier))
         else {
-            return self.barrier(environment);
+            // Resolving an ambient or dynamic read can invoke user code,
+            // but does not execute a skipped local assignment.
+            return self.opaque_effect(environment);
         };
         let Some(fact) = self.heap_result(environment.read_binding(cell, self.budget)) else {
             return self.barrier(environment);
@@ -829,15 +898,15 @@ impl Analyzer<'_, '_> {
             return self.intrinsic_failure(environment);
         }
         let Some(name) = key.primitive_value().map(Value::js_string) else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         let Some(receiver) = object.fact else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         // The receiver was evaluated before the key, but its contents must
         // be read *after* key evaluation, including any effects on aliases.
         let Some(mut result) = self.read_descriptor(&receiver, &name, environment) else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         result.inert &= object.inert && key.inert;
         result
@@ -1217,7 +1286,7 @@ impl Analyzer<'_, '_> {
                     inert: argument.inert,
                 }
             }
-            _ => self.barrier(environment),
+            _ => self.opaque_effect(environment),
         }
     }
 
@@ -1242,7 +1311,7 @@ impl Analyzer<'_, '_> {
             let (Some(key), Some(Fact::Objects(locations))) =
                 (left.primitive_value(), right.fact.as_ref())
             else {
-                return self.barrier(environment);
+                return self.opaque_effect(environment);
             };
             if !self.charge_values([key]) {
                 return self.barrier(environment);
@@ -1259,7 +1328,7 @@ impl Analyzer<'_, '_> {
                     fact: result.map(|value| Fact::Primitive(Value::Bool(value))),
                     inert: left.inert && right.inert,
                 },
-                _ => self.barrier(environment),
+                _ => self.opaque_effect(environment),
             };
         }
         if let (Some(left_value), Some(right_value)) =
@@ -1289,7 +1358,7 @@ impl Analyzer<'_, '_> {
                 inert: left.inert && right.inert,
             }
         } else {
-            self.barrier(environment)
+            self.opaque_effect(environment)
         }
     }
 
@@ -1635,7 +1704,7 @@ impl Analyzer<'_, '_> {
                 if nonconstructor {
                     self.intrinsic_failure(environment)
                 } else {
-                    self.barrier(environment)
+                    self.opaque_effect(environment)
                 }
             }
             Expression::AssignmentExpression(assignment) => {

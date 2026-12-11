@@ -707,13 +707,13 @@ impl<'ast> Analyzer<'_, 'ast> {
         }
         let Some((activations, named)) = resolved else {
             self.arguments(&call.arguments, environment);
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         if !self.can_enter()
             || matches!(&activations, CallTargets::Single(activation) if activation.reflective && self.bindings.implicit_arguments_exposed(activation.scope))
         {
             self.arguments(&call.arguments, environment);
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         }
 
         // Consume each finite argument sequence before joining its heap.

@@ -2043,6 +2043,17 @@ impl Environment {
         self.collection_threshold = MIN_COLLECTION_SIZE;
     }
 
+    pub(super) fn opaque_effect(
+        &mut self,
+        keep: impl FnMut(CellId) -> Result<bool, BudgetExceeded>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.bindings.retain_primitives(keep, budget)?;
+        clear_shared(&mut self.allocations);
+        self.collection_threshold = MIN_COLLECTION_SIZE;
+        Ok(())
+    }
+
     /// An opaque exception can occur anywhere in the protected evaluation.
     /// All identities allocated so far may exist on that path, but no
     /// descriptor or binding fact can be carried across it.

@@ -34,6 +34,13 @@ impl CellId {
         }
     }
 
+    pub(super) const fn symbol_id(self) -> Option<SymbolId> {
+        match self.binding {
+            Binding::Symbol(symbol) => Some(symbol),
+            Binding::This | Binding::Arguments => None,
+        }
+    }
+
     pub(super) const fn instance(self) -> InstanceId {
         self.instance
     }
@@ -162,6 +169,45 @@ impl CellStore {
 
     pub(super) fn clear(&mut self) {
         clear_shared(&mut self.instances);
+    }
+
+    /// Drop every object edge and every primitive cell that an opaque
+    /// operation can write. Reuse unchanged instance maps without cloning
+    /// their values; copy only the surviving values of changed maps.
+    pub(super) fn retain_primitives(
+        &mut self,
+        mut keep: impl FnMut(CellId) -> Result<bool, BudgetExceeded>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        charge(budget, self.instances.capacity())?;
+        let mut instances = HashMap::new();
+        let mut unchanged = true;
+        for (&instance, cells) in self.instances.iter() {
+            charge(budget, cells.capacity())?;
+            let mut retained = Vec::new();
+            for (&binding, fact) in cells.iter() {
+                if matches!(fact, Fact::Primitive(_)) && keep(CellId { instance, binding })? {
+                    retained.push((binding, fact));
+                }
+            }
+            if retained.len() == cells.len() {
+                instances.insert(instance, Rc::clone(cells));
+                continue;
+            }
+            unchanged = false;
+            if retained.is_empty() {
+                continue;
+            }
+            let mut filtered = HashMap::with_capacity(retained.len());
+            for (binding, fact) in retained {
+                filtered.insert(binding, fact.copy(budget)?);
+            }
+            instances.insert(instance, Rc::new(filtered));
+        }
+        if !unchanged {
+            self.instances = Rc::new(instances);
+        }
+        Ok(())
     }
 
     pub(super) fn len(&self) -> usize {
