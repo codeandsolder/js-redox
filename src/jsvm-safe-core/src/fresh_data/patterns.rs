@@ -32,7 +32,7 @@ impl<'a> ObjectPatternSource<'a> {
         if value.is_some_and(Fact::is_nullish) {
             analyzer.intrinsic_throw(environment)?;
         } else if value.and_then(Fact::nullish).is_none() {
-            analyzer.intrinsic_throw_path(environment)?;
+            analyzer.possible_throw(environment)?;
         }
         Some(Self {
             value,

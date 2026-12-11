@@ -619,8 +619,7 @@ impl Analyzer<'_, '_> {
         self.opaque_generation = self.opaque_generation.saturating_add(1);
         let budget = self.budget;
         let result = environment.opaque_effect(|cell| self.opaque_preserves_cell(cell), budget);
-        if self.heap_result(result).is_none() || self.possible_runtime_throw(environment).is_none()
-        {
+        if self.heap_result(result).is_none() || self.possible_throw(environment).is_none() {
             environment.clear();
             self.note_exception();
         }
@@ -733,7 +732,7 @@ impl Analyzer<'_, '_> {
             };
         }
         let inert = symbol.is_some_and(|symbol| self.initialized(symbol, identifier));
-        if !inert && self.possible_runtime_throw(environment).is_none() {
+        if !inert && self.possible_throw(environment).is_none() {
             return self.barrier(environment);
         }
         Evaluation { fact: None, inert }
