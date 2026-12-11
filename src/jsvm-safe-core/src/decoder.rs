@@ -11,8 +11,9 @@ use crate::execution_regions::{CompletionRegion, for_each_completion_region};
 use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
-    Value, canonical_array_index_key, eval, exact_computed_property_key,
-    identical_primitive_values, js_to_uint32, literal_property_key, render_value_array,
+    ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, exact_computed_property_key,
+    identical_primitive_values, inert_facts_with_resolver, js_to_uint32, literal_property_key,
+    render_value_array,
 };
 use crate::{
     argument_integer, array_element, expression_integer, fragment, statically_resolved_symbol,
@@ -253,10 +254,9 @@ fn exact_identifier(
 fn provider_installation(
     expression: &Expression<'_>,
     provider: SymbolId,
-    table: SymbolId,
     scoping: &Scoping,
     facts: &BindingFacts,
-) -> Option<ReferenceId> {
+) -> Option<(SymbolId, ReferenceId)> {
     let (target, value) = assignment_identifier(expression)?;
     let reference = target.reference_id.get()?;
     if facts.resolved_symbol(scoping, reference) != Some(provider)
@@ -278,12 +278,11 @@ fn provider_installation(
     let [Statement::ReturnStatement(returned)] = body.statements.as_slice() else {
         return None;
     };
-    if !body.directives.is_empty()
-        || exact_identifier(returned.argument.as_ref()?, scoping, facts) != Some(table)
-    {
+    if !body.directives.is_empty() {
         return None;
     }
-    Some(reference)
+    let table = exact_identifier(returned.argument.as_ref()?, scoping, facts)?;
+    Some((table, reference))
 }
 
 /// An installation and tail invocation can be separate statements, a return
@@ -292,10 +291,9 @@ fn provider_installation(
 fn provider_tail(
     statements: &[Statement<'_>],
     provider: SymbolId,
-    table: SymbolId,
     scoping: &Scoping,
     facts: &BindingFacts,
-) -> Option<ReferenceId> {
+) -> Option<(SymbolId, ReferenceId)> {
     let installation = match statements {
         [
             Statement::ExpressionStatement(install),
@@ -324,7 +322,7 @@ fn provider_tail(
         }
         _ => return None,
     };
-    provider_installation(installation, provider, table, scoping, facts)
+    provider_installation(installation, provider, scoping, facts)
 }
 
 struct ProviderTable {
@@ -333,33 +331,72 @@ struct ProviderTable {
     installation: ReferenceId,
 }
 
-/// A zero-argument provider must allocate a dense static table before
-/// installing the exact returning replacement.
+/// A discarded initializer may be an inert literal, or a read of an
+/// initialized declarative binding. The copied value need not be constant:
+/// it cannot escape the provider and is not used to compute its table.
+fn discardable_provider_initializer(
+    expression: &Expression<'_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+) -> bool {
+    inert_facts_with_resolver(expression, &|identifier| {
+        facts
+            .inert_declarative_read(scoping, identifier.reference_id.get()?, identifier.span)
+            .then_some(ResultFacts::of_type(ResultTypes::ANY))
+    })
+    .is_some()
+}
+
+/// The installed function identifies the table binding. Every preceding
+/// declaration must be ordinary, local and free of observable effects;
+/// additional inert initializers do not prevent recovery of a dense table.
 fn declared_provider_table(
     statements: &[Statement<'_>],
     provider: SymbolId,
+    scope: ScopeId,
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<ProviderTable> {
-    let (first, tail) = statements.split_first()?;
-    let Statement::VariableDeclaration(declaration) = first else {
-        return None;
-    };
-    if !rotation_proof::ordinary_declaration(declaration) {
-        return None;
+    let tail_start = statements
+        .iter()
+        .position(|statement| !matches!(statement, Statement::VariableDeclaration(_)))?;
+    let (declarations, tail) = statements.split_at(tail_start);
+    let (table, installation) = provider_tail(tail, provider, scoping, facts)?;
+    let mut values = None;
+    for statement in declarations {
+        let Statement::VariableDeclaration(declaration) = statement else {
+            return None;
+        };
+        if !rotation_proof::ordinary_declaration(declaration) {
+            return None;
+        }
+        for declarator in &declaration.declarations {
+            let symbol = declarator.id.get_binding_identifier()?.symbol_id.get()?;
+            if scoping.symbol_scope_id(symbol) != scope
+                || !facts.is_private(scoping, symbol)
+                || !facts.binding_has_stable_value(scoping, symbol)
+                || facts.implicit_arguments_symbol(scoping, symbol)
+                || (declaration.kind == VariableDeclarationKind::Var
+                    && declarator.init.is_some()
+                    && facts.var_initializer_target(scoping, declarator) != Some(symbol))
+            {
+                return None;
+            }
+            if symbol == table {
+                if values.is_some() {
+                    return None;
+                }
+                values = Some(static_provider_table(declarator.init.as_ref()?)?);
+            } else if declarator.init.as_ref().is_some_and(|initializer| {
+                !discardable_provider_initializer(initializer, scoping, facts)
+            }) {
+                return None;
+            }
+        }
     }
-    let [declarator] = declaration.declarations.as_slice() else {
-        return None;
-    };
-    let table = declarator.id.get_binding_identifier()?.symbol_id.get()?;
-    let values = static_provider_table(declarator.init.as_ref()?)?;
-    if !facts.binding_has_stable_value(scoping, table) {
-        return None;
-    }
-    let installation = provider_tail(tail, provider, table, scoping, facts)?;
     Some(ProviderTable {
         table,
-        values,
+        values: values?,
         installation,
     })
 }
@@ -404,10 +441,11 @@ fn parameter_provider_table(
         return None;
     }
     let values = static_provider_table(value)?;
-    Some(ProviderTable {
+    let (returned_table, installation) = provider_installation(install, provider, scoping, facts)?;
+    (returned_table == table).then_some(ProviderTable {
         table,
         values,
-        installation: provider_installation(install, provider, table, scoping, facts)?,
+        installation,
     })
 }
 
@@ -439,7 +477,13 @@ fn self_rewriting_provider(
         values,
         installation,
     } = match function.params.items.as_slice() {
-        [] => declared_provider_table(&body.statements, provider, scoping, facts)?,
+        [] => declared_provider_table(
+            &body.statements,
+            provider,
+            function.scope_id.get()?,
+            scoping,
+            facts,
+        )?,
         [parameter] => {
             let table = parameter
                 .pattern

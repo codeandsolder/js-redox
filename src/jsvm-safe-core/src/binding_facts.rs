@@ -1130,6 +1130,44 @@ impl BindingFacts {
             .then_some(symbol)
     }
 
+    /// A read of an initialized declarative cell is inert even when the
+    /// value is unknown or has been reassigned. Function declarations are
+    /// installed at lexical instantiation, not at their textual statement.
+    pub(crate) fn inert_declarative_read(
+        &self,
+        scoping: &Scoping,
+        reference: ReferenceId,
+        span: Span,
+    ) -> bool {
+        let Some(symbol) = self.resolved_symbol(scoping, reference) else {
+            return false;
+        };
+        let info = scoping.get_reference(reference);
+        if !info.is_read()
+            || info.is_write()
+            || !self.has_declarative_storage(scoping, symbol)
+            || scoping.symbol_flags(symbol).is_import()
+        {
+            return false;
+        }
+        let owner = scoping.symbol_scope_id(symbol);
+        if self
+            .parameter_regions
+            .get(&owner)
+            .is_some_and(|region| region.start <= span.start && span.end <= region.end)
+        {
+            return false;
+        }
+        self.proves_initialized(scoping, symbol, info.scope_id(), span)
+            || self.proves_value_initialized(scoping, symbol, info.scope_id(), span)
+            || self
+                .statement_list_functions
+                .get(&symbol)
+                .is_some_and(|&scope| {
+                    self.instantiated_function_declaration(scoping, symbol, scope)
+                })
+    }
+
     pub(crate) fn proves_initialized(
         &self,
         scoping: &Scoping,
