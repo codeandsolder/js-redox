@@ -1775,13 +1775,12 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             .or_else(|| self.try_pure_function_rewrite(it))
             .or_else(|| self.try_decoder_rewrite(it));
 
-        match rewrite {
-            Some(CallRewriteTraversal::Stop) => {}
-            None if self.try_reaching_value(it.span, "reaching_heap_value") => {}
-            Some(CallRewriteTraversal::WalkChildren) | None => {
-                walk::walk_call_expression(self, it);
-            }
+        if matches!(rewrite, Some(CallRewriteTraversal::Stop))
+            || (rewrite.is_none() && self.try_reaching_value(it.span, "reaching_heap_value"))
+        {
+            return;
         }
+        walk::walk_call_expression(self, it);
     }
 }
 

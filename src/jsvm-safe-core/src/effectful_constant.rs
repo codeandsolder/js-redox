@@ -721,8 +721,13 @@ mod tests {
         ),
         (
             "heap-value-local-call",
-            "function twice(x){return x*2;}let a=1;a=4;let r=twice(a);emit('result',r);",
+            "function outer(){function twice(x){return x*2;}let a=1;a=4;let r=twice(a);return r;}emit('result',outer());",
             Some("twice(a)"),
+        ),
+        (
+            "heap-value-ambient-call",
+            "function twice(x){return x*2;}globalThis.twice=x=>x*3;let a=1;a=4;let r=twice(a);emit('result',r);",
+            None,
         ),
         (
             "heap-value-varying-repeated",
