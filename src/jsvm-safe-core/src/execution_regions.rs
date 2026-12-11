@@ -97,6 +97,30 @@ pub fn guaranteed_statement_expressions<'a>(
     }
 }
 
+/// Visit expression events with the region of their normal completion.
+/// A statement list provides an independent region; events within a
+/// conditional child list never authorize reads in the outer list.
+pub(crate) fn for_each_completion_region<'a>(
+    statements: &[Statement<'a>],
+    owner: Option<ScopeId>,
+    mut visit: impl FnMut(&Expression<'a>, CompletionRegion),
+) {
+    if let (Some(owner), Some(last)) = (owner, statements.last()) {
+        let end = last.span().end;
+        for statement in statements {
+            guaranteed_statement_expressions(statement, &mut |expression| {
+                visit(
+                    expression,
+                    CompletionRegion {
+                        owner,
+                        after: Span::new(expression.span().end, end),
+                    },
+                );
+            });
+        }
+    }
+}
+
 struct RegionCollector<'s> {
     wanted: &'s HashSet<Span>,
     scopes: Vec<Option<ScopeId>>,
@@ -113,24 +137,16 @@ impl<'a> Visit<'a> for RegionCollector<'_> {
     }
 
     fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
-        if let (Some(Some(owner)), Some(last)) = (self.scopes.last(), statements.last()) {
-            let owner = *owner;
-            let end = last.span().end;
-            for statement in statements {
-                guaranteed_statement_expressions(statement, &mut |expression| {
-                    let span = expression.span();
-                    if self.wanted.contains(&span) {
-                        self.regions.insert(
-                            span,
-                            CompletionRegion {
-                                owner,
-                                after: Span::new(span.end, end),
-                            },
-                        );
-                    }
-                });
-            }
-        }
+        for_each_completion_region(
+            statements,
+            self.scopes.last().copied().flatten(),
+            |expression, region| {
+                let span = expression.span();
+                if self.wanted.contains(&span) {
+                    self.regions.insert(span, region);
+                }
+            },
+        );
         walk::walk_statements(self, statements);
     }
 }

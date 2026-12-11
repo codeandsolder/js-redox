@@ -6555,6 +6555,100 @@ fn nonleading_mutable_decoder_aliases_use_exact_local_initialization_regions() {
     );
 }
 
+const ASSIGNMENT_DECODER_ALIAS_CASES: &[(&str, usize)] = &[
+    ("var a;side();a=d;sink(a(16));", 1),
+    ("let a;side();a=d;sink(a(16));", 1),
+    ("var a=side();a=d;sink(a(16));", 1),
+    ("let a=side();a=d;sink(a(16));", 1),
+    ("var a;side(),a=d,sink(a(16));", 1),
+    ("var a;var x=(side(),a=d);sink(a(17));", 1),
+    ("var a;if((side(),a=d))sink(a(16));sink(a(17));", 2),
+    (
+        "var a;switch((side(),a=d)){default:sink(a(16));}sink(a(17));",
+        2,
+    ),
+    ("var a;for(side(),a=d;false;){}sink(a(16));", 1),
+    ("var a,b;side();a=d;side();b=a;sink(b(16));", 1),
+    ("var a;function f(){return a(16)}side();a=d;sink(f());", 1),
+    ("var a;side();a=d;let f=()=>a(17);sink(f());", 1),
+    ("var a;if(choice){side();a=d;sink(a(16));}sink(a(17));", 1),
+    ("var a;try{a(16)}catch(e){}side();a=d;sink(a(17));", 1),
+    (
+        "var a;function f(){return a(16)}try{f()}catch(e){}a=d;sink(f(),a(17));",
+        1,
+    ),
+    ("var a;choice&&(a=d);sink(a(16));", 0),
+    ("var a;choice?(a=d):side();sink(a(16));", 0),
+    ("var a;if(choice){a=d;}sink(a(16));", 0),
+    ("var a;try{side();a=d;}catch(e){}sink(a(16));", 0),
+    ("var a;side();a=d;a=replacement;sink(a(16));", 0),
+    ("var a;side();a=d;var a=replacement;sink(a(16));", 0),
+    ("a=d;var a=replacement;sink(a(16));", 0),
+    (
+        "try{throw replacement}catch(a){a=d;var a=replacement;sink(a(16));}",
+        0,
+    ),
+    ("for(var a of [replacement]){a=d;sink(a(16));}", 1),
+    ("for(var a in {x:1}){a=d;sink(a(16));}", 1),
+    ("var a;side();a=d;function f(){return a(16)}sink(f());", 1),
+    ("let a;{side();a=d;sink(a(16));}sink(a(17));", 1),
+    (
+        "var a;side();a=d;for(var a of [replacement]){}sink(a(16));",
+        0,
+    ),
+    ("var a;side();a=d;eval('a=replacement');sink(a(16));", 0),
+    ("var a;function f(){a=d;}f();sink(a(16));", 0),
+    ("const a=replacement;try{a=d;}catch(e){}sink(a(16));", 0),
+    (
+        "(function a(x){if(x===16)return 42;a=d;sink(a(16));})(0);",
+        0,
+    ),
+];
+
+#[test]
+fn decoder_assignment_aliases_follow_normal_completion_regions() {
+    let functions = "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i,t,v){return i=i-16,t=p(),v=t[i],v;}";
+    for &(body, expected) in ASSIGNMENT_DECODER_ALIAS_CASES {
+        let source = format!("(function(){{{functions}{body}}})();");
+        let result =
+            recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
+        assert_eq!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .copied()
+                .unwrap_or_default(),
+            expected,
+            "{source}: {}",
+            result.source
+        );
+    }
+    // A nonleading read of a mutable ambient script-global decoder can
+    // observe an external replacement during the preceding operation.
+    let source = format!("{functions}function f(a){{side();a=d;sink(a(16));}}f();");
+    let result = recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
+    assert!(
+        !result.transforms.contains_key("string_array_decode"),
+        "{}",
+        result.source
+    );
+}
+
+#[test]
+#[ignore = "requires Node"]
+fn decoder_assignment_aliases_preserve_runtime_observations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let functions = "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i,t,v){return i=i-16,t=p(),v=t[i],v;}function side(){emit('side',choice);return replacement}function replacement(){return 'replacement'}function sink(...args){emit('sink',args)}";
+    let mut cases = Vec::new();
+    for &(body, _) in ASSIGNMENT_DECODER_ALIAS_CASES {
+        let source = format!("(function(){{{functions}{body}}})();");
+        let result =
+            recover_static_decoders(&source, 4).unwrap_or_else(|| unreachable!("{source}"));
+        cases.push(serde_json::json!([body, source, result.source]));
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
 #[test]
 fn decoder_alias_first_statement_dominates_closure_reads() {
     let source = r"

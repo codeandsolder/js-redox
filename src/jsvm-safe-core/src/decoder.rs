@@ -7,7 +7,7 @@ mod fixed_base64_proof;
 mod rotation_proof;
 
 use crate::binding_facts::{BindingFacts, ReferenceIdentity};
-use crate::execution_regions::{CompletionRegion, guaranteed_statement_expressions};
+use crate::execution_regions::{CompletionRegion, for_each_completion_region};
 use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
@@ -22,7 +22,8 @@ use crate::{
 use crate::{callable_observation::CallableUses, control_flow::assignment_identifier};
 use fixed_base64_proof::prove_fixed_base64_algorithm;
 use oxc_ast::ast::{
-    Argument, BindingPattern, CallExpression, Expression, Statement, VariableDeclarationKind,
+    Argument, BindingPattern, CallExpression, Expression, ForStatementLeft, Statement,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
@@ -1871,30 +1872,25 @@ impl<'a> Visit<'a> for RotationStatementSpanCollector {
     }
 
     fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
-        if let (Some(Some(owner)), Some(last)) = (self.scopes.last(), statements.last()) {
-            let owner = *owner;
-            let end = last.span().end;
-            for statement in statements {
-                guaranteed_statement_expressions(statement, &mut |expression| {
-                    if let Expression::CallExpression(call) = expression
-                        && !call.optional
-                        && rotation_iife_function(&call.callee).is_some()
-                    {
-                        self.executions.insert(
-                            (call.span.start, call.span.end),
-                            CompletionRegion {
-                                owner,
-                                after: Span::new(call.span.end, end),
-                            },
-                        );
-                    }
-                });
-                if let Statement::ExpressionStatement(expression) = statement
-                    && let Some(call) = rotation_iife_call(&expression.expression)
+        for_each_completion_region(
+            statements,
+            self.scopes.last().copied().flatten(),
+            |expression, region| {
+                if let Expression::CallExpression(call) = expression
+                    && !call.optional
+                    && rotation_iife_function(&call.callee).is_some()
                 {
-                    self.spans
-                        .insert((call.span.start, call.span.end), statement.span());
+                    self.executions
+                        .insert((call.span.start, call.span.end), region);
                 }
+            },
+        );
+        for statement in statements {
+            if let Statement::ExpressionStatement(expression) = statement
+                && let Some(call) = rotation_iife_call(&expression.expression)
+            {
+                self.spans
+                    .insert((call.span.start, call.span.end), statement.span());
             }
         }
         walk::walk_statements(self, statements);
@@ -2662,9 +2658,14 @@ fn propagate_decoder_aliases(
     program: &oxc_ast::ast::Program<'_>,
     context: &DecoderBindingContext<'_>,
 ) -> Result<(), BudgetExceeded> {
+    if decoders.is_empty() {
+        return Ok(());
+    }
     let mut collector = AliasCandidateCollector {
         context,
         by_target: HashMap::new(),
+        scopes: Vec::new(),
+        implicit_var_writes: HashMap::new(),
     };
     collector.visit_program(program);
     let mut pending = decoders.keys().copied().collect::<VecDeque<_>>();
@@ -2685,7 +2686,8 @@ fn propagate_decoder_aliases(
             {
                 continue;
             }
-            let Some(reads) = candidate.proven_reads(context)? else {
+            let Some(reads) = candidate.proven_reads(context, &collector.implicit_var_writes)?
+            else {
                 continue;
             };
             let mut alias = decoder.clone();
@@ -3051,7 +3053,8 @@ impl LeadingAliasRegion {
 enum AliasOrigin {
     Declaration(Option<LeadingAliasRegion>),
     Assignment {
-        region: LeadingAliasRegion,
+        region: CompletionRegion,
+        leading: bool,
         write: ReferenceId,
         span: Span,
     },
@@ -3068,6 +3071,7 @@ impl AliasCandidate {
     fn proven_reads(
         self,
         context: &DecoderBindingContext<'_>,
+        implicit_var_writes: &HashMap<SymbolId, u32>,
     ) -> Result<Option<HashSet<ReferenceId>>, BudgetExceeded> {
         let DecoderBindingContext {
             scoping,
@@ -3082,15 +3086,17 @@ impl AliasCandidate {
         {
             return Ok(None);
         }
-        let (prefix, write) = match self.origin {
+        let owner = scoping.symbol_scope_id(symbol);
+        let (prefix, completed, write, local_reads_only) = match self.origin {
             AliasOrigin::Declaration(prefix) => {
                 if !facts.binding_has_stable_value(scoping, symbol) {
                     return Ok(None);
                 }
-                (prefix, None)
+                (prefix, None, None, false)
             }
             AliasOrigin::Assignment {
                 region,
+                leading,
                 write,
                 span,
             } => {
@@ -3101,14 +3107,40 @@ impl AliasCandidate {
                 if facts.fixed_assignment_reference(scoping, write) != Some(symbol)
                     || flags.is_const_variable()
                     || flags.is_import()
+                    || facts.is_named_function_expression(symbol)
+                    || facts.is_exported_binding(symbol)
+                    || !facts.reference_is_execution_local(scoping, symbol, write)
+                    || !crate::Collector::same_function_or_descendant_block_scope(
+                        scoping,
+                        region.owner,
+                        owner,
+                    )
                     || !facts.proves_initialized(scoping, symbol, reference.scope_id(), span)
                 {
                     return Ok(None);
                 }
-                (Some(region), Some(write))
+                // An initialized var declarator (or an enumeration head)
+                // is an implicit writer, not necessarily a ReferenceId.
+                // Earlier implicit writes are harmless for execution-local
+                // reads in this normal-completion region: a new iteration
+                // must pass the assignment again. Captured reads can run
+                // between the next implicit write and that assignment.
+                let local_reads_only = implicit_var_writes.contains_key(&symbol);
+                if implicit_var_writes
+                    .get(&symbol)
+                    .is_some_and(|&last_write| last_write > span.start)
+                {
+                    return Ok(None);
+                }
+                let prefix = leading.then_some(LeadingAliasRegion {
+                    owner: region.owner,
+                    container: region.after,
+                    initialized_after: region.after.start,
+                });
+                (prefix, Some(region), Some(write), local_reads_only)
             }
         };
-        if prefix.is_some_and(|region| scoping.symbol_scope_id(symbol) != region.owner) {
+        if prefix.is_some_and(|region| owner != region.owner) {
             return Ok(None);
         }
         let references = scoping.get_resolved_reference_ids(symbol);
@@ -3130,17 +3162,32 @@ impl AliasCandidate {
             let Some(&span) = reference_spans.get(&reference) else {
                 continue;
             };
-            if prefix.is_some_and(|prefix| prefix.contains(scoping, info.scope_id(), span))
-                || (write.is_none()
-                    && facts.proves_initialized_through_observations(
+            if local_reads_only && !facts.reference_is_execution_local(scoping, symbol, reference) {
+                continue;
+            }
+            let initialized =
+                if prefix.is_some_and(|prefix| prefix.contains(scoping, info.scope_id(), span)) {
+                    true
+                } else if let Some(region) = completed {
+                    facts.proves_execution_region_through_observations(
+                        scoping,
+                        reference_spans,
+                        region.owner,
+                        region.after,
+                        (info.scope_id(), span),
+                        budget,
+                    )?
+                } else {
+                    facts.proves_initialized_through_observations(
                         scoping,
                         reference_spans,
                         symbol,
                         info.scope_id(),
                         span,
                         budget,
-                    )?)
-            {
+                    )?
+                };
+            if initialized {
                 proven.insert(reference);
             }
         }
@@ -3151,6 +3198,8 @@ impl AliasCandidate {
 struct AliasCandidateCollector<'c, 'p> {
     context: &'c DecoderBindingContext<'p>,
     by_target: HashMap<SymbolId, Vec<AliasCandidate>>,
+    scopes: Vec<Option<ScopeId>>,
+    implicit_var_writes: HashMap<SymbolId, u32>,
 }
 
 impl AliasCandidateCollector<'_, '_> {
@@ -3180,6 +3229,12 @@ impl AliasCandidateCollector<'_, '_> {
         {
             return;
         }
+        if matches!(origin, AliasOrigin::Assignment { leading: false, .. })
+            && !(facts.is_private(scoping, target_symbol)
+                || facts.source_local_data_binding(scoping, target_symbol))
+        {
+            return;
+        }
         self.by_target
             .entry(target_symbol)
             .or_default()
@@ -3206,6 +3261,57 @@ impl AliasCandidateCollector<'_, '_> {
             return;
         };
         self.add(alias, target, AliasOrigin::Declaration(prefix));
+    }
+
+    fn assignment(&mut self, expression: &Expression<'_>, region: CompletionRegion, leading: bool) {
+        let Some((alias, target)) = assignment_identifier(expression) else {
+            return;
+        };
+        let Some(write) = alias.reference_id.get() else {
+            return;
+        };
+        let DecoderBindingContext { scoping, facts, .. } = *self.context;
+        let Some(alias) = facts.fixed_assignment_reference(scoping, write) else {
+            return;
+        };
+        self.add(
+            alias,
+            target,
+            AliasOrigin::Assignment {
+                region,
+                leading,
+                write,
+                span: expression.span(),
+            },
+        );
+    }
+
+    fn record_var_writes(&mut self, declaration: &VariableDeclaration<'_>, enumeration: bool) {
+        if declaration.kind != VariableDeclarationKind::Var {
+            return;
+        }
+        let scoping = self.context.scoping;
+        for declarator in &declaration.declarations {
+            if !enumeration && declarator.init.is_none() {
+                continue;
+            }
+            for identifier in declarator.id.get_binding_identifiers() {
+                // In a simple catch, a var initializer can target the
+                // catch parameter instead of the hoisted declaration.
+                let executing = self.scopes.last().copied().flatten().and_then(|scope| {
+                    scoping
+                        .scope_ancestors(scope)
+                        .find_map(|scope| scoping.get_binding(scope, identifier.name))
+                });
+                for symbol in identifier.symbol_id.get().into_iter().chain(executing) {
+                    let end = declarator.span.end;
+                    self.implicit_var_writes
+                        .entry(symbol)
+                        .and_modify(|previous| *previous = (*previous).max(end))
+                        .or_insert(end);
+                }
+            }
+        }
     }
 
     fn execution_prefix(
@@ -3266,28 +3372,13 @@ impl AliasCandidateCollector<'_, '_> {
                 let Some(expression) = first else {
                     return;
                 };
-                let Some((alias, target)) = assignment_identifier(expression) else {
-                    return;
-                };
-                let Some(write) = alias.reference_id.get() else {
-                    return;
-                };
-                let DecoderBindingContext { scoping, facts, .. } = *self.context;
-                let Some(alias) = facts.fixed_assignment_reference(scoping, write) else {
-                    return;
-                };
-                self.add(
-                    alias,
-                    target,
-                    AliasOrigin::Assignment {
-                        region: LeadingAliasRegion {
-                            owner,
-                            container,
-                            initialized_after: expression.span().end,
-                        },
-                        write,
-                        span: expression.span(),
+                self.assignment(
+                    expression,
+                    CompletionRegion {
+                        owner,
+                        after: Span::new(expression.span().end, container.end),
                     },
+                    true,
                 );
             }
             _ => {}
@@ -3296,7 +3387,41 @@ impl AliasCandidateCollector<'_, '_> {
 }
 
 impl<'a> Visit<'a> for AliasCandidateCollector<'_, '_> {
-    fn visit_variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'a>) {
+    fn enter_scope(&mut self, _: ScopeFlags, scope: &std::cell::Cell<Option<ScopeId>>) {
+        self.scopes.push(scope.get());
+    }
+
+    fn leave_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        for_each_completion_region(
+            statements,
+            self.scopes.last().copied().flatten(),
+            |expression, region| {
+                self.assignment(expression, region, false);
+            },
+        );
+        walk::walk_statements(self, statements);
+    }
+
+    fn visit_for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'a>) {
+        if let ForStatementLeft::VariableDeclaration(declaration) = &statement.left {
+            self.record_var_writes(declaration, true);
+        }
+        walk::walk_for_in_statement(self, statement);
+    }
+
+    fn visit_for_of_statement(&mut self, statement: &oxc_ast::ast::ForOfStatement<'a>) {
+        if let ForStatementLeft::VariableDeclaration(declaration) = &statement.left {
+            self.record_var_writes(declaration, true);
+        }
+        walk::walk_for_of_statement(self, statement);
+    }
+
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        self.record_var_writes(declaration, false);
         if rotation_proof::ordinary_declaration(declaration) {
             for declarator in &declaration.declarations {
                 self.declaration(declarator, None);

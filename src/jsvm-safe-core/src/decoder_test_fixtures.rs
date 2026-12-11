@@ -140,6 +140,14 @@ pub const DECODER_ALIAS_INITIALIZATION_AUTHORIZES_ONLY_PROVEN_REFERENCE_SITES: &
     ),
     (
         "function outer(a){function f(){return a(16)}for(a=d;false;){}return f()}sink(outer());",
+        1,
+    ),
+    (
+        "function outer(a){function f(){return a(16)}for(a=d;false;){}return f()}sink(outer(null));",
+        1,
+    ),
+    (
+        "function outer(a){function f(){return a(16)}try{f()}catch(e){}for(a=d;false;){}return f()}sink(outer());",
         0,
     ),
     (
