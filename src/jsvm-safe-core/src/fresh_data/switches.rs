@@ -68,7 +68,7 @@ impl Analyzer<'_, '_> {
         switch: &SwitchStatement<'_>,
         mut discriminant: Option<Fact>,
         mut selector_cell: Option<CellId>,
-        environment: &mut Environment,
+        environment: &Environment,
     ) -> Option<CaseEntries> {
         let mut selected = Vec::new();
         let mut default = None;
