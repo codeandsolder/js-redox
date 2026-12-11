@@ -58,7 +58,7 @@ sha2 = "0.11"
 string_wizard = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "75916cb3425dc179233cd984f8f59fef4a1f4c10", default-features = false }
 rolldown_redox = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "75916cb3425dc179233cd984f8f59fef4a1f4c10", default-features = false }
 url = "2"
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "367060a452ce57328ddb36435d97478d53f31946", default-features = false, features = ["tokio-rt", "cookies", "cookies-psl", "gzip", "brotli", "deflate", "stream"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "fa7b3128374089f83d98fb362552407911aad2f6", default-features = false, features = ["tokio-rt", "cookies", "cookies-psl", "gzip", "brotli", "deflate", "stream"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 futures-util = { version = "0.3", default-features = false }
 rustls-native-certs = "0.8"
