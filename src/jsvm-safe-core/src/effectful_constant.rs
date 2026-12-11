@@ -1457,7 +1457,7 @@ mod tests {
                     add_case(
                         format!("binary {left} {operator} {right}"),
                         format!(
-                            "let a=3,b=4;a=({left});b=({right});emit('result',a {operator} b);"
+                            "let a=3,b=4;a=({left});b=({right});let r=a {operator} b;emit('result',r);"
                         ),
                     )?;
                 }
@@ -1467,7 +1467,7 @@ mod tests {
             for operator in ["!", "~", "+", "-", "typeof", "void"] {
                 add_case(
                     format!("unary {operator} {operand}"),
-                    format!("let a=7;a=({operand});emit('result',{operator} a);"),
+                    format!("let a=7;a=({operand});let r={operator} a;emit('result',r);"),
                 )?;
             }
             for expression in [
@@ -1476,13 +1476,13 @@ mod tests {
                 add_case(
                     format!("repeated {operand} {expression}"),
                     format!(
-                        "let a=2;for(let i=0;i<2;i++){{try{{emit('result',{expression});}}catch(e){{emit('caught',e.name);}}a=({operand});}}"
+                        "let a=2,results=[];for(let i=0;i<2;i++){{try{{results[i]=({expression});}}catch(e){{results[i]=e.name;}}a=({operand});}}emit('first',results[0]);emit('second',results[1]);"
                     ),
                 )?;
                 add_case(
                     format!("effectful {operand} {expression}"),
                     format!(
-                        "let a=2;a=({operand});try{{emit('result',(emit('prefix',choice),{expression}));}}catch(e){{emit('caught',e.name);}}"
+                        "let a=2,n=0;a=({operand});try{{let r=(n++,{expression});emit('result',r);}}catch(e){{emit('caught',e.name);}}emit('count',n);"
                     ),
                 )?;
             }
