@@ -211,6 +211,23 @@ fn static_string_split(expression: &Expression<'_>) -> Option<LocalStaticArrayIn
     })
 }
 
+/// A provider may produce the dense static allocation in either a local
+/// declaration or a parameter assignment. Both use the same value proof.
+fn static_provider_table(expression: &Expression<'_>) -> Option<LocalStaticArrayInfo> {
+    if let Expression::ArrayExpression(array) = unparenthesized(expression) {
+        let values = array
+            .elements
+            .iter()
+            .map(array_element)
+            .collect::<Option<Vec<_>>>()?;
+        return (!values.is_empty()).then_some(LocalStaticArrayInfo {
+            values,
+            span: array.span,
+        });
+    }
+    static_string_split(expression).filter(|table| !table.values.is_empty())
+}
+
 /// Ordinary, argument-free calls used by a self-installing provider.
 fn zero_argument_call<'a>(expression: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
     let Expression::CallExpression(call) = unparenthesized(expression) else {
@@ -316,9 +333,9 @@ struct ProviderTable {
     installation: ReferenceId,
 }
 
-/// A zero-argument provider must allocate a dense literal table before
+/// A zero-argument provider must allocate a dense static table before
 /// installing the exact returning replacement.
-fn literal_provider_table(
+fn declared_provider_table(
     statements: &[Statement<'_>],
     provider: SymbolId,
     scoping: &Scoping,
@@ -335,31 +352,21 @@ fn literal_provider_table(
         return None;
     };
     let table = declarator.id.get_binding_identifier()?.symbol_id.get()?;
-    let Expression::ArrayExpression(array) = unparenthesized(declarator.init.as_ref()?) else {
-        return None;
-    };
-    let values = array
-        .elements
-        .iter()
-        .map(array_element)
-        .collect::<Option<Vec<_>>>()?;
-    if values.is_empty() || !facts.binding_has_stable_value(scoping, table) {
+    let values = static_provider_table(declarator.init.as_ref()?)?;
+    if !facts.binding_has_stable_value(scoping, table) {
         return None;
     }
     let installation = provider_tail(tail, provider, table, scoping, facts)?;
     Some(ProviderTable {
         table,
-        values: LocalStaticArrayInfo {
-            values,
-            span: array.span,
-        },
+        values,
         installation,
     })
 }
 
 /// A parameter-initializing provider permits exactly the table assignment,
 /// self-installation and tail invocation. The sole table write is proved.
-fn split_provider_table(
+fn parameter_provider_table(
     statements: &[Statement<'_>],
     table: SymbolId,
     provider: SymbolId,
@@ -396,7 +403,7 @@ fn split_provider_table(
     {
         return None;
     }
-    let values = static_string_split(value)?;
+    let values = static_provider_table(value)?;
     Some(ProviderTable {
         table,
         values,
@@ -432,14 +439,14 @@ fn self_rewriting_provider(
         values,
         installation,
     } = match function.params.items.as_slice() {
-        [] => literal_provider_table(&body.statements, provider, scoping, facts)?,
+        [] => declared_provider_table(&body.statements, provider, scoping, facts)?,
         [parameter] => {
             let table = parameter
                 .pattern
                 .get_binding_identifier()?
                 .symbol_id
                 .get()?;
-            split_provider_table(&body.statements, table, provider, scoping, facts)?
+            parameter_provider_table(&body.statements, table, provider, scoping, facts)?
         }
         _ => return None,
     };

@@ -6058,6 +6058,63 @@ fn fixed_decoder_rotation_rejects_unproven_counts_and_effects() {
     ]);
 }
 
+#[test]
+#[ignore = "requires Node"]
+fn dense_provider_elements_share_the_exact_primitive_domain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let decoder = "function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}";
+    let table = "[`1${1}`,('2'+'2'),(false?side():33), (0,'44')]";
+    let mut cases = Vec::new();
+    for provider in [
+        format!("function p(){{var t={table};p=function(){{return t;}};return p();}}"),
+        format!("function p(t){{return t={table},p=function(){{return t;}},p();}}"),
+        "function p(){var t='11|22|33|44'.split('|');return (p=function(){return t;})();}"
+            .to_owned(),
+    ] {
+        let source = format!(
+            "(function(){{{provider}{decoder}(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p,22);emit('result',d(0),d(1),d(2),d(3));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(
+            result.transforms.get("string_array_decode"),
+            Some(&4),
+            "{}",
+            result.source
+        );
+        assert_eq!(
+            result.transforms.get("materialize_decoder_rotation"),
+            Some(&1)
+        );
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1)
+        );
+        cases.push(serde_json::json!([
+            "constant-provider",
+            source,
+            result.source
+        ]));
+    }
+    for table in [
+        "['11',side(),'33']",
+        "['11',,'33']",
+        "['11',...['22'],'33']",
+        "['11',`2${side()}`,'33']",
+        "['11',(side(),'22'),'33']",
+    ] {
+        let source = format!(
+            "(function(){{function p(){{var t={table};p=function(){{return t;}};return p();}}{decoder}emit('result',d(0));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert!(
+            !result.transforms.contains_key("string_array_decode"),
+            "{source}: {}",
+            result.source
+        );
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
 const CHECKSUM_PREFIX: &str = "function p(){var t=['11','22','33'];p=function(){return t;};return p();}function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}";
 const CHECKSUM_SETUP: &str = "var alias=d,table=provider();";
 const CHECKSUM_LOOP: &str = "while(true){try{var checksum=parseInt(alias(0));if(checksum===target)break;else table.push(table.shift());}catch(err){table.push(table.shift());}}";
