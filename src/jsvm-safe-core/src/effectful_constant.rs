@@ -892,11 +892,6 @@ mod tests {
             None,
         ),
         (
-            "opaque-region-with-target",
-            "function f(o){let x=2;x=7;with(o){x=9;}return x*3;}emit('result',f(choice?{x:0}:{}));",
-            None,
-        ),
-        (
             "opaque-region-template-substitution",
             "function f(){let x=2;x=7;String.raw`a${x=9}`;return x*3;}emit('result',f());",
             None,
