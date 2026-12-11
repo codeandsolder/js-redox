@@ -42,7 +42,7 @@ pub use browser_legacy::{
     recover_browser_legacy_call_assignments,
 };
 pub use constant_environment::ProvenConstantEnvironment;
-use decoder::{Decoder, analyze_decoders, decoder_call_rewrite};
+use decoder::analyze_decoders;
 pub use decoder_encoding::decode_standard_base64;
 pub use decoder_recovery::{
     StaticDecoderRecoveryResult, StringRecoveryStages, recover_static_decoders,
@@ -290,12 +290,6 @@ fn collect_from_char_code_aliases(
     collector.candidates
 }
 
-#[derive(Clone, Copy)]
-enum CallRewriteTraversal {
-    Stop,
-    WalkChildren,
-}
-
 /// Dynamic eval and mapped arguments are function-local hazards for
 /// numeric-state proofs. An unrelated bundled helper must not disable
 /// source reconstruction throughout an entire source file.
@@ -398,7 +392,6 @@ struct Collector<'s, 'c> {
     scoping: &'c Scoping,
     arrays: &'c HashMap<SymbolId, Vec<Value>>,
     fresh_data: &'c fresh_data::FreshDataReads,
-    decoders: &'c HashMap<SymbolId, Decoder>,
     constants: &'c ProvenConstantEnvironment,
     invocation_only_scopes: &'c HashSet<ScopeId>,
     shorthand_spans: &'c HashSet<(u32, u32)>,
@@ -1032,19 +1025,13 @@ impl Collector<'_, '_> {
         !call.optional && !call.arguments.iter().any(Argument::is_spread)
     }
 
-    fn try_empty_iife_rewrite(
-        &mut self,
-        call: &CallExpression<'_>,
-    ) -> Option<CallRewriteTraversal> {
+    fn try_empty_iife_rewrite(&mut self, call: &CallExpression<'_>) -> Option<()> {
         let text = empty_iife::simplify_empty_iife(call, self.source)?;
         self.push(call.span, text, "empty_iife_eliminated");
-        Some(CallRewriteTraversal::Stop)
+        Some(())
     }
 
-    fn try_selector_dispatch_rewrite(
-        &mut self,
-        call: &CallExpression<'_>,
-    ) -> Option<CallRewriteTraversal> {
+    fn try_selector_dispatch_rewrite(&mut self, call: &CallExpression<'_>) -> Option<()> {
         if !Self::is_plain_call(call) {
             return None;
         }
@@ -1067,13 +1054,10 @@ impl Collector<'_, '_> {
             scalar_call_replacement(call, projection, self.source, self.budget)
         })?;
         self.push(call.span, text, "selector_dispatch_specialize");
-        Some(CallRewriteTraversal::Stop)
+        Some(())
     }
 
-    fn try_proxy_call_rewrite(
-        &mut self,
-        call: &CallExpression<'_>,
-    ) -> Option<CallRewriteTraversal> {
+    fn try_proxy_call_rewrite(&mut self, call: &CallExpression<'_>) -> Option<()> {
         if !Self::is_plain_call(call) {
             return None;
         }
@@ -1119,7 +1103,7 @@ impl Collector<'_, '_> {
             _ => None,
         }?;
         self.push(call.span, rewrite.0, rewrite.1);
-        Some(CallRewriteTraversal::Stop)
+        Some(())
     }
 
     fn same_function_or_descendant_block_scope(
@@ -1144,10 +1128,7 @@ impl Collector<'_, '_> {
         }
     }
 
-    fn try_from_char_code_alias_rewrite(
-        &mut self,
-        call: &CallExpression<'_>,
-    ) -> Option<CallRewriteTraversal> {
+    fn try_from_char_code_alias_rewrite(&mut self, call: &CallExpression<'_>) -> Option<()> {
         if !Self::is_plain_call(call) || call.arguments.is_empty() {
             return None;
         }
@@ -1183,13 +1164,10 @@ impl Collector<'_, '_> {
         let value = String::from_utf16(&units).ok()?;
         let text = Value::String(value).render()?;
         self.push(call.span, text, "from_char_code_alias");
-        Some(CallRewriteTraversal::Stop)
+        Some(())
     }
 
-    fn try_pure_function_rewrite(
-        &mut self,
-        call: &CallExpression<'_>,
-    ) -> Option<CallRewriteTraversal> {
+    fn try_pure_function_rewrite(&mut self, call: &CallExpression<'_>) -> Option<()> {
         if !Self::is_plain_call(call) {
             return None;
         }
@@ -1205,23 +1183,7 @@ impl Collector<'_, '_> {
         )?;
         let text = scalar_call_replacement(call, function, self.source, self.budget)?;
         self.push(call.span, text, "pure_function_eval");
-        Some(CallRewriteTraversal::Stop)
-    }
-
-    fn try_decoder_rewrite(&mut self, call: &CallExpression<'_>) -> Option<CallRewriteTraversal> {
-        let rewrite = decoder_call_rewrite(
-            self.source,
-            self.scoping,
-            &self.constants.initialization,
-            self.decoders,
-            call,
-        )?;
-        self.push(call.span, rewrite.text, "string_array_decode");
-        Some(if rewrite.stop {
-            CallRewriteTraversal::Stop
-        } else {
-            CallRewriteTraversal::WalkChildren
-        })
+        Some(())
     }
 }
 
@@ -1781,12 +1743,9 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             .or_else(|| self.try_selector_dispatch_rewrite(it))
             .or_else(|| self.try_proxy_call_rewrite(it))
             .or_else(|| self.try_from_char_code_alias_rewrite(it))
-            .or_else(|| self.try_pure_function_rewrite(it))
-            .or_else(|| self.try_decoder_rewrite(it));
+            .or_else(|| self.try_pure_function_rewrite(it));
 
-        if matches!(rewrite, Some(CallRewriteTraversal::Stop))
-            || (rewrite.is_none() && self.try_reaching_value(it.span, "reaching_heap_value"))
-        {
+        if rewrite.is_some() || self.try_reaching_value(it.span, "reaching_heap_value") {
             return;
         }
         walk::walk_call_expression(self, it);
@@ -1943,6 +1902,33 @@ fn transform_once(
 ) -> Result<Option<String>, BudgetExceeded> {
     let source = program.source_text;
     let constants = ProvenConstantEnvironment::collect(program, scoping, budget)?;
+    let decoder_analysis = analyze_decoders(
+        source,
+        program,
+        scoping,
+        &constants.initialization,
+        &constants.reference_spans,
+        budget,
+    )?;
+    budget.checkpoint()?;
+    // Commit proved decoder transactions before general source rewrites can
+    // erase the shapes needed by subsequent decoder iterations. This also
+    // avoids heap interpretation on a source that is about to change.
+    if !decoder_analysis.replacements.is_empty() {
+        let next = apply(
+            program,
+            decoder_analysis.replacements,
+            counts,
+            arithmetic_state_proofs,
+            iteration,
+            budget,
+        )?;
+        if next.as_deref() != Some(source) {
+            return Ok(next);
+        }
+    }
+    let mut initial_replacements = Vec::new();
+    budget.checkpoint()?;
     let invocation_only_scopes =
         callable_observation::CallableUses::collect(program, scoping, &constants.initialization)
             .invocation_only_scopes(budget)?;
@@ -1955,17 +1941,6 @@ fn transform_once(
         &pure_functions,
         budget,
     )?;
-    budget.checkpoint()?;
-    let decoder_analysis = analyze_decoders(
-        source,
-        program,
-        scoping,
-        &constants.initialization,
-        &constants.reference_spans,
-        budget,
-    )?;
-    budget.checkpoint()?;
-    let mut initial_replacements = decoder_analysis.replacements;
     budget.checkpoint()?;
     let shorthand_spans = collect_shorthand_spans(program);
     let proxies = collect_proxy_objects(program, scoping, &constants.initialization);
@@ -1999,7 +1974,6 @@ fn transform_once(
         scoping,
         arrays: &arrays,
         fresh_data: &fresh_data,
-        decoders: &decoder_analysis.decoders,
         constants: &constants,
         invocation_only_scopes: &invocation_only_scopes,
         shorthand_spans: &shorthand_spans,

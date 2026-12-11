@@ -5795,6 +5795,49 @@ fn decoder_only_recovery_generalizes_split_provider_sequence_accessor_and_nested
 }
 
 #[test]
+#[ignore = "requires Node"]
+fn full_pipeline_preserves_rotated_decoder_values_and_ordered_alias_effects()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    let prefix = SPLIT_PROVIDER_ROTATION_SOURCE
+        .strip_suffix("sink(decode(0x10), decode(0x11));\n")
+        .ok_or("missing synthetic decoder suffix")?;
+    for suffix in [
+        "emit('decoded', decode(0x10), decode(0x11));",
+        "const a=decode;const b=a;emit('decoded',b(0x10),b(0x11));",
+        "emit('decoded',decode((emit('before',1),choice)?0x10:0x11));",
+    ] {
+        let source = format!("{prefix}{suffix}");
+        let static_only = recover_static_decoders(&source, 8).ok_or("static recovery failed")?;
+        let result = deobfuscate(&source, 16).ok_or("combined recovery failed")?;
+        let expected = static_only
+            .transforms
+            .get("string_array_decode")
+            .copied()
+            .unwrap_or_default();
+        assert!(expected > 0, "{suffix}");
+        assert!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .copied()
+                .unwrap_or_default()
+                >= expected,
+            "{}",
+            result.source
+        );
+        assert!(
+            result.source.contains("\"34\"") && result.source.contains("\"56\""),
+            "{}",
+            result.source
+        );
+        assert!(result.outcome.is_fixed_point(), "{}", result.source);
+        cases.push(serde_json::json!([suffix, source, result.source]));
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
 fn decoder_rotation_order_requires_guaranteed_execution_before_observation() {
     let prefix = "function p(){var t=['11','22','33'];p=function(){return t;};return p();}function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}";
     let rotation = "(function(provider,target){var alias=d,table=provider();while(true){try{var checksum=parseInt(alias(0));if(checksum===target)break;else table.push(table.shift());}catch(err){table.push(table.shift());}}})(p,22)";
