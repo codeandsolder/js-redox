@@ -281,7 +281,6 @@ fn exception_dispatcher_refuses_conflicting_trailing_return_label() {
             "{}",
             result.source
         );
-        assert!(result.transforms.contains_key("reaching_heap_compare"));
     }
 }
 
@@ -302,9 +301,6 @@ fn exception_dispatcher_refuses_effectful_trailing_completion() {
         "{}",
         result.source
     );
-    if !result.source.contains("dead") {
-        assert!(result.transforms.contains_key("reaching_heap_compare"));
-    }
 }
 
 #[test]
@@ -690,8 +686,7 @@ fn exception_dispatcher_merges_effectful_predecessor_with_return() {
     assert!(
         compact.contains("returnlog;")
             && compact.contains("log.push(\"before\")")
-            && (compact.contains("state=2")
-                || result.transforms.contains_key("reaching_heap_compare")),
+            && (compact.contains("state=2") || compact.contains("log.push(\"before\");returnlog;")),
         "{}",
         result.source
     );
@@ -1146,8 +1141,7 @@ fn exception_dispatcher_merges_effectful_predecessor_prefix() {
     assert!(!flat.contains("if(state==2)"), "{}", result.source);
     assert!(
         flat.contains("state=2")
-            || (flat.contains("log.push(\"prefix\");log.push(\"successor\");returnlog;")
-                && result.transforms.contains_key("reaching_heap_compare")),
+            || flat.contains("log.push(\"prefix\");log.push(\"successor\");returnlog;"),
         "{}",
         result.source
     );

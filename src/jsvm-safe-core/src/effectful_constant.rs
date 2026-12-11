@@ -742,6 +742,46 @@ mod tests {
             None,
         ),
         (
+            "reaching-dispatcher-predecessor",
+            concat!(
+                include_str!(
+                    "../../../corpus/generated/exception-dispatcher/effectful-predecessor.js"
+                ),
+                "let events=[];let log={push(x){events.push(x);if(choice&&x==='before')throw 7;return events.length;}};try{emit('returned',f(log)===log)}catch(e){emit('caught',e)}emit('events',events);"
+            ),
+            None,
+        ),
+        (
+            "reaching-dispatcher-prefix",
+            concat!(
+                include_str!(
+                    "../../../corpus/generated/exception-dispatcher/predecessor-prefix.js"
+                ),
+                "let events=[];let log={push(x){events.push(x);if(choice&&x==='successor')throw 7;return events.length;}};try{emit('returned',f(log)===log)}catch(e){emit('caught',e)}emit('events',events);"
+            ),
+            None,
+        ),
+        (
+            "reaching-dispatcher-conflicting-return",
+            concat!(
+                include_str!(
+                    "../../../corpus/generated/exception-dispatcher/conflicting-return-label.js"
+                ),
+                "let log=[];emit('returned',f(log)===log);emit('events',log);"
+            ),
+            None,
+        ),
+        (
+            "reaching-dispatcher-effectful-return",
+            concat!(
+                include_str!(
+                    "../../../corpus/generated/exception-dispatcher/effectful-trailing-return.js"
+                ),
+                "let events=[];let log={push(x){events.push(x);if(choice)throw 7;return events.length;}};try{emit('returned',f(log))}catch(e){emit('caught',e)}emit('events',events);"
+            ),
+            None,
+        ),
+        (
             "reaching-normal-if-truthiness",
             "let x=choice?1:2;if(x)emit('selected',x);else emit('dead-reaching-if',0);",
             Some("dead-reaching-if"),
