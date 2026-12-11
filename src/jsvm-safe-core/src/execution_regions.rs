@@ -100,7 +100,7 @@ pub fn guaranteed_statement_expressions<'a>(
 /// Visit expression events with the region of their normal completion.
 /// A statement list provides an independent region; events within a
 /// conditional child list never authorize reads in the outer list.
-pub(crate) fn for_each_completion_region<'a>(
+pub fn for_each_completion_region<'a>(
     statements: &[Statement<'a>],
     owner: Option<ScopeId>,
     mut visit: impl FnMut(&Expression<'a>, CompletionRegion),

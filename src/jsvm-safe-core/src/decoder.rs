@@ -3068,6 +3068,54 @@ struct AliasCandidate {
 }
 
 impl AliasCandidate {
+    /// Validate the assignment cell and determine whether its reads must
+    /// stay in the executing activation because a var initializer can reset it.
+    fn assignment_read_policy(
+        self,
+        context: &DecoderBindingContext<'_>,
+        region: CompletionRegion,
+        write: ReferenceId,
+        span: Span,
+        implicit_var_writes: &HashMap<SymbolId, u32>,
+    ) -> Option<bool> {
+        let DecoderBindingContext { scoping, facts, .. } = *context;
+        let symbol = self.alias;
+        let owner = scoping.symbol_scope_id(symbol);
+        let reference = scoping.get_reference(write);
+        let flags = scoping.symbol_flags(symbol);
+        // Assignment to a parameter or initialized writable local,
+        // not a TDZ, immutable, object-environment or outer binding.
+        if facts.fixed_assignment_reference(scoping, write) != Some(symbol)
+            || flags.is_const_variable()
+            || flags.is_import()
+            || facts.is_named_function_expression(symbol)
+            || facts.is_exported_binding(symbol)
+            || !facts.reference_is_execution_local(scoping, symbol, write)
+            || !crate::Collector::same_function_or_descendant_block_scope(
+                scoping,
+                region.owner,
+                owner,
+            )
+            || !facts.proves_initialized(scoping, symbol, reference.scope_id(), span)
+        {
+            return None;
+        }
+        // An initialized var declarator (or an enumeration head)
+        // is an implicit writer, not necessarily a ReferenceId.
+        // Earlier implicit writes are harmless for execution-local
+        // reads in this normal-completion region: a new iteration
+        // must pass the assignment again. Captured reads can run
+        // between the next implicit write and that assignment.
+        let local_reads_only = implicit_var_writes.contains_key(&symbol);
+        if implicit_var_writes
+            .get(&symbol)
+            .is_some_and(|&last_write| last_write > span.start)
+        {
+            return None;
+        }
+        Some(local_reads_only)
+    }
+
     fn proven_reads(
         self,
         context: &DecoderBindingContext<'_>,
@@ -3100,38 +3148,11 @@ impl AliasCandidate {
                 write,
                 span,
             } => {
-                let reference = scoping.get_reference(write);
-                let flags = scoping.symbol_flags(symbol);
-                // Assignment to a parameter or initialized writable local,
-                // not a TDZ, immutable, object-environment or outer binding.
-                if facts.fixed_assignment_reference(scoping, write) != Some(symbol)
-                    || flags.is_const_variable()
-                    || flags.is_import()
-                    || facts.is_named_function_expression(symbol)
-                    || facts.is_exported_binding(symbol)
-                    || !facts.reference_is_execution_local(scoping, symbol, write)
-                    || !crate::Collector::same_function_or_descendant_block_scope(
-                        scoping,
-                        region.owner,
-                        owner,
-                    )
-                    || !facts.proves_initialized(scoping, symbol, reference.scope_id(), span)
-                {
+                let Some(local_reads_only) =
+                    self.assignment_read_policy(context, region, write, span, implicit_var_writes)
+                else {
                     return Ok(None);
-                }
-                // An initialized var declarator (or an enumeration head)
-                // is an implicit writer, not necessarily a ReferenceId.
-                // Earlier implicit writes are harmless for execution-local
-                // reads in this normal-completion region: a new iteration
-                // must pass the assignment again. Captured reads can run
-                // between the next implicit write and that assignment.
-                let local_reads_only = implicit_var_writes.contains_key(&symbol);
-                if implicit_var_writes
-                    .get(&symbol)
-                    .is_some_and(|&last_write| last_write > span.start)
-                {
-                    return Ok(None);
-                }
+                };
                 let prefix = leading.then_some(LeadingAliasRegion {
                     owner: region.owner,
                     container: region.after,
