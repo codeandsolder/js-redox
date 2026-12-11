@@ -269,8 +269,8 @@ impl CellStore {
     pub(super) fn join(
         &mut self,
         other: &Self,
-        absent_left: impl Fn(InstanceId) -> bool,
-        absent_right: impl Fn(InstanceId) -> bool,
+        absent_left: impl Fn(InstanceId) -> Result<bool, BudgetExceeded>,
+        absent_right: impl Fn(InstanceId) -> Result<bool, BudgetExceeded>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         if Rc::ptr_eq(&self.instances, &other.instances) {
@@ -285,7 +285,13 @@ impl CellStore {
                 return true;
             }
             let Some(right) = other.instances.get(&id) else {
-                return absent_right(id);
+                return match absent_right(id) {
+                    Ok(keep) => keep,
+                    Err(error) => {
+                        failure = Err(error);
+                        true
+                    }
+                };
             };
             if Rc::ptr_eq(left, right) {
                 return true;
@@ -295,8 +301,10 @@ impl CellStore {
         });
         failure?;
         for (&id, cells) in other.instances.iter() {
-            if absent_left(id) {
-                instances.entry(id).or_insert_with(|| Rc::clone(cells));
+            if let std::collections::hash_map::Entry::Vacant(entry) = instances.entry(id)
+                && absent_left(id)?
+            {
+                entry.insert(Rc::clone(cells));
             }
         }
         Ok(())
