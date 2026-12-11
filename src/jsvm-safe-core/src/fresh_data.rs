@@ -11,7 +11,7 @@ use crate::value_eval::{
     Value, eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter,
 };
 use oxc_ast::ast::{
-    BindingPattern, Expression, ForStatement, IdentifierReference, MemberExpression,
+    BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
     ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
     VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
@@ -174,16 +174,26 @@ impl<T> ReachingObservations<T> {
         observation: Observation<T>,
         equivalent: impl Fn(&T, &T) -> bool,
     ) {
+        self.observe_join(key, observation, |left, right| equivalent(left, right));
+    }
+
+    fn observe_join(
+        &mut self,
+        key: (u32, u32),
+        observation: Observation<T>,
+        combine: impl Fn(&mut T, &T) -> bool,
+    ) {
         use std::collections::hash_map::Entry;
         match self.values.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(observation);
             }
             Entry::Occupied(mut entry) => {
-                if !matches!((entry.get(), &observation),
-                    (Observation::Exact(left), Observation::Exact(right))
-                    if equivalent(left, right))
-                {
+                let agrees = match (entry.get_mut(), &observation) {
+                    (Observation::Exact(left), Observation::Exact(right)) => combine(left, right),
+                    _ => false,
+                };
+                if !agrees {
                     entry.insert(Observation::Unknown);
                 }
             }
@@ -209,6 +219,7 @@ pub struct FreshDataReads {
     members: ReachingObservations<Value>,
     comparisons: ReachingObservations<Value>,
     chain_values: ReachingObservations<Value>,
+    chain_prefixes: ReachingObservations<Span>,
     dispatches: ReachingObservations<dispatch::DispatchTrace>,
     loop_completions: ReachingObservations<Value>,
     gaps: coverage::CoverageGaps,
@@ -240,6 +251,47 @@ impl FreshDataReads {
         self.chain_values.get(span)
     }
 
+    /// Prefix sufficient to reproduce every short-circuited evaluation.
+    fn chain_prefix(&self, span: Span) -> Option<Span> {
+        self.chain_prefixes.get(span).copied()
+    }
+
+    pub fn chain_replacement(
+        &self,
+        expression: &Expression<'_>,
+        source: &str,
+        comments: &[Comment],
+    ) -> Option<String> {
+        let (chain, delete) = match expression {
+            Expression::ChainExpression(chain) => (chain, false),
+            Expression::UnaryExpression(unary) if unary.operator.as_str() == "delete" => {
+                let Expression::ChainExpression(chain) = unary.argument.without_parentheses()
+                else {
+                    return None;
+                };
+                (chain, true)
+            }
+            _ => return None,
+        };
+        let prefix = self.chain_prefix(chain.span)?;
+        let span = expression.span();
+        if prefix.start < chain.span.start
+            || prefix.end >= chain.span.end
+            || !crate::rewrite::comments::preserves_comments(span, comments, &mut [prefix])
+        {
+            return None;
+        }
+        let text = crate::fragment(source, prefix);
+        let replacement = if delete {
+            format!("({text}, true)")
+        } else {
+            // The retained prefix must perform GetValue, not propagate
+            // a Reference or preserve a null (rather than undefined).
+            format!("(void ({text}))")
+        };
+        (replacement.len() < crate::fragment(source, span).len()).then_some(replacement)
+    }
+
     /// Common exact primitive normal completion across every analyzed execution.
     pub(crate) fn loop_completion(&self, span: Span) -> Option<&Value> {
         self.loop_completions.get(span)
@@ -260,6 +312,12 @@ impl FreshDataReads {
             .merge(other.comparisons, identical_primitive_value);
         self.chain_values
             .merge(other.chain_values, identical_primitive_value);
+        for (key, observation) in other.chain_prefixes.values {
+            self.chain_prefixes
+                .observe_join(key, observation, |left, right| {
+                    chains::join_prefix(left, *right)
+                });
+        }
         self.dispatches.merge(other.dispatches, PartialEq::eq);
         self.loop_completions
             .merge(other.loop_completions, identical_primitive_value);
@@ -277,6 +335,7 @@ impl FreshDataReads {
             .capacity()
             .saturating_add(self.comparisons.values.capacity())
             .saturating_add(self.chain_values.values.capacity())
+            .saturating_add(self.chain_prefixes.values.capacity())
             .saturating_add(self.dispatches.values.capacity())
             .saturating_add(self.loop_completions.values.capacity())
             .saturating_add(visited.capacity());
@@ -290,6 +349,9 @@ impl FreshDataReads {
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.chain_values
+            .values
+            .retain(|&key, _| !excluded.contains(key));
+        self.chain_prefixes
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.dispatches
@@ -4111,6 +4173,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "JavaScript fixture braces are source syntax, not Rust format placeholders"
+    )]
     fn whole_chain_observations_require_inert_agreeing_completions() -> Result<(), BudgetExceeded> {
         for (source, target, expected) in [
             (

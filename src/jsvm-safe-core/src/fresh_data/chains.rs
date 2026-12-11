@@ -1,8 +1,8 @@
 //! Ordered optional-chain evaluation. Short circuit is a control result,
 //! not an undefined value that later links are allowed to dereference.
-use super::{Analyzer, Environment, Evaluation, Fact, Value};
+use super::{Analyzer, Environment, Evaluation, Fact, Observation, Value};
 use oxc_ast::ast::{CallExpression, ChainElement, ChainExpression, Expression, MemberExpression};
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 
 enum ChainState {
     Reached {
@@ -11,6 +11,7 @@ enum ChainState {
     },
     ShortCircuited {
         inert: bool,
+        prefix: Span,
     },
 }
 
@@ -18,7 +19,7 @@ impl ChainState {
     fn value(self) -> (Evaluation, Option<Fact>) {
         match self {
             Self::Reached { value, receiver } => (value, receiver),
-            Self::ShortCircuited { inert } => (
+            Self::ShortCircuited { inert, .. } => (
                 Evaluation::primitive(Value::Undefined, inert),
                 Some(Fact::Primitive(Value::Undefined)),
             ),
@@ -37,6 +38,17 @@ impl ChainState {
 enum Terminal {
     Value,
     Delete,
+}
+
+/// Both witnesses lie on the same contiguous chain spine. A longer
+/// prefix still short circuits at an earlier gate, so it reproduces all
+/// evaluations witnessed by either prefix without adding reachable work.
+pub(super) fn join_prefix(left: &mut Span, right: Span) -> bool {
+    if left.start != right.start {
+        return false;
+    }
+    left.end = left.end.max(right.end);
+    true
 }
 
 fn nullish(value: &Evaluation) -> Option<bool> {
@@ -85,8 +97,27 @@ impl Analyzer<'_, '_> {
                 .as_member_expression()
                 .and_then(|member| self.chain_member(member, terminal, environment)),
         };
+        // The certificate is keyed to the entire chain, including when
+        // evaluated as a callee or a delete operand. Reached or abrupt
+        // alternatives invalidate suffix elimination at this occurrence.
+        if self.heap_result(self.budget.consume(1)).is_none() {
+            return (self.barrier(environment), None);
+        }
+        let observation = match &result {
+            Some(ChainState::ShortCircuited { prefix, .. }) if environment.reachable() => {
+                Observation::Exact(*prefix)
+            }
+            _ => Observation::Unknown,
+        };
+        self.reads.chain_prefixes.observe_join(
+            (chain.span.start, chain.span.end),
+            observation,
+            |left, right| join_prefix(left, *right),
+        );
         match result {
-            Some(ChainState::ShortCircuited { inert }) if matches!(terminal, Terminal::Delete) => {
+            Some(ChainState::ShortCircuited { inert, .. })
+                if matches!(terminal, Terminal::Delete) =>
+            {
                 (Evaluation::primitive(Value::Bool(true), inert), None)
             }
             Some(state) => state.value(),
@@ -149,6 +180,7 @@ impl Analyzer<'_, '_> {
             self.skip_chain_member(member);
             return Some(ChainState::ShortCircuited {
                 inert: object.inert,
+                prefix: member.object().span(),
             });
         }
         let key = self.member_key(member, environment)?;
@@ -184,7 +216,10 @@ impl Analyzer<'_, '_> {
         };
         if call.optional && nullish(&value)? {
             self.skip_chain_call(call);
-            return Some(ChainState::ShortCircuited { inert: value.inert });
+            return Some(ChainState::ShortCircuited {
+                inert: value.inert,
+                prefix: call.callee.span(),
+            });
         }
         let mut result =
             self.invoke_captured_call(call, value.fact.as_ref(), receiver.as_ref(), environment);

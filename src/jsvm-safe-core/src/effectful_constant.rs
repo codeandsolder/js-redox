@@ -650,6 +650,31 @@ mod tests {
             None,
         ),
         (
+            "heap-chain-getter-retained",
+            "let n=0,a={get x(){n++;return null}};let r=a?.x?.[emit('dead-getter-key',choice)];emit('count',n);emit('result',r);",
+            Some("dead-getter-key"),
+        ),
+        (
+            "heap-chain-call-retained",
+            "let n=0,a={f(){n++;return null}};let r=a?.f()?.[emit('dead-call-key',choice)];emit('count',n);emit('result',r);",
+            Some("dead-call-key"),
+        ),
+        (
+            "heap-chain-delete-getter-retained",
+            "let n=0,a={get x(){n++;return null}};let r=delete a?.x?.[emit('dead-delete-key',choice)];emit('count',n);emit('result',r);",
+            Some("dead-delete-key"),
+        ),
+        (
+            "heap-chain-alternate-short-circuit-gates",
+            "let n=0,a=null;for(let i=0;i<2;i++){let r=(n++,a)?.x?.[emit('dead-alternate-key',choice)];a={x:null};}emit('count',n);",
+            Some("dead-alternate-key"),
+        ),
+        (
+            "heap-chain-short-or-real-delete",
+            "let n=0,a=null,b={x:{y:7}};for(let i=0;i<2;i++){delete (n++,a)?.x?.y;a=b;}emit('count',n);emit('property',b.x.y);",
+            None,
+        ),
+        (
             "heap-chain-real-delete",
             "let a={x:{y:7}};emit('result',delete a?.x?.y);emit('still',a.x.y);",
             None,

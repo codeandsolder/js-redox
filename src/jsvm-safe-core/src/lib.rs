@@ -1292,6 +1292,13 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push_primitive(it.span(), value, "reaching_heap_chain");
             return;
         }
+        if let Some(replacement) = self
+            .fresh_data
+            .chain_replacement(it, self.source, self.comments)
+        {
+            self.push(it.span(), replacement, "reaching_heap_chain_prefix");
+            return;
+        }
         if matches!(it, Expression::ChainExpression(_))
             && let Some(value) = eval(it)
         {
