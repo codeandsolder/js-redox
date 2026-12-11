@@ -1339,7 +1339,6 @@ impl DecoderTransform {
             (Self::ReverseCodePoints, Value::String(encoded)) => {
                 Some(Value::String(encoded.chars().rev().collect()))
             }
-            (Self::ReverseCodePoints, _) => None,
             (Self::LowerAlphabetBase64Uri, Value::String(encoded)) => {
                 decode_lower_alphabet_base64_uri(&encoded).map(Value::String)
             }
@@ -1357,7 +1356,10 @@ impl DecoderTransform {
                 Value::String(encoded),
             ) => decode_fixed_base64_utf16(&encoded, alphabet, *sanitized).map(Value::String),
             (
-                Self::LowerAlphabetBase64Uri | Self::LowerAlphabetBase64Rc4 | Self::StandardBase64,
+                Self::ReverseCodePoints
+                | Self::LowerAlphabetBase64Uri
+                | Self::LowerAlphabetBase64Rc4
+                | Self::StandardBase64,
                 _,
             ) => None,
             (Self::Plain | Self::FixedBase64 { .. }, value) => Some(value),

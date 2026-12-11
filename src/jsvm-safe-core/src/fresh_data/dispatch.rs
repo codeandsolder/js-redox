@@ -265,7 +265,7 @@ impl Analyzer<'_, '_> {
                 if !result.inert {
                     return None;
                 }
-                if !result.fact?.truthy() {
+                if !result.fact?.truthy()? {
                     trace.test_exit = true;
                     break;
                 }

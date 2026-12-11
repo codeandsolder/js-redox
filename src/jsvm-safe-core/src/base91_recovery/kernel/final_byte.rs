@@ -4,41 +4,17 @@
 //! different cases. The evidence deliberately distinguishes that shape
 //! from a direct guarded emission; neither proves complete control flow.
 
-use super::{Constants, ResolvedPlace, StateRole, binary, method, single_statement};
+use super::{
+    Constants, EvidenceStrength, ResolvedPlace, StateRole, binary, method, single_statement,
+};
 use oxc_ast::ast::{
-    Argument, ArrowFunctionExpression, CallExpression, Expression, Function, IfStatement,
-    ReturnStatement, Statement,
+    Argument, CallExpression, Expression, Function, IfStatement, ReturnStatement, Statement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::Span;
-use oxc_syntax::scope::ScopeFlags;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FinalEmissionEvidence {
-    Guarded,
-    ConditionalControlFlow,
-}
-
-impl FinalEmissionEvidence {
-    #[must_use = "Use the final-emission evidence when reporting the decoder association"]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Guarded => "guarded_final_byte",
-            Self::ConditionalControlFlow => "conditional_final_byte_control_flow",
-        }
-    }
-
-    #[must_use = "The combined evidence preserves conditional control-flow limitations"]
-    pub const fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Guarded, Self::Guarded) => Self::Guarded,
-            _ => Self::ConditionalControlFlow,
-        }
-    }
-}
-
-fn matches_place(
+pub(super) fn matches_place(
     constants: &mut Constants<'_>,
     expression: &Expression<'_>,
     expected: &ResolvedPlace,
@@ -160,20 +136,7 @@ struct FinalScanner<'s> {
 }
 
 impl<'a> Visit<'a> for FinalScanner<'_> {
-    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
-    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
-
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if self.constants.budget.poll(1) {
-            walk::walk_statement(self, statement);
-        }
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.constants.budget.poll(1) {
-            walk::walk_expression(self, expression);
-        }
-    }
+    super::local_scan!('a);
 
     fn visit_if_statement(&mut self, statement: &IfStatement<'a>) {
         if statement.span.start >= self.loop_end
@@ -217,7 +180,7 @@ pub(super) fn recognize(
     constants: &Constants<'_>,
     states: &HashMap<StateRole, ResolvedPlace>,
     loop_end: u32,
-) -> Option<FinalEmissionEvidence> {
+) -> Option<EvidenceStrength> {
     let body = function.body.as_ref()?;
     let mut scanner = FinalScanner {
         // The flattened final case can have different affine state
@@ -234,8 +197,8 @@ pub(super) fn recognize(
     }
     let emitted = observations.final_push?;
     Some(if observations.direct_guarded_push == Some(emitted) {
-        FinalEmissionEvidence::Guarded
+        EvidenceStrength::Direct
     } else {
-        FinalEmissionEvidence::ConditionalControlFlow
+        EvidenceStrength::Conditional
     })
 }

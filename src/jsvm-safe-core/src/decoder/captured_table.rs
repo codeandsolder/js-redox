@@ -355,6 +355,36 @@ fn explicit_intrinsic_write(scoping: &Scoping) -> bool {
     })
 }
 
+/// Prove each decoder view observes its confined capture only after publication.
+fn prove_views(
+    views: &[View],
+    context: &DecoderBindingContext<'_>,
+    uses: &CallableUses<'_>,
+    region: crate::execution_regions::CompletionRegion,
+    reverse_allowed: bool,
+) -> Result<bool, BudgetExceeded> {
+    for view in views {
+        if matches!(view.transform, DecoderTransform::ReverseCodePoints) && !reverse_allowed {
+            return Ok(false);
+        }
+        let Some(&span) = context.reference_spans.get(&view.reference) else {
+            return Ok(false);
+        };
+        let scope = context.scoping.get_reference(view.reference).scope_id();
+        if !context.facts.proves_execution_region_through_invocations(
+            context.scoping,
+            context.reference_spans,
+            region,
+            (scope, span),
+            context.budget,
+            uses,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn recover(
     program: &oxc_ast::ast::Program<'_>,
     providers: &ProviderIndex<'_>,
@@ -378,7 +408,6 @@ pub(super) fn recover(
         return Ok(HashSet::new());
     }
     let scoping = context.scoping;
-    let facts = context.facts;
     let budget = context.budget;
     let mut by_table = HashMap::<SymbolId, Vec<View>>::new();
     for view in inventory.views {
@@ -424,32 +453,13 @@ pub(super) fn recover(
             .values
             .iter()
             .all(|value| matches!(value, Value::String(_)));
-        let mut valid = true;
-        for view in &views {
-            if matches!(view.transform, DecoderTransform::ReverseCodePoints)
-                && (intrinsic_write || !all_strings)
-            {
-                valid = false;
-                break;
-            }
-            let Some(&span) = context.reference_spans.get(&view.reference) else {
-                valid = false;
-                break;
-            };
-            let scope = scoping.get_reference(view.reference).scope_id();
-            if !facts.proves_execution_region_through_invocations(
-                scoping,
-                context.reference_spans,
-                region,
-                (scope, span),
-                budget,
-                uses,
-            )? {
-                valid = false;
-                break;
-            }
-        }
-        if !valid {
+        if !prove_views(
+            &views,
+            context,
+            uses,
+            region,
+            !intrinsic_write && all_strings,
+        )? {
             continue;
         }
         let values = Rc::from(provider.values.clone());

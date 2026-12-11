@@ -2,13 +2,16 @@
 //!
 //! The first formal's lexical value must be stable. A rest slot must be
 //! confined and every possible mutation must either preserve index zero
-//! or have an explicit affine length-write hypothesis. The latter is not
-//! a proof of the reached control state of a flattened wrapper.
+//! or have an explicit affine write hypothesis. Transform scratch storage
+//! admits additional affine candidates, not a proof of their reached keys.
 
 use super::{Constants, RecognitionBudget, Tables, lexical_symbol, literal_number};
 use crate::value_eval::Value;
 use crate::{BindingFacts, empty_iife::simple_parameters, string_exposure::ArrayUseInventory};
-use oxc_ast::ast::{AssignmentExpression, AssignmentTarget, Expression, Function};
+use oxc_ast::ast::{
+    AssignmentExpression, Expression, Function, MemberExpression, SimpleAssignmentTarget,
+    UnaryExpression,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_syntax::symbol::SymbolId;
@@ -128,7 +131,8 @@ fn candidate(
 #[derive(Clone, Copy)]
 enum MutationEvidence {
     Exact,
-    Conditional,
+    ConditionalLength,
+    ConditionalScratch,
 }
 
 fn positive_length(value: &Value) -> bool {
@@ -143,58 +147,75 @@ fn length_write(constants: &mut Constants<'_>, rhs: &Expression<'_>) -> Option<M
     // The shared affine candidate set must be compatible with that value.
     constants
         .require(rhs, 1)
-        .then_some(MutationEvidence::Conditional)
+        .then_some(MutationEvidence::ConditionalLength)
+}
+
+// A plain array's other own properties cannot overwrite its existing
+// element zero. The ordinary-prototype model excludes user setters;
+// length and prototype changes need separate treatment.
+fn scratch_key(key: &str) -> bool {
+    !matches!(key, "0" | "length" | "__proto__")
+}
+
+fn property_write(
+    constants: &mut Constants<'_>,
+    key: &str,
+    rhs: Option<&Expression<'_>>,
+) -> Option<MutationEvidence> {
+    if key == "length" {
+        return length_write(constants, rhs?);
+    }
+    scratch_key(key).then_some(MutationEvidence::Exact)
+}
+
+#[derive(Clone, Copy)]
+enum RestUse {
+    Wrapper,
+    Transform,
 }
 
 struct RestMutations<'s> {
     constants: Constants<'s>,
     rests: &'s HashSet<SymbolId>,
+    processed: HashSet<ReferenceId>,
     admitted: HashSet<ReferenceId>,
+    transform_admitted: HashSet<ReferenceId>,
     conditional: HashSet<SymbolId>,
+    transform_conditional: HashSet<SymbolId>,
+    rejected: HashSet<SymbolId>,
 }
 
 impl RestMutations<'_> {
     fn computed_write(
         &self,
         key: &Expression<'_>,
-        rhs: &Expression<'_>,
+        rhs: Option<&Expression<'_>>,
     ) -> Option<MutationEvidence> {
         let mut constants = self.constants.clone();
         if let Some(value) = constants.value(key) {
-            let key = value.js_string();
-            return if key == "length" {
-                length_write(&mut constants, rhs)
-            } else {
-                // Other array indices cannot delete own slot zero.
-                crate::value_eval::canonical_array_index_key(&key)
-                    .is_some_and(|index| index != 0)
-                    .then_some(MutationEvidence::Exact)
-            };
+            return property_write(&mut constants, &value.js_string(), rhs);
         }
-        if constants.require_property_key(key, "length")
-            && length_write(&mut constants, rhs).is_some()
+        let mut length = constants.clone();
+        if let Some(rhs) = rhs
+            && length.require_property_key(key, "length")
+            && length_write(&mut length, rhs).is_some()
         {
-            return Some(MutationEvidence::Conditional);
+            return Some(MutationEvidence::ConditionalLength);
         }
-        None
+        // Only a confined constant-table affine lookup can supply a
+        // conditional scratch-key hypothesis. An arbitrary unknown index
+        // must not be admitted. This is deliberately unavailable to
+        // wrapper index proofs; it does not establish the reached case.
+        let Expression::ComputedMemberExpression(member) = key.without_parentheses() else {
+            return None;
+        };
+        (!member.optional
+            && constants.require_member(member, |value| scratch_key(&value.js_string())))
+        .then_some(MutationEvidence::ConditionalScratch)
     }
 
-    fn observe(&mut self, assignment: &AssignmentExpression<'_>) {
-        if assignment.operator.as_str() != "=" {
-            return;
-        }
-        let object = match &assignment.left {
-            AssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
-                &member.object
-            }
-            AssignmentTarget::StaticMemberExpression(member)
-                if !member.optional && member.property.name == "length" =>
-            {
-                &member.object
-            }
-            _ => return,
-        };
-        let Expression::Identifier(identifier) = object.without_parentheses() else {
+    fn observe(&mut self, member: &MemberExpression<'_>, rhs: Option<&Expression<'_>>) {
+        let Expression::Identifier(identifier) = member.object().without_parentheses() else {
             return;
         };
         let Some(reference) = identifier.reference_id.get() else {
@@ -203,24 +224,65 @@ impl RestMutations<'_> {
         let Some(symbol) = self.constants.scoping.get_reference(reference).symbol_id() else {
             return;
         };
-        if !self.rests.contains(&symbol) {
+        if !self.rests.contains(&symbol) || !self.processed.insert(reference) {
             return;
         }
-        let evidence = match &assignment.left {
-            AssignmentTarget::ComputedMemberExpression(member) => {
-                self.computed_write(&member.expression, &assignment.right)
+        let evidence = if member.optional() {
+            None
+        } else {
+            match member {
+                MemberExpression::ComputedMemberExpression(member) => {
+                    self.computed_write(&member.expression, rhs)
+                }
+                MemberExpression::StaticMemberExpression(member) => property_write(
+                    &mut self.constants.clone(),
+                    member.property.name.as_str(),
+                    rhs,
+                ),
+                MemberExpression::PrivateFieldExpression(_) => None,
             }
-            AssignmentTarget::StaticMemberExpression(_) => {
-                length_write(&mut self.constants.clone(), &assignment.right)
-            }
-            _ => return,
         };
-        if let Some(evidence) = evidence {
-            self.admitted.insert(reference);
-            if matches!(evidence, MutationEvidence::Conditional) {
+        match evidence {
+            Some(MutationEvidence::Exact) => {
+                self.admitted.insert(reference);
+                self.transform_admitted.insert(reference);
+            }
+            Some(MutationEvidence::ConditionalLength) => {
+                self.admitted.insert(reference);
+                self.transform_admitted.insert(reference);
                 self.conditional.insert(symbol);
+                self.transform_conditional.insert(symbol);
+            }
+            Some(MutationEvidence::ConditionalScratch) => {
+                self.transform_admitted.insert(reference);
+                self.transform_conditional.insert(symbol);
+            }
+            None => {
+                self.rejected.insert(symbol);
             }
         }
+    }
+
+    fn evidence(
+        &self,
+        uses: &ArrayUseInventory,
+        symbol: SymbolId,
+        role: RestUse,
+    ) -> Option<IndexEvidence> {
+        let (admitted, conditional) = match role {
+            RestUse::Wrapper => (&self.admitted, &self.conditional),
+            RestUse::Transform => (&self.transform_admitted, &self.transform_conditional),
+        };
+        if self.rejected.contains(&symbol)
+            || !uses.confines_rest_slot(self.constants.scoping, symbol, admitted)
+        {
+            return None;
+        }
+        Some(if conditional.contains(&symbol) {
+            IndexEvidence::ConditionalAffineRestSlot
+        } else {
+            IndexEvidence::ConfinedRestSlot
+        })
     }
 }
 
@@ -238,8 +300,35 @@ impl<'a> Visit<'a> for RestMutations<'_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        self.observe(assignment);
+        if let Some(member) = assignment.left.as_member_expression() {
+            self.observe(
+                member,
+                (assignment.operator.as_str() == "=").then_some(&assignment.right),
+            );
+        }
         walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
+        // Update and destructuring writes, or the already-processed
+        // ordinary assignment target. Only plain property writes can be
+        // admitted without a known right-hand value.
+        if let Some(member) = target.as_member_expression() {
+            self.observe(member, None);
+        }
+        walk::walk_simple_assignment_target(self, target);
+    }
+
+    fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
+        if expression.operator.as_str() == "delete"
+            && let Some(member) = expression
+                .argument
+                .without_parentheses()
+                .as_member_expression()
+        {
+            self.observe(member, None);
+        }
+        walk::walk_unary_expression(self, expression);
     }
 }
 
@@ -247,6 +336,7 @@ pub struct ArgumentOrigins<'s> {
     constants: Constants<'s>,
     facts: &'s BindingFacts,
     rest_evidence: HashMap<SymbolId, IndexEvidence>,
+    transform_rest_evidence: HashMap<SymbolId, IndexEvidence>,
 }
 
 impl<'s> ArgumentOrigins<'s> {
@@ -263,30 +353,45 @@ impl<'s> ArgumentOrigins<'s> {
         let mut mutations = RestMutations {
             constants: constants.clone(),
             rests: rest_symbols,
+            processed: HashSet::new(),
             admitted: HashSet::new(),
+            transform_admitted: HashSet::new(),
             conditional: HashSet::new(),
+            transform_conditional: HashSet::new(),
+            rejected: HashSet::new(),
         };
         if !rest_symbols.is_empty() {
             mutations.visit_program(program);
         }
-        let rest_evidence = rest_symbols
-            .iter()
-            .filter_map(|&symbol| {
-                if !uses.confines_rest_slot(scoping, symbol, &mutations.admitted) {
-                    return None;
-                }
-                let evidence = if mutations.conditional.contains(&symbol) {
-                    IndexEvidence::ConditionalAffineRestSlot
-                } else {
-                    IndexEvidence::ConfinedRestSlot
-                };
-                Some((symbol, evidence))
-            })
-            .collect();
+        let mut rest_evidence = HashMap::new();
+        let mut transform_rest_evidence = HashMap::new();
+        for &symbol in rest_symbols {
+            if !budget.poll(1) {
+                break;
+            }
+            rest_evidence.extend(
+                mutations
+                    .evidence(uses, symbol, RestUse::Wrapper)
+                    .map(|evidence| (symbol, evidence)),
+            );
+            transform_rest_evidence.extend(
+                mutations
+                    .evidence(uses, symbol, RestUse::Transform)
+                    .map(|evidence| (symbol, evidence)),
+            );
+        }
         Self {
             constants,
             facts,
             rest_evidence,
+            transform_rest_evidence,
+        }
+    }
+
+    pub(super) fn transform_evidence(&self, first: FirstArgument) -> Option<IndexEvidence> {
+        match first {
+            FirstArgument::Formal(_) => Some(IndexEvidence::StableFormal),
+            FirstArgument::Rest(symbol) => self.transform_rest_evidence.get(&symbol).copied(),
         }
     }
 

@@ -878,20 +878,64 @@ impl BindingFacts {
                 .all(|&reference| !scoping.get_reference(reference).is_write())
     }
 
-    /// One initialized lexical cell retains its value within the lifetime
-    /// of that cell.
-    ///
-    /// Unlike ordinary static-write stability, this excludes
-    /// hoisted var initializers (which may execute repeatedly) and live
-    /// module imports. Mutable ambient or exported cells are not private.
-    /// The caller still proves initialization at the actual read.
-    #[must_use = "Use stable cell evidence only at a proved initialized read"]
-    pub fn binding_has_stable_cell_value(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+    /// No ordinary writer, mapped arguments alias, live import, or
+    /// unknown external code can change this binding. This is not yet a
+    /// lifetime invariant: the owning activation can execute an initializer.
+    fn binding_has_no_external_writer(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
         let flags = scoping.symbol_flags(symbol);
         !flags.is_import()
-            && !self.is_hoisted_var(symbol)
             && (flags.is_const_variable() || self.is_private(scoping, symbol))
             && self.binding_has_stable_value(scoping, symbol)
+    }
+
+    /// One initialized lexical cell retains its value within the lifetime
+    /// of that cell. Hoisted var initializers can execute repeatedly.
+    #[must_use = "Use stable cell evidence only at a proved initialized read"]
+    pub fn binding_has_stable_cell_value(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+        !self.is_hoisted_var(symbol) && self.binding_has_no_external_writer(scoping, symbol)
+    }
+
+    /// Reading this declarative cell commutes with later expression effects.
+    /// A var initializer may repeat within its owning activation, but that
+    /// activation cannot run another statement concurrently with this
+    /// expression. A captured read does not have that guarantee: a callback
+    /// can resume an outer generator and trigger the next initializer.
+    /// Member-write receivers are reads of the cell, not writes to it.
+    pub(crate) fn commuting_read(
+        &self,
+        scoping: &Scoping,
+        reference: ReferenceId,
+        span: Span,
+    ) -> Option<SymbolId> {
+        let symbol = self.resolved_symbol(scoping, reference)?;
+        let info = scoping.get_reference(reference);
+        if !info.is_read()
+            || info.is_write()
+            || !self.has_declarative_storage(scoping, symbol)
+            || !self.binding_has_no_external_writer(scoping, symbol)
+        {
+            return None;
+        }
+        let hoisted = self.is_hoisted_var(symbol);
+        if hoisted && !self.reference_is_execution_local(scoping, symbol, reference) {
+            return None;
+        }
+        let owner = scoping.symbol_scope_id(symbol);
+        // Ordinary var cells are initialized during variable instantiation,
+        // before any initializer. Body vars are not in the parameter
+        // environment while default expressions execute.
+        let instantiated_var = hoisted
+            && scoping
+                .symbol_flags(symbol)
+                .is_function_scoped_declaration()
+            && !self.parameters.contains(&symbol)
+            && !scoping.symbol_flags(symbol).is_catch_variable()
+            && !self
+                .parameter_regions
+                .get(&owner)
+                .is_some_and(|region| region.start <= span.start && span.end <= region.end);
+        (instantiated_var || self.proves_value_initialized(scoping, symbol, info.scope_id(), span))
+            .then_some(symbol)
     }
 
     /// Identify a stable simple initializer's binding, not its heap contents.
