@@ -47,6 +47,7 @@ pub struct Base91DecoderProof {
     pub final_emission_evidence: Base91EvidenceStrength,
     pub input_evidence: Base91InputEvidence,
     pub source_origin_evidence: Base91EvidenceStrength,
+    pub transform_argument_evidence: Base91IndexEvidence,
     pub initialization_evidence: Base91EvidenceStrength,
 }
 
@@ -398,6 +399,33 @@ impl<'a> Visit<'a> for WrapperLinkCollector<'_> {
     }
 }
 
+fn index_wrapper_links(
+    program: &oxc_ast::ast::Program<'_>,
+    scoping: &Scoping,
+    origins: &kernel::ArgumentOrigins<'_>,
+    budget: &kernel::RecognitionBudget,
+) -> Result<HashMap<ScopeId, Vec<WrapperLink>>, BudgetExceeded> {
+    let mut wrapper_collector = WrapperLinkCollector {
+        scoping,
+        origins,
+        links: Vec::new(),
+    };
+    wrapper_collector.visit_program(program);
+    budget.finish()?;
+    let mut wrapper_links = HashMap::<_, Vec<_>>::new();
+    for link in wrapper_collector.links {
+        if !budget.poll(1) {
+            break;
+        }
+        wrapper_links
+            .entry(owning_function_scope(scoping, link.scope))
+            .or_default()
+            .push(link);
+    }
+    budget.finish()?;
+    Ok(wrapper_links)
+}
+
 #[derive(Debug, Clone)]
 struct DecoderCandidate {
     decoder: String,
@@ -414,6 +442,7 @@ struct DecoderCandidate {
     final_emission_evidence: kernel::EvidenceStrength,
     input_evidence: kernel::InputEvidence,
     source_origin_evidence: kernel::EvidenceStrength,
+    transform_argument_evidence: kernel::IndexEvidence,
     initialization_evidence: kernel::EvidenceStrength,
 }
 
@@ -522,6 +551,7 @@ fn discover_decoder_candidate(
         final_emission_evidence: evidence.final_emission,
         input_evidence: evidence.input,
         source_origin_evidence: evidence.source_origin,
+        transform_argument_evidence: evidence.transform_argument,
         initialization_evidence: evidence.initialization,
     })
 }
@@ -753,6 +783,7 @@ impl Base91IterationPlan {
                     final_emission_evidence: decoder.final_emission_evidence,
                     input_evidence: decoder.input_evidence,
                     source_origin_evidence: decoder.source_origin_evidence,
+                    transform_argument_evidence: decoder.transform_argument_evidence,
                     initialization_evidence: decoder.initialization_evidence,
                 })
             })
@@ -800,8 +831,6 @@ fn base91_collect_iteration_proofs(
     budget.checkpoint()?;
     let arrays = conditional_constant_tables(program, scoping, &facts);
     let recognition_budget = kernel::RecognitionBudget::new(budget);
-    let recognition = kernel::recognize(program, scoping, &arrays, &facts, &recognition_budget);
-    recognition_budget.finish()?;
     let array_uses = ArrayUseInventory::collect(program);
     let rest_symbols = function_collector
         .functions
@@ -821,29 +850,21 @@ fn base91_collect_iteration_proofs(
         &recognition_budget,
     );
     recognition_budget.finish()?;
-    let mut wrapper_collector = WrapperLinkCollector {
+    let recognition = kernel::recognize(
+        program,
         scoping,
-        origins: &origins,
-        links: Vec::new(),
-    };
-    wrapper_collector.visit_program(program);
+        &arrays,
+        &facts,
+        &origins,
+        &recognition_budget,
+    );
     recognition_budget.finish()?;
+    let wrapper_links = index_wrapper_links(program, scoping, &origins, &recognition_budget)?;
     let functions_by_symbol = function_collector
         .functions
         .iter()
         .map(|function| (function.symbol, function))
         .collect();
-    let mut wrapper_links = HashMap::<_, Vec<_>>::new();
-    for link in wrapper_collector.links {
-        if !recognition_budget.poll(1) {
-            break;
-        }
-        wrapper_links
-            .entry(owning_function_scope(scoping, link.scope))
-            .or_default()
-            .push(link);
-    }
-    recognition_budget.finish()?;
     let discovery = DecoderDiscoveryContext {
         source,
         scoping,
@@ -1795,6 +1816,60 @@ mod tests {
     }
 
     #[test]
+    fn transform_rest_slot_must_preserve_the_supplied_input() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace("function transform(s)", "function transform(...args)")
+        .replace("for (const ch of s)", "PREFIX for (const ch of args[0])");
+        for prefix in [
+            "",
+            "args.length=1;",
+            "args[1]=7; args[1]++;",
+            "args[-1]=7; args.scratch=8; delete args[1];",
+            "[args[1]]=[7];",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{prefix}: {}",
+                recovered.source
+            );
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.transform_argument_evidence
+                        == Base91IndexEvidence::ConfinedRestSlot)
+            );
+        }
+        for prefix in [
+            "args[0]='AA';",
+            "args['0']='AA';",
+            "args.length=0;",
+            "args.length--;",
+            "delete args[0];",
+            "args[0]++;",
+            "[args[0]]=['AA'];",
+            "args[k]='AA';",
+            "sink(args);",
+            "args.reverse();",
+            "args.__proto__=other;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{prefix}: {}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cached_input_witnesses_must_survive_conflicting_writes() -> Result<(), BudgetExceeded> {
         let source = decoder_fixture(
             "function decode(i){if(typeof i==='number')return transform(a[i]);}",
@@ -1839,6 +1914,93 @@ mod tests {
             assert!(
                 !recovered.transforms.contains_key("base91_decoder_call"),
                 "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loop_input_cell_must_survive_iteration_body_writes() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let element = source.replace("for (const ch of s)", "for (let ch of s)");
+        let indexed = source
+            .replace("for (const ch of s)", "for (let i=0; i<s.length; i++)")
+            .replace("alphabet.indexOf(ch)", "alphabet.indexOf(s[i])");
+        for valid in [&element, &indexed] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        for invalid in [
+            element.replace(
+                "const c=alphabet.indexOf",
+                "ch='!'; const c=alphabet.indexOf",
+            ),
+            element.replace(
+                "const c=alphabet.indexOf",
+                "if(flag) ch='!'; const c=alphabet.indexOf",
+            ),
+            element.replace(
+                "const c=alphabet.indexOf",
+                "[ch]=['!']; const c=alphabet.indexOf",
+            ),
+            indexed.replace("const c=alphabet.indexOf", "i++; const c=alphabet.indexOf"),
+            indexed.replace(
+                "const c=alphabet.indexOf",
+                "if(flag) i=0; const c=alphabet.indexOf",
+            ),
+            indexed.replace("const c=alphabet.indexOf", "i+=2; const c=alphabet.indexOf"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_length_must_describe_the_original_argument_value() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace("for (const ch of s)", "PREFIX for (let i=0; i<len; i++)")
+        .replace("alphabet.indexOf(ch)", "alphabet.indexOf(text[i])");
+        for prefix in [
+            "let text=s, len=text.length;",
+            "let text=s, len=text.length; text=s;",
+            "let text=s, len=text.length; text=''; text=s;",
+            "let text=s, len=text.length; if(flag) text=s;",
+            "let text='', len=text.length; text=s; len=text.length;",
+            "let text=s, len=text.length; text=''; text=s; len=text.length;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{prefix}: {}",
+                recovered.source
+            );
+        }
+        for prefix in [
+            "let text='', len=text.length; text=s;",
+            "let text=s, len=text.length; text=''; len=text.length; text=s;",
+            "let text=s, len=text.length; if(flag) text=''; len=text.length; text=s;",
+            "let text='', len=text.length; [text]=[s];",
+            "let text='', len=text.length; text=s; if(flag) len=text.length;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{prefix}: {}",
                 recovered.source
             );
         }

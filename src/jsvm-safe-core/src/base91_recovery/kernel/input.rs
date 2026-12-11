@@ -4,10 +4,12 @@
 
 use super::{
     BindingIdentity, Constants, ResolvedPlace, StatePlace,
-    assignment_witness::{WitnessPolicy, assignment_witness},
+    argument::FirstArgument,
+    assignment_witness::{WitnessPolicy, assignment_witness, body_preserves},
     binary,
     final_byte::matches_place,
     lookup::ReceiverAliases,
+    source_origin::first_place,
 };
 use oxc_ast::ast::{
     Expression, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, Function,
@@ -85,21 +87,26 @@ impl InputMatch {
         constants: &Constants<'_>,
         aliases: &ReceiverAliases,
         loop_span: Span,
+        first: FirstArgument,
     ) -> Option<InputEvidence> {
         let Some(bound) = &self.length_cell else {
             return Some(self.evidence);
         };
+        let argument = first_place(first);
         assignment_witness(
             function,
             constants,
             aliases,
             bound,
             loop_span,
-            WitnessPolicy::StableInput,
+            WitnessPolicy::StableDependentInput {
+                source: &self.source,
+                argument: &argument,
+            },
             |constants, value| is_source_length(constants, value, &self.source),
         )?;
-        // An observed cached-length assignment is not a reaching-value
-        // proof, so even a lexical cached bound remains conditional.
+        // Explicit reaching writes are tracked for direct loops. The
+        // cached-length witness remains conditional on call/receiver effects.
         Some(InputEvidence::ConditionalIndexedCharacter)
     }
 }
@@ -196,83 +203,101 @@ impl InputLoop<'_, '_> {
         argument: &LookupInput,
     ) -> Option<InputMatch> {
         match self {
-            Self::ForOf(statement) => {
-                if statement.r#await {
-                    return None;
-                }
-                let argument = argument.element.as_ref()?;
-                let place = match &statement.left {
-                    ForStatementLeft::VariableDeclaration(declaration) => {
-                        let [declarator] = declaration.declarations.as_slice() else {
-                            return None;
-                        };
-                        declaration_place(declarator)?
-                    }
-                    left => constants.target(left.as_assignment_target()?)?,
-                };
-                let source = constants.resolved_place(&constants.place(&statement.right)?)?;
-                (constants.resolved_place(argument)? == constants.resolved_place(&place)?)
-                    .then_some(InputMatch {
-                        evidence: InputEvidence::ForOfElement,
-                        source,
-                        length_cell: None,
-                    })
-            }
-            Self::For(statement) => {
-                let (source, index) = argument.indexed.as_ref()?;
-                let index = constants.resolved_place(index)?;
-                let source = constants.resolved_place(source)?;
-                if source == index {
-                    return None;
-                }
-                let test = binary(statement.test.as_ref()?, "<")?;
-                if constants.resolved_place(&constants.place(&test.left)?)? != index {
-                    return None;
-                }
-                let Expression::UpdateExpression(update) =
-                    statement.update.as_ref()?.without_parentheses()
-                else {
-                    return None;
-                };
-                if update.operator.as_str() != "++"
-                    || constants.resolved_place(&update_place(constants, &update.argument)?)?
-                        != index
-                {
-                    return None;
-                }
-                let conditional = initial_index(
-                    &mut constants.clone(),
-                    aliases,
-                    statement.init.as_ref()?,
-                    &index,
-                )?;
-                let mut hypothesis = constants.clone();
-                let length_cell = if is_source_length(&mut hypothesis, &test.right, &source)
-                    && hypothesis.unique()
-                {
-                    None
-                } else {
-                    let bound = constants.resolved_place(&constants.place(&test.right)?)?;
-                    if bound == index || bound == source {
-                        return None;
-                    }
-                    Some(bound)
-                };
-                let evidence = if conditional
-                    || matches!(index.0, BindingIdentity::Dynamic(..))
-                    || matches!(source.0, BindingIdentity::Dynamic(..))
-                    || length_cell.is_some()
-                {
-                    InputEvidence::ConditionalIndexedCharacter
-                } else {
-                    InputEvidence::IndexedCharacter
-                };
-                Some(InputMatch {
-                    evidence,
-                    source,
-                    length_cell,
-                })
-            }
+            Self::ForOf(statement) => for_of_input(statement, constants, aliases, argument),
+            Self::For(statement) => indexed_input(statement, constants, aliases, argument),
         }
     }
+}
+
+fn for_of_input(
+    statement: &ForOfStatement<'_>,
+    constants: &Constants<'_>,
+    aliases: &ReceiverAliases,
+    argument: &LookupInput,
+) -> Option<InputMatch> {
+    if statement.r#await {
+        return None;
+    }
+    let argument = argument.element.as_ref()?;
+    let place = match &statement.left {
+        ForStatementLeft::VariableDeclaration(declaration) => {
+            let [declarator] = declaration.declarations.as_slice() else {
+                return None;
+            };
+            declaration_place(declarator)?
+        }
+        left => constants.target(left.as_assignment_target()?)?,
+    };
+    let element = constants.resolved_place(&place)?;
+    let source = constants.resolved_place(&constants.place(&statement.right)?)?;
+    (constants.resolved_place(argument)? == element
+        && body_preserves(&statement.body, constants, aliases, &element))
+    .then_some(InputMatch {
+        evidence: InputEvidence::ForOfElement,
+        source,
+        length_cell: None,
+    })
+}
+
+fn indexed_input(
+    statement: &ForStatement<'_>,
+    constants: &Constants<'_>,
+    aliases: &ReceiverAliases,
+    argument: &LookupInput,
+) -> Option<InputMatch> {
+    let (source, index) = argument.indexed.as_ref()?;
+    let index = constants.resolved_place(index)?;
+    let source = constants.resolved_place(source)?;
+    if source == index {
+        return None;
+    }
+    let test = binary(statement.test.as_ref()?, "<")?;
+    if constants.resolved_place(&constants.place(&test.left)?)? != index {
+        return None;
+    }
+    let Expression::UpdateExpression(update) = statement.update.as_ref()?.without_parentheses()
+    else {
+        return None;
+    };
+    if update.operator.as_str() != "++"
+        || constants.resolved_place(&update_place(constants, &update.argument)?)? != index
+    {
+        return None;
+    }
+    let conditional = initial_index(
+        &mut constants.clone(),
+        aliases,
+        statement.init.as_ref()?,
+        &index,
+    )?;
+    let mut hypothesis = constants.clone();
+    let length_cell =
+        if is_source_length(&mut hypothesis, &test.right, &source) && hypothesis.unique() {
+            None
+        } else {
+            let bound = constants.resolved_place(&constants.place(&test.right)?)?;
+            if bound == index || bound == source {
+                return None;
+            }
+            Some(bound)
+        };
+    for place in [&index, &source].into_iter().chain(length_cell.as_ref()) {
+        if !body_preserves(&statement.body, constants, aliases, place) {
+            return None;
+        }
+    }
+    let evidence = if conditional
+        || matches!(index.0, BindingIdentity::Dynamic(..))
+        || matches!(source.0, BindingIdentity::Dynamic(..))
+        || length_cell.is_some()
+    {
+        InputEvidence::ConditionalIndexedCharacter
+    } else {
+        InputEvidence::IndexedCharacter
+    };
+    Some(InputMatch {
+        evidence,
+        source,
+        length_cell,
+    })
 }

@@ -13,7 +13,7 @@ use super::{
 use oxc_ast::ast::{Expression, Function};
 use oxc_span::Span;
 
-fn first_place(first: FirstArgument) -> ResolvedPlace {
+pub(super) fn first_place(first: FirstArgument) -> ResolvedPlace {
     match first {
         FirstArgument::Formal(symbol) => (BindingIdentity::Lexical(symbol), None),
         FirstArgument::Rest(symbol) => (BindingIdentity::Lexical(symbol), Some("0".to_owned())),
@@ -24,7 +24,7 @@ fn empty_string(constants: &Constants<'_>, expression: &Expression<'_>) -> bool 
     matches!(constants.value(expression), Some(crate::value_eval::Value::String(value)) if value.is_empty())
 }
 
-fn from_argument(
+pub(super) fn from_argument(
     constants: &mut Constants<'_>,
     expression: &Expression<'_>,
     first: &ResolvedPlace,

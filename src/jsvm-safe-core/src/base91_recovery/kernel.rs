@@ -783,6 +783,7 @@ pub(super) struct KernelEvidence {
     pub input: InputEvidence,
     pub initialization: EvidenceStrength,
     pub source_origin: EvidenceStrength,
+    pub transform_argument: IndexEvidence,
 }
 
 struct KernelMatch {
@@ -827,6 +828,9 @@ impl Recognition {
                 previous.initialization = previous.initialization.combine(evidence.initialization);
                 previous.final_emission = previous.final_emission.combine(evidence.final_emission);
                 previous.source_origin = previous.source_origin.combine(evidence.source_origin);
+                previous.transform_argument = previous
+                    .transform_argument
+                    .combine(evidence.transform_argument);
             }
         }
     }
@@ -835,6 +839,7 @@ impl Recognition {
 struct Collector<'s> {
     constants: Constants<'s>,
     facts: &'s crate::BindingFacts,
+    origins: &'s ArgumentOrigins<'s>,
     aliases: ReceiverAliases,
     alphabets: AlphabetAssignments,
     frames: Vec<FunctionEvidence>,
@@ -882,12 +887,6 @@ impl Collector<'_> {
             &kernel.states,
             kernel.input_span.end,
         )?;
-        let input = kernel.evidence.input.validated(
-            function,
-            &self.constants,
-            &self.aliases,
-            kernel.input_span,
-        )?;
         let initialization = initialization::recognize(
             function,
             &self.constants,
@@ -906,6 +905,9 @@ impl Collector<'_> {
             let Some((symbol, first)) = candidate.symbol.zip(candidate.first_argument) else {
                 continue;
             };
+            let Some(transform_argument) = self.origins.transform_evidence(first) else {
+                continue;
+            };
             let Some(source_origin) = source_origin::recognize(
                 function,
                 &self.constants,
@@ -916,6 +918,15 @@ impl Collector<'_> {
             ) else {
                 continue;
             };
+            let Some(input) = kernel.evidence.input.validated(
+                function,
+                &self.constants,
+                &self.aliases,
+                kernel.input_span,
+                first,
+            ) else {
+                continue;
+            };
             let evidence = KernelEvidence {
                 lookup: kernel.evidence.lookup,
                 alphabet: kernel.evidence.alphabet.clone(),
@@ -923,6 +934,7 @@ impl Collector<'_> {
                 input,
                 initialization,
                 source_origin,
+                transform_argument,
             };
             self.recognition.insert_transform(symbol, evidence);
         }
@@ -1024,6 +1036,7 @@ pub(super) fn recognize(
     scoping: &Scoping,
     tables: &Tables,
     facts: &crate::BindingFacts,
+    origins: &ArgumentOrigins<'_>,
     budget: &RecognitionBudget,
 ) -> Recognition {
     let constants = Constants::new(scoping, tables, budget);
@@ -1034,6 +1047,7 @@ pub(super) fn recognize(
         alphabets,
         constants,
         facts,
+        origins,
         frames: Vec::new(),
         recognition: Recognition::default(),
     };
