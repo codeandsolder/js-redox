@@ -461,7 +461,8 @@ struct Analyzer<'c, 'ast> {
     strict_execution: Option<bool>,
     execution_owner: Option<ScopeId>,
     opaque_binding_owners: HashMap<SymbolId, Option<ScopeId>>,
-    opaque_region_writes: HashMap<Span, std::rc::Rc<opaque_regions::RegionWrites>>,
+    opaque_region_writes:
+        HashMap<opaque_regions::RegionKey, std::rc::Rc<opaque_regions::RegionWrites>>,
     activation_depth: usize,
     activation_fuel: usize,
     reads: FreshDataReads,
@@ -3741,6 +3742,73 @@ mod tests {
             ),
             (
                 "function f(n){let x=2;x=7;class C {static {x=9;}}let r=[x*3];return r[0];}",
+                &[],
+            ),
+        ])
+    }
+
+    #[test]
+    fn arbitrary_loop_iterations_recover_invariants_and_actual_predicates()
+    -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            (
+                "function f(n){let x=2;x=7;while(n--){let r=[x*3];emit(r[0]);}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){for(let x=7;n--;){let r=[x*3];emit(r[0]);}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(x){while(x===7){let r=[x*3];emit(r[0]);x=next();}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=0;for(;n--;[x*3][0]){x=7;}}",
+                &[("[x*3][0]", "21")],
+            ),
+            (
+                "function f(n){let x=0;do{x=7;}while(n--&&[x*3][0]);}",
+                &[("[x*3][0]", "21")],
+            ),
+            (
+                "function f(xs){let x=2;x=7;for(let item of xs){let r=[x*3];emit(r[0]);}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(o){let x=2;for(let k in (x=7,o)){let r=[x*3];emit(r[0]);}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){let r=[x*3];emit(r[0]);x=9;}}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;for(;n--;x=9){let r=[x*3];emit(r[0]);}}",
+                &[],
+            ),
+            (
+                "function f(n,flag){let x=0;for(;n--;[x*3][0]){if(flag)continue;x=7;}}",
+                &[],
+            ),
+            (
+                "function f(n,flag){let x=0;outer:for(;n--;[x*3][0]){x=7;if(flag)continue outer;}}",
+                &[("[x*3][0]", "21")],
+            ),
+            (
+                "function f(n,m){let x=2;x=7;while(n--){for(;m--;){let r=[x*3];emit(r[0]);}}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){for(let i=0;i<2;i++){let x=i+7;while(n--){let r=[x*3];emit(r[0]);}}}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){unknown(()=>{x=9});let r=[x*3];emit(r[0]);}}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;for(x of n){let r=[x*3];emit(r[0]);}}",
                 &[],
             ),
         ])

@@ -249,6 +249,7 @@ impl Analyzer<'_, '_> {
         &mut self,
         statement: &Statement<'_>,
         environment: &mut Environment,
+        observed: bool,
     ) -> Option<Flow> {
         let (left, right, scope, iterable) = match statement {
             Statement::ForInStatement(node) => {
@@ -290,10 +291,25 @@ impl Analyzer<'_, '_> {
             // A proven empty for-in source completes with undefined.
             return Some(Flow::normal(CompletionValue::undefined()));
         }
-        Some(self.opaque_statement(statement, environment))
+        Some(if observed {
+            self.opaque_statement_summary(statement, environment)
+        } else {
+            self.opaque_statement(statement, environment)
+        })
     }
 
     pub(super) fn opaque_statement(
+        &mut self,
+        statement: &Statement<'_>,
+        environment: &mut Environment,
+    ) -> Flow {
+        self.unobserved(statement.span());
+        self.opaque_statement_summary(statement, environment)
+    }
+
+    /// The caller has already accounted for observations or coverage gaps
+    /// in this region; summarize its actual outgoing state independently.
+    pub(super) fn opaque_statement_summary(
         &mut self,
         statement: &Statement<'_>,
         environment: &mut Environment,

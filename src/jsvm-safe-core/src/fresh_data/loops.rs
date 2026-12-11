@@ -15,6 +15,8 @@ use oxc_span::GetSpan;
 use oxc_syntax::scope::ScopeId;
 use work_budget::{BudgetExceeded, WorkBudget};
 
+mod invariants;
+
 pub(super) const MAX_ITERATIONS: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -664,11 +666,17 @@ impl Analyzer<'_, '_> {
         }
         if let Some(flow) = flow {
             *environment = candidate;
-            Some(flow)
-        } else if matches!(node, Loop::ForIn(_) | Loop::ForOf(_)) {
-            // Even when a positive enumeration cannot be certified, its
-            // acquisition prefix may throw or prove an empty enumeration.
-            self.enumeration_statement(statement, environment)
+            return Some(flow);
+        }
+        // A failed exact simulation says nothing about the possible number
+        // of iterations. An independent abstract iteration can still prove
+        // values reached on every iteration, without certifying a loop exit.
+        let observed =
+            outermost && self.observe_invariant_loop(node, &labels, span, environment)?;
+        if matches!(node, Loop::ForIn(_) | Loop::ForOf(_)) {
+            self.enumeration_statement(statement, environment, observed)
+        } else if observed {
+            Some(self.opaque_statement_summary(statement, environment))
         } else {
             Some(self.opaque_statement(statement, environment))
         }
