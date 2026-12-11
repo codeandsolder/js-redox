@@ -5,7 +5,7 @@
 //! evaluation prefixes. Unknown evaluation invalidates reaching facts;
 //! branch joins keep only facts common to the reaching normal paths. Deferred
 //! bodies and unsupported control regions are analyzed from an empty state.
-use crate::binding_facts::BindingFacts;
+use crate::binding_facts::{BindingFacts, ReferenceIdentity};
 use crate::pure_function::PureFunction;
 use crate::value_eval::{
     ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
@@ -53,6 +53,11 @@ use heap::{
 enum Reference {
     Binding(CellId),
     Member { receiver: Fact, key: String },
+    // The source reference has been evaluated, but GetValue/PutValue
+    // may run arbitrary external code. It cannot directly name a private
+    // declarative cell (mapped arguments and deferred writers are excluded
+    // by opaque-effect invalidation).
+    External,
     // Reference creation does not perform ToObject. In particular a
     // simple assignment must evaluate its RHS before PutValue throws.
     NullishMember,
@@ -71,7 +76,15 @@ impl Reference {
             Self::Binding(symbol) => analyzer
                 .heap_result(environment.read_binding(*symbol, analyzer.budget))
                 .map(|fact| Evaluation { fact, inert: true }),
-            Self::Member { receiver, key } => analyzer.read_descriptor(receiver, key, environment),
+            Self::Member { receiver, key } => {
+                let read = analyzer.read_descriptor(receiver, key, environment);
+                if read.is_none() && environment.reachable() {
+                    Some(analyzer.opaque_effect(environment))
+                } else {
+                    read
+                }
+            }
+            Self::External => Some(analyzer.opaque_effect(environment)),
             Self::NullishMember => {
                 analyzer.intrinsic_throw(environment)?;
                 None
@@ -99,27 +112,57 @@ impl Reference {
                 analyzer.heap_result(result)?;
                 Some(true)
             }
-            Self::Member { receiver, key } => match receiver {
-                Fact::PartialPrimitive(_) => None,
-                Fact::Objects(locations) => {
-                    analyzer.write_descriptor(locations, key, value, environment)
+            Self::Member { receiver, key } => {
+                let written = match receiver {
+                    Fact::PartialPrimitive(_) => None,
+                    Fact::Objects(locations) => {
+                        analyzer.write_descriptor(locations, key, value, environment)
+                    }
+                    Fact::Primitive(receiver) => {
+                        let plan = analyzer.heap_result(heap::plan_primitive_write(
+                            receiver,
+                            key,
+                            analyzer.strict_execution,
+                            analyzer.budget,
+                        ))?;
+                        let normal = analyzer.access_normal(plan, environment).is_some();
+                        Some(normal || !environment.reachable())
+                    }
+                };
+                if written != Some(true) && environment.reachable() {
+                    analyzer.opaque_effect(environment);
+                    Some(true)
+                } else {
+                    written
                 }
-                Fact::Primitive(receiver) => {
-                    let plan = analyzer.heap_result(heap::plan_primitive_write(
-                        receiver,
-                        key,
-                        analyzer.strict_execution,
-                        analyzer.budget,
-                    ))?;
-                    let normal = analyzer.access_normal(plan, environment).is_some();
-                    Some(normal || !environment.reachable())
-                }
-            },
+            }
+            Self::External => {
+                analyzer.opaque_effect(environment);
+                Some(true)
+            }
             Self::NullishMember => {
                 analyzer.intrinsic_throw(environment)?;
                 Some(true)
             }
         }
+    }
+
+    /// An unmodeled coercion followed by a write can change the target
+    /// itself even when no external writer can reach that cell. Forget
+    /// the direct target before retaining unrelated primitive bindings.
+    fn opaque_update(
+        &self,
+        analyzer: &mut Analyzer<'_, '_>,
+        environment: &mut Environment,
+    ) -> Evaluation {
+        if let Self::Binding(cell) = self
+            && analyzer
+                .heap_result(environment.remove(*cell, analyzer.budget))
+                .is_none()
+        {
+            return analyzer.barrier(environment);
+        }
+        analyzer.opaque_effect(environment)
     }
 }
 
@@ -995,10 +1038,12 @@ impl Analyzer<'_, '_> {
         if object.fact.as_ref().is_some_and(Fact::is_nullish) {
             return Some(Reference::NullishMember);
         }
-        let key = key.primitive_value()?.js_string();
-        Some(Reference::Member {
-            receiver: object.fact?,
-            key,
+        Some(match (object.fact, key.primitive_value()) {
+            (Some(receiver), Some(key)) => Reference::Member {
+                receiver,
+                key: key.js_string(),
+            },
+            _ => Reference::External,
         })
     }
 
@@ -1016,12 +1061,31 @@ impl Analyzer<'_, '_> {
     fn identifier_reference(
         &mut self,
         identifier: &IdentifierReference<'_>,
-        environment: &Environment,
+        environment: &mut Environment,
     ) -> Option<Reference> {
         if let Some(cell) = self.implicit_arguments_cell(identifier) {
             return Some(Reference::Binding(cell));
         }
-        let symbol = self.lexical_reference(identifier)?;
+        let Some(symbol) = self.lexical_reference(identifier) else {
+            // An unresolvable/ambient name may throw or invoke a global
+            // object trap, but an intercepted lexical name could directly
+            // write a local binding. Only the former has an external target.
+            let external = match self
+                .bindings
+                .resolve_reference(self.scoping, identifier.reference_id.get()?)
+            {
+                ReferenceIdentity::Global => true,
+                ReferenceIdentity::Lexical(symbol) => {
+                    !self.bindings.has_declarative_storage(self.scoping, symbol)
+                }
+                ReferenceIdentity::Dynamic => false,
+            };
+            if external {
+                self.opaque_effect(environment);
+                return Some(Reference::External);
+            }
+            return None;
+        };
         let flags = self.scoping.symbol_flags(symbol);
         // Declaration bindings are mutable; a named function expression's
         // self name is an immutable binding outside its parameter cells.
@@ -1128,7 +1192,7 @@ impl Analyzer<'_, '_> {
             None
         };
         let Some(value) = value else {
-            return self.barrier(environment);
+            return reference.opaque_update(self, environment);
         };
         let fact = Fact::Primitive(value);
         if !reference
@@ -1157,7 +1221,7 @@ impl Analyzer<'_, '_> {
             .and_then(|evaluation| evaluation.fact)
             .and_then(|fact| Some(fact.primitive()?.number()))
         else {
-            return self.barrier(environment);
+            return reference.opaque_update(self, environment);
         };
         let next = if update.operator.as_str() == "++" {
             previous + 1.0
@@ -1226,8 +1290,13 @@ impl Analyzer<'_, '_> {
         if object.fact.as_ref().is_some_and(Fact::is_nullish) {
             return Some(self.intrinsic_failure(environment));
         }
-        let name = key.primitive_value()?.js_string();
-        Some(match object.fact? {
+        let Some(name) = key.primitive_value().map(Value::js_string) else {
+            return Some(self.opaque_effect(environment));
+        };
+        let Some(receiver) = object.fact else {
+            return Some(self.opaque_effect(environment));
+        };
+        Some(match receiver {
             Fact::PartialPrimitive(_) => self.opaque_effect(environment),
             Fact::Objects(locations) => self.delete_reference(&locations, &name, environment),
             Fact::Primitive(value) => {
@@ -1260,7 +1329,7 @@ impl Analyzer<'_, '_> {
             return self.barrier(environment);
         };
         let Some(plan) = self.access_normal(plan, environment) else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         if !self
             .heap_result(environment.apply_delete(&plan, key, self.budget))

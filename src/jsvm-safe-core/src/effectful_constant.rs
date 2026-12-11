@@ -912,6 +912,66 @@ mod tests {
             None,
         ),
         (
+            "opaque-reference-property-rhs",
+            "function f(o){let x=2;x=7;o.p=(x=9);let r=x*3;emit('result',r);}f(choice?{}:{p:1});",
+            Some("x*3"),
+        ),
+        (
+            "opaque-reference-computed-rhs",
+            "function f(o){let x=2;x=7;o[choice?'a':'b']=(x=9);let r=x*3;emit('result',r);}f({});",
+            Some("x*3"),
+        ),
+        (
+            "opaque-reference-compound-rhs",
+            "function f(o){let x=2;x=7;o.p+=(x=9);let r=x*3;emit('result',r);emit('property',o.p);}f({p:1});",
+            Some("x*3"),
+        ),
+        (
+            "opaque-reference-logical-rhs",
+            "function f(o){let x=2;x=7;o.p&&=(x=9);let r=x*3;emit('result',r);}f({p:choice});",
+            None,
+        ),
+        (
+            "opaque-reference-global-rhs",
+            "function f(){let x=2;x=7;externalValue=(x=9);let r=x*3;emit('result',r);emit('global',externalValue);}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-reference-unknown-compound",
+            "function f(){let x=2,y=2;x=7;y+=choice?1:2;let r=x*3;emit('result',r);emit('target',y);}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-reference-unknown-update",
+            "function f(){let x=2,y=2;x=7;y=choice?1:2;y++;let r=x*3;emit('result',r);emit('target',y);}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-reference-delete",
+            "function f(o){let x=2;x=7;delete o.p;let r=x*3;emit('result',r);}f({p:1});",
+            Some("x*3"),
+        ),
+        (
+            "opaque-reference-setter-writer",
+            "function f(){let x=2;x=7;let o=choice?{set p(v){x=11}}:{};o.p=(x=9);let r=x*3;emit('result',r);}f();",
+            None,
+        ),
+        (
+            "opaque-reference-nullish-simple",
+            "function f(o){let x=2;x=7;try{o.p=(x=9);}catch(e){emit('caught',e.name);}let r=x*3;emit('result',r);}f(choice?null:{});",
+            None,
+        ),
+        (
+            "opaque-reference-nullish-compound",
+            "function f(o){let x=2;x=7;try{o.p+=(x=9);}catch(e){emit('caught',e.name);}let r=x*3;emit('result',r);}f(choice?null:{p:1});",
+            None,
+        ),
+        (
+            "opaque-reference-key-coercion",
+            "function f(){let x=2;x=7;let o={},k={toString(){emit('key',x);return 'p'}};o[k]=(x=9);let r=x*3;emit('result',r);emit('property',o.p);}f();",
+            Some("x*3"),
+        ),
+        (
             "opaque-cell-callee-lookup",
             "function f(){let x=2;x=7;emit('result',x+3);}f();",
             Some("x+3"),
