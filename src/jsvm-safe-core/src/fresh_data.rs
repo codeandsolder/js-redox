@@ -3752,15 +3752,15 @@ mod tests {
     -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             (
-                "function f(n){let x=2;x=7;while(n--){let r=[x*3];emit(r[0]);}}",
+                "function f(n){let x=2;x=7;while(n--){let r=[x*3];let q=r[0];emit(q);}}",
                 &[("r[0]", "21")],
             ),
             (
-                "function f(n){for(let x=7;n--;){let r=[x*3];emit(r[0]);}}",
+                "function f(n){for(let x=7;n--;){let r=[x*3];let q=r[0];emit(q);}}",
                 &[("r[0]", "21")],
             ),
             (
-                "function f(x){while(x===7){let r=[x*3];emit(r[0]);x=next();}}",
+                "function f(x){while(x===7){let r=[x*3];let q=r[0];emit(q);x=next();}}",
                 &[("r[0]", "21")],
             ),
             (
@@ -3772,19 +3772,19 @@ mod tests {
                 &[("[x*3][0]", "21")],
             ),
             (
-                "function f(xs){let x=2;x=7;for(let item of xs){let r=[x*3];emit(r[0]);}}",
+                "function f(xs){let x=2;x=7;for(let item of xs){let r=[x*3];let q=r[0];emit(q);}}",
                 &[("r[0]", "21")],
             ),
             (
-                "function f(o){let x=2;for(let k in (x=7,o)){let r=[x*3];emit(r[0]);}}",
+                "function f(o){let x=2;for(let k in (x=7,o)){let r=[x*3];let q=r[0];emit(q);}}",
                 &[("r[0]", "21")],
             ),
             (
-                "function f(n){let x=2;x=7;while(n--){let r=[x*3];emit(r[0]);x=9;}}",
+                "function f(n){let x=2;x=7;while(n--){let r=[x*3];let q=r[0];emit(q);x=9;}}",
                 &[],
             ),
             (
-                "function f(n){let x=2;x=7;for(;n--;x=9){let r=[x*3];emit(r[0]);}}",
+                "function f(n){let x=2;x=7;for(;n--;x=9){let r=[x*3];let q=r[0];emit(q);}}",
                 &[],
             ),
             (
@@ -3796,19 +3796,19 @@ mod tests {
                 &[("[x*3][0]", "21")],
             ),
             (
-                "function f(n,m){let x=2;x=7;while(n--){for(;m--;){let r=[x*3];emit(r[0]);}}}",
+                "function f(n,m){let x=2;x=7;while(n--){for(;m--;){let r=[x*3];let q=r[0];emit(q);}}}",
                 &[("r[0]", "21")],
             ),
             (
-                "function f(n){for(let i=0;i<2;i++){let x=i+7;while(n--){let r=[x*3];emit(r[0]);}}}",
+                "function f(n){for(let i=0;i<2;i++){let x=i+7;while(n--){let r=[x*3];let q=r[0];emit(q);}}}",
                 &[],
             ),
             (
-                "function f(n){let x=2;x=7;while(n--){unknown(()=>{x=9});let r=[x*3];emit(r[0]);}}",
+                "function f(n){let x=2;x=7;while(n--){unknown(()=>{x=9});let r=[x*3];let q=r[0];emit(q);}}",
                 &[],
             ),
             (
-                "function f(n){let x=2;x=7;for(x of n){let r=[x*3];emit(r[0]);}}",
+                "function f(n){let x=2;x=7;for(x of n){let r=[x*3];let q=r[0];emit(q);}}",
                 &[],
             ),
         ])
