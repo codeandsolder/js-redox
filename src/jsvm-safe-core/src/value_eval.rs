@@ -837,7 +837,7 @@ fn inert_equality(op: &str, left: InertResult, right: InertResult) -> Option<boo
 /// Abstract equality of ordinary primitive result domains when nullish
 /// membership alone establishes the result. Other primitive combinations
 /// may coerce to the same value despite disjoint types.
-pub fn nullish_primitive_equality(left: ResultFacts, right: ResultFacts) -> Option<bool> {
+pub const fn nullish_primitive_equality(left: ResultFacts, right: ResultFacts) -> Option<bool> {
     if !left.types.union(right.types).ordinary_primitive() {
         return None;
     }

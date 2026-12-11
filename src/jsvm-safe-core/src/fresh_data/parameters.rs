@@ -84,7 +84,7 @@ impl Analyzer<'_, '_> {
             possible => {
                 let skip = environment.clone();
                 let first_new = self.next_identity;
-                let initialized = self.expression(initializer, environment);
+                let default_result = self.expression(initializer, environment);
                 let reached = environment.reachable();
                 if !self.join_heap(environment, &skip, first_new) {
                     self.invalidate(environment);
@@ -93,7 +93,7 @@ impl Analyzer<'_, '_> {
                 let bypass =
                     Fact::from_primitive_facts(possible?.primitive_facts()?.without_undefined()?);
                 if reached {
-                    self.heap_result(bypass.join(&initialized.fact?, self.budget))
+                    self.heap_result(bypass.join(&default_result.fact?, self.budget))
                         .flatten()
                 } else {
                     Some(bypass)
