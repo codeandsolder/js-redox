@@ -832,6 +832,71 @@ mod tests {
             None,
         ),
         (
+            "opaque-exception-private-prefix",
+            "function f(){let x=2;x=7;try{JSON.parse('bad');x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-exception-lexical-lookup",
+            "function f(){let x=2;x=7;try{unbound; x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-exception-repeated-agreeing-prefixes",
+            "function f(){let x=2;try{x=7;JSON.parse(choice?'bad':'0');JSON.parse('bad');x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-exception-distinct-prefixes",
+            "function f(){let x=2;try{x=7;JSON.parse(choice?'bad':'0');x=0;JSON.parse('bad');}catch(e){if(x)emit('first',x);else emit('second',x);}}f();",
+            None,
+        ),
+        (
+            "opaque-exception-deferred-writer",
+            "function f(){let x=7;try{[0].forEach(()=>{x=choice?9:0;throw 1});}catch(e){let r=x*3;emit('result',r);}}f();",
+            None,
+        ),
+        (
+            "opaque-exception-nested-cleanup",
+            "function f(){let x=2;x=7;try{try{JSON.parse('bad');}finally{x=9;}}catch(e){let r=x*3;emit('result',r);}}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-exception-unknown-source-evaluation",
+            "function f(){let x=2;x=7;try{String.raw`a${x=9}`;JSON.parse('bad');}catch(e){let r=x*3;emit('result',r);}}f();",
+            None,
+        ),
+        (
+            "opaque-exception-known-tdz",
+            "function f(){let x=7;try{emit('value',late);let late=8;x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
+            Some("x*3"),
+        ),
+        (
+            "opaque-exception-throwing-key-coercion",
+            "function f(){let x=7;try{let o={},k={toString(){throw 1}};o[k];x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
+            None,
+        ),
+        (
+            "opaque-exception-mapped-arguments",
+            "function f(x){x=7;try{let a=arguments;Object.assign(a,{0:9});JSON.parse('bad');}catch(e){let r=x*3;emit('result',r);}}f(2);",
+            None,
+        ),
+        (
+            "terminal-conditional-refined-arms",
+            "let f=()=>{let x=choice?true:false;return x?(!x?emit('dead-return-arm',1):7):(!x?9:emit('dead-return-arm',2));};emit('result',f());",
+            Some("dead-return-arm"),
+        ),
+        (
+            "terminal-logical-refined-arm",
+            "let f=()=>{let x=choice?null:7;return x??(x==null?9:emit('dead-return-rhs',0));};emit('result',f());",
+            Some("dead-return-rhs"),
+        ),
+        (
+            "terminal-throw-refined-arm",
+            "let x=choice?true:false;try{throw x?(!x?emit('dead-throw-arm',0):7):(!x?9:emit('dead-throw-arm',1));}catch(e){emit('caught',e);}",
+            Some("dead-throw-arm"),
+        ),
+        (
             "partial-compound-numeric",
             "let x=choice?1:2;x*=3;let r=typeof x;emit('result',r);emit('value',x);",
             Some("typeof x"),

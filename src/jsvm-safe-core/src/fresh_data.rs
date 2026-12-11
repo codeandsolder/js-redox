@@ -470,6 +470,7 @@ struct Analyzer<'c, 'ast> {
     loop_failed: bool,
     opaque_generation: u64,
     exception_generation: u64,
+    protected_depth: usize,
     expression_exceptions: flow::Flow,
     repeated_depth: usize,
 }
@@ -503,6 +504,7 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             loop_failed: false,
             opaque_generation: 0,
             exception_generation: 0,
+            protected_depth: 0,
             expression_exceptions: flow::Flow::no_paths(),
             repeated_depth: 0,
         })
@@ -613,12 +615,13 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Evaluation::default();
         }
-        self.note_exception();
         self.opaque_generation = self.opaque_generation.saturating_add(1);
         let budget = self.budget;
         let result = environment.opaque_effect(|cell| self.opaque_preserves_cell(cell), budget);
-        if self.heap_result(result).is_none() {
+        if self.heap_result(result).is_none() || self.possible_runtime_throw(environment).is_none()
+        {
             environment.clear();
+            self.note_exception();
         }
         Evaluation::default()
     }
@@ -729,8 +732,8 @@ impl Analyzer<'_, '_> {
             };
         }
         let inert = symbol.is_some_and(|symbol| self.initialized(symbol, identifier));
-        if !inert {
-            self.note_exception();
+        if !inert && self.possible_runtime_throw(environment).is_none() {
+            return self.barrier(environment);
         }
         Evaluation { fact: None, inert }
     }

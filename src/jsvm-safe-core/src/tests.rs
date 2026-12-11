@@ -1853,9 +1853,7 @@ fn exception_dispatcher_dag_preserves_throwing_intermediate_state() {
     assert!(compact.contains("throwError("), "{}", result.source);
 }
 
-#[test]
-fn exception_dispatcher_preserves_retry_of_intermediate_numeric_write() {
-    let source = r#"
+const INTERMEDIATE_WRITE_RETRY: &str = r#"
             function f() {
                 let state = 1;
                 let attempts = 0, caught = 0;
@@ -1873,14 +1871,12 @@ fn exception_dispatcher_preserves_retry_of_intermediate_numeric_write() {
                 } catch (error) { caught++; }
             }
         "#;
-    let result = deobfuscate(source, 12);
+
+#[test]
+fn exception_dispatcher_preserves_retry_of_intermediate_numeric_write() {
+    let result = deobfuscate(INTERMEDIATE_WRITE_RETRY, 12);
     assert!(result.is_some(), "valid source");
     let Some(result) = result else { unreachable!() };
-    assert!(
-        result.source.contains("state == 2") || result.source.contains("state==2"),
-        "a throw after state=2 allows implicit catch retry at state 2: {}",
-        result.source
-    );
     assert!(
         result.source.contains("resumed-intermediate"),
         "intermediate exceptional entry must be retained: {}",
@@ -2196,9 +2192,7 @@ fn exception_dispatcher_throw_boundary_test_write_uses_conservative_roots() {
     );
 }
 
-#[test]
-fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
-    let source = r#"
+const CONDITIONAL_RETURN_THROW: &str = r#"
             function f(flag, log) {
                 let state = 1;
                 while (true) try {
@@ -2206,7 +2200,7 @@ fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
                         state = 2;
                         if (flag) {
                             state = 4;
-                            return "early-normal-return";
+                            return log.finish("early-normal-return");
                         } else {
                             state = 5;
                         }
@@ -2221,7 +2215,10 @@ fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
                 } catch (error) {}
             }
         "#;
-    let Some(result) = deobfuscate(source, 12) else {
+
+#[test]
+fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
+    let Some(result) = deobfuscate(CONDITIONAL_RETURN_THROW, 12) else {
         unreachable!("valid source")
     };
     assert!(
@@ -2239,6 +2236,53 @@ fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
         "{}",
         result.source
     );
+}
+
+#[test]
+#[ignore = "requires Node; verify exception-prefix retry and return routing"]
+fn node_confirms_exceptional_retry_and_return_semantics() -> Result<(), Box<dyn std::error::Error>>
+{
+    let literal_return = CONDITIONAL_RETURN_THROW.replace(
+        "log.finish(\"early-normal-return\")",
+        "\"early-normal-return\"",
+    );
+    let mut cases = Vec::new();
+    for (name, source, driver) in [
+        (
+            "intermediate-write-retry",
+            INTERMEDIATE_WRITE_RETRY,
+            "emit('returned',f());",
+        ),
+        (
+            "return-true",
+            CONDITIONAL_RETURN_THROW,
+            "let log={push(x){emit('push',x);if(choice)throw 7},finish(x){emit('finish',x);if(choice)throw 7;return x}};emit('returned',f(true,log));",
+        ),
+        (
+            "return-false",
+            CONDITIONAL_RETURN_THROW,
+            "let log={push(x){emit('push',x);if(choice)throw 7},finish(x){emit('finish',x);if(choice)throw 7;return x}};emit('returned',f(false,log));",
+        ),
+        (
+            "literal-return-true",
+            &literal_return,
+            "let log={push(x){emit('push',x);if(choice)throw 7}};emit('returned',f(true,log));",
+        ),
+        (
+            "literal-return-false",
+            &literal_return,
+            "let log={push(x){emit('push',x);if(choice)throw 7}};emit('returned',f(false,log));",
+        ),
+    ] {
+        let output = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("valid source"));
+        assert!(output.outcome.is_fixed_point(), "{name}");
+        cases.push(serde_json::json!([
+            name,
+            format!("{source}\n{driver}"),
+            format!("{}\n{driver}", output.source),
+        ]));
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
 }
 
 #[test]

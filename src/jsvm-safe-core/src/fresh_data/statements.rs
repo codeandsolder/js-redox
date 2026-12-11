@@ -346,7 +346,9 @@ impl Analyzer<'_, '_> {
                     };
                     return self.expression_transfer(selected, kind, environment);
                 }
-                let mut other = environment.clone();
+                let cell = self.direct_read_cell(&branch.test);
+                let (mut other, _) =
+                    self.split_logical(cell, test.fact.as_ref(), "&&", environment)?;
                 let mut flow =
                     self.expression_transfer(&branch.consequent, kind.clone(), environment)?;
                 let alternate = self.expression_transfer(&branch.alternate, kind, &mut other)?;
@@ -380,11 +382,15 @@ impl Analyzer<'_, '_> {
                         environment,
                     )),
                     None => {
-                        let mut flow = Flow::abrupt(
-                            kind.clone(),
-                            CompletionValue::value(left.fact),
+                        let cell = self.direct_read_cell(&logical.left);
+                        let (skipped, bypass) = self.split_logical(
+                            cell,
+                            left.fact.as_ref(),
+                            logical.operator.as_str(),
                             environment,
-                        );
+                        )?;
+                        let mut flow =
+                            Flow::abrupt(kind.clone(), CompletionValue::value(bypass), &skipped);
                         let right = self.expression_transfer(&logical.right, kind, environment)?;
                         self.heap_result(flow.merge_abrupt(right, self.budget))?;
                         Some(flow)
