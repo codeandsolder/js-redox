@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -389,30 +389,38 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(paths.len(), ALL_ARTIFACTS.len());
         assert_eq!(schemas.len(), ALL_ARTIFACTS.len());
-        assert!(ALL_ARTIFACTS
-            .iter()
-            .all(|spec| !spec.schema.starts_with("har-")));
+        assert!(
+            ALL_ARTIFACTS
+                .iter()
+                .all(|spec| !spec.schema.starts_with("har-"))
+        );
 
         let good = json!({"schema": SOURCE_INDEX.schema, "units": [], "summary": {"units": 0}});
         validate_artifact(&good, SOURCE_INDEX, "test")?;
-        assert!(validate_artifact(
-            &json!({"schema": "capture-source-index/v0", "units": [], "summary": {}}),
-            SOURCE_INDEX,
-            "test"
-        )
-        .is_err());
-        assert!(validate_artifact(
-            &json!({"schema": SOURCE_INDEX.schema, "summary": {}}),
-            SOURCE_INDEX,
-            "test"
-        )
-        .is_err());
-        assert!(validate_artifact(
-            &json!({"schema": SOURCE_INDEX.schema, "units": [], "summary": []}),
-            SOURCE_INDEX,
-            "test"
-        )
-        .is_err());
+        assert!(
+            validate_artifact(
+                &json!({"schema": "capture-source-index/v0", "units": [], "summary": {}}),
+                SOURCE_INDEX,
+                "test"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_artifact(
+                &json!({"schema": SOURCE_INDEX.schema, "summary": {}}),
+                SOURCE_INDEX,
+                "test"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_artifact(
+                &json!({"schema": SOURCE_INDEX.schema, "units": [], "summary": []}),
+                SOURCE_INDEX,
+                "test"
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

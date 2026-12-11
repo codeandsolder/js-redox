@@ -6,12 +6,13 @@
 //! lexical separators required when an otherwise-safe rewrite would join
 //! JavaScript tokens into a different token.
 
+pub mod comments;
 mod directives;
 
 use self::directives::DirectiveInventory;
 use crate::ArithmeticStateProof;
 use oxc_ast::ast::{Expression, FunctionBody, Program, Statement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, HashSet};
 use string_wizard::{MagicString, TextEdit};
@@ -404,15 +405,27 @@ impl<'a> Visit<'a> for BoundaryCollector<'a> {
 
 pub fn apply(
     program: &Program<'_>,
-    mut replacements: Vec<Replacement>,
+    replacements: Vec<Replacement>,
     counts: &mut Counts,
     arithmetic_state_proofs: &mut Vec<ArithmeticStateProof>,
     iteration: usize,
     budget: &WorkBudget,
 ) -> Result<Option<String>, BudgetExceeded> {
+    Ok(prepare_validated(program, replacements, budget)?
+        .map(|transaction| transaction.commit(counts, arithmetic_state_proofs, iteration)))
+}
+
+/// Validate the exact edit transaction before any transformation evidence
+/// becomes observable. Specialized consumers may attribute the accepted edits
+/// to their own proof records before committing the common counters.
+pub fn prepare_validated(
+    program: &Program<'_>,
+    mut replacements: Vec<Replacement>,
+    budget: &WorkBudget,
+) -> Result<Option<RewriteTransaction>, BudgetExceeded> {
     budget.checkpoint()?;
     if replacements.is_empty() {
-        return Ok(Some(program.source_text.to_owned()));
+        return Ok(Some(RewriteTransaction::unchanged(program.source_text)));
     }
     let mut collector = BoundaryCollector {
         source: program.source_text,
@@ -429,7 +442,7 @@ pub fn apply(
         .protect(program.source_text, &mut replacements);
     budget.checkpoint()?;
     if replacements.is_empty() {
-        return Ok(Some(program.source_text.to_owned()));
+        return Ok(Some(RewriteTransaction::unchanged(program.source_text)));
     }
     let transaction = RewriteTransaction::prepare(program.source_text, replacements);
     budget.checkpoint()?;
@@ -447,19 +460,26 @@ pub fn apply(
     if !valid {
         return Ok(None);
     }
-    Ok(Some(transaction.commit(
-        counts,
-        arithmetic_state_proofs,
-        iteration,
-    )))
+    Ok(Some(transaction))
 }
 
-struct RewriteTransaction {
+pub struct RewriteTransaction {
     source: String,
     edits: Vec<Replacement>,
 }
 
 impl RewriteTransaction {
+    fn unchanged(source: &str) -> Self {
+        Self {
+            source: source.to_owned(),
+            edits: Vec::new(),
+        }
+    }
+
+    pub(super) fn edits(&self) -> &[Replacement] {
+        &self.edits
+    }
+
     fn prepare(source: &str, replacements: Vec<Replacement>) -> Option<Self> {
         // Validate every candidate before span-width subtraction or overlap
         // arbitration. A malformed candidate must not panic or silently vanish
@@ -497,7 +517,7 @@ impl RewriteTransaction {
         })
     }
 
-    fn commit(
+    pub(super) fn commit(
         self,
         counts: &mut Counts,
         arithmetic_state_proofs: &mut Vec<ArithmeticStateProof>,
@@ -895,15 +915,17 @@ mod tests {
         // Insertion into trivia immediately after the opening brace does
         // not begin at a statement span. The directive contract, rather than
         // only the separator heuristic, must catch this invalid transaction.
-        assert!(apply(
-            &program,
-            vec![replacement_with_proof(offset, offset, "'use strict';")],
-            &mut counts,
-            &mut proofs,
-            1,
-            &WorkBudget::unlimited("directive-contract-test"),
-        )
-        .is_ok_and(|result| result.is_none()));
+        assert!(
+            apply(
+                &program,
+                vec![replacement_with_proof(offset, offset, "'use strict';")],
+                &mut counts,
+                &mut proofs,
+                1,
+                &WorkBudget::unlimited("directive-contract-test"),
+            )
+            .is_ok_and(|result| result.is_none())
+        );
         assert!(counts.into_inner().is_empty());
         assert!(proofs.is_empty());
     }

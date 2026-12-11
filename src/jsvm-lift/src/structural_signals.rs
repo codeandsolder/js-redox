@@ -1,19 +1,20 @@
 use crate::cfg_order::prove_event_completion_before_event;
 use jsvm_safe_core::{
-    arrow_selector_structure, function_selector_structure, selector_formal_bindings,
-    selector_literal_comparison, BindingFacts, ReferenceIdentity, SelectorStructure,
+    BindingFacts, ReferenceIdentity, SelectorStructure, arrow_selector_structure,
+    function_selector_structure, selector_formal_bindings, selector_literal_comparison,
 };
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, ConditionalExpression,
     Expression, FormalParameters, Function, FunctionBody, ObjectExpression, ObjectPropertyKind,
     Program, Statement,
 };
-use oxc_ast::AstKind;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
 use std::collections::HashSet;
+use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -289,8 +290,10 @@ fn one_shot_guard(function: &Function<'_>) -> Option<String> {
         return None;
     }
     let body = function.body.as_ref()?;
-    let [Statement::VariableDeclaration(declaration), Statement::ReturnStatement(ret)] =
-        body.statements.as_slice()
+    let [
+        Statement::VariableDeclaration(declaration),
+        Statement::ReturnStatement(ret),
+    ] = body.statements.as_slice()
     else {
         return None;
     };
@@ -585,11 +588,12 @@ impl DecoderCandidates {
     }
 
     pub(crate) fn leave(&mut self) {
-        if let Some(Some(candidate)) = self.stack.pop() {
-            if candidate.lookup && candidate.decode {
-                self.functions.insert(candidate.span);
-                self.needs_cfg |= candidate.assignment;
-            }
+        if let Some(Some(candidate)) = self.stack.pop()
+            && candidate.lookup
+            && candidate.decode
+        {
+            self.functions.insert(candidate.span);
+            self.needs_cfg |= candidate.assignment;
         }
     }
 
@@ -647,10 +651,10 @@ impl SelectorCandidates {
     }
 
     pub(crate) fn leave(&mut self) {
-        if let Some(Some(candidate)) = self.stack.pop() {
-            if candidate.qualified {
-                self.functions.insert(candidate.span);
-            }
+        if let Some(Some(candidate)) = self.stack.pop()
+            && candidate.qualified
+        {
+            self.functions.insert(candidate.span);
         }
     }
 
@@ -851,10 +855,10 @@ impl<'a> Visit<'a> for DirectDecodedLookupProbe<'_, 'a> {
     fn visit_expression(&mut self, expression: &Expression<'a>) {
         match expression {
             Expression::Identifier(identifier) => {
-                if let Some((symbol, value)) = self.context.alias_definition(identifier) {
-                    if self.visited.insert(symbol) {
-                        self.visit_expression(value);
-                    }
+                if let Some((symbol, value)) = self.context.alias_definition(identifier)
+                    && self.visited.insert(symbol)
+                {
+                    self.visit_expression(value);
                 }
             }
             Expression::SequenceExpression(sequence) => {
@@ -986,34 +990,41 @@ pub(crate) fn semantic_structural_signals(
     program: &Program<'_>,
     decoders: &DecoderCandidates,
     selectors: &SelectorCandidates,
-) -> Vec<StructuralSignal> {
+    budget: &WorkBudget,
+) -> Result<Vec<StructuralSignal>, BudgetExceeded> {
+    budget.checkpoint()?;
     if decoders.functions.is_empty() && selectors.functions.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let built = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_cfg(decoders.needs_cfg)
         .with_check_syntax_error(true)
         .build(program);
+    budget.checkpoint()?;
     if !built.diagnostics.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let semantic = &built.semantic;
     let facts = BindingFacts::analyze(program, semantic.scoping());
     let mut signals = Vec::new();
+    let mut poller = BudgetPoller::new(budget, 256);
     for node in semantic.nodes().iter() {
+        if !poller.poll(1) {
+            break;
+        }
         match node.kind() {
             AstKind::Function(function) => {
-                if decoders.functions.contains(&function.span) {
-                    if let Some(body) = &function.body {
-                        signals.extend(detect_direct_table_decoder(
-                            semantic,
-                            &facts,
-                            &function.params,
-                            |probe| probe.visit_function_body(body),
-                            function.span,
-                        ));
-                    }
+                if decoders.functions.contains(&function.span)
+                    && let Some(body) = &function.body
+                {
+                    signals.extend(detect_direct_table_decoder(
+                        semantic,
+                        &facts,
+                        &function.params,
+                        |probe| probe.visit_function_body(body),
+                        function.span,
+                    ));
                 }
                 if selectors.functions.contains(&function.span) {
                     signals.extend(
@@ -1050,7 +1061,8 @@ pub(crate) fn semantic_structural_signals(
             _ => {}
         }
     }
-    signals
+    poller.finish()?;
+    Ok(signals)
 }
 
 #[derive(Default)]

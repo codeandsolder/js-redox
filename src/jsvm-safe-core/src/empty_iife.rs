@@ -8,13 +8,13 @@ use oxc_ast::ast::{
 };
 use oxc_span::GetSpan;
 
-fn empty_body(body: &FunctionBody<'_>) -> bool {
+pub fn empty_body(body: &FunctionBody<'_>) -> bool {
     body.statements
         .iter()
         .all(|stmt| matches!(stmt, Statement::EmptyStatement(_)))
 }
 
-fn simple_parameters(params: &FormalParameters<'_>) -> bool {
+pub fn simple_parameters(params: &FormalParameters<'_>) -> bool {
     params.items.iter().all(|item| {
         item.initializer.is_none() && matches!(item.pattern, BindingPattern::BindingIdentifier(_))
     }) && params
@@ -23,7 +23,7 @@ fn simple_parameters(params: &FormalParameters<'_>) -> bool {
         .is_none_or(|rest| matches!(rest.rest.argument, BindingPattern::BindingIdentifier(_)))
 }
 
-fn immediate_empty_function(callee: &Expression<'_>) -> bool {
+pub fn immediate_empty_function(callee: &Expression<'_>) -> bool {
     match callee {
         Expression::ParenthesizedExpression(paren) => immediate_empty_function(&paren.expression),
         Expression::FunctionExpression(function) => {
@@ -64,7 +64,7 @@ mod tests {
     use super::simplify_empty_iife;
     use oxc_allocator::Allocator;
     use oxc_ast::ast::CallExpression;
-    use oxc_ast_visit::{walk, Visit};
+    use oxc_ast_visit::{Visit, walk};
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
 
@@ -126,8 +126,8 @@ mod tests {
     }
     #[test]
     #[ignore = "Node differential oracle"]
-    fn node_confirms_observable_effects_of_nonspread_empty_iife(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn node_confirms_observable_effects_of_nonspread_empty_iife()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
         let original = "(function(a,b){})(side(1), side(2))";
         let rewrite = simplify(original);

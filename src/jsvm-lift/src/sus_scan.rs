@@ -1,10 +1,11 @@
 use crate::{
-    browser_decode::{decode_script, ScriptDecodeContext},
+    browser_decode::{ScriptDecodeContext, decode_script},
     numeric::exact_u64,
-    source_text::{clip_chars, SourceLineIndex},
+    safe_deob::SourceMode,
+    source_text::{SourceLineIndex, clip_chars},
 };
-use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose, Engine as _};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose};
 use jsvm_safe_core::{
     eval_static_primitive, recover_browser_legacy_call_assignments, string_literal_value,
     template_element_value,
@@ -15,18 +16,22 @@ use oxc_ast::ast::{
     AssignmentExpression, BinaryExpression, CallExpression, ComputedMemberExpression, Expression,
     Function, NewExpression, ObjectExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 use crate::structural_signals::{self as structures, apiish_name};
+use work_budget::{BudgetPoller, WorkBudget};
+
+mod clustering;
+use clustering::{cluster_signals, normalize_signals};
 
 #[derive(Debug, Clone)]
 pub struct SusScanOptions {
@@ -182,6 +187,8 @@ struct Collector<'s> {
     decoder_candidates: structures::DecoderCandidates,
     selector_candidates: structures::SelectorCandidates,
     signals: Vec<RawSignal>,
+    poller: BudgetPoller,
+    direct_plus_operand: bool,
 }
 
 impl Collector<'_> {
@@ -294,7 +301,9 @@ impl Collector<'_> {
         if it.operator.as_str() != "+" {
             return;
         }
-        let (parts, string_literals) = plus_binary_stats(it);
+        let Some((parts, string_literals)) = plus_binary_stats(it, &mut self.poller) else {
+            return;
+        };
         if parts >= 4 && string_literals >= 1 {
             self.push(
                 "string_plus_chain",
@@ -304,6 +313,16 @@ impl Collector<'_> {
                 format!("{parts} '+' operands; {string_literals} literal string(s)"),
             );
         }
+    }
+
+    // A maximal direct plus tree already includes every directly nested
+    // plus expression in its statistics. Other operands may contain new
+    // plus trees (for example arguments or parenthesized expressions).
+    fn visit_plus_operand(&mut self, operand: &Expression<'_>) {
+        let direct = matches!(operand, Expression::BinaryExpression(binary) if binary.operator.as_str() == "+");
+        let previous = std::mem::replace(&mut self.direct_plus_operand, direct);
+        self.visit_expression(operand);
+        self.direct_plus_operand = previous;
     }
 
     fn record_array(&mut self, it: &ArrayExpression<'_>) {
@@ -501,24 +520,22 @@ impl Collector<'_> {
                     | "require"
             )
             && it.arguments.len() <= 3
+            && let Some(first) = it.arguments.first()
+            && matches!(first, Argument::NumericLiteral(_))
         {
-            if let Some(first) = it.arguments.first() {
-                if matches!(first, Argument::NumericLiteral(_)) {
-                    let raw = self.fragment(first.span()).trim();
-                    let hex = raw.starts_with("0x") || raw.starts_with("0X");
-                    self.push(
-                        "numeric_decoder_call_candidate",
-                        if hex { 3 } else { 2 },
-                        it.span,
-                        Some(format!("call:{callee}")),
-                        if hex {
-                            "identifier call with hexadecimal numeric argument"
-                        } else {
-                            "identifier call with numeric argument"
-                        },
-                    );
-                }
-            }
+            let raw = self.fragment(first.span()).trim();
+            let hex = raw.starts_with("0x") || raw.starts_with("0X");
+            self.push(
+                "numeric_decoder_call_candidate",
+                if hex { 3 } else { 2 },
+                it.span,
+                Some(format!("call:{callee}")),
+                if hex {
+                    "identifier call with hexadecimal numeric argument"
+                } else {
+                    "identifier call with numeric argument"
+                },
+            );
         }
 
         self.record_dynamic_decoder_calls(it, callee, lower);
@@ -591,30 +608,30 @@ impl Collector<'_> {
     }
 
     fn record_string_assembly_calls(&mut self, it: &CallExpression<'_>, callee: &str) {
-        if has_dotted_member_suffix(callee, "join") {
-            if let Expression::StaticMemberExpression(member) = &it.callee {
-                let empty_or_tiny_separator = it
-                    .arguments
-                    .first()
-                    .and_then(Self::argument_string)
-                    .map_or(it.arguments.is_empty(), |sep| sep.len() <= 1);
-                if empty_or_tiny_separator {
-                    let literal_parts = match &member.object {
-                        Expression::ArrayExpression(array) => array.elements.len(),
-                        _ => 0,
-                    };
-                    self.push(
-                        "string_join",
-                        if literal_parts >= 4 { 5 } else { 2 },
-                        it.span,
-                        Self::identifier(&member.object),
-                        if literal_parts >= 4 {
-                            format!("join over {literal_parts} literal array elements")
-                        } else {
-                            "join with empty/tiny separator".to_string()
-                        },
-                    );
-                }
+        if has_dotted_member_suffix(callee, "join")
+            && let Expression::StaticMemberExpression(member) = &it.callee
+        {
+            let empty_or_tiny_separator = it
+                .arguments
+                .first()
+                .and_then(Self::argument_string)
+                .map_or(it.arguments.is_empty(), |sep| sep.len() <= 1);
+            if empty_or_tiny_separator {
+                let literal_parts = match &member.object {
+                    Expression::ArrayExpression(array) => array.elements.len(),
+                    _ => 0,
+                };
+                self.push(
+                    "string_join",
+                    if literal_parts >= 4 { 5 } else { 2 },
+                    it.span,
+                    Self::identifier(&member.object),
+                    if literal_parts >= 4 {
+                        format!("join over {literal_parts} literal array elements")
+                    } else {
+                        "join with empty/tiny separator".to_string()
+                    },
+                );
             }
         }
 
@@ -728,6 +745,12 @@ impl Collector<'_> {
 }
 
 impl<'a> Visit<'a> for Collector<'_> {
+    fn visit_statement(&mut self, statement: &oxc_ast::ast::Statement<'a>) {
+        if self.poller.poll(1) {
+            walk::walk_statement(self, statement);
+        }
+    }
+
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         self.record_structural_function(it);
         self.decoder_candidates
@@ -755,6 +778,9 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_expression(&mut self, it: &Expression<'a>) {
+        if !self.poller.poll(1) {
+            return;
+        }
         match it {
             Expression::StringLiteral(value) => {
                 if let Some(text) = value.value.as_str() {
@@ -775,7 +801,16 @@ impl<'a> Visit<'a> for Collector<'_> {
 
     fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
         self.selector_candidates.comparison(it);
-        self.record_binary_plus(it);
+        if it.operator.as_str() == "+" {
+            if !self.direct_plus_operand {
+                self.record_binary_plus(it);
+            }
+            // Reuse the normal expression visitor for all operands; only
+            // the redundant measurement of direct plus subtrees is skipped.
+            self.visit_plus_operand(&it.left);
+            self.visit_plus_operand(&it.right);
+            return;
+        }
         if matches!(it.operator.as_str(), "^" | "<<" | ">>" | ">>>") {
             self.push(
                 "bitwise_mix",
@@ -982,29 +1017,32 @@ fn looks_opaque_blob(value: &str) -> bool {
     unique >= 32
 }
 
-fn plus_binary_stats(expr: &BinaryExpression<'_>) -> (usize, usize) {
-    fn walk_expr(expr: &Expression<'_>, parts: &mut usize, strings: &mut usize) {
-        if let Expression::BinaryExpression(binary) = expr {
-            if binary.operator.as_str() == "+" {
-                walk_expr(&binary.left, parts, strings);
-                walk_expr(&binary.right, parts, strings);
-                return;
-            }
-        }
-        *parts += 1;
-        if matches!(
-            expr,
-            Expression::StringLiteral(_) | Expression::TemplateLiteral(_)
-        ) {
-            *strings += 1;
-        }
-    }
-
+fn plus_binary_stats(
+    expr: &BinaryExpression<'_>,
+    poller: &mut BudgetPoller,
+) -> Option<(usize, usize)> {
+    let mut pending = vec![&expr.right, &expr.left];
     let mut parts = 0usize;
     let mut strings = 0usize;
-    walk_expr(&expr.left, &mut parts, &mut strings);
-    walk_expr(&expr.right, &mut parts, &mut strings);
-    (parts, strings)
+    while let Some(operand) = pending.pop() {
+        if !poller.poll(1) {
+            return None;
+        }
+        if let Expression::BinaryExpression(binary) = operand
+            && binary.operator.as_str() == "+"
+        {
+            pending.extend([&binary.right, &binary.left]);
+        } else {
+            parts += 1;
+            if matches!(
+                operand,
+                Expression::StringLiteral(_) | Expression::TemplateLiteral(_)
+            ) {
+                strings += 1;
+            }
+        }
+    }
+    Some((parts, strings))
 }
 
 // Distinguish JavaScript member-name checks from filename extensions.
@@ -1105,246 +1143,6 @@ fn is_actionable_signal(kind: &str) -> bool {
             | "string_timer_call"
     )
 }
-fn normalize_signals(raw: Vec<RawSignal>) -> Vec<RawSignal> {
-    // Left-associative string concatenation is represented as nested BinaryExpression
-    // nodes. Without normalization, one ordinary long expression such as
-    // `a + b + c + ...` produces O(n) overlapping string_plus_chain signals and can
-    // dominate a cluster by itself. Keep only the outermost chain for each contained
-    // region; its weight/detail already encode the operand count.
-    let mut order = (0..raw.len()).collect::<Vec<_>>();
-    order.sort_by_key(|&index| {
-        let signal = &raw[index];
-        (signal.start, std::cmp::Reverse(signal.end))
-    });
-
-    let mut keep = vec![true; raw.len()];
-    let mut outer_string_chains: Vec<(u32, u32)> = Vec::new();
-    for index in order {
-        let signal = &raw[index];
-        if signal.kind != "string_plus_chain" {
-            continue;
-        }
-        if outer_string_chains
-            .iter()
-            .any(|&(start, end)| start <= signal.start && end >= signal.end)
-        {
-            keep[index] = false;
-            continue;
-        }
-        outer_string_chains.push((signal.start, signal.end));
-    }
-
-    raw.into_iter()
-        .enumerate()
-        .filter_map(|(index, signal)| keep[index].then_some(signal))
-        .collect()
-}
-
-#[derive(Debug, Clone)]
-struct ClusterCandidate {
-    score: u32,
-    density_per_kib: f64,
-    start: u32,
-    end: u32,
-    left: usize,
-    right: usize,
-}
-
-fn score_cluster_candidates(
-    signals: &[RawSignal],
-    window_bytes: usize,
-    min_score: u32,
-    min_signals: usize,
-) -> Vec<ClusterCandidate> {
-    let mut candidates = Vec::with_capacity(signals.len().min(4096));
-    let mut right = 0usize;
-    let mut weight_sum = 0u32;
-    let mut kind_counts: HashMap<&'static str, usize> = HashMap::new();
-    let mut subject_counts: HashMap<String, usize> = HashMap::new();
-
-    for left in 0..signals.len() {
-        if right < left {
-            right = left;
-        }
-        while right < signals.len()
-            && signals[right].start.saturating_sub(signals[left].start) as usize <= window_bytes
-        {
-            let signal = &signals[right];
-            weight_sum += signal.weight;
-            *kind_counts.entry(signal.kind).or_default() += 1;
-            if let Some(subject) = &signal.subject {
-                *subject_counts.entry(subject.clone()).or_default() += 1;
-            }
-            right += 1;
-        }
-
-        let count = right.saturating_sub(left);
-        if count >= min_signals || weight_sum >= min_score {
-            let repeated_bonus = subject_counts
-                .values()
-                .filter(|&&count| count >= 3)
-                .map(|&count| 3_u32.saturating_add(saturating_u32(count.saturating_sub(3))))
-                .sum::<u32>();
-            let mut score = weight_sum
-                .saturating_add(
-                    saturating_u32(kind_counts.len().saturating_sub(1)).saturating_mul(2),
-                )
-                .saturating_add(repeated_bonus);
-            let start = signals[left].start;
-            let end = signals[right - 1].end;
-            let span = end.saturating_sub(start).max(1);
-            if span as usize <= window_bytes / 4 {
-                score += 3;
-            } else if span as usize <= window_bytes / 2 {
-                score += 1;
-            }
-            if score >= min_score {
-                candidates.push(ClusterCandidate {
-                    score,
-                    density_per_kib: f64::from(score) * 1024.0 / f64::from(span),
-                    start,
-                    end,
-                    left,
-                    right,
-                });
-            }
-        }
-
-        if left < right {
-            let signal = &signals[left];
-            weight_sum = weight_sum.saturating_sub(signal.weight);
-            if let Some(count) = kind_counts.get_mut(signal.kind) {
-                *count -= 1;
-                if *count == 0 {
-                    kind_counts.remove(signal.kind);
-                }
-            }
-            if let Some(subject) = &signal.subject {
-                if let Some(count) = subject_counts.get_mut(subject) {
-                    *count -= 1;
-                    if *count == 0 {
-                        subject_counts.remove(subject);
-                    }
-                }
-            }
-        }
-    }
-    candidates
-}
-
-fn suppress_overlapping_candidates(
-    mut candidates: Vec<ClusterCandidate>,
-    max_clusters: usize,
-) -> Vec<ClusterCandidate> {
-    candidates.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.density_per_kib.total_cmp(&a.density_per_kib))
-            .then_with(|| a.start.cmp(&b.start))
-    });
-    let mut selected: Vec<ClusterCandidate> = Vec::with_capacity(max_clusters);
-    'candidate: for candidate in candidates {
-        for existing in &selected {
-            let overlap_start = candidate.start.max(existing.start);
-            let overlap_end = candidate.end.min(existing.end);
-            let overlap = overlap_end.saturating_sub(overlap_start);
-            let shorter = candidate
-                .end
-                .saturating_sub(candidate.start)
-                .min(existing.end.saturating_sub(existing.start))
-                .max(1);
-            if overlap * 100 >= shorter * 60 {
-                continue 'candidate;
-            }
-        }
-        selected.push(candidate);
-        if selected.len() >= max_clusters {
-            break;
-        }
-    }
-    selected
-}
-
-fn materialize_clusters(
-    source: &str,
-    signals: &[RawSignal],
-    candidates: Vec<ClusterCandidate>,
-    lines: &SourceLineIndex,
-) -> Vec<SusCluster> {
-    let mut selected = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let window = &signals[candidate.left..candidate.right];
-        let mut kinds = BTreeMap::new();
-        let mut repeated_counts: HashMap<String, usize> = HashMap::new();
-        for signal in window {
-            *kinds.entry(signal.kind.to_string()).or_default() += 1;
-            if let Some(subject) = &signal.subject {
-                *repeated_counts.entry(subject.clone()).or_default() += 1;
-            }
-        }
-        let mut repeated_subjects = repeated_counts
-            .into_iter()
-            .filter(|(_, count)| *count >= 3)
-            .map(|(subject, count)| RepeatedSubject { subject, count })
-            .collect::<Vec<_>>();
-        repeated_subjects.sort_by(|a, b| {
-            b.count
-                .cmp(&a.count)
-                .then_with(|| a.subject.cmp(&b.subject))
-        });
-        selected.push(SusCluster {
-            score: candidate.score,
-            density_per_kib: candidate.density_per_kib,
-            start: candidate.start,
-            end: candidate.end,
-            start_line: lines.byte_line_column(candidate.start as usize).0,
-            end_line: lines
-                .byte_line_column(candidate.end.saturating_sub(1) as usize)
-                .0,
-            signal_count: window.len(),
-            kinds,
-            repeated_subjects,
-            signals: window
-                .iter()
-                .map(|signal| materialize_signal(signal, lines))
-                .collect(),
-            snippet: compact_snippet(source, candidate.start as usize, candidate.end as usize),
-        });
-    }
-    selected.sort_by_key(|cluster| std::cmp::Reverse(cluster.score));
-    selected
-}
-
-fn cluster_signals(
-    source: &str,
-    raw: &[RawSignal],
-    options: &SusScanOptions,
-    lines: &SourceLineIndex,
-) -> Vec<SusCluster> {
-    let SusScanOptions {
-        window_bytes,
-        min_score,
-        min_signals,
-        max_clusters,
-        ..
-    } = *options;
-    if raw.is_empty() || max_clusters == 0 {
-        return Vec::new();
-    }
-    let mut signals = raw.to_vec();
-    signals.sort_by_key(|signal| (signal.start, signal.end));
-    let candidates = score_cluster_candidates(&signals, window_bytes, min_score, min_signals);
-    let selected = suppress_overlapping_candidates(candidates, max_clusters);
-    materialize_clusters(source, &signals, selected, lines)
-}
-
-fn primary_source_type(path: &Path) -> SourceType {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("cjs") => SourceType::cjs(),
-        _ => SourceType::mjs(),
-    }
-}
-
 fn overlaps_opaque_span(signal: &RawSignal, opaque_spans: &[SusOpaqueParseSpan]) -> bool {
     opaque_spans
         .iter()
@@ -1366,7 +1164,9 @@ fn analyze_program(
     options: &SusScanOptions,
     program: &oxc_ast::ast::Program<'_>,
     state: ParseAnalysisState,
-) -> SusFileReport {
+    budget: &WorkBudget,
+) -> Result<SusFileReport> {
+    budget.checkpoint()?;
     let ParseAnalysisState {
         diagnostics,
         parser_fatal_error,
@@ -1381,14 +1181,18 @@ fn analyze_program(
         decoder_candidates: structures::DecoderCandidates::default(),
         selector_candidates: structures::SelectorCandidates::default(),
         signals: Vec::new(),
+        poller: BudgetPoller::new(budget, 256),
+        direct_plus_operand: false,
     };
     if !fatal_error {
         collector.visit_program(program);
+        collector.poller.finish()?;
         for signal in structures::semantic_structural_signals(
             program,
             &collector.decoder_candidates,
             &collector.selector_candidates,
-        ) {
+            budget,
+        )? {
             collector.push(
                 signal.kind,
                 signal.weight,
@@ -1404,13 +1208,15 @@ fn analyze_program(
             .retain(|signal| !overlaps_opaque_span(signal, &opaque_parse_spans));
     }
 
-    let signals = normalize_signals(collector.signals);
+    budget.checkpoint()?;
+    let signals = normalize_signals(collector.signals, budget)?;
     let mut signal_kinds = BTreeMap::new();
     for signal in &signals {
         *signal_kinds.entry(signal.kind.to_string()).or_default() += 1;
     }
     let lines = SourceLineIndex::new(source);
-    let clusters = cluster_signals(source, &signals, options, &lines);
+    let clusters = cluster_signals(source, &signals, options, &lines, budget)?;
+    budget.checkpoint()?;
     let top_score = clusters.first().map_or(0, |cluster| cluster.score);
     let actionable_signals = signals
         .iter()
@@ -1423,12 +1229,13 @@ fn analyze_program(
             .entry(signal.kind.to_string())
             .or_default() += 1;
     }
-    let actionable_clusters = cluster_signals(source, &actionable_signals, options, &lines);
+    let actionable_clusters =
+        cluster_signals(source, &actionable_signals, options, &lines, budget)?;
     let actionable_top_score = actionable_clusters
         .first()
         .map_or(0, |cluster| cluster.score);
 
-    SusFileReport {
+    let report = SusFileReport {
         input: input.display().to_string(),
         bytes: source.len(),
         decoding: DecodeProvenance {
@@ -1457,7 +1264,9 @@ fn analyze_program(
                 .map(|signal| materialize_signal(signal, &lines))
                 .collect()
         }),
-    }
+    };
+    budget.checkpoint()?;
+    Ok(report)
 }
 
 // This analysis-only recovery keeps the original source for reporting while
@@ -1468,14 +1277,20 @@ fn analyze_browser_legacy_recovery(
     input: &Path,
     options: &SusScanOptions,
     source_type: SourceType,
-) -> Option<SusFileReport> {
-    let recovery = recover_browser_legacy_call_assignments(source, source_type)?;
+    budget: &WorkBudget,
+) -> Result<Option<SusFileReport>> {
+    let Some(recovery) = recover_browser_legacy_call_assignments(source, source_type, budget)?
+    else {
+        return Ok(None);
+    };
+    budget.consume(1)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &recovery.source, source_type).parse();
+    budget.checkpoint()?;
     if parsed.fatal_error {
-        return None;
+        return Ok(None);
     }
-    Some(analyze_program(
+    analyze_program(
         source,
         input,
         options,
@@ -1496,25 +1311,36 @@ fn analyze_browser_legacy_recovery(
                 })
                 .collect(),
         },
-    ))
+        budget,
+    )
+    .map(Some)
 }
 
 /// Analyze decoded JavaScript source using the supplied scan options.
 ///
 /// # Errors
 ///
-/// Returns an error when `SusScanOptions::validate` rejects the scan window. Fatal JavaScript parse failures are recorded in `SusFileReport` rather than raised.
+/// Returns invalid scan options or budget exhaustion as errors. Fatal JavaScript parse failures are recorded in `SusFileReport` rather than raised.
 pub fn analyze_source(
     source: &str,
     input: &Path,
     options: &SusScanOptions,
+    budget: &WorkBudget,
 ) -> Result<SusFileReport> {
     options.validate()?;
-    let source_type = primary_source_type(input);
+    budget.consume(1)?;
+    let mode = SourceMode::for_path(input);
+    // Keep module-first parsing for ambiguous filenames so classic recovery
+    // remains explicit in the scanner report.
+    let source_type = match mode {
+        SourceMode::Auto => SourceType::mjs(),
+        explicit => explicit.source_type(),
+    };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
+    budget.checkpoint()?;
     if !parsed.fatal_error {
-        return Ok(analyze_program(
+        return analyze_program(
             source,
             input,
             options,
@@ -1527,15 +1353,18 @@ pub fn analyze_source(
                 parse_recovery: None,
                 opaque_parse_spans: Vec::new(),
             },
-        ));
+            budget,
+        );
     }
 
     let initial_diagnostics = parsed.diagnostics.len();
-    let recovery_type = if path_allows_classic_fallback(input) {
+    let recovery_type = if mode == SourceMode::Auto {
+        budget.consume(1)?;
         let classic_allocator = Allocator::default();
         let classic = Parser::new(&classic_allocator, source, SourceType::cjs()).parse();
+        budget.checkpoint()?;
         if !classic.fatal_error {
-            return Ok(analyze_program(
+            return analyze_program(
                 source,
                 input,
                 options,
@@ -1548,17 +1377,20 @@ pub fn analyze_source(
                     parse_recovery: Some("classic-script-fallback".to_string()),
                     opaque_parse_spans: Vec::new(),
                 },
-            ));
+                budget,
+            );
         }
         SourceType::cjs()
     } else {
         source_type
     };
-    if let Some(report) = analyze_browser_legacy_recovery(source, input, options, recovery_type) {
+    if let Some(report) =
+        analyze_browser_legacy_recovery(source, input, options, recovery_type, budget)?
+    {
         return Ok(report);
     }
 
-    Ok(analyze_program(
+    analyze_program(
         source,
         input,
         options,
@@ -1571,11 +1403,8 @@ pub fn analyze_source(
             parse_recovery: None,
             opaque_parse_spans: Vec::new(),
         },
-    ))
-}
-
-fn path_allows_classic_fallback(path: &Path) -> bool {
-    !matches!(path.extension().and_then(|ext| ext.to_str()), Some("mjs"))
+        budget,
+    )
 }
 
 /// Analyze a JavaScript file from raw bytes using the same browser-oriented
@@ -1586,18 +1415,20 @@ fn path_allows_classic_fallback(path: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Propagates invalid scan-window options from `analyze_source`. Non-UTF-8 input is decoded with explicit uncertainty flags rather than treated as an error.
+/// Propagates invalid scan-window options and budget exhaustion from `analyze_source`. Non-UTF-8 input is decoded with explicit uncertainty flags rather than treated as an error.
 pub fn analyze_bytes(
     bytes: &[u8],
     input: &Path,
     options: &SusScanOptions,
+    budget: &WorkBudget,
 ) -> Result<SusFileReport> {
+    budget.checkpoint()?;
     if let Ok(source) = std::str::from_utf8(bytes) {
-        return analyze_source(source, input, options);
+        return analyze_source(source, input, options, budget);
     }
 
     let decoded = decode_script(bytes, ScriptDecodeContext::classic_unknown());
-    let mut report = analyze_source(&decoded.source, input, options)?;
+    let mut report = analyze_source(&decoded.source, input, options, budget)?;
     report.bytes = bytes.len();
     report.decoding = DecodeProvenance {
         encoding: decoded.encoding,
@@ -1612,17 +1443,25 @@ pub fn analyze_bytes(
 ///
 /// # Errors
 ///
-/// Fails if the selected file cannot be read, or if the scanner rejects the configured window size. Parser failures and uncertain decoding are represented in the report.
-pub fn scan_file(path: &Path, options: &SusScanOptions) -> Result<SusFileReport> {
+/// Fails if the selected file cannot be read, if the scanner rejects the configured window size, or if the work budget is exhausted. Parser failures and uncertain decoding are represented in the report.
+pub fn scan_file(
+    path: &Path,
+    options: &SusScanOptions,
+    budget: &WorkBudget,
+) -> Result<SusFileReport> {
+    budget.checkpoint()?;
     let bytes = fs::read(path).with_context(|| format!("reading JavaScript {}", path.display()))?;
-    analyze_bytes(&bytes, path, options)
+    analyze_bytes(&bytes, path, options, budget)
 }
 
 fn is_js_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("js" | "mjs" | "cjs" | "jsx")
-    )
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["js", "mjs", "cjs", "jsx"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
 }
 
 fn collect_path(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -1733,12 +1572,54 @@ pub fn build_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        analyze_bytes, analyze_source, collect_input_paths, scan_file, SusFileReport,
-        SusScanOptions,
-    };
+    use super::{SusFileReport, SusScanOptions, collect_input_paths};
     use anyhow::{Context, Result};
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+    use work_budget::{BudgetLimits, WorkBudget};
+
+    fn analyze_source(
+        source: &str,
+        path: &Path,
+        options: &SusScanOptions,
+    ) -> Result<SusFileReport> {
+        super::analyze_source(
+            source,
+            path,
+            options,
+            &WorkBudget::unlimited("scanner-fixture"),
+        )
+    }
+
+    fn analyze_bytes(bytes: &[u8], path: &Path, options: &SusScanOptions) -> Result<SusFileReport> {
+        super::analyze_bytes(
+            bytes,
+            path,
+            options,
+            &WorkBudget::unlimited("scanner-fixture"),
+        )
+    }
+
+    fn scan_file(path: &Path, options: &SusScanOptions) -> Result<SusFileReport> {
+        super::scan_file(path, options, &WorkBudget::unlimited("scanner-fixture"))
+    }
+
+    #[test]
+    fn legacy_parser_budget_exhaustion_is_not_a_fatal_syntax_report() {
+        let budget = WorkBudget::new("scanner-legacy-fuel", BudgetLimits::work(3));
+        let result = super::analyze_source(
+            "target() = 1; target() = 2;",
+            Path::new("fixture.mjs"),
+            &options(),
+            &budget,
+        );
+        let Err(error) = result else {
+            unreachable!("legacy recovery must consume the shared parser budget");
+        };
+        assert!(work_budget::find_budget_exceeded(error.as_ref()).is_some());
+    }
 
     #[test]
     fn repeated_subject_ties_have_deterministic_order() -> Result<()> {
@@ -1850,19 +1731,29 @@ mod tests {
             "function differentInputs(s,a,b,c){if(s===1)return a+b;if(s===2)return a^c;return 0}",
             "function differentInputs(s,{a,b,c}){if(s===1)return a+b;if(s===2)return a^c;return 0}",
             "function redeclared(s,a,b){if(s===1)return a+b;if(s===2)return a^b;function s(){}return 0}",
-
             "function effect(s,a,b){if(effectful()&&s===1)return a+b;if(s===2)return a^b;return 0}",
             "function unreachable(s,a,b){return a+b;if(s===1)return a+b;if(s===2)return a^b}",
             "function sameReturn(s,a,b){if(s===1||s===2)return a+b;return 0}",
         ] {
-            let report = analyze_source(source, PathBuf::from("ordinary.js").as_path(), &options())?;
+            let report =
+                analyze_source(source, PathBuf::from("ordinary.js").as_path(), &options())?;
             assert!(!report.fatal_error, "{source}");
-            assert_eq!(actionable_kind_count(&report, "selector_dispatcher"), 0, "{source}: {:?}", report.signal_kinds);
-            assert_eq!(actionable_kind_count(&report, "numeric_selector_dispatch"), 0, "{source}");
+            assert_eq!(
+                actionable_kind_count(&report, "selector_dispatcher"),
+                0,
+                "{source}: {:?}",
+                report.signal_kinds
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "numeric_selector_dispatch"),
+                0,
+                "{source}"
+            );
         }
         let report = analyze_source(
             "function translate(s){if(s===1)return gl.A;if(s===2)return gl.B;if(s===3)return gl.C;if(s===4)return gl.D;return null}",
-            PathBuf::from("enum.js").as_path(), &options(),
+            PathBuf::from("enum.js").as_path(),
+            &options(),
         )?;
         assert_eq!(kind_count(&report, "numeric_selector_dispatch"), 1);
         assert_eq!(
@@ -1997,6 +1888,62 @@ mod tests {
     }
 
     #[test]
+    fn maximal_plus_chains_preserve_nested_non_plus_operand_evidence() -> Result<()> {
+        let source = "sink('a'+b+c+d+e+f, 1+2+3+helper('b'+g+h+i), 1+2+('c'+j+k+l));";
+        let report = analyze_source(source, Path::new("plus.js"), &options())?;
+        let signals = report.signals.context("included signals")?;
+        let plus = signals
+            .iter()
+            .filter(|signal| signal.kind == "string_plus_chain")
+            .map(|signal| {
+                (
+                    &source[signal.start as usize..signal.end as usize],
+                    signal.detail.as_str(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            plus,
+            std::collections::BTreeMap::from([
+                ("'a'+b+c+d+e+f", "6 '+' operands; 1 literal string(s)"),
+                ("'b'+g+h+i", "4 '+' operands; 1 literal string(s)"),
+                ("'c'+j+k+l", "4 '+' operands; 1 literal string(s)"),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_filename_mode_survives_case_variants() -> Result<()> {
+        let options = options();
+        let classic =
+            "<!--\n$(document).ready(function() { $('#slideshow0').nivoSlider(); });\n-->";
+        for path in ["a.mjs", "a.MJS", "a.MjS"] {
+            let report = analyze_source(classic, Path::new(path), &options)?;
+            assert!(report.fatal_error, "{path}");
+            assert!(report.parse_recovery.is_none(), "{path}");
+        }
+        for path in ["a.cjs", "a.CJS", "a.CjS"] {
+            let report = analyze_source(classic, Path::new(path), &options)?;
+            assert!(!report.parser_fatal_error, "{path}");
+            assert!(report.analysis_complete, "{path}");
+            assert!(report.parse_recovery.is_none(), "{path}");
+        }
+        let workspace = tempfile::tempdir()?;
+        for path in ["a.MJS", "b.CJS", "c.JS", "d.JSX", "e.txt"] {
+            fs::write(workspace.path().join(path), "const value = 1;")?;
+        }
+        let paths = collect_input_paths(&[workspace.path().to_path_buf()])?;
+        assert_eq!(paths.len(), 4);
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.extension().is_some_and(|ext| ext != "txt"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn actionability_separates_exposed_codecs_from_hidden_dynamic_code() -> Result<()> {
         let options = options();
         let literal = analyze_source(
@@ -2072,7 +2019,9 @@ mod tests {
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_~!@#$%^&*()[]{}:;,.?|"
                 .repeat(6);
         let blobs = analyze_source(
-            &format!("const encoded = {encoded:?};\nconst opaque = {opaque:?};\nsink(encoded, opaque);\n"),
+            &format!(
+                "const encoded = {encoded:?};\nconst opaque = {opaque:?};\nsink(encoded, opaque);\n"
+            ),
             PathBuf::from("data-blobs.js").as_path(),
             &options,
         )?;
@@ -2116,8 +2065,14 @@ mod tests {
     #[test]
     fn numeric_helper_discovery_distinguishes_linear_boolean_arithmetic() -> Result<()> {
         for (expression, linear) in [
-            ("((0xff00ff00&a)+(0xff00ff00&b)>>>0&0xff00ff00)+((0xff00ff&a)+(0xff00ff&b)>>>0&0xff00ff)>>>0", false),
-            ("(-16777216&a)>>>24|(0xff0000&a)>>>8|(65280&a)<<8|(255&a)<<24", false),
+            (
+                "((0xff00ff00&a)+(0xff00ff00&b)>>>0&0xff00ff00)+((0xff00ff&a)+(0xff00ff&b)>>>0&0xff00ff)>>>0",
+                false,
+            ),
+            (
+                "(-16777216&a)>>>24|(0xff0000&a)>>>8|(65280&a)<<8|(255&a)<<24",
+                false,
+            ),
             ("(a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b)", true),
             ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))>>>0", true),
             ("((a&b)*3+(a|b)*2+(a^b)*4-~a+~b+(a&~b))*(a^b)", true),
@@ -2126,10 +2081,26 @@ mod tests {
         ] {
             let source = format!("function f(a,b){{return {expression};}}");
             let report = analyze_source(&source, std::path::Path::new("numeric.js"), &options())?;
-            assert_eq!(kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
-            assert_eq!(kind_count(&report, "numeric_helper"), usize::from(!linear), "{expression}");
-            assert_eq!(actionable_kind_count(&report, "mba_helper"), usize::from(linear), "{expression}");
-            assert_eq!(actionable_kind_count(&report, "numeric_helper"), 0, "{expression}");
+            assert_eq!(
+                kind_count(&report, "mba_helper"),
+                usize::from(linear),
+                "{expression}"
+            );
+            assert_eq!(
+                kind_count(&report, "numeric_helper"),
+                usize::from(!linear),
+                "{expression}"
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "mba_helper"),
+                usize::from(linear),
+                "{expression}"
+            );
+            assert_eq!(
+                actionable_kind_count(&report, "numeric_helper"),
+                0,
+                "{expression}"
+            );
         }
         Ok(())
     }
@@ -2139,19 +2110,52 @@ mod tests {
         let options = options();
         let cases = [
             ("const t=['QQ==']; function f(i){ return atob(t[i]); }", 1),
-            ("const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }", 1),
+            (
+                "const t=['QQ==']; function f(i){ const a=t[i]; const b=a; return atob(b); }",
+                1,
+            ),
             ("const t=['QQ==']; const f=i=>atob(t[i]);", 1),
-            ("const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}", 1),
-            ("const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}", 1),
-            ("function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}", 0),
-            ("const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }", 0),
-            ("const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}", 0),
-            ("const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}", 0),
-            ("const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}", 0),
+            (
+                "const t=['QQ==']; function f(i,a){a=t[i]; return atob(a);}",
+                1,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a; a=t[i]; return atob(a);}",
+                1,
+            ),
+            (
+                "function f(path,t){const r={};for(const [path,p] of entries()){const a=t[path];if(p.startsWith('$'))r[p]=decodeURIComponent(a);}return r;}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){ const a=t[i]; {const a='QQ==';return atob(a);} }",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i,a){if(flag)a=t[i];return atob(a);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a=t[i];a='QQ==';return atob(a);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){return atob((t[i], 'QQ=='));}",
+                0,
+            ),
             ("const t=['QQ==']; function f(i){return atob(()=>t[i]);}", 0),
-            ("const t=['QQ==']; function f(i,atob){return atob(t[i]);}", 0),
-            ("const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}", 1),
-            ("const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}", 0),
+            (
+                "const t=['QQ==']; function f(i,atob){return atob(t[i]);}",
+                0,
+            ),
+            (
+                "const t=['QQ==']; function f(i){return atob(t[i]) + (()=>atob(t[i]))();}",
+                1,
+            ),
+            (
+                "const t=['QQ==']; function f(i){let a;try{a=t[i];}catch{}return atob(a);}",
+                0,
+            ),
         ];
         for (source, expected) in cases {
             let report = analyze_source(source, std::path::Path::new("decoder.js"), &options)?;
@@ -2164,15 +2168,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn generated_corpus_keeps_detector_controls_discriminative() -> Result<()> {
-        let options = options();
-        let load = |name: &str| -> Result<SusFileReport> {
-            let path = fixture(name)?;
-            scan_file(&path, &options).with_context(|| format!("scanning {}", path.display()))
-        };
+    fn load_detector_fixture(name: &str) -> Result<SusFileReport> {
+        let path = fixture(name)?;
+        scan_file(&path, &options()).with_context(|| format!("scanning {}", path.display()))
+    }
 
-        let dense = load("dense-obfuscation.js")?;
+    #[test]
+    fn dense_signals_distinguish_ordinary_and_module_loader_controls() -> Result<()> {
+        let dense = load_detector_fixture("dense-obfuscation.js")?;
         assert!(!dense.clusters.is_empty());
         assert!(dense.top_score >= 30);
         assert!(!dense.actionable_clusters.is_empty());
@@ -2191,52 +2194,64 @@ mod tests {
                 .any(|item| matches!(item.subject.as_str(), "pool" | "chars") && item.count >= 3)
         }));
 
-        let clean = load("clean-control.js")?;
+        let clean = load_detector_fixture("clean-control.js")?;
         assert!(clean.clusters.is_empty());
         assert_eq!(clean.top_score, 0);
         assert!(clean.actionable_clusters.is_empty());
         assert_eq!(clean.actionable_top_score, 0);
 
-        let module_loader = load("module-loader-control.js")?;
+        let module_loader = load_detector_fixture("module-loader-control.js")?;
         assert!(kind_count(&module_loader, "numeric_decoder_call_candidate") >= 4);
         assert!(module_loader.top_score > 0);
         assert_eq!(module_loader.actionable_top_score, 0);
         assert!(module_loader.actionable_clusters.is_empty());
 
-        let asset = load("asset-control.js")?;
+        let asset = load_detector_fixture("asset-control.js")?;
         assert!(asset.clusters.is_empty());
         assert_eq!(kind_count(&asset, "base64_blob"), 0);
 
-        let long_string = load("long-string-control.js")?;
+        let long_string = load_detector_fixture("long-string-control.js")?;
         assert!(long_string.clusters.is_empty());
         assert_eq!(long_string.top_score, 0);
         assert_eq!(kind_count(&long_string, "string_plus_chain"), 1);
 
-        let rotation = load("array-rotation.js")?;
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_signals_distinguish_control_and_bootstrap_patterns() -> Result<()> {
+        let rotation = load_detector_fixture("array-rotation.js")?;
         assert!(!rotation.clusters.is_empty());
         assert_eq!(kind_count(&rotation, "array_rotation"), 2);
-        assert!(rotation
-            .signals
-            .as_deref()
-            .context("rotation signals omitted")?
-            .iter()
-            .filter(|signal| signal.kind == "array_rotation")
-            .all(|signal| signal.subject.as_deref() == Some("table")));
-        let rotation_control = load("array-rotation-control.js")?;
+        assert!(
+            rotation
+                .signals
+                .as_deref()
+                .context("rotation signals omitted")?
+                .iter()
+                .filter(|signal| signal.kind == "array_rotation")
+                .all(|signal| signal.subject.as_deref() == Some("table"))
+        );
+        let rotation_control = load_detector_fixture("array-rotation-control.js")?;
         assert!(rotation_control.clusters.is_empty());
         assert_eq!(kind_count(&rotation_control, "array_rotation"), 1);
 
-        let bootstrap = load("rotation-bootstrap.js")?;
+        let bootstrap = load_detector_fixture("rotation-bootstrap.js")?;
         assert_eq!(kind_count(&bootstrap, "array_rotation"), 2);
         assert_eq!(kind_count(&bootstrap, "rotation_checksum_iife"), 1);
         assert_eq!(
             kind_count(
-                &load("rotation-bootstrap-control.js")?,
+                &load_detector_fixture("rotation-bootstrap-control.js")?,
                 "rotation_checksum_iife"
             ),
             0
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn paired_corpus_controls_discriminate_specialized_detectors() -> Result<()> {
         for (positive, control, kind, expected) in [
             (
                 "operator-proxy-table.js",
@@ -2269,8 +2284,16 @@ mod tests {
                 1,
             ),
         ] {
-            assert_eq!(kind_count(&load(positive)?, kind), expected, "{positive}");
-            assert_eq!(kind_count(&load(control)?, kind), 0, "{control}");
+            assert_eq!(
+                kind_count(&load_detector_fixture(positive)?, kind),
+                expected,
+                "{positive}"
+            );
+            assert_eq!(
+                kind_count(&load_detector_fixture(control)?, kind),
+                0,
+                "{control}"
+            );
         }
         Ok(())
     }

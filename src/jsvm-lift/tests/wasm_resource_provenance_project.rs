@@ -3,7 +3,7 @@ use jsvm_lift::{
     analysis_budget::AnalysisBudgets, sha256_hex, source_graph::build_source_graph,
     wasm_resource_provenance::correlate_wasm_resource_provenance,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, path::Path};
 
 const JS_URL: &str = "https://cdn.example.test/loader.js";
@@ -369,9 +369,11 @@ fn assert_graph_provenance(project: &Path, digests: &FixtureDigests) -> Result<(
                 && edge["response_identity_basis"] == basis
         }));
     }
-    assert!(edges
-        .iter()
-        .all(|edge| edge.get("sha256") != Some(&json!("f".repeat(64)))));
+    assert!(
+        edges
+            .iter()
+            .all(|edge| edge.get("sha256") != Some(&json!("f".repeat(64))))
+    );
 
     Ok(())
 }
@@ -422,11 +424,13 @@ fn assert_conflicting_runtime_identity(
     assert_eq!(conflicted.observations, 2);
     assert_eq!(conflicted.runtime_script_identities, 0);
     let conflicted_artifact = read_json(&project.join("analysis/wasm-resource-provenance.json"))?;
-    assert!(conflicted_artifact["observations"]
-        .as_array()
-        .context("conflicted observations missing")?
-        .iter()
-        .all(|row| row["initiator_runtime_sha256"].is_null()));
+    assert!(
+        conflicted_artifact["observations"]
+            .as_array()
+            .context("conflicted observations missing")?
+            .iter()
+            .all(|row| row["initiator_runtime_sha256"].is_null())
+    );
     build_source_graph(
         project,
         &AnalysisBudgets::standard("wasm-provenance-graph-test"),
@@ -436,16 +440,18 @@ fn assert_conflicting_runtime_identity(
         format!("runtime:{}", &js_sha[..20]),
         format!("runtime:{}", &conflict_sha[..20]),
     ];
-    assert!(conflict_graph["edges"]
-        .as_array()
-        .context("conflict graph edges missing")?
-        .iter()
-        .all(|edge| {
-            edge["kind"] != "runtime_wasm_request_initiator"
-                || !runtime_nodes
-                    .iter()
-                    .any(|node| edge["from"] == node.as_str())
-        }));
+    assert!(
+        conflict_graph["edges"]
+            .as_array()
+            .context("conflict graph edges missing")?
+            .iter()
+            .all(|edge| {
+                edge["kind"] != "runtime_wasm_request_initiator"
+                    || !runtime_nodes
+                        .iter()
+                        .any(|node| edge["from"] == node.as_str())
+            })
+    );
 
     Ok(())
 }

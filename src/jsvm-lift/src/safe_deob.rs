@@ -1,10 +1,22 @@
 use crate::{forwarding_alias, js_format::format_source_as, sha256_hex};
-use anyhow::{anyhow, Result};
-use jsvm_safe_core::{SafeSourceMode, SafeSourceRecovery, SafeSourceRejection};
+use anyhow::Result;
+use jsvm_safe_core::{RewriteCompletion, SafeSourceMode, SafeTransformOutcome};
 use oxc_span::SourceType;
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 use work_budget::WorkBudget;
+
+pub(crate) fn source_mode_name(source_type: SourceType) -> &'static str {
+    if source_type.is_module() {
+        "module"
+    } else if source_type.is_commonjs() {
+        "commonjs"
+    } else if source_type.is_script() {
+        "script"
+    } else {
+        "unambiguous"
+    }
+}
 
 mod source_structure;
 pub use source_structure::{SourceStructure, SourceStructureComparison};
@@ -92,6 +104,29 @@ pub struct StaticAliasInstallerCallReport {
     pub semantics_proven: bool,
 }
 
+impl From<forwarding_alias::StaticAliasInstallerCall> for StaticAliasInstallerCallReport {
+    fn from(call: forwarding_alias::StaticAliasInstallerCall) -> Self {
+        let target_hint = match (&call.resolver_member, call.target_selector) {
+            (Some(member), 0) => Some(member.clone()),
+            (Some(member), 1) => Some(format!("{member}.prototype")),
+            _ => None,
+        };
+        Self {
+            start: call.start,
+            end: call.end,
+            installer: call.installer,
+            resolver: call.resolver,
+            resolver_member: call.resolver_member,
+            source_property: call.source_property,
+            target_selector: call.target_selector,
+            target_hint,
+            alias_property: call.alias_property,
+            forwarding_installer_proven: call.forwarding_installer_proven,
+            semantics_proven: call.semantics_proven,
+        }
+    }
+}
+
 /// Guarantees of the emitted source, independent of iteration convergence.
 #[derive(Debug, Clone, Serialize)]
 pub struct OutputGuarantees {
@@ -120,20 +155,77 @@ pub struct SafeDeobReport {
     pub changed: bool,
     pub iterations: usize,
     pub transforms: BTreeMap<String, usize>,
-    /// Syntax inventory under the exact same validated parser mode, before
-    /// optional presentation code generation. Null for browser-legacy recovery.
-    pub structure: Option<SourceStructureComparison>,
     pub arithmetic_state_proofs: Vec<ArithmeticStateProofReport>,
     pub analysis_source_sha256: String,
-    pub static_alias_installer_calls: Vec<StaticAliasInstallerCallReport>,
     #[serde(flatten)]
     pub guarantees: OutputGuarantees,
-    /// A validated no-op pass was observed before the iteration limit.
-    pub analysis_complete: bool,
-    /// Nontrivial multi-pass cycle (the ordinary no-op fixed point is separate).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub iteration_cycle: Option<IterationCycleReport>,
-    pub source_recovery: Option<&'static str>,
+    pub analysis: SafeDeobAnalysis,
+}
+
+/// The syntax and proof inventory is present only for a semantically validated source.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SafeDeobAnalysis {
+    Validated {
+        structure: Box<SourceStructureComparison>,
+        completion: CompletionReport,
+        static_alias_installer_calls: Vec<StaticAliasInstallerCallReport>,
+    },
+    Preserved {
+        reason: &'static str,
+    },
+}
+
+impl SafeDeobAnalysis {
+    #[must_use = "Use convergence only for a validated no-op pass"]
+    pub const fn is_fixed_point(&self) -> bool {
+        matches!(
+            self,
+            Self::Validated {
+                completion: CompletionReport::FixedPoint,
+                ..
+            }
+        )
+    }
+
+    #[must_use = "Inspect the cycle before using the rewritten source"]
+    pub const fn cycle(&self) -> Option<&IterationCycleReport> {
+        match self {
+            Self::Validated {
+                completion: CompletionReport::Cycle { cycle },
+                ..
+            } => Some(cycle),
+            _ => None,
+        }
+    }
+
+    #[must_use = "Compare syntax only for validated sources"]
+    pub fn structure(&self) -> Option<&SourceStructureComparison> {
+        match self {
+            Self::Validated { structure, .. } => Some(structure),
+            Self::Preserved { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CompletionReport {
+    FixedPoint,
+    IterationLimit,
+    Cycle { cycle: IterationCycleReport },
+}
+
+impl From<RewriteCompletion> for CompletionReport {
+    fn from(completion: RewriteCompletion) -> Self {
+        match completion {
+            RewriteCompletion::FixedPoint => Self::FixedPoint,
+            RewriteCompletion::IterationLimit => Self::IterationLimit,
+            RewriteCompletion::Cycle(cycle) => Self::Cycle {
+                cycle: IterationCycleReport::from(cycle),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -144,13 +236,13 @@ pub struct IterationCycleReport {
     pub source_sha256: String,
 }
 
-impl From<&jsvm_safe_core::IterationCycle> for IterationCycleReport {
-    fn from(cycle: &jsvm_safe_core::IterationCycle) -> Self {
+impl From<jsvm_safe_core::IterationCycle> for IterationCycleReport {
+    fn from(cycle: jsvm_safe_core::IterationCycle) -> Self {
         Self {
             first_seen_iteration: cycle.first_seen_iteration,
             repeated_at_iteration: cycle.repeated_at_iteration,
             period: cycle.period,
-            source_sha256: cycle.source_sha256.clone(),
+            source_sha256: cycle.source_sha256,
         }
     }
 }
@@ -177,82 +269,76 @@ pub fn deobfuscate_source(
 ) -> Result<SafeDeobOutcome> {
     let safe_mode = source_mode.safe_mode();
     let result =
-        jsvm_safe_core::deobfuscate_with_source_mode(original, max_iterations, safe_mode, budget)?
-            .ok_or_else(|| {
-                let reason = jsvm_safe_core::safe_source_rejection(original, safe_mode)
-                    .map_or("rewrite-validation-failure", SafeSourceRejection::as_str);
-                anyhow!("source rejected by safe deobfuscation: {reason}")
-            })?;
+        jsvm_safe_core::deobfuscate_with_source_mode(original, max_iterations, safe_mode, budget)??;
 
     let arithmetic_state_proofs = result
         .arithmetic_state_proofs
-        .iter()
+        .into_iter()
         .map(|proof| ArithmeticStateProofReport {
             iteration: proof.iteration,
             input_start: proof.input_start,
             input_end: proof.input_end,
-            state_var: proof.state_var.clone(),
-            state_path: proof.state_path.clone(),
-            termination: proof.termination.clone(),
+            state_var: proof.state_var,
+            state_path: proof.state_path,
+            termination: proof.termination,
             register_reads_rewritten: proof.register_reads_rewritten,
-            branch_test: proof.branch_test.clone(),
-            branch_paths: proof.branch_paths.clone(),
-            branch_terminations: proof.branch_terminations.clone(),
+            branch_test: proof.branch_test,
+            branch_paths: proof.branch_paths,
+            branch_terminations: proof.branch_terminations,
         })
         .collect::<Vec<_>>();
     let iterations = result.iterations;
-    let analysis_complete = result.analysis_complete;
-    let iteration_cycle = result
-        .iteration_cycle
-        .as_ref()
-        .map(IterationCycleReport::from);
-    let source_recovery = result.source_recovery.map(SafeSourceRecovery::as_str);
     let analysis_source_sha256 = sha256_hex(result.source.as_bytes());
-    let structure = result
-        .resolved_source_type
-        .map(|source_type| source_structure::compare(original, &result.source, source_type, budget))
-        .transpose()?;
-    let static_alias_installer_calls =
-        forwarding_alias::static_alias_installer_calls(&result.source, budget)?
-            .into_iter()
-            .map(|call| {
-                let target_hint = match (&call.resolver_member, call.target_selector) {
-                    (Some(member), 0) => Some(member.clone()),
-                    (Some(member), 1) => Some(format!("{member}.prototype")),
-                    _ => None,
-                };
-                StaticAliasInstallerCallReport {
-                    start: call.start,
-                    end: call.end,
-                    installer: call.installer,
-                    resolver: call.resolver,
-                    resolver_member: call.resolver_member,
-                    source_property: call.source_property,
-                    target_selector: call.target_selector,
-                    target_hint,
-                    alias_property: call.alias_property,
-                    forwarding_installer_proven: call.forwarding_installer_proven,
-                    semantics_proven: call.semantics_proven,
-                }
-            })
-            .collect::<Vec<_>>();
-
     let mut transforms = result.transforms;
-    let source = if format_output {
-        let source_type = result
-            .resolved_source_type
-            .ok_or_else(|| anyhow!("cannot format source without a validated parser mode"))?;
-        let formatted = format_source_as(&result.source, source_type, budget)?;
-        if formatted != result.source {
-            *transforms.entry("presentation_codegen".into()).or_default() += 1;
+    let (analysis, source) = match result.outcome {
+        SafeTransformOutcome::Validated {
+            source_type,
+            completion,
+        } => {
+            let structure =
+                source_structure::compare(original, &result.source, source_type, budget)?;
+            let static_alias_installer_calls = forwarding_alias::static_alias_installer_calls(
+                &result.source,
+                source_type,
+                budget,
+            )?
+            .into_iter()
+            .map(StaticAliasInstallerCallReport::from)
+            .collect::<Vec<_>>();
+            let source = if format_output {
+                let formatted = format_source_as(&result.source, source_type, budget)?;
+                if formatted != result.source {
+                    *transforms.entry("presentation_codegen".into()).or_default() += 1;
+                }
+                formatted
+            } else {
+                result.source
+            };
+            (
+                SafeDeobAnalysis::Validated {
+                    structure: Box::new(structure),
+                    completion: completion.into(),
+                    static_alias_installer_calls,
+                },
+                source,
+            )
         }
-        formatted
-    } else {
-        result.source
+        SafeTransformOutcome::Preserved(recovery) => {
+            anyhow::ensure!(
+                !format_output,
+                "cannot format source without a validated parser mode"
+            );
+            (
+                SafeDeobAnalysis::Preserved {
+                    reason: recovery.as_str(),
+                },
+                result.source,
+            )
+        }
     };
 
     let report = SafeDeobReport {
-        schema: "js-safe-deobfuscate/v3",
+        schema: "js-safe-deobfuscate/v4",
         source_mode: source_mode.as_str(),
         input: input_label.into(),
         input_sha256: sha256_hex(original.as_bytes()),
@@ -260,14 +346,10 @@ pub fn deobfuscate_source(
         changed: source != original,
         iterations,
         transforms,
-        structure,
         arithmetic_state_proofs,
         analysis_source_sha256,
-        static_alias_installer_calls,
         guarantees: OutputGuarantees::new(format_output),
-        analysis_complete,
-        iteration_cycle,
-        source_recovery,
+        analysis,
     };
 
     Ok(SafeDeobOutcome { source, report })
@@ -276,6 +358,29 @@ pub fn deobfuscate_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_rejection_retains_original_typed_reason() {
+        use jsvm_safe_core::{SafeSourceRejection, SafeTransformRejection};
+        let budget = WorkBudget::unlimited("typed-source-rejection");
+        let result = deobfuscate_source(
+            "with (scope) { value; }",
+            "fixture.cjs",
+            SourceMode::CommonJs,
+            0,
+            false,
+            &budget,
+        );
+        let Err(error) = result else {
+            unreachable!("dynamic scope must be rejected");
+        };
+        assert_eq!(
+            error.downcast_ref::<SafeTransformRejection>(),
+            Some(&SafeTransformRejection::Source(
+                SafeSourceRejection::DynamicWithScope
+            ))
+        );
+    }
 
     #[test]
     fn source_mode_follows_logical_suffix() {
@@ -298,11 +403,26 @@ mod tests {
         let complete =
             deobfuscate_source(source, "fixture.js", SourceMode::Auto, 8, false, &budget)?;
         assert!(capped.report.changed);
-        assert!(!capped.report.analysis_complete);
-        assert!(complete.report.analysis_complete);
+        assert!(matches!(
+            capped.report.analysis,
+            SafeDeobAnalysis::Validated {
+                completion: CompletionReport::IterationLimit,
+                ..
+            }
+        ));
+        assert!(complete.report.analysis.is_fixed_point());
+        let serialized = serde_json::to_value(&capped.report)?;
+        assert_eq!(serialized["analysis"]["status"], "validated");
+        assert_eq!(
+            serialized["analysis"]["completion"]["status"],
+            "iteration_limit"
+        );
         assert_eq!(capped.source, complete.source);
-        assert!(capped.report.structure.is_some());
-        assert_eq!(capped.report.structure, complete.report.structure);
+        assert!(capped.report.analysis.structure().is_some());
+        assert_eq!(
+            capped.report.analysis.structure(),
+            complete.report.analysis.structure()
+        );
         Ok(())
     }
 
@@ -314,11 +434,15 @@ mod tests {
             deobfuscate_source(source, "fixture.mjs", SourceMode::Module, 8, false, &budget)?;
         let formatted =
             deobfuscate_source(source, "fixture.mjs", SourceMode::Module, 8, true, &budget)?;
-        assert_eq!(plain.report.structure, formatted.report.structure);
+        assert_eq!(
+            plain.report.analysis.structure(),
+            formatted.report.analysis.structure()
+        );
         let structure = plain
             .report
-            .structure
-            .ok_or_else(|| anyhow!("missing structure"))?;
+            .analysis
+            .structure()
+            .ok_or_else(|| anyhow::anyhow!("missing structure"))?;
         assert_eq!(structure.resolved_source_mode, "module");
         assert_eq!(structure.original.block_statements, 2);
         assert_eq!(structure.analysis.block_statements, 0);
@@ -339,8 +463,27 @@ mod tests {
             &budget,
         )?;
         assert_eq!(outcome.source, source);
-        assert!(outcome.report.structure.is_none());
-        assert!(!outcome.report.analysis_complete);
+        assert!(outcome.report.analysis.structure().is_none());
+        assert!(!outcome.report.analysis.is_fixed_point());
+        let serialized = serde_json::to_value(&outcome.report)?;
+        assert_eq!(
+            serialized["analysis"],
+            serde_json::json!({
+                "status": "preserved",
+                "reason": "browser-legacy-call-assignment"
+            })
+        );
+        assert!(
+            deobfuscate_source(
+                source,
+                "fixture.cjs",
+                SourceMode::CommonJs,
+                8,
+                true,
+                &budget
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -364,7 +507,10 @@ mod tests {
             true,
             &budget,
         )?;
-        assert_eq!(formatted.report.structure, plain.report.structure);
+        assert_eq!(
+            formatted.report.analysis.structure(),
+            plain.report.analysis.structure()
+        );
         assert_eq!(
             formatted.source,
             format_source_as(&plain.source, SourceType::cjs(), &budget)?

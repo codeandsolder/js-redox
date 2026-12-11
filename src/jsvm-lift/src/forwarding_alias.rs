@@ -1,13 +1,14 @@
 use crate::forwarding_semantics::{
     only_unconditional_statements_budgeted, structurally_proven_forwarding_installers,
 };
+use anyhow::{Result, ensure};
 use jsvm_safe_core::string_literal_value;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, Expression, Function, ReturnStatement,
     Statement, VariableDeclaration,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -490,59 +491,61 @@ impl<'a> Visit<'a> for CallCollector<'_> {
 ///
 /// # Errors
 ///
-/// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
+/// Returns an error if the source cannot be validated under the supplied parser
+/// mode or the analysis budget is exhausted.
 pub fn static_alias_installer_calls(
     source: &str,
+    source_type: SourceType,
     budget: &WorkBudget,
-) -> Result<Vec<StaticAliasInstallerCall>, BudgetExceeded> {
-    for source_type in [SourceType::mjs(), SourceType::cjs()] {
-        budget.checkpoint()?;
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, source_type);
-        budget.checkpoint()?;
-        if !parsed.is_clean() {
-            continue;
-        }
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        budget.checkpoint()?;
-        if !semantic_ret.diagnostics.is_empty() {
-            continue;
-        }
-        let semantic = semantic_ret.semantic;
-        let proven_installers =
-            structurally_proven_forwarding_installers(&parsed.program, semantic.scoping(), budget)?;
-        let mut resolver_collector = ResolverCollector {
-            scoping: semantic.scoping(),
-            resolvers: HashMap::new(),
-            budget: budget.clone(),
-            poller: BudgetPoller::new(budget, 256),
-            budget_error: None,
-        };
-        resolver_collector.visit_program(&parsed.program);
-        resolver_collector.poller.finish()?;
-        if let Some(error) = resolver_collector.budget_error.take() {
-            return Err(error);
-        }
-        let mut call_collector = CallCollector {
-            scoping: semantic.scoping(),
-            resolvers: &resolver_collector.resolvers,
-            proven_installers: &proven_installers,
-            calls: Vec::new(),
-            poller: BudgetPoller::new(budget, 256),
-        };
-        call_collector.visit_program(&parsed.program);
-        call_collector.poller.finish()?;
-        return Ok(call_collector.calls);
+) -> Result<Vec<StaticAliasInstallerCall>> {
+    budget.checkpoint()?;
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, source_type);
+    budget.checkpoint()?;
+    ensure!(
+        parsed.is_clean(),
+        "forwarding analysis requires valid source in the selected mode"
+    );
+    let semantic_ret = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    budget.checkpoint()?;
+    ensure!(
+        semantic_ret.diagnostics.is_empty(),
+        "forwarding analysis requires semantically valid source"
+    );
+    let semantic = semantic_ret.semantic;
+    let proven_installers =
+        structurally_proven_forwarding_installers(&parsed.program, semantic.scoping(), budget)?;
+    let mut resolver_collector = ResolverCollector {
+        scoping: semantic.scoping(),
+        resolvers: HashMap::new(),
+        budget: budget.clone(),
+        poller: BudgetPoller::new(budget, 256),
+        budget_error: None,
+    };
+    resolver_collector.visit_program(&parsed.program);
+    resolver_collector.poller.finish()?;
+    if let Some(error) = resolver_collector.budget_error.take() {
+        return Err(error.into());
     }
-    Ok(Vec::new())
+    let mut call_collector = CallCollector {
+        scoping: semantic.scoping(),
+        resolvers: &resolver_collector.resolvers,
+        proven_installers: &proven_installers,
+        calls: Vec::new(),
+        poller: BudgetPoller::new(budget, 256),
+    };
+    call_collector.visit_program(&parsed.program);
+    call_collector.poller.finish()?;
+    Ok(call_collector.calls)
 }
 
 #[cfg(test)]
 mod tests {
     use super::static_alias_installer_calls;
     use crate::test_support::{TestResult, TestValue};
+    use oxc_span::SourceType;
     use work_budget::{BudgetExceededKind, BudgetLimits, WorkBudget};
 
     #[test]
@@ -595,8 +598,12 @@ mod tests {
             install(lateBox, "then", 1, "bad6");
             install(getArray, dynamicName, 1, "nope");
         "#;
-        let calls = static_alias_installer_calls(source, &WorkBudget::unlimited("alias-test"))
-            .test_value("static alias installer calls")?;
+        let calls = static_alias_installer_calls(
+            source,
+            SourceType::cjs(),
+            &WorkBudget::unlimited("alias-test"),
+        )
+        .test_value("static alias installer calls")?;
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].resolver_member.as_deref(), Some("Array"));
         assert_eq!(calls[0].source_property, "push");
@@ -610,12 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn honors_the_selected_parser_mode() -> TestResult {
+        let source = "function resolver(root) { return root.Array; } function install(a,b,c,d) {} install(resolver, 'push', 1, 'alias'); return 0;";
+        let budget = WorkBudget::unlimited("alias-source-mode");
+        let calls = static_alias_installer_calls(source, SourceType::cjs(), &budget)
+            .test_value("CommonJS forwarding analysis")?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].source_property, "push");
+        assert!(static_alias_installer_calls(source, SourceType::mjs(), &budget).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn propagates_work_budget_exhaustion() -> TestResult {
         let budget = WorkBudget::new("alias-fuel", BudgetLimits::work(0));
+        let error = static_alias_installer_calls(
+            "function resolver(root) { return root.Array; }",
+            SourceType::cjs(),
+            &budget,
+        )
+        .err()
+        .test_value("alias budget exhaustion")?;
         let error =
-            static_alias_installer_calls("function resolver(root) { return root.Array; }", &budget)
-                .err()
-                .test_value("alias budget exhaustion")?;
+            work_budget::find_budget_exceeded(error.as_ref()).test_value("budget error cause")?;
         assert_eq!(error.kind(), BudgetExceededKind::Work);
         assert_eq!(error.scope(), "alias-fuel");
         Ok(())

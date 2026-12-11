@@ -3,9 +3,9 @@
 
 use super::{
     assert_invariants, budget,
-    script_observations::{compare_pairs, Comparison},
+    script_observations::{Comparison, compare_pairs},
 };
-use crate::safe_deob::{deobfuscate_source, SourceMode};
+use crate::safe_deob::{SourceMode, deobfuscate_source};
 use anyhow::Result;
 use std::fmt::Write as _;
 #[path = "class_literals.rs"]
@@ -29,7 +29,7 @@ fn compare_sources(suite: &str, sources: Vec<String>) -> Result<()> {
             &budget(&label),
         )?;
         assert_invariants(&label, &result);
-        assert!(result.report.analysis_complete, "{label}");
+        assert!(result.report.analysis.is_fixed_point(), "{label}");
         changed += usize::from(result.report.changed);
         comparisons.push(Comparison {
             label,

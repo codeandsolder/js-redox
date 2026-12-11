@@ -1,6 +1,7 @@
 //! Binding initialization and lexical exposure facts shared by rewrites.
 //! Lexical containment alone does not establish execution order:
 //! hoisted function declarations may be invoked before their textual site.
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, CatchClause, Declaration,
     ExportDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
@@ -8,8 +9,7 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, FormalParameters, Function, FunctionType, ModuleExportName,
     Statement, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
-use oxc_ast::AstKind;
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_ecmascript::IsSimpleParameterList;
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{GetSpan, Span};
@@ -64,6 +64,7 @@ pub struct BindingFacts {
     implicit_arguments_used: HashSet<ScopeId>,
     regions: HashMap<SymbolId, Vec<Span>>,
     node_spans: Vec<Span>,
+    sequence_starts: Vec<u32>,
     instance_initializers: Vec<Span>,
     instance_references: HashMap<ReferenceId, Span>,
     scope_entries: HashMap<ScopeId, u32>,
@@ -166,6 +167,7 @@ impl BindingFacts {
             implicit_arguments_used: HashSet::new(),
             regions: HashMap::new(),
             node_spans: Vec::new(),
+            sequence_starts: Vec::new(),
             instance_initializers: Vec::new(),
             instance_references: HashMap::new(),
             scope_entries: HashMap::new(),
@@ -184,6 +186,7 @@ impl BindingFacts {
             ambient_root: !program.source_type.is_module(),
         };
         facts.visit_program(program);
+        facts.sequence_starts.sort_unstable();
         // A var in a simple catch with the same name writes the catch
         // parameter, but its hoisted binding still belongs to the var scope.
         facts
@@ -246,6 +249,19 @@ impl BindingFacts {
             })
             .collect();
         facts
+    }
+
+    /// Structural prefilter for ordered-operand recovery. A sequence
+    /// descended from an expression must begin within that expression's
+    /// source span. Sequences in unrelated nested scopes are harmless
+    /// positives: only the ordered operand proof authorizes a rewrite.
+    pub(crate) fn may_contain_sequence(&self, span: Span) -> bool {
+        let index = self
+            .sequence_starts
+            .partition_point(|&start| start < span.start);
+        self.sequence_starts
+            .get(index)
+            .is_some_and(|&start| start < span.end)
     }
 
     fn resolve_scope(
@@ -610,9 +626,9 @@ impl BindingFacts {
                 let Some(&span) = reference_spans.get(&reference) else {
                     return Ok(false);
                 };
-                if self.resolved_symbol(scoping, reference) != Some(function) {
-                    return Ok(false);
-                }
+                // An intercepted lexical read is a *possible* observation
+                // of this callable. Account for its earliest evaluation
+                // instead of demanding that every read be definite.
                 if !info.is_read() {
                     if info.is_write() {
                         continue;
@@ -832,20 +848,64 @@ impl BindingFacts {
                 .all(|&reference| !scoping.get_reference(reference).is_write())
     }
 
-    /// One initialized lexical cell retains its value within the lifetime
-    /// of that cell.
-    ///
-    /// Unlike ordinary static-write stability, this excludes
-    /// hoisted var initializers (which may execute repeatedly) and live
-    /// module imports. Mutable ambient or exported cells are not private.
-    /// The caller still proves initialization at the actual read.
-    #[must_use = "Use stable cell evidence only at a proved initialized read"]
-    pub fn binding_has_stable_cell_value(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+    /// No ordinary writer, mapped arguments alias, live import, or
+    /// unknown external code can change this binding. This is not yet a
+    /// lifetime invariant: the owning activation can execute an initializer.
+    fn binding_has_no_external_writer(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
         let flags = scoping.symbol_flags(symbol);
         !flags.is_import()
-            && !self.is_hoisted_var(symbol)
             && (flags.is_const_variable() || self.is_private(scoping, symbol))
             && self.binding_has_stable_value(scoping, symbol)
+    }
+
+    /// One initialized lexical cell retains its value within the lifetime
+    /// of that cell. Hoisted var initializers can execute repeatedly.
+    #[must_use = "Use stable cell evidence only at a proved initialized read"]
+    pub fn binding_has_stable_cell_value(&self, scoping: &Scoping, symbol: SymbolId) -> bool {
+        !self.is_hoisted_var(symbol) && self.binding_has_no_external_writer(scoping, symbol)
+    }
+
+    /// Reading this declarative cell commutes with later expression effects.
+    /// A var initializer may repeat within its owning activation, but that
+    /// activation cannot run another statement concurrently with this
+    /// expression. A captured read does not have that guarantee: a callback
+    /// can resume an outer generator and trigger the next initializer.
+    /// Member-write receivers are reads of the cell, not writes to it.
+    pub(crate) fn commuting_read(
+        &self,
+        scoping: &Scoping,
+        reference: ReferenceId,
+        span: Span,
+    ) -> Option<SymbolId> {
+        let symbol = self.resolved_symbol(scoping, reference)?;
+        let info = scoping.get_reference(reference);
+        if !info.is_read()
+            || info.is_write()
+            || !self.has_declarative_storage(scoping, symbol)
+            || !self.binding_has_no_external_writer(scoping, symbol)
+        {
+            return None;
+        }
+        let hoisted = self.is_hoisted_var(symbol);
+        if hoisted && !self.reference_is_execution_local(scoping, symbol, reference) {
+            return None;
+        }
+        let owner = scoping.symbol_scope_id(symbol);
+        // Ordinary var cells are initialized during variable instantiation,
+        // before any initializer. Body vars are not in the parameter
+        // environment while default expressions execute.
+        let instantiated_var = hoisted
+            && scoping
+                .symbol_flags(symbol)
+                .is_function_scoped_declaration()
+            && !self.parameters.contains(&symbol)
+            && !scoping.symbol_flags(symbol).is_catch_variable()
+            && !self
+                .parameter_regions
+                .get(&owner)
+                .is_some_and(|region| region.start <= span.start && span.end <= region.end);
+        (instantiated_var || self.proves_value_initialized(scoping, symbol, info.scope_id(), span))
+            .then_some(symbol)
     }
 
     /// Identify a stable simple initializer's binding, not its heap contents.
@@ -1069,6 +1129,9 @@ impl BindingFacts {
 impl<'a> Visit<'a> for BindingFacts {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         self.node_spans.push(kind.span());
+        if let AstKind::SequenceExpression(sequence) = kind {
+            self.sequence_starts.push(sequence.span.start);
+        }
         if let Some(initializer) = instance_initializer(kind) {
             self.instance_initializers.push(initializer);
         }
@@ -1093,12 +1156,12 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
-        if let Some(id) = identifier.reference_id.get() {
-            if let Some(&region) = self.instance_initializers.iter().rev().find(|region| {
+        if let Some(id) = identifier.reference_id.get()
+            && let Some(&region) = self.instance_initializers.iter().rev().find(|region| {
                 region.start <= identifier.span.start && identifier.span.end <= region.end
-            }) {
-                self.instance_references.insert(id, region);
-            }
+            })
+        {
+            self.instance_references.insert(id, region);
         }
         if identifier.name == "arguments" {
             self.arguments_references
@@ -1107,13 +1170,13 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if crate::is_potential_direct_eval(call) {
-            if let Some(Some(scope)) = self.scopes.last() {
-                self.eval_sites.push(EvalSite {
-                    scope: *scope,
-                    span: call.span,
-                });
-            }
+        if crate::is_potential_direct_eval(call)
+            && let Some(Some(scope)) = self.scopes.last()
+        {
+            self.eval_sites.push(EvalSite {
+                scope: *scope,
+                span: call.span,
+            });
         }
         walk::walk_call_expression(self, call);
     }
@@ -1141,14 +1204,14 @@ impl<'a> Visit<'a> for BindingFacts {
                 },
                 _ => None,
             };
-            if let Some(function) = function {
-                if let (Some(symbol), Some(scope)) = (
+            if let Some(function) = function
+                && let (Some(symbol), Some(scope)) = (
                     function.id.as_ref().and_then(|id| id.symbol_id.get()),
                     function.scope_id.get(),
-                ) {
-                    self.statement_list_functions.insert(symbol, scope);
-                    self.statement_list_declarations.insert(scope);
-                }
+                )
+            {
+                self.statement_list_functions.insert(symbol, scope);
+                self.statement_list_declarations.insert(scope);
             }
             // This is one actual statement list. A switch case's lexical
             // declaration does not dominate a separately selectable case.
@@ -1238,10 +1301,10 @@ impl<'a> Visit<'a> for BindingFacts {
         }
         if declaration.kind == VariableDeclarationKind::Var {
             for declarator in &declaration.declarations {
-                if declarator.init.is_some() {
-                    if let Some(Some(scope)) = self.scopes.last() {
-                        self.var_initializer_scopes.insert(declarator.span, *scope);
-                    }
+                if declarator.init.is_some()
+                    && let Some(Some(scope)) = self.scopes.last()
+                {
+                    self.var_initializer_scopes.insert(declarator.span, *scope);
                 }
                 self.hoisted_vars.extend(
                     declarator
@@ -1256,12 +1319,12 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_function(&mut self, node: &Function<'a>, flags: ScopeFlags) {
-        if node.r#type == FunctionType::FunctionDeclaration {
-            if let Some(scope) = node.scope_id.get() {
-                self.hoisted_functions.insert(scope);
-                if let Some(symbol) = node.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                    self.hoisted_function_bindings.insert(scope, symbol);
-                }
+        if node.r#type == FunctionType::FunctionDeclaration
+            && let Some(scope) = node.scope_id.get()
+        {
+            self.hoisted_functions.insert(scope);
+            if let Some(symbol) = node.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                self.hoisted_function_bindings.insert(scope, symbol);
             }
         }
         if let Some(scope) = node.scope_id.get() {
@@ -1480,8 +1543,8 @@ mod tests {
 
     #[test]
     fn identity_distinguishes_intercepted_global_and_lexical_references() {
-        use oxc_ast::ast::IdentifierReference;
         use ReferenceIdentity::{Dynamic, Global, Lexical};
+        use oxc_ast::ast::IdentifierReference;
         struct Probe<'a> {
             scoping: &'a Scoping,
             facts: &'a BindingFacts,

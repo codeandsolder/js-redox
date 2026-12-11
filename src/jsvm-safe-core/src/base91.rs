@@ -7,8 +7,17 @@ pub struct Base91Alphabet {
 
 impl Base91Alphabet {
     pub(crate) fn parse(alphabet: &str) -> Option<Self> {
+        if !(91..=273).contains(&alphabet.len()) {
+            return None;
+        }
         let mut indices = HashMap::with_capacity(91);
         for (index, character) in alphabet.chars().enumerate() {
+            // JavaScript indexOf indexes UTF-16 code units, not Unicode
+            // scalar values. An alphabet containing an astral character
+            // is not the 91 single-code-unit table this decoder models.
+            if index >= 91 || character.len_utf16() != 1 {
+                return None;
+            }
             let index = u16::try_from(index).ok()?;
             if indices.insert(character, index).is_some() {
                 return None;
@@ -80,6 +89,9 @@ mod tests {
         assert!(Base91Alphabet::parse("short").is_none());
         let duplicated = "a".repeat(91);
         assert!(Base91Alphabet::parse(&duplicated).is_none());
+        let astral: String = (33u8..=122).map(char::from).chain(['\u{1f600}']).collect();
+        assert_eq!(astral.chars().count(), 91);
+        assert!(Base91Alphabet::parse(&astral).is_none());
 
         let alphabet: String = (33u8..=123).map(char::from).collect();
         let parsed = Base91Alphabet::parse(&alphabet);

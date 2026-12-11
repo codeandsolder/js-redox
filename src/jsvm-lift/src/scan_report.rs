@@ -4,7 +4,7 @@ use crate::{
     dispatch::{DirectSwitchMapCandidate, HandlerTableCandidate},
     embedded::EmbeddedCodeCandidate,
     function_analysis::FunctionMetrics,
-    report_file::{project_relative_path, source_reference, ReportPathBase},
+    report_file::{ReportPathBase, project_relative_path, source_reference},
     safe_deob::SourceMode,
     scanner::scan_source_core,
     state_flatten::{IfLadderStateMachineCandidate, OpcodeMapCandidate, StateMachineCandidate},

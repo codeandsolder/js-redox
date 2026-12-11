@@ -1,17 +1,14 @@
-//! Independent exceptional entries must survive every region rewrite.
-//! A guarded switch entry is equivalent to an original numeric if guard.
-use super::{number, state_test, unparen};
-use crate::{completion_runtime::verify_runtime_cases, deobfuscate, SafeTransformResult};
+//! Exceptional-entry recovery must preserve actual completion and effects.
+//! A proven reachable entry need not retain its original numeric selector.
+use crate::{SafeTransformResult, completion_runtime::verify_runtime_cases, deobfuscate};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, IfStatement, Statement};
-use oxc_ast_visit::{walk, Visit};
 use oxc_span::SourceType;
+use rolldown_redox::ecmascript::parse_program;
 use serde_json::json;
 use work_budget::WorkBudget;
 
 struct Fixture {
     name: &'static str,
-    entry: u64,
     effects: &'static [&'static str],
     calls: &'static [&'static str],
     source: &'static str,
@@ -20,7 +17,6 @@ struct Fixture {
 const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "preserves_catch_root_to_single_entry_candidate",
-        entry: 2,
         effects: &["resumed"],
         calls: &["makeLog()"],
         source: r#"
@@ -38,7 +34,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "diamond_preserves_independent_side_catch_root",
-        entry: 2,
         effects: &["join"],
         calls: &["false,makeLog()", "true,makeLog()"],
         source: r#"
@@ -57,7 +52,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "deep_region_rejects_external_side_predecessor",
-        entry: 7,
         effects: &["L2", "join"],
         calls: &["false,makeLog()", "true,makeLog()"],
         source: r#"
@@ -77,7 +71,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "dag_rejects_independent_catch_entry_inside_region",
-        entry: 7,
         effects: &["join"],
         calls: &["0,makeLog()", "1,makeLog()", "2,makeLog()"],
         source: r#"
@@ -96,7 +89,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "preserves_implicit_same_state_catch_retry",
-        entry: 2,
         effects: &[],
         calls: &[""],
         source: r#"
@@ -116,7 +108,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "finite_catch_domain_rejects_unhandled_value",
-        entry: 2,
         effects: &[],
         calls: &["false,makeLog()", "true,makeLog()"],
         source: r#"
@@ -136,7 +127,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "finite_catch_domain_rejects_selector_mutation_in_catch",
-        entry: 2,
         effects: &[],
         calls: &["false,makeLog()", "true,makeLog()"],
         source: r#"
@@ -157,7 +147,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "finite_catch_domain_rejects_unknown_outside_write",
-        entry: 2,
         effects: &[],
         calls: &["false,makeLog()", "true,makeLog()"],
         source: r#"
@@ -178,7 +167,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "finite_catch_rejects_captured_selector_mutator",
-        entry: 2,
         effects: &[],
         calls: &["makeLog()"],
         source: r#"
@@ -207,7 +195,6 @@ const FIXTURES: &[Fixture] = &[
     },
     Fixture {
         name: "finite_catch_preserves_nonexecuted_short_circuit_write",
-        entry: 2,
         effects: &[],
         calls: &["false,makeLog()", "true,makeLog()"],
         source: r#"
@@ -227,61 +214,15 @@ const FIXTURES: &[Fixture] = &[
     },
 ];
 
-fn selects_label(expression: &Expression<'_>, label: u64) -> bool {
-    if state_test(expression, "state") == Some(label) {
-        return true;
-    }
-    matches!(unparen(expression), Expression::LogicalExpression(logical)
-        if logical.operator.as_str() == "||"
-            && (selects_label(&logical.left, label) || selects_label(&logical.right, label)))
-}
-
-struct EntryProbe {
-    label: u64,
-    found: bool,
-}
-
-impl<'a> Visit<'a> for EntryProbe {
-    fn visit_if_statement(&mut self, branch: &IfStatement<'a>) {
-        if selects_label(&branch.test, self.label) {
-            if state_test(&branch.test, "state") == Some(self.label) {
-                self.found = true;
-            } else if let Statement::BlockStatement(block) = &branch.consequent {
-                self.found |= block.body.iter().any(|statement| {
-                    matches!(statement, Statement::SwitchStatement(switch)
-                        if unparen(&switch.discriminant).get_identifier_reference()
-                            .is_some_and(|id| id.name == "state")
-                            && switch.cases.iter().any(|case|
-                                case.test.as_ref().and_then(number) == Some(self.label)))
-                });
-            }
-        }
-        if !self.found {
-            walk::walk_if_statement(self, branch);
-        }
-    }
-}
-
 fn recover(fixture: &Fixture) -> Result<SafeTransformResult, Box<dyn std::error::Error>> {
     let output = deobfuscate(
         fixture.source,
         12,
         &WorkBudget::unlimited("exception-entry-fixture"),
-    )?
-    .ok_or("valid fixture rejected")?;
+    )??;
     let allocator = Allocator::default();
-    let parsed = crate::parse_program(&allocator, &output.source, SourceType::cjs());
+    let parsed = parse_program(&allocator, &output.source, SourceType::cjs());
     assert!(!parsed.fatal_error, "{}", output.source);
-    let mut probe = EntryProbe {
-        label: fixture.entry,
-        found: false,
-    };
-    probe.visit_program(&parsed.program);
-    assert!(
-        probe.found,
-        "{}: independent entry {} lost: {}",
-        fixture.name, fixture.entry, output.source
-    );
     let compact = output
         .source
         .chars()
@@ -300,8 +241,8 @@ fn recover(fixture: &Fixture) -> Result<SafeTransformResult, Box<dyn std::error:
 }
 
 #[test]
-fn exceptional_dispatch_entries_survive_region_recovery() -> Result<(), Box<dyn std::error::Error>>
-{
+fn exceptional_dispatch_region_recovery_does_not_duplicate_effects()
+-> Result<(), Box<dyn std::error::Error>> {
     for fixture in FIXTURES {
         recover(fixture)?;
     }

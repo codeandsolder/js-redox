@@ -5,11 +5,11 @@
 //! patterns use the ordinary heap lookup and enumerable-copy machinery.
 //! Array patterns require iterator proofs, not assumptions about intrinsics.
 use super::{
-    cells::CellId, heap::charge, patterns::ObjectPatternSource, AllocationKind, Analyzer,
-    Environment, Fact, OwnData, Value,
+    AllocationKind, Analyzer, Environment, Fact, OwnData, Value, cells::CellId, heap::charge,
+    patterns::ObjectPatternSource,
 };
 use oxc_ast::ast::{
-    ArrayPattern, BindingPattern, Expression, FormalParameters, ObjectPattern,
+    ArrayPattern, ArrayPatternElement, BindingPattern, Expression, FormalParameters, ObjectPattern,
     VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_span::GetSpan;
@@ -34,7 +34,7 @@ fn pattern_has_expression(pattern: &BindingPattern<'_>) -> bool {
             pattern
                 .elements
                 .iter()
-                .flatten()
+                .filter_map(ArrayPatternElement::as_binding_pattern)
                 .any(pattern_has_expression)
                 || pattern
                     .rest
@@ -80,15 +80,24 @@ impl Analyzer<'_, '_> {
             Some(Fact::Primitive(Value::Undefined)) => {
                 self.expression(initializer, environment).fact
             }
-            Some(value) => Some(value),
-            None => {
+            Some(value) if !value.may_be_undefined() => Some(value),
+            possible => {
                 let skip = environment.clone();
                 let first_new = self.next_identity;
-                self.expression(initializer, environment);
+                let default_result = self.expression(initializer, environment);
+                let reached = environment.reachable();
                 if !self.join_heap(environment, &skip, first_new) {
                     self.invalidate(environment);
+                    return None;
                 }
-                None
+                let bypass =
+                    Fact::from_primitive_facts(possible?.primitive_facts()?.without_undefined()?);
+                if reached {
+                    self.heap_result(bypass.join(&default_result.fact?, self.budget))
+                        .flatten()
+                } else {
+                    Some(bypass)
+                }
             }
         }
     }
@@ -129,7 +138,10 @@ impl Analyzer<'_, '_> {
     ) -> Option<()> {
         self.iterator_pattern(
             source,
-            pattern.elements.iter(),
+            pattern
+                .elements
+                .iter()
+                .map(ArrayPatternElement::as_binding_pattern),
             environment,
             |analyzer, element, path| {
                 let mut next = Vec::new();

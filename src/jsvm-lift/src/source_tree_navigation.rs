@@ -13,7 +13,7 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, BinaryExpression, CallExpression,
     ConditionalExpression, Expression, Function, LogicalExpression, SequenceExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_codegen::Codegen;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
@@ -718,7 +718,10 @@ mod tests {
             .map(|index| format!("obj.member{index}={index}"))
             .collect::<Vec<_>>()
             .join(",");
-        let source=format!("function f(obj,flag){{root=(obj['a|b'] ||= (obj.value = {0}x{0}, {effects}),flag || (obj.last = 7));}}",char::from(96));
+        let source = format!(
+            "function f(obj,flag){{root=(obj['a|b'] ||= (obj.value = {0}x{0}, {effects}),flag || (obj.last = 7));}}",
+            char::from(96)
+        );
         let view = helper_navigation(&source, "helpers/f (draft)#.js").unwrap_or_default();
         let outline = view.assignment_outline_markdown.unwrap_or_default();
         assert!(outline.contains(r"obj\['a\|b'\] \|\|="), "{outline}");

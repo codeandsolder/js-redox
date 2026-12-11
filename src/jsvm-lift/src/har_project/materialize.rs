@@ -10,7 +10,7 @@ use super::{HarProjectOptions, HarProjectSummary};
 use crate::{
     archive_storage::ResourceStore,
     browser_decode::decode_html,
-    capture_project::{write_manifest, CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA},
+    capture_project::{CaptureManifest, CaptureSource, MANIFEST_NAME, SCHEMA, write_manifest},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -285,10 +285,11 @@ impl EntryMaterializer<'_, '_> {
                     .entry("resources_content_reclassified".into())
                     .or_insert(0) += 1;
             }
-            if kind == "javascript" && availability.body_complete {
-                if let Ok(source) = std::str::from_utf8(&body) {
-                    references.extend(source_refs(source, &entry.request.url));
-                }
+            if kind == "javascript"
+                && availability.body_complete
+                && let Ok(source) = std::str::from_utf8(&body)
+            {
+                references.extend(source_refs(source, &entry.request.url));
             }
             let desired =
                 output_path_for(&entry.request.url, &kind, &entry.response.content.mime_type);

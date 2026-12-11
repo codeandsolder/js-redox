@@ -1,7 +1,7 @@
 //! Ordered statement evaluation with explicit normal and abrupt completions.
 use super::{
-    flow::{CompletionValue, Flow, Transfer},
     Analyzer, Environment,
+    flow::{CompletionValue, Flow, Transfer},
 };
 use oxc_ast::ast::{
     BlockStatement, Declaration, Expression, ForStatementLeft, IfStatement, Statement,
@@ -103,15 +103,16 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(Flow::no_paths());
         }
-        let mut flow = if let Some(value) = &test.fact {
-            if value.truthy() {
+        let mut flow = if let Some(truthy) = test.fact.as_ref().and_then(super::Fact::truthy) {
+            if truthy {
                 self.statement(&branch.consequent, environment)?
             } else {
                 self.alternate(branch, environment)?
             }
         } else {
-            let mut other = environment.clone();
             let first_new = self.next_identity;
+            let (mut other, _) =
+                self.split_expression_logical(&branch.test, test.fact.as_ref(), "&&", environment)?;
             let previous_floor = environment.protect_before(first_new);
             other.protect_before(first_new);
             let left = self.statement(&branch.consequent, environment);
@@ -337,15 +338,20 @@ impl Analyzer<'_, '_> {
                 if !environment.reachable() {
                     return Some(Flow::no_paths());
                 }
-                if let Some(value) = test.fact {
-                    let selected = if value.truthy() {
+                if let Some(truthy) = test.fact.as_ref().and_then(super::Fact::truthy) {
+                    let selected = if truthy {
                         &branch.consequent
                     } else {
                         &branch.alternate
                     };
                     return self.expression_transfer(selected, kind, environment);
                 }
-                let mut other = environment.clone();
+                let (mut other, _) = self.split_expression_logical(
+                    &branch.test,
+                    test.fact.as_ref(),
+                    "&&",
+                    environment,
+                )?;
                 let mut flow =
                     self.expression_transfer(&branch.consequent, kind.clone(), environment)?;
                 let alternate = self.expression_transfer(&branch.alternate, kind, &mut other)?;
@@ -373,16 +379,22 @@ impl Analyzer<'_, '_> {
                     .and_then(|fact| Self::logical_decision(logical.operator.as_str(), fact));
                 match decision {
                     Some(true) => self.expression_transfer(&logical.right, kind, environment),
-                    Some(false) => Some(Flow::abrupt(
+                    Some(false) => Some(self.terminal_flow(
                         kind,
                         CompletionValue::value(left.fact),
                         environment,
                     )),
                     None => {
-                        let mut flow = Flow::abrupt(
-                            kind.clone(),
-                            CompletionValue::value(left.fact),
+                        let (skipped, bypass) = self.split_expression_logical(
+                            &logical.left,
+                            left.fact.as_ref(),
+                            logical.operator.as_str(),
                             environment,
+                        )?;
+                        let mut flow = self.terminal_flow(
+                            kind.clone(),
+                            CompletionValue::value(bypass),
+                            &skipped,
                         );
                         let right = self.expression_transfer(&logical.right, kind, environment)?;
                         self.heap_result(flow.merge_abrupt(right, self.budget))?;
@@ -395,11 +407,7 @@ impl Analyzer<'_, '_> {
                 if !environment.reachable() {
                     return Some(Flow::no_paths());
                 }
-                Some(Flow::abrupt(
-                    kind,
-                    CompletionValue::value(value),
-                    environment,
-                ))
+                Some(self.terminal_flow(kind, CompletionValue::value(value), environment))
             }
         }
     }
@@ -430,7 +438,7 @@ impl Analyzer<'_, '_> {
             | Statement::DoWhileStatement(_)
             | Statement::ForInStatement(_)
             | Statement::ForOfStatement(_) => {
-                return self.bounded_loop(statement, &[], environment)
+                return self.bounded_loop(statement, &[], environment);
             }
             Statement::IfStatement(branch) => return self.if_statement(branch, environment),
             Statement::SwitchStatement(switch) => {
@@ -440,7 +448,7 @@ impl Analyzer<'_, '_> {
                 );
             }
             Statement::LabeledStatement(_) => {
-                return self.labelled_statement(statement, environment)
+                return self.labelled_statement(statement, environment);
             }
             Statement::TryStatement(try_statement) => {
                 return Some(
@@ -452,7 +460,7 @@ impl Analyzer<'_, '_> {
                 return if let Some(argument) = &ret.argument {
                     self.expression_transfer(argument, Transfer::Return, environment)
                 } else {
-                    Some(Flow::abrupt(
+                    Some(self.terminal_flow(
                         Transfer::Return,
                         CompletionValue::undefined(),
                         environment,
@@ -460,7 +468,7 @@ impl Analyzer<'_, '_> {
                 };
             }
             Statement::ThrowStatement(throw) => {
-                return self.expression_transfer(&throw.argument, Transfer::Throw, environment)
+                return self.expression_transfer(&throw.argument, Transfer::Throw, environment);
             }
             Statement::BreakStatement(jump) => {
                 let label = jump.label.as_ref().map(|label| label.name.to_string());

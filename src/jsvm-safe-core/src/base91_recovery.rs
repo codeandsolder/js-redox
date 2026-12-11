@@ -1,34 +1,34 @@
-use crate::rewrite::{apply, Counts, Replacement};
-use crate::string_exposure::static_string_exposure_pass;
-use crate::value_eval::{string_literal_value, Value};
-use crate::{
-    array_element, decode_base91_ascii, parse_as, source_type_candidates,
-    statically_resolved_symbol, SafeSourceMode,
+mod kernel;
+pub use kernel::{
+    EvidenceStrength as Base91EvidenceStrength, IndexEvidence as Base91IndexEvidence,
+    InputEvidence as Base91InputEvidence,
 };
-use oxc_allocator::Allocator;
-use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression};
-use oxc_ast_visit::{walk, Visit};
-use oxc_semantic::{Scoping, SemanticBuilder};
+
+use crate::base91::Base91Alphabet;
+use crate::binding_facts::BindingFacts;
+use crate::control_flow::collect_reference_spans;
+use crate::decoder::prove_returning_rotation;
+use crate::execution_regions::{
+    CompletionRegion, collect_completion_regions, collect_discarded_values,
+};
+use crate::iteration_history::{IterationCycle, RewriteCompletion, run_validated_rewrites};
+use crate::rewrite::{Counts, Replacement, prepare_validated};
+use crate::string_exposure::{
+    ArrayUseInventory, conditional_constant_tables, confined_array_read_values,
+    expose_static_strings_validated,
+};
+use crate::value_eval::{Value, string_literal_value};
+use crate::{array_element, statically_resolved_symbol};
+use oxc_ast::ast::{Argument, AssignmentTarget, Expression};
+use oxc_ast_visit::{Visit, walk};
+use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{SourceType, Span};
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
-use regex::{Captures, Regex};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+};
 use work_budget::{BudgetExceeded, WorkBudget};
-
-const IDENT: &str = r"[A-Za-z_$][A-Za-z0-9_$]*";
-const NUM: &str = r"(?:0[xX][0-9A-Fa-f]+|\d+)";
-const SIGNATURE: [&str; 10] = [
-    ".indexOf(",
-    ".push(",
-    "*91",
-    "&8191",
-    ">88?13:14",
-    "&255",
-    ">>=8",
-    "-=8",
-    "=-1",
-    ">-1",
-];
 
 #[derive(Debug, Clone)]
 pub struct Base91DecoderProof {
@@ -42,15 +42,36 @@ pub struct Base91DecoderProof {
     pub declaration_start: usize,
     pub replacements: usize,
     pub iteration: usize,
+    pub index_evidence: Base91IndexEvidence,
+    pub lookup_evidence: Base91EvidenceStrength,
+    pub final_emission_evidence: Base91EvidenceStrength,
+    pub input_evidence: Base91InputEvidence,
+    pub source_origin_evidence: Base91EvidenceStrength,
+    pub transform_argument_evidence: Base91IndexEvidence,
+    pub initialization_evidence: Base91EvidenceStrength,
+}
+
+/// Per-pass accounting: preflight-skipped passes cannot claim rewrites.
+#[derive(Debug, Clone)]
+pub enum Base91IterationAnalysis {
+    PreflightSkipped,
+    Analyzed(BTreeMap<String, usize>),
 }
 
 #[derive(Debug, Clone)]
 pub struct Base91Iteration {
     pub iteration: usize,
-    pub preflight_skipped: bool,
-    pub decoder_calls: usize,
-    pub immutable_string_table_replacements: usize,
-    pub literal_concat_folds: usize,
+    pub analysis: Base91IterationAnalysis,
+}
+
+/// Convergence of the Base91 pipeline, including its nested exposure run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base91Completion {
+    Rewrite(RewriteCompletion),
+    ExposureCycle {
+        outer_iteration: usize,
+        cycle: IterationCycle,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -58,8 +79,8 @@ pub struct Base91RecoveryResult {
     pub source: String,
     pub decoders: Vec<Base91DecoderProof>,
     pub iterations: Vec<Base91Iteration>,
-    pub replacements: usize,
     pub transforms: BTreeMap<String, usize>,
+    pub completion: Base91Completion,
 }
 
 fn owning_function_scope(scoping: &Scoping, mut scope: ScopeId) -> ScopeId {
@@ -84,14 +105,17 @@ fn scope_is_descendant_of(scoping: &Scoping, scope: ScopeId, ancestor: ScopeId) 
 struct FunctionInfo {
     symbol: SymbolId,
     name: String,
-    params: Vec<String>,
     span: Span,
     owner_scope: ScopeId,
     body_scope: ScopeId,
+    first_argument: Option<kernel::FirstArgument>,
+    ordinary_callable: bool,
 }
 
 struct FunctionCollector<'s> {
     scoping: &'s Scoping,
+    facts: &'s BindingFacts,
+    rotation_helpers: HashSet<SymbolId>,
     functions: Vec<FunctionInfo>,
     scope_spans: HashMap<ScopeId, Span>,
 }
@@ -104,29 +128,26 @@ impl<'a> Visit<'a> for FunctionCollector<'_> {
     ) {
         if let Some(body_scope) = function.scope_id.get() {
             self.scope_spans.insert(body_scope, function.span);
-            if let Some(id) = &function.id {
-                if let Some(symbol) = id.symbol_id.get() {
-                    let params = function
-                        .params
-                        .items
-                        .iter()
-                        .filter_map(|param| match &param.pattern {
-                            BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
-                            _ => None,
-                        })
-                        .collect();
-                    self.functions.push(FunctionInfo {
-                        symbol,
-                        name: id.name.to_string(),
-                        params,
-                        span: function.span,
-                        owner_scope: owning_function_scope(
-                            self.scoping,
-                            self.scoping.symbol_scope_id(symbol),
-                        ),
-                        body_scope,
-                    });
+            if let Some(id) = &function.id
+                && let Some(symbol) = id.symbol_id.get()
+            {
+                if prove_returning_rotation(function, self.scoping, self.facts).is_some()
+                    && self.facts.binding_has_stable_value(self.scoping, symbol)
+                {
+                    self.rotation_helpers.insert(symbol);
                 }
+                self.functions.push(FunctionInfo {
+                    symbol,
+                    name: id.name.to_string(),
+                    span: function.span,
+                    owner_scope: owning_function_scope(
+                        self.scoping,
+                        self.scoping.symbol_scope_id(symbol),
+                    ),
+                    body_scope,
+                    first_argument: kernel::first_argument(function, self.scoping, self.facts),
+                    ordinary_callable: !function.r#async && !function.generator,
+                });
             }
         }
         walk::walk_function(self, function, flags);
@@ -150,16 +171,15 @@ struct FunctionCallCollector<'s> {
 
 impl<'a> Visit<'a> for FunctionCallCollector<'_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if let Expression::Identifier(callee) = &call.callee {
-            if let Some(reference) = callee.reference_id.get() {
-                if let Some(symbol) = statically_resolved_symbol(self.scoping, reference) {
-                    let caller = owning_function_scope(
-                        self.scoping,
-                        self.scoping.get_reference(reference).scope_id(),
-                    );
-                    self.calls.entry(caller).or_default().insert(symbol);
-                }
-            }
+        if let Expression::Identifier(callee) = &call.callee
+            && let Some(reference) = callee.reference_id.get()
+            && let Some(symbol) = statically_resolved_symbol(self.scoping, reference)
+        {
+            let caller = owning_function_scope(
+                self.scoping,
+                self.scoping.get_reference(reference).scope_id(),
+            );
+            self.calls.entry(caller).or_default().insert(symbol);
         }
         walk::walk_call_expression(self, call);
     }
@@ -168,17 +188,17 @@ impl<'a> Visit<'a> for FunctionCallCollector<'_> {
 fn reachable_nested_function_scopes(
     scoping: &Scoping,
     decoder: &FunctionInfo,
-    functions: &[FunctionInfo],
+    by_symbol: &HashMap<SymbolId, &FunctionInfo>,
     calls: &HashMap<ScopeId, HashSet<SymbolId>>,
-) -> HashSet<ScopeId> {
-    let by_symbol = functions
-        .iter()
-        .map(|function| (function.symbol, function))
-        .collect::<HashMap<_, _>>();
+    budget: &kernel::RecognitionBudget,
+) -> Option<HashSet<ScopeId>> {
     let mut reachable = HashSet::from([decoder.body_scope]);
     let mut pending = vec![decoder.body_scope];
     while let Some(caller) = pending.pop() {
         for symbol in calls.get(&caller).into_iter().flatten() {
+            if !budget.poll(1) {
+                return None;
+            }
             let Some(callee) = by_symbol.get(symbol).copied() else {
                 continue;
             };
@@ -193,7 +213,7 @@ fn reachable_nested_function_scopes(
             }
         }
     }
-    reachable
+    Some(reachable)
 }
 
 #[derive(Debug, Clone)]
@@ -203,13 +223,14 @@ struct ProviderTable {
     rotator_symbol: SymbolId,
     values: Vec<String>,
     rotation: usize,
-    assignment_start: usize,
-    assignment_end: usize,
+    assignment: Span,
+    assignment_reference: ReferenceId,
     owner_scope: ScopeId,
 }
 
 struct ProviderCollector<'s> {
     scoping: &'s Scoping,
+    facts: &'s BindingFacts,
     providers: Vec<ProviderTable>,
 }
 
@@ -222,141 +243,71 @@ fn argument_number(argument: &Argument<'_>) -> Option<f64> {
 
 impl<'a> Visit<'a> for ProviderCollector<'_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.as_str() == "=" {
-            if let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left {
-                if let Expression::CallExpression(call) = &assignment.right {
-                    if !call.optional && call.arguments.len() == 2 {
-                        if let Expression::Identifier(rotator) = &call.callee {
-                            if let Argument::ArrayExpression(array) = &call.arguments[0] {
-                                let provider_reference = target.reference_id.get();
-                                let provider_symbol = provider_reference.and_then(|reference| {
-                                    statically_resolved_symbol(self.scoping, reference)
-                                });
-                                let owner_scope = provider_reference.map(|reference| {
-                                    owning_function_scope(
-                                        self.scoping,
-                                        self.scoping.get_reference(reference).scope_id(),
-                                    )
-                                });
-                                let rotator_symbol =
-                                    rotator.reference_id.get().and_then(|reference| {
-                                        statically_resolved_symbol(self.scoping, reference)
-                                    });
-                                let values = array
-                                    .elements
-                                    .iter()
-                                    .map(array_element)
-                                    .map(|value| match value {
-                                        Some(Value::String(value)) => Some(value),
-                                        _ => None,
-                                    })
-                                    .collect::<Option<Vec<_>>>();
-                                let rotation = argument_number(&call.arguments[1])
-                                    .filter(|value| {
-                                        value.is_finite() && *value >= 0.0 && value.fract() == 0.0
-                                    })
-                                    .and_then(crate::exact_usize);
-                                if let (
-                                    Some(provider_symbol),
-                                    Some(rotator_symbol),
-                                    Some(values),
-                                    Some(rotation),
-                                    Some(owner_scope),
-                                ) = (
-                                    provider_symbol,
-                                    rotator_symbol,
-                                    values,
-                                    rotation,
-                                    owner_scope,
-                                ) {
-                                    if !values.is_empty() {
-                                        self.providers.push(ProviderTable {
-                                            provider: target.name.to_string(),
-                                            provider_symbol,
-                                            rotator_symbol,
-                                            rotation: rotation % values.len(),
-                                            values,
-                                            assignment_start: assignment.span.start as usize,
-                                            assignment_end: assignment.span.end as usize,
-                                            owner_scope,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if assignment.operator.as_str() == "="
+            && let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left
+            && let Expression::CallExpression(call) = &assignment.right
+            && !call.optional
+            && call.arguments.len() == 2
+            && let Expression::Identifier(rotator) = &call.callee
+            && let Argument::ArrayExpression(array) = &call.arguments[0]
+        {
+            let provider_reference = target.reference_id.get();
+            let provider_symbol = provider_reference.and_then(|reference| {
+                self.facts
+                    .fixed_assignment_reference(self.scoping, reference)
+            });
+            let owner_scope = provider_reference.map(|reference| {
+                owning_function_scope(
+                    self.scoping,
+                    self.scoping.get_reference(reference).scope_id(),
+                )
+            });
+            let rotator_symbol = rotator
+                .reference_id
+                .get()
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            let values = array
+                .elements
+                .iter()
+                .map(array_element)
+                .map(|value| match value {
+                    Some(Value::String(value)) => Some(value),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            let rotation = argument_number(&call.arguments[1])
+                .filter(|value| (0.0..=9_007_199_254_740_992.0).contains(value))
+                .and_then(crate::exact_usize);
+            if let (
+                Some(provider_symbol),
+                Some(assignment_reference),
+                Some(rotator_symbol),
+                Some(values),
+                Some(rotation),
+                Some(owner_scope),
+            ) = (
+                provider_symbol,
+                provider_reference,
+                rotator_symbol,
+                values,
+                rotation,
+                owner_scope,
+            ) && !values.is_empty()
+            {
+                self.providers.push(ProviderTable {
+                    provider: target.name.to_string(),
+                    provider_symbol,
+                    rotator_symbol,
+                    rotation: rotation % values.len(),
+                    values,
+                    assignment: assignment.span,
+                    assignment_reference,
+                    owner_scope,
+                });
             }
         }
         walk::walk_assignment_expression(self, assignment);
     }
-}
-
-#[derive(Default)]
-struct SimpleArrayCollector {
-    arrays: HashMap<String, Vec<Value>>,
-    by_symbol: HashMap<SymbolId, Vec<Value>>,
-}
-
-impl<'a> Visit<'a> for SimpleArrayCollector {
-    fn visit_variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'a>) {
-        for item in &declaration.declarations {
-            let BindingPattern::BindingIdentifier(id) = &item.id else {
-                continue;
-            };
-            let Some(Expression::ArrayExpression(array)) = &item.init else {
-                continue;
-            };
-            let Some(values) = array
-                .elements
-                .iter()
-                .map(array_element)
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            if !values.is_empty() {
-                if let Some(symbol) = id.symbol_id.get() {
-                    self.by_symbol.insert(symbol, values.clone());
-                }
-                self.arrays.insert(id.name.to_string(), values);
-            }
-        }
-        walk::walk_variable_declaration(self, declaration);
-    }
-}
-
-fn parse_semantically_allow_with(source: &str, mode: SafeSourceMode) -> Option<SourceType> {
-    for source_type in source_type_candidates(mode).into_iter().flatten() {
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, source, source_type) else {
-            continue;
-        };
-        let semantic = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if semantic.diagnostics.is_empty() {
-            return Some(program.source_type);
-        }
-    }
-    None
-}
-
-fn fragment(source: &str, span: Span) -> &str {
-    source
-        .get(span.start as usize..(span.end as usize).min(source.len()))
-        .unwrap_or_default()
-}
-
-fn function_body<'a>(source: &'a str, function: &FunctionInfo) -> &'a str {
-    let text = fragment(source, function.span);
-    let Some(start) = text.find('{') else {
-        return text;
-    };
-    let Some(end) = text.rfind('}') else {
-        return text;
-    };
-    text.get(start + 1..end).unwrap_or(text)
 }
 
 fn function_scope_span(
@@ -373,261 +324,17 @@ fn function_scope_span(
         .map(|span| (span.start as usize, span.end as usize))
 }
 
-fn rotator_matches(source: &str, function: &FunctionInfo) -> bool {
-    let [array, count, ..] = function.params.as_slice() else {
-        return false;
-    };
-    let compact = function_body(source, function)
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect::<String>();
-    compact.contains(&format!("{array}.push({array}.shift())"))
-        && compact.contains(&format!("return{array}"))
-        && compact.contains(&format!("<{count}"))
-}
-
-fn parse_number(text: &str) -> Option<i64> {
-    let text = text.trim();
-    text.strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .map_or_else(
-            || text.parse().ok(),
-            |value| i64::from_str_radix(value, 16).ok(),
-        )
-}
-
-fn value_text(value: &Value) -> Option<String> {
-    value.render()
-}
-
-fn substitute_simple_array_literals(text: &str, arrays: &HashMap<String, Vec<Value>>) -> String {
-    let mut out = text.to_string();
-    for (name, values) in arrays {
-        let Ok(pattern) = Regex::new(&format!(r"\b{}\s*\[\s*({NUM})\s*\]", regex::escape(name)))
-        else {
-            continue;
-        };
-        out = pattern
-            .replace_all(&out, |captures: &Captures<'_>| {
-                let Some(index) = captures
-                    .get(1)
-                    .and_then(|value| parse_number(value.as_str()))
-                else {
-                    return captures[0].to_string();
-                };
-                let Ok(index) = usize::try_from(index) else {
-                    return captures[0].to_string();
-                };
-                values
-                    .get(index)
-                    .and_then(value_text)
-                    .unwrap_or_else(|| captures[0].to_string())
-            })
-            .into_owned();
-    }
-    out
-}
-
-fn base91_signature_matches(text: &str) -> bool {
-    let compact = text
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect::<String>();
-    SIGNATURE.iter().all(|fragment| compact.contains(fragment))
-}
-
-fn normalize_affine_signs(text: &str) -> String {
-    let plus_minus = Regex::new(&format!(r"\+\s*-\s*({NUM})")).ok();
-    let minus_minus = Regex::new(&format!(r"-\s*-\s*({NUM})")).ok();
-    let out = plus_minus.as_ref().map_or_else(
-        || text.to_string(),
-        |re| re.replace_all(text, "-$1").into_owned(),
-    );
-    minus_minus.as_ref().map_or_else(
-        || out.clone(),
-        |re| re.replace_all(&out, "+$1").into_owned(),
-    )
-}
-
-fn parse_affine_ref(text: &str) -> Option<(String, String, i64)> {
-    let pattern = Regex::new(&format!(
-        r"^\s*({IDENT})\s*\[\s*({IDENT})\s*(?:([+-])\s*({NUM}))?\s*\]\s*$"
-    ))
-    .ok()?;
-    let captures = pattern.captures(text)?;
-    let mut offset = captures
-        .get(4)
-        .and_then(|value| parse_number(value.as_str()))
-        .unwrap_or(0);
-    if captures.get(3).is_some_and(|value| value.as_str() == "-") {
-        offset = -offset;
-    }
-    Some((captures[1].to_string(), captures[2].to_string(), offset))
-}
-
-fn substitute_affine_array_state(
-    text: &str,
-    array_name: &str,
-    state_name: &str,
-    base: i64,
-    values: &[Value],
-) -> String {
-    let Ok(pattern) = Regex::new(&format!(
-        r"\b{}\s*\[\s*{}\s*(?:([+-])\s*({NUM}))?\s*\]",
-        regex::escape(array_name),
-        regex::escape(state_name),
-    )) else {
-        return text.to_string();
-    };
-    pattern
-        .replace_all(text, |captures: &Captures<'_>| {
-            let mut offset = captures
-                .get(2)
-                .and_then(|value| parse_number(value.as_str()))
-                .unwrap_or(0);
-            if captures.get(1).is_some_and(|value| value.as_str() == "-") {
-                offset = -offset;
-            }
-            let Some(index) = base
-                .checked_add(offset)
-                .and_then(|value| usize::try_from(value).ok())
-            else {
-                return captures[0].to_string();
-            };
-            values
-                .get(index)
-                .and_then(value_text)
-                .unwrap_or_else(|| captures[0].to_string())
-        })
-        .into_owned()
-}
-
-fn semantic_affine_base91_signature_matches(
-    text: &str,
-    arrays: &HashMap<String, Vec<Value>>,
-) -> bool {
-    let normalized = normalize_affine_signs(text);
-    let partial = substitute_simple_array_literals(&normalized, arrays);
-    let affine = format!(r"{IDENT}\s*\[\s*{IDENT}\s*(?:[+-]\s*{NUM})?\s*\]");
-    let mut constraints: HashMap<(String, String), HashSet<i64>> = HashMap::new();
-
-    let mut constrain = |reference: &str, expected: i64| -> bool {
-        let Some((array, state, offset)) = parse_affine_ref(reference) else {
-            return false;
-        };
-        let Some(values) = arrays.get(&array) else {
-            return false;
-        };
-        let candidates = values
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| {
-                let expected = u32::try_from(expected).ok().map(f64::from);
-                let matches = expected.is_some_and(|expected| {
-                    crate::numeric::js_number_equal(value.number(), expected)
-                });
-                matches
-                    .then(|| i64::try_from(index).ok()?.checked_sub(offset))
-                    .flatten()
-            })
-            .collect::<HashSet<_>>();
-        if candidates.is_empty() {
-            return false;
-        }
-        let key = (array, state);
-        let entry = constraints.entry(key).or_insert_with(|| candidates.clone());
-        entry.retain(|candidate| candidates.contains(candidate));
-        !entry.is_empty()
-    };
-
-    if let Ok(pattern) = Regex::new(&format!(
-        r"&\s*({affine})\s*\)\s*>\s*88\s*\?\s*({affine})\s*:\s*14"
-    )) {
-        if let Some(captures) = pattern.captures(&partial) {
-            if !constrain(&captures[1], 8191) || !constrain(&captures[2], 13) {
-                return false;
-            }
-        }
-    }
-    if let Ok(pattern) = Regex::new(&format!(r"\.push\s*\([^()]*&\s*({affine})\s*\)")) {
-        for captures in pattern.captures_iter(&partial) {
-            if !constrain(&captures[1], 255) {
-                return false;
-            }
-        }
-    }
-    if let Ok(pattern) = Regex::new(&format!(r">>=\s*({affine})")) {
-        for captures in pattern.captures_iter(&partial) {
-            if !constrain(&captures[1], 8) {
-                return false;
-            }
-        }
-    }
-    if let Ok(pattern) = Regex::new(&format!(r"while\s*\([^)]*>\s*({affine})\s*\)")) {
-        for captures in pattern.captures_iter(&partial) {
-            if !constrain(&captures[1], 7) {
-                return false;
-            }
-        }
-    }
-    if constraints.is_empty() || constraints.values().any(|values| values.len() != 1) {
-        return false;
-    }
-    let mut resolved = normalized;
-    for ((array, state), candidates) in constraints {
-        let Some(base) = candidates.iter().next().copied() else {
-            return false;
-        };
-        let Some(values) = arrays.get(&array) else {
-            return false;
-        };
-        resolved = substitute_affine_array_state(&resolved, &array, &state, base, values);
-    }
-    base91_signature_matches(&substitute_simple_array_literals(&resolved, arrays))
-}
-
-fn affine_base91_signature_matches(body: &str, arrays: &HashMap<String, Vec<Value>>) -> bool {
-    let Some(index_of) = body.find(".indexOf") else {
-        return false;
-    };
-    let start = index_of.saturating_sub(900);
-    let end = (index_of + 1800).min(body.len());
-    let Some(window) = body.get(start..end) else {
-        return false;
-    };
-    semantic_affine_base91_signature_matches(window, arrays)
-}
-
-fn looks_like_base91_decoder(
-    body: &str,
-    alphabet: &str,
-    arrays: &HashMap<String, Vec<Value>>,
-) -> bool {
-    if alphabet.chars().count() != 91 || alphabet.chars().collect::<HashSet<_>>().len() != 91 {
-        return false;
-    }
-    let resolved = substitute_simple_array_literals(body, arrays);
-    base91_signature_matches(&resolved) || affine_base91_signature_matches(body, arrays)
-}
-
-#[derive(Debug, Clone)]
-struct StringValue {
-    span: Span,
-    value: String,
-}
-
 #[derive(Default)]
-struct StringValueCollector {
-    values: Vec<StringValue>,
+struct AlphabetPreflight {
+    found: bool,
 }
 
-impl<'a> Visit<'a> for StringValueCollector {
+impl<'a> Visit<'a> for AlphabetPreflight {
     fn visit_string_literal(&mut self, literal: &oxc_ast::ast::StringLiteral<'a>) {
-        if let Some(value) = string_literal_value(literal) {
-            self.values.push(StringValue {
-                span: literal.span,
-                value,
-            });
+        if !self.found
+            && let Some(value) = string_literal_value(literal)
+        {
+            self.found = Base91Alphabet::parse(&value).is_some();
         }
     }
 }
@@ -635,80 +342,170 @@ impl<'a> Visit<'a> for StringValueCollector {
 #[derive(Debug, Clone, Copy)]
 struct WrapperLink {
     scope: ScopeId,
-    provider_symbol: SymbolId,
+    provider_symbol: Option<SymbolId>,
     transform_symbol: SymbolId,
+    index: Option<kernel::IndexOrigin>,
 }
 
 struct WrapperLinkCollector<'s> {
     scoping: &'s Scoping,
+    origins: &'s kernel::ArgumentOrigins<'s>,
     links: Vec<WrapperLink>,
+}
+
+impl WrapperLinkCollector<'_> {
+    fn record_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>) {
+        let Expression::Identifier(transform) = call.callee.without_parentheses() else {
+            return;
+        };
+        let Some(reference) = transform.reference_id.get() else {
+            return;
+        };
+        let info = self.scoping.get_reference(reference);
+        let Some(transform_symbol) = info.symbol_id() else {
+            return;
+        };
+        let mut link = WrapperLink {
+            scope: info.scope_id(),
+            transform_symbol,
+            provider_symbol: None,
+            index: None,
+        };
+        if !call.optional
+            && statically_resolved_symbol(self.scoping, reference) == Some(transform_symbol)
+            && let [argument] = call.arguments.as_slice()
+            && let Some(argument) = argument.as_expression()
+            && let Expression::ComputedMemberExpression(member) = argument.without_parentheses()
+            && !member.optional
+            && let Expression::Identifier(provider) = member.object.without_parentheses()
+        {
+            link.provider_symbol = provider
+                .reference_id
+                .get()
+                .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
+            link.index = self.origins.candidate(&member.expression);
+        }
+        // Keep malformed or potentially intercepted calls too. Otherwise
+        // a second incompatible invocation silently disappears from the
+        // wrapper's purportedly unique transform association.
+        self.links.push(link);
+    }
 }
 
 impl<'a> Visit<'a> for WrapperLinkCollector<'_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if !call.optional && !call.arguments.is_empty() {
-            if let Expression::Identifier(transform) = &call.callee {
-                if let Some(Argument::ComputedMemberExpression(member)) = call.arguments.first() {
-                    if !member.optional {
-                        if let Expression::Identifier(provider) = &member.object {
-                            let transform_reference = transform.reference_id.get();
-                            let transform_symbol = transform_reference.and_then(|reference| {
-                                statically_resolved_symbol(self.scoping, reference)
-                            });
-                            let scope = transform_reference
-                                .map(|reference| self.scoping.get_reference(reference).scope_id());
-                            let provider_symbol =
-                                provider.reference_id.get().and_then(|reference| {
-                                    statically_resolved_symbol(self.scoping, reference)
-                                });
-                            if let (Some(transform_symbol), Some(provider_symbol), Some(scope)) =
-                                (transform_symbol, provider_symbol, scope)
-                            {
-                                self.links.push(WrapperLink {
-                                    scope,
-                                    provider_symbol,
-                                    transform_symbol,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.record_call(call);
         walk::walk_call_expression(self, call);
     }
+}
+
+fn index_wrapper_links(
+    program: &oxc_ast::ast::Program<'_>,
+    scoping: &Scoping,
+    origins: &kernel::ArgumentOrigins<'_>,
+    budget: &kernel::RecognitionBudget,
+) -> Result<HashMap<ScopeId, Vec<WrapperLink>>, BudgetExceeded> {
+    let mut wrapper_collector = WrapperLinkCollector {
+        scoping,
+        origins,
+        links: Vec::new(),
+    };
+    wrapper_collector.visit_program(program);
+    budget.finish()?;
+    let mut wrapper_links = HashMap::<_, Vec<_>>::new();
+    for link in wrapper_collector.links {
+        if !budget.poll(1) {
+            break;
+        }
+        wrapper_links
+            .entry(owning_function_scope(scoping, link.scope))
+            .or_default()
+            .push(link);
+    }
+    budget.finish()?;
+    Ok(wrapper_links)
 }
 
 #[derive(Debug, Clone)]
 struct DecoderCandidate {
     decoder: String,
     decoder_symbol: SymbolId,
-    provider: ProviderTable,
+    provider: Rc<ProviderTable>,
+    initialized: CompletionRegion,
     transform: String,
-    alphabet: String,
+    alphabet: Base91Alphabet,
     declaration_start: usize,
     scope_start: usize,
     scope_end: usize,
+    index_evidence: kernel::IndexEvidence,
+    lookup_evidence: kernel::EvidenceStrength,
+    final_emission_evidence: kernel::EvidenceStrength,
+    input_evidence: kernel::InputEvidence,
+    source_origin_evidence: kernel::EvidenceStrength,
+    transform_argument_evidence: kernel::IndexEvidence,
+    initialization_evidence: kernel::EvidenceStrength,
 }
 
 struct DecoderDiscoveryContext<'a> {
     source: &'a str,
     scoping: &'a Scoping,
+    facts: &'a BindingFacts,
     scope_spans: &'a HashMap<ScopeId, Span>,
     functions: &'a [FunctionInfo],
+    functions_by_symbol: &'a HashMap<SymbolId, &'a FunctionInfo>,
+    rotation_helpers: &'a HashSet<SymbolId>,
     calls: &'a HashMap<ScopeId, HashSet<SymbolId>>,
-    wrapper_links: &'a [WrapperLink],
-    string_values: &'a [StringValue],
-    arrays: &'a HashMap<String, Vec<Value>>,
+    wrapper_links: &'a HashMap<ScopeId, Vec<WrapperLink>>,
+    recognition: &'a kernel::Recognition,
+    origins: &'a kernel::ArgumentOrigins<'a>,
+    budget: &'a kernel::RecognitionBudget,
 }
 
-/// Keep attribution to a provider guarded by the original declaration
-/// ordering, lexical scope, and exact reachable transform symbol.
+type InitializedProviders = HashMap<SymbolId, (Rc<ProviderTable>, CompletionRegion)>;
+
+/// Associate a confined provider with a lexical decoder and its reachable transform.
 fn discover_decoder_candidate(
     context: &DecoderDiscoveryContext<'_>,
-    provider: &ProviderTable,
+    providers: &InitializedProviders,
     decoder: &FunctionInfo,
 ) -> Option<DecoderCandidate> {
+    if !context.recognition.wrappers.contains(&decoder.symbol)
+        || decoder.span.end.saturating_sub(decoder.span.start) > 4096
+        || !context
+            .facts
+            .binding_has_stable_value(context.scoping, decoder.symbol)
+    {
+        return None;
+    }
+    let first = decoder.first_argument?;
+    let implementation_scopes = reachable_nested_function_scopes(
+        context.scoping,
+        decoder,
+        context.functions_by_symbol,
+        context.calls,
+        context.budget,
+    )?;
+    let mut links = Vec::new();
+    for scope in implementation_scopes {
+        for link in context.wrapper_links.get(&scope).into_iter().flatten() {
+            if !context.budget.poll(1) {
+                return None;
+            }
+            if context
+                .recognition
+                .transforms
+                .contains_key(&link.transform_symbol)
+            {
+                links.push(link);
+            }
+        }
+    }
+    let mut links = links.into_iter();
+    let link = links.next()?;
+    let (provider, initialized) = providers.get(&link.provider_symbol?)?;
+    if !scope_is_descendant_of(context.scoping, decoder.owner_scope, provider.owner_scope) {
+        return None;
+    }
     let declaration_start = decoder.span.start as usize;
     let (scope_start, scope_end) = function_scope_span(
         context.scoping,
@@ -716,238 +513,305 @@ fn discover_decoder_candidate(
         decoder.owner_scope,
         context.source.len(),
     )?;
-    if decoder.owner_scope == provider.owner_scope {
-        // A same-scope helper must precede the table's initialization.
-        if declaration_start >= provider.assignment_start {
+    let transform_symbol = link.transform_symbol;
+    let mut index_evidence = context.origins.evidence(first, link.index?)?;
+    for link in links {
+        if link.provider_symbol != Some(provider.provider_symbol)
+            || link.transform_symbol != transform_symbol
+        {
             return None;
         }
-    } else if !scope_is_descendant_of(context.scoping, decoder.owner_scope, provider.owner_scope)
-        || scope_start <= provider.assignment_end
+        index_evidence = index_evidence.combine(context.origins.evidence(first, link.index?)?);
+    }
+    let transform_fn = *context.functions_by_symbol.get(&transform_symbol)?;
+    if !transform_fn.ordinary_callable
+        || transform_fn.span.start >= decoder.span.start
+        || transform_fn.owner_scope != decoder.owner_scope
+        || !context
+            .facts
+            .binding_has_stable_value(context.scoping, transform_fn.symbol)
     {
         return None;
     }
-    let body = function_body(context.source, decoder);
-    if body.len() > 4096 || !body.contains("typeof") || !body.contains("return") {
-        return None;
-    }
-    let implementation_scopes = reachable_nested_function_scopes(
-        context.scoping,
-        decoder,
-        context.functions,
-        context.calls,
-    );
-    let transforms = context
-        .wrapper_links
-        .iter()
-        .filter(|link| {
-            link.provider_symbol == provider.provider_symbol
-                && implementation_scopes
-                    .contains(&owning_function_scope(context.scoping, link.scope))
-        })
-        .map(|link| link.transform_symbol)
-        .collect::<HashSet<_>>();
-    if transforms.len() != 1 {
-        return None;
-    }
-    let transform_symbol = transforms.iter().next().copied()?;
-    let transform_fn = context.functions.iter().find(|function| {
-        function.symbol == transform_symbol
-            && function.span.start < decoder.span.start
-            && function.owner_scope == decoder.owner_scope
-    })?;
-    let transform_body = function_body(context.source, transform_fn);
-    let alphabet = context
-        .string_values
-        .iter()
-        .filter(|literal| {
-            transform_fn.span.start <= literal.span.start
-                && literal.span.end <= transform_fn.span.end
-        })
-        .map(|literal| literal.value.clone())
-        .find(|candidate| looks_like_base91_decoder(transform_body, candidate, context.arrays))?;
-    let mut rotated = provider.clone();
-    rotated.values.rotate_left(rotated.rotation);
+    let evidence = context.recognition.transforms.get(&transform_fn.symbol)?;
+    let lookup_evidence = evidence.lookup;
+    let alphabet = Base91Alphabet::parse(&evidence.alphabet)?;
     Some(DecoderCandidate {
         decoder: decoder.name.clone(),
         decoder_symbol: decoder.symbol,
-        provider: rotated,
+        provider: Rc::clone(provider),
+        initialized: *initialized,
         transform: transform_fn.name.clone(),
         alphabet,
         declaration_start,
         scope_start,
         scope_end,
+        index_evidence,
+        lookup_evidence,
+        final_emission_evidence: evidence.final_emission,
+        input_evidence: evidence.input,
+        source_origin_evidence: evidence.source_origin,
+        transform_argument_evidence: evidence.transform_argument,
+        initialization_evidence: evidence.initialization,
     })
+}
+
+fn initialized_providers(
+    context: &DecoderDiscoveryContext<'_>,
+    providers: Vec<ProviderTable>,
+    completion_regions: &HashMap<Span, CompletionRegion>,
+    array_uses: &ArrayUseInventory,
+) -> InitializedProviders {
+    let mut initialized_providers = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for mut provider in providers {
+        if !context.budget.poll(1) {
+            break;
+        }
+        let Some(&initialized) = completion_regions.get(&provider.assignment) else {
+            continue;
+        };
+        if !context.rotation_helpers.contains(&provider.rotator_symbol)
+            || !array_uses.confines_rotated_provider(
+                context.scoping,
+                context.facts,
+                provider.provider_symbol,
+                provider.assignment_reference,
+            )
+        {
+            continue;
+        }
+        let symbol = provider.provider_symbol;
+        if ambiguous.contains(&symbol) {
+            continue;
+        }
+        if initialized_providers.remove(&symbol).is_some() {
+            ambiguous.insert(symbol);
+            continue;
+        }
+        if !context
+            .budget
+            .poll(u64::try_from(provider.values.len()).unwrap_or(u64::MAX))
+        {
+            break;
+        }
+        provider.values.rotate_left(provider.rotation);
+        initialized_providers.insert(symbol, (Rc::new(provider), initialized));
+    }
+    initialized_providers
 }
 
 fn discover_decoders(
     context: &DecoderDiscoveryContext<'_>,
-    providers: &[ProviderTable],
+    providers: Vec<ProviderTable>,
+    completion_regions: &HashMap<Span, CompletionRegion>,
+    array_uses: &ArrayUseInventory,
 ) -> Vec<DecoderCandidate> {
+    let providers = initialized_providers(context, providers, completion_regions, array_uses);
     let mut out = Vec::new();
-    for provider in providers {
-        let Some(_rotator) = context.functions.iter().find(|function| {
-            function.symbol == provider.rotator_symbol && rotator_matches(context.source, function)
-        }) else {
-            continue;
-        };
-        out.extend(
-            context
-                .functions
-                .iter()
-                .filter_map(|decoder| discover_decoder_candidate(context, provider, decoder)),
-        );
+    if providers.is_empty() {
+        return out;
     }
-    out.sort_by_key(|decoder| {
-        (
-            decoder.declaration_start,
-            decoder.scope_start,
-            decoder.decoder.clone(),
-        )
-    });
-    out.dedup_by(|left, right| {
-        left.declaration_start == right.declaration_start
-            && left.scope_start == right.scope_start
-            && left.decoder_symbol == right.decoder_symbol
-            && left.provider.provider_symbol == right.provider.provider_symbol
-    });
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for decoder in context.functions {
+        if !context.budget.poll(1) {
+            break;
+        }
+        if let Some(candidate) = discover_decoder_candidate(context, &providers, decoder) {
+            if !seen.insert(candidate.decoder_symbol) {
+                ambiguous.insert(candidate.decoder_symbol);
+            }
+            out.push(candidate);
+        }
+    }
+    out.retain(|candidate| !ambiguous.contains(&candidate.decoder_symbol));
+    out.sort_by_key(|candidate| (candidate.declaration_start, candidate.scope_start));
     out
 }
 
 struct Base91CallCollector<'s, 'd> {
     scoping: &'s Scoping,
     decoders: &'d HashMap<SymbolId, &'d DecoderCandidate>,
-    arrays: &'d HashMap<SymbolId, Vec<Value>>,
+    array_reads: &'d HashMap<Span, Value>,
+    facts: &'d BindingFacts,
+    reference_spans: &'d HashMap<ReferenceId, Span>,
+    budget: &'d WorkBudget,
+    failure: Option<BudgetExceeded>,
     replacements: Vec<Replacement>,
-    counts: HashMap<SymbolId, usize>,
+    call_owners: HashMap<(usize, usize), SymbolId>,
+}
+
+// A numeric argument may combine literal computations and independently
+// established, initialized own-property reads. The resolver never treats an
+// array declaration as reaching data without its confinement proof.
+fn raw_argument(argument: &Argument<'_>, array_reads: &HashMap<Span, Value>) -> Option<usize> {
+    let Value::Number(raw) =
+        crate::value_eval::eval_with_resolver(argument.as_expression()?, &|expression| {
+            match expression {
+                Expression::ComputedMemberExpression(member) => {
+                    array_reads.get(&member.span).cloned()
+                }
+                _ => None,
+            }
+        })?
+    else {
+        return None;
+    };
+    crate::exact_usize(raw)
 }
 
 impl Base91CallCollector<'_, '_> {
-    fn raw_argument(&self, argument: &Argument<'_>) -> Option<usize> {
-        match argument {
-            Argument::NumericLiteral(value) => crate::exact_usize(value.value),
-            Argument::ComputedMemberExpression(member) if !member.optional => {
-                let Expression::Identifier(array) = &member.object else {
-                    return None;
-                };
-                let array_symbol = array
-                    .reference_id
-                    .get()
-                    .and_then(|reference| statically_resolved_symbol(self.scoping, reference))?;
-                let values = self.arrays.get(&array_symbol)?;
-                let index = crate::value_eval::eval(&member.expression)
-                    .map(|value| value.number())
-                    .and_then(crate::exact_usize)?;
-                values
-                    .get(index)
-                    .map(Value::number)
-                    .and_then(crate::exact_usize)
-            }
-            _ => None,
+    fn candidate(
+        &self,
+        call: &oxc_ast::ast::CallExpression<'_>,
+    ) -> Option<(&DecoderCandidate, ReferenceId, String)> {
+        if call.optional {
+            return None;
         }
+        let [argument] = call.arguments.as_slice() else {
+            return None;
+        };
+        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+            return None;
+        };
+        let reference = callee.reference_id.get()?;
+        let symbol = self.facts.resolved_symbol(self.scoping, reference)?;
+        let decoder = *self.decoders.get(&symbol)?;
+        let raw = raw_argument(argument, self.array_reads)?;
+        let encoded = decoder.provider.values.get(raw)?;
+        let plaintext = decoder.alphabet.decode_ascii(encoded)?;
+        let text = serde_json::to_string(&plaintext).ok()?;
+        Some((decoder, reference, text))
+    }
+
+    fn rewrite_call(
+        &mut self,
+        call: &oxc_ast::ast::CallExpression<'_>,
+    ) -> Result<bool, BudgetExceeded> {
+        self.budget.checkpoint()?;
+        let Some((decoder, reference, text)) = self.candidate(call) else {
+            return Ok(false);
+        };
+        let scope = self.scoping.get_reference(reference).scope_id();
+        if !self.facts.proves_execution_region_through_observations(
+            self.scoping,
+            self.reference_spans,
+            decoder.initialized.owner,
+            decoder.initialized.after,
+            (scope, call.span),
+            self.budget,
+        )? {
+            return Ok(false);
+        }
+        let symbol = decoder.decoder_symbol;
+        self.replacements.push(Replacement {
+            start: call.span.start as usize,
+            end: call.span.end as usize,
+            text,
+            kind: "base91_decoder_call",
+            arithmetic_state_proof: None,
+        });
+        self.call_owners
+            .insert((call.span.start as usize, call.span.end as usize), symbol);
+        Ok(true)
     }
 }
 
 impl<'a> Visit<'a> for Base91CallCollector<'_, '_> {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if !call.optional && call.arguments.len() == 1 && !call.arguments[0].is_spread() {
-            if let Expression::Identifier(callee) = &call.callee {
-                let decoder_symbol = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference| statically_resolved_symbol(self.scoping, reference));
-                if let Some(decoder) = decoder_symbol.and_then(|symbol| self.decoders.get(&symbol))
-                {
-                    if let Some(raw) = self.raw_argument(&call.arguments[0]) {
-                        if let Some(encoded) = decoder.provider.values.get(raw) {
-                            if let Some(decoded) = decode_base91_ascii(encoded, &decoder.alphabet) {
-                                if let Ok(text) = serde_json::to_string(&decoded) {
-                                    self.replacements.push(Replacement {
-                                        start: call.span.start as usize,
-                                        end: call.span.end as usize,
-                                        text,
-                                        kind: "base91_decoder_call",
-                                        arithmetic_state_proof: None,
-                                    });
-                                    *self.counts.entry(decoder.decoder_symbol).or_default() += 1;
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
+        if self.failure.is_some() {
+            return;
+        }
+        match self.rewrite_call(call) {
+            Ok(true) => {}
+            Ok(false) => walk::walk_call_expression(self, call),
+            Err(error) => self.failure = Some(error),
+        }
+    }
+}
+
+struct Base91IterationPlan {
+    decoders: Vec<DecoderCandidate>,
+    replacements: Vec<Replacement>,
+    call_owners: HashMap<(usize, usize), SymbolId>,
+}
+
+struct AppliedDecoderIteration {
+    source: String,
+    proofs: Vec<Base91DecoderProof>,
+    transforms: BTreeMap<String, usize>,
+}
+
+impl Base91IterationPlan {
+    fn apply(
+        self,
+        program: &oxc_ast::ast::Program<'_>,
+        iteration: usize,
+        budget: &WorkBudget,
+    ) -> Result<Option<AppliedDecoderIteration>, BudgetExceeded> {
+        let Some(transaction) = prepare_validated(program, self.replacements, budget)? else {
+            return Ok(None);
+        };
+        let mut committed_calls = HashMap::<SymbolId, usize>::new();
+        for edit in transaction.edits() {
+            if let Some(&symbol) = self.call_owners.get(&(edit.start, edit.end)) {
+                *committed_calls.entry(symbol).or_default() += 1;
             }
         }
-        walk::walk_call_expression(self, call);
-    }
-}
-
-type StaticExposure = (String, BTreeMap<String, usize>);
-
-fn expose_static_strings_allow_with(
-    source: &str,
-    source_type: SourceType,
-    budget: &WorkBudget,
-) -> Result<Option<StaticExposure>, BudgetExceeded> {
-    budget.checkpoint()?;
-    let mut current = source.to_string();
-    let mut total = BTreeMap::<String, usize>::new();
-    for iteration in 1..=8 {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &current, source_type) else {
-            return Ok(None);
-        };
+        let proofs = self
+            .decoders
+            .iter()
+            .filter_map(|decoder| {
+                let count = committed_calls
+                    .get(&decoder.decoder_symbol)
+                    .copied()
+                    .unwrap_or_default();
+                (count > 0 || iteration == 1).then(|| Base91DecoderProof {
+                    decoder: decoder.decoder.clone(),
+                    provider: decoder.provider.provider.clone(),
+                    transform: decoder.transform.clone(),
+                    rotation: decoder.provider.rotation,
+                    table_entries: decoder.provider.values.len(),
+                    scope_start: decoder.scope_start,
+                    scope_end: decoder.scope_end,
+                    declaration_start: decoder.declaration_start,
+                    replacements: count,
+                    iteration,
+                    index_evidence: decoder.index_evidence,
+                    lookup_evidence: decoder.lookup_evidence,
+                    final_emission_evidence: decoder.final_emission_evidence,
+                    input_evidence: decoder.input_evidence,
+                    source_origin_evidence: decoder.source_origin_evidence,
+                    transform_argument_evidence: decoder.transform_argument_evidence,
+                    initialization_evidence: decoder.initialization_evidence,
+                })
+            })
+            .collect();
         budget.checkpoint()?;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if !semantic_ret.diagnostics.is_empty() {
-            return Ok(None);
-        }
-        budget.checkpoint()?;
-        let replacements =
-            static_string_exposure_pass(&program, semantic_ret.semantic.scoping(), budget)?;
-        budget.checkpoint()?;
-        if replacements.is_empty() {
-            break;
-        }
         let mut counts = Counts::default();
-        let Some(next) = apply(
-            &program,
-            replacements,
-            &mut counts,
-            &mut Vec::new(),
-            iteration,
-            budget,
-        )?
-        else {
-            return Ok(None);
-        };
-        for (kind, count) in counts.into_inner() {
-            *total.entry(kind).or_default() += count;
-        }
-        if next == current {
-            break;
-        }
-        current = next;
+        let source = transaction.commit(&mut counts, &mut Vec::new(), iteration);
+        Ok(Some(AppliedDecoderIteration {
+            source,
+            proofs,
+            transforms: counts.into_inner(),
+        }))
     }
-    Ok(Some((current, total)))
 }
 
-/// # Errors
-/// Returns `BudgetExceeded` if the configured work budget is exhausted.
-/// Resolve the unique lexical decoder/provider association and only
-/// report callsite replacements for unambiguous symbol bindings.
+/// Collect callsite edits and their unique lexical decoder associations.
 fn base91_collect_iteration_proofs(
     source: &str,
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
-    strings: &StringValueCollector,
-    iteration: usize,
     budget: &WorkBudget,
-) -> Result<(Vec<Replacement>, Vec<Base91DecoderProof>), BudgetExceeded> {
+) -> Result<Base91IterationPlan, BudgetExceeded> {
+    let facts = BindingFacts::analyze(program, scoping);
+    budget.checkpoint()?;
     let mut function_collector = FunctionCollector {
         scoping,
+        facts: &facts,
+        rotation_helpers: HashSet::new(),
         functions: Vec::new(),
         scope_spans: HashMap::new(),
     };
@@ -960,206 +824,209 @@ fn base91_collect_iteration_proofs(
     call_collector.visit_program(program);
     let mut provider_collector = ProviderCollector {
         scoping,
+        facts: &facts,
         providers: Vec::new(),
     };
     provider_collector.visit_program(program);
     budget.checkpoint()?;
-    let mut array_collector = SimpleArrayCollector::default();
-    array_collector.visit_program(program);
-    let mut wrapper_collector = WrapperLinkCollector {
+    let arrays = conditional_constant_tables(program, scoping, &facts);
+    let recognition_budget = kernel::RecognitionBudget::new(budget);
+    let array_uses = ArrayUseInventory::collect(program);
+    let rest_symbols = function_collector
+        .functions
+        .iter()
+        .filter_map(|function| match function.first_argument {
+            Some(kernel::FirstArgument::Rest(symbol)) => Some(symbol),
+            _ => None,
+        })
+        .collect();
+    let origins = kernel::ArgumentOrigins::analyze(
+        program,
         scoping,
-        links: Vec::new(),
-    };
-    wrapper_collector.visit_program(program);
-    budget.checkpoint()?;
+        &facts,
+        &arrays,
+        &array_uses,
+        &rest_symbols,
+        &recognition_budget,
+    );
+    recognition_budget.finish()?;
+    let recognition = kernel::recognize(
+        program,
+        scoping,
+        &arrays,
+        &facts,
+        &origins,
+        &recognition_budget,
+    );
+    recognition_budget.finish()?;
+    let wrapper_links = index_wrapper_links(program, scoping, &origins, &recognition_budget)?;
+    let functions_by_symbol = function_collector
+        .functions
+        .iter()
+        .map(|function| (function.symbol, function))
+        .collect();
     let discovery = DecoderDiscoveryContext {
         source,
         scoping,
+        facts: &facts,
         scope_spans: &function_collector.scope_spans,
         functions: &function_collector.functions,
+        functions_by_symbol: &functions_by_symbol,
+        rotation_helpers: &function_collector.rotation_helpers,
         calls: &call_collector.calls,
-        wrapper_links: &wrapper_collector.links,
-        string_values: &strings.values,
-        arrays: &array_collector.arrays,
+        wrapper_links: &wrapper_links,
+        recognition: &recognition,
+        origins: &origins,
+        budget: &recognition_budget,
     };
-    let decoders = discover_decoders(&discovery, &provider_collector.providers);
-    budget.checkpoint()?;
-    let mut decoder_map = HashMap::new();
-    let mut ambiguous = HashSet::new();
-    for decoder in &decoders {
-        if decoder_map
-            .insert(decoder.decoder_symbol, decoder)
-            .is_some()
-        {
-            ambiguous.insert(decoder.decoder_symbol);
-        }
-    }
-    for symbol in ambiguous {
-        decoder_map.remove(&symbol);
-    }
+    let assignments = provider_collector
+        .providers
+        .iter()
+        .map(|provider| provider.assignment)
+        .collect();
+    let discarded = collect_discarded_values(program, scoping, &facts, &assignments);
+    let completion_regions = collect_completion_regions(program, &discarded);
+    let decoders = discover_decoders(
+        &discovery,
+        provider_collector.providers,
+        &completion_regions,
+        &array_uses,
+    );
+    recognition_budget.finish()?;
+    collect_decoder_rewrites(program, scoping, &facts, decoders, budget)
+}
+
+fn collect_decoder_rewrites(
+    program: &oxc_ast::ast::Program<'_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+    decoders: Vec<DecoderCandidate>,
+    budget: &WorkBudget,
+) -> Result<Base91IterationPlan, BudgetExceeded> {
+    let decoder_map: HashMap<_, _> = decoders
+        .iter()
+        .map(|decoder| (decoder.decoder_symbol, decoder))
+        .collect();
+    let array_reads = if decoder_map.is_empty() {
+        HashMap::new()
+    } else {
+        confined_array_read_values(program, scoping, facts, budget)?
+    };
+    let reference_spans = collect_reference_spans(program);
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
-        arrays: &array_collector.by_symbol,
+        array_reads: &array_reads,
+        facts,
+        reference_spans: &reference_spans,
+        budget,
+        failure: None,
         replacements: Vec::new(),
-        counts: HashMap::new(),
+        call_owners: HashMap::new(),
     };
     call_collector.visit_program(program);
+    if let Some(error) = call_collector.failure {
+        return Err(error);
+    }
     budget.checkpoint()?;
-    let mut iteration_proofs = Vec::new();
-    for decoder in &decoders {
-        let count = call_collector
-            .counts
-            .get(&decoder.decoder_symbol)
-            .copied()
-            .unwrap_or(0);
-        if count > 0 || iteration == 1 {
-            iteration_proofs.push(Base91DecoderProof {
-                decoder: decoder.decoder.clone(),
-                provider: decoder.provider.provider.clone(),
-                transform: decoder.transform.clone(),
-                rotation: decoder.provider.rotation,
-                table_entries: decoder.provider.values.len(),
-                scope_start: decoder.scope_start,
-                scope_end: decoder.scope_end,
-                declaration_start: decoder.declaration_start,
-                replacements: count,
-                iteration,
-            });
-        }
-    }
-    let replacements = call_collector.replacements;
-    Ok((replacements, iteration_proofs))
+    Ok(Base91IterationPlan {
+        replacements: call_collector.replacements,
+        call_owners: call_collector.call_owners,
+        decoders,
+    })
 }
 
-/// Sum exactly the static-table and concatenation transformations
-/// separately from the direct decoder calls while preserving count names.
-fn base91_record_exposure(
-    exposure: BTreeMap<String, usize>,
-    decoder_calls: usize,
-    transforms: &mut BTreeMap<String, usize>,
-) -> (usize, usize) {
-    let table_reads = exposure
-        .get("static_string_table_lookup")
-        .copied()
-        .unwrap_or(0);
-    let concat_folds = exposure.get("literal_string_concat").copied().unwrap_or(0);
-    for (kind, count) in exposure {
-        *transforms.entry(kind).or_default() += count;
-    }
-    if decoder_calls > 0 {
-        *transforms.entry("base91_decoder_call".into()).or_default() += decoder_calls;
-    }
-    (table_reads, concat_folds)
-}
-
-/// # Errors
-/// Returns `BudgetExceeded` when the configured bounded work budget is exhausted.
-pub fn recover_base91_strings_with_source_mode(
+/// Recover in the authoritative mode selected before either decoder stage.
+pub fn recover_base91_strings(
     source: &str,
     max_iterations: usize,
-    source_mode: SafeSourceMode,
+    source_type: SourceType,
     budget: &WorkBudget,
 ) -> Result<Option<Base91RecoveryResult>, BudgetExceeded> {
-    budget.checkpoint()?;
-    let Some(source_type) = parse_semantically_allow_with(source, source_mode) else {
-        return Ok(None);
-    };
-    budget.checkpoint()?;
-    let mut current = source.to_string();
     let mut proofs = Vec::new();
     let mut iterations = Vec::new();
-    let mut transforms = BTreeMap::<String, usize>::new();
-    let mut total_replacements = 0usize;
+    let mut exposure_cycle = None;
 
-    for iteration in 1..=max_iterations.min(4) {
-        budget.consume(1)?;
-        let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, &current, source_type) else {
-            return Ok(None);
-        };
-        budget.checkpoint()?;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&program);
-        if !semantic_ret.diagnostics.is_empty() {
-            return Ok(None);
-        }
-        budget.checkpoint()?;
-        let mut string_collector = StringValueCollector::default();
-        string_collector.visit_program(&program);
-        let preflight = string_collector.values.iter().any(|literal| {
-            literal.value.chars().count() == 91
-                && literal.value.chars().collect::<HashSet<_>>().len() == 91
-        });
-        if !preflight {
-            iterations.push(Base91Iteration {
-                iteration,
-                preflight_skipped: true,
-                decoder_calls: 0,
-                immutable_string_table_replacements: 0,
-                literal_concat_folds: 0,
-            });
-            break;
-        }
-        budget.checkpoint()?;
-        let (replacements, iteration_proofs) = base91_collect_iteration_proofs(
-            &current,
-            &program,
-            semantic_ret.semantic.scoping(),
-            &string_collector,
-            iteration,
-            budget,
-        )?;
-        let mut counts = Counts::default();
-        let next = if replacements.is_empty() {
-            current.clone()
-        } else {
-            let Some(next) = apply(
-                &program,
-                replacements,
-                &mut counts,
-                &mut Vec::new(),
-                iteration,
-                budget,
-            )?
+    let Some(run) = run_validated_rewrites(
+        source,
+        source_type,
+        max_iterations.min(4),
+        budget,
+        |program, scoping, iteration| {
+            let current = program.source_text;
+            let mut preflight = AlphabetPreflight::default();
+            preflight.visit_program(program);
+            if !preflight.found {
+                iterations.push(Base91Iteration {
+                    iteration,
+                    analysis: Base91IterationAnalysis::PreflightSkipped,
+                });
+                return Ok(Some(current.to_owned()));
+            }
+            budget.checkpoint()?;
+            let plan = base91_collect_iteration_proofs(current, program, scoping, budget)?;
+            let Some(AppliedDecoderIteration {
+                source: next,
+                proofs: iteration_proofs,
+                mut transforms,
+            }) = plan.apply(program, iteration, budget)?
             else {
                 return Ok(None);
             };
-            next
-        };
-        let decoder_calls = counts
-            .into_inner()
-            .get("base91_decoder_call")
-            .copied()
-            .unwrap_or(0);
-        let Some((next, exposure)) = expose_static_strings_allow_with(&next, source_type, budget)?
-        else {
-            return Ok(None);
-        };
-        let (table_reads, concat_folds) =
-            base91_record_exposure(exposure, decoder_calls, &mut transforms);
-        total_replacements += decoder_calls + table_reads + concat_folds;
-        proofs.extend(iteration_proofs);
-        iterations.push(Base91Iteration {
-            iteration,
-            preflight_skipped: false,
-            decoder_calls,
-            immutable_string_table_replacements: table_reads,
-            literal_concat_folds: concat_folds,
-        });
-        if next == current {
-            break;
-        }
-        current = next;
-    }
+            let Some(exposure) = expose_static_strings_validated(&next, source_type, 8, budget)?
+            else {
+                return Ok(None);
+            };
+            if let RewriteCompletion::Cycle(cycle) = exposure.completion {
+                // Do not publish counters from a cyclic nested pass as a
+                // successful fixed point of the outer pipeline.
+                exposure_cycle = Some(Base91Completion::ExposureCycle {
+                    outer_iteration: iteration,
+                    cycle,
+                });
+                return Ok(Some(current.to_owned()));
+            }
+            for (kind, count) in exposure.transforms {
+                *transforms.entry(kind).or_default() += count;
+            }
+            proofs.extend(iteration_proofs);
+            iterations.push(Base91Iteration {
+                iteration,
+                analysis: Base91IterationAnalysis::Analyzed(transforms),
+            });
+            Ok(Some(exposure.source))
+        },
+    )?
+    else {
+        return Ok(None);
+    };
 
+    let completion = exposure_cycle.unwrap_or(Base91Completion::Rewrite(run.completion));
+    // Never publish changes or associated proof counters from an oscillating
+    // stage, including a cycle of its nested string exposure pass.
+    let published = match &completion {
+        Base91Completion::Rewrite(RewriteCompletion::Cycle(_))
+        | Base91Completion::ExposureCycle { .. } => {
+            proofs.clear();
+            iterations.clear();
+            source.to_owned()
+        }
+        Base91Completion::Rewrite(_) => run.source,
+    };
+    let mut transforms = BTreeMap::new();
+    for row in &iterations {
+        if let Base91IterationAnalysis::Analyzed(counts) = &row.analysis {
+            for (kind, count) in counts {
+                *transforms.entry(kind.clone()).or_default() += count;
+            }
+        }
+    }
     Ok(Some(Base91RecoveryResult {
-        source: current,
+        source: published,
         decoders: proofs,
         iterations,
-        replacements: total_replacements,
         transforms,
+        completion,
     }))
 }
 
@@ -1167,26 +1034,1123 @@ pub fn recover_base91_strings_with_source_mode(
 mod tests {
     use super::*;
 
+    fn decoder_fixture(declarations: &str, initializers: &str, calls: &str) -> String {
+        let alphabet: String = ('!'..='~')
+            .filter(|&ch| !matches!(ch, '\'' | '\\' | '"'))
+            .collect();
+        let encoded = format!(
+            "'{}{}'",
+            alphabet.chars().nth(65).unwrap_or_default(),
+            alphabet.chars().next().unwrap_or_default()
+        );
+        format!(
+            r"
+            function rotate(a, n) {{
+                for (let i=0; i<n; i++) a.push(a.shift());
+                return a;
+            }}
+            function transform(s) {{
+                const alphabet = '{alphabet}';
+                let v=-1, b=0, n=0, out=[];
+                for (const ch of s) {{
+                    const c=alphabet.indexOf(ch);
+                    if (c<0) continue;
+                    if (v<0) v=c;
+                    else {{
+                        v+=c*91; b|=v<<n; n+=(v&8191)>88?13:14;
+                        while(n>7){{out.push(b&255); b>>=8; n-=8;}}
+                        v=-1;
+                    }}
+                }}
+                if(v>-1) out.push((b|v<<n)&255);
+                return String.fromCharCode(...out);
+            }}
+            let a,b,c;
+            {declarations}
+            {initializers}
+            {calls}
+        "
+        )
+        .replace("ENCODED", &encoded)
+    }
+
+    fn recover_fixture(source: &str) -> Result<Base91RecoveryResult, BudgetExceeded> {
+        let budget = WorkBudget::unlimited("base91-association");
+        let result = recover_base91_strings(source, 4, SourceType::mjs(), &budget)?;
+        Ok(result.unwrap_or_else(|| unreachable!("fixture must parse")))
+    }
+
     #[test]
-    fn affine_signature_requires_unique_expected_constants() {
-        let mut values = vec![Value::Undefined; 24];
-        for (index, value) in [
-            (2, 8.0),
-            (3, 255.0),
-            (14, 7.0),
-            (17, 91.0),
-            (18, 8191.0),
-            (19, 88.0),
-            (20, 13.0),
-            (21, 14.0),
+    fn independent_wrappers_share_the_same_rotated_provider() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}
+             function other(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate(['AA',ENCODED],1);",
+            "sink(decode(0),other(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        let compact: String = recovered.source.split_whitespace().collect();
+        assert!(
+            compact.contains(r#"sink("A","A");"#),
+            "{}",
+            recovered.source
+        );
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&2));
+        let committed = recovered
+            .decoders
+            .iter()
+            .filter(|row| row.replacements > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(committed.len(), 2);
+        assert!(
+            committed
+                .iter()
+                .all(|row| row.provider == "a" && row.rotation == 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_provider_associations_do_not_publish_proofs_or_calls() -> Result<(), BudgetExceeded>
+    {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i])+transform(b[i]);}
+             function independent(i){if(typeof i==='number')return transform(c[i]);}",
+            "a=rotate([ENCODED],0); b=rotate([ENCODED],0); c=rotate([ENCODED],0);",
+            "sink(decode(0), independent(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        assert!(
+            recovered.source.contains(r#"sink(decode(0), "A");"#),
+            "{}",
+            recovered.source
+        );
+        assert!(
+            recovered
+                .decoders
+                .iter()
+                .all(|proof| proof.decoder == "independent")
+        );
+        assert_eq!(
+            recovered
+                .decoders
+                .iter()
+                .map(|proof| proof.replacements)
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_or_unrecognized_provider_writes_do_not_look_unique() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for initializers in [
+            "a=rotate([ENCODED],0); a=rotate(['AA'],0);",
+            "a=rotate([ENCODED],0); a=['AA'];",
         ] {
-            values[index] = Value::Number(value);
+            let source = decoder_fixture(declaration, initializers, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(recovered.decoders.is_empty(), "{:?}", recovered.decoders);
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
         }
-        let arrays = HashMap::from([("c".to_string(), values.clone())]);
-        let window = "alphabet.indexOf(ch); pending += index * 91; bits += (pending & c[s0 + 18]) > 88 ? c[s0 + 20] : 14; out.push(acc & c[s1 + 3]); acc >>= c[s2 + 2]; bits -= 8; pending = -1; while (bits > c[s2 + 14]); if (pending > -1) out.push(acc & 255);";
-        assert!(semantic_affine_base91_signature_matches(window, &arrays));
-        values[18] = Value::Number(8190.0);
-        let broken = HashMap::from([("c".to_string(), values)]);
-        assert!(!semantic_affine_base91_signature_matches(window, &broken));
+        let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let recovered = recover_fixture(&source)?;
+        assert!(
+            recovered.source.contains(r#"sink("A");"#),
+            "{}",
+            recovered.source
+        );
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        assert_eq!(
+            recovered
+                .decoders
+                .iter()
+                .map(|proof| proof.replacements)
+                .sum::<usize>(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_arguments_use_proven_reaching_values_and_property_keys() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for (calls, expected) in [
+            (
+                "const indices=[0]; sink(decode(indices[0]));",
+                Some(r#"sink("A");"#),
+            ),
+            (
+                "const indices=[0]; sink(decode(indices['0']));",
+                Some(r#"sink("A");"#),
+            ),
+            ("const indices=[0]; sink(decode(indices['00']));", None),
+            ("const indices=[0]; sink(decode(indices[null]));", None),
+            ("const indices=['0']; sink(decode(indices[0]));", None),
+            (
+                "const indices=[0]; indices[0]=99; sink(decode(indices[0]));",
+                None,
+            ),
+            (
+                "const indices=[0]; mutate(indices); sink(decode(indices[0]));",
+                None,
+            ),
+            ("sink(decode(1-1));", Some(r#"sink("A");"#)),
+            ("sink(decode((effect(),0)));", None),
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            if let Some(expected) = expected {
+                assert!(
+                    recovered.source.contains(expected),
+                    "{calls}: {}",
+                    recovered.source
+                );
+                assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+            } else {
+                assert!(
+                    !recovered.transforms.contains_key("base91_decoder_call"),
+                    "{calls}: {}",
+                    recovered.source
+                );
+                assert!(
+                    recovered.source.contains("sink(decode("),
+                    "{calls}: {}",
+                    recovered.source
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_initialization_must_complete_before_each_recovered_call()
+    -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let source = decoder_fixture(
+            declaration,
+            "sink(decode(0)); a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        assert!(recovered.source.contains("sink(decode(0)); a=rotate("));
+        assert!(recovered.source.contains(r#"sink("A");"#));
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        for initializer in [
+            "if (flag) a=rotate([ENCODED],0);",
+            "flag && (a=rotate([ENCODED],0));",
+            "function init(){a=rotate([ENCODED],0);}",
+        ] {
+            let source = decoder_fixture(declaration, initializer, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        }
+        let source = decoder_fixture(declaration, "", "sink(a=rotate([ENCODED],0),decode(0));");
+        // Publishing the array to an unknown receiver is an escape, even
+        // when the assignment precedes the decoder argument.
+        let recovered = recover_fixture(&source)?;
+        assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        for initializer in [
+            "function ignore(){} ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){};} ignore(); ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){};} ignore(a=rotate([ENCODED],0));",
+        ] {
+            let source = decoder_fixture(declaration, initializer, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{}",
+                recovered.source
+            );
+        }
+        for initializer in [
+            "function ignore(){observe(arguments[0]);} ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){observe(arguments[0]);};} ignore(a=rotate([ENCODED],0));",
+            "function ignore(){ignore=function(){};} ignore=observe; ignore(a=rotate([ENCODED],0));",
+        ] {
+            let source = decoder_fixture(declaration, initializer, "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let source = decoder_fixture(
+            declaration,
+            "(a=rotate([ENCODED],0),void 0);",
+            "sink(decode(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        assert!(
+            recovered.source.contains(r#"sink("A");"#),
+            "{}",
+            recovered.source
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_mutation_or_callable_reassignment_invalidates_decoder_value()
+    -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for calls in [
+            "a[0]='AA'; sink(decode(0));",
+            "mutate(a); sink(decode(0));",
+            "a[key](); sink(decode(0));",
+            "decode=function(){return 'different';}; sink(decode(0));",
+            "transform=function(){return 'different';}; sink(decode(0));",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intercepted_reads_are_possible_observations_not_binding_writes() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let initializers = "function ignore(){ignore=function(){};} ignore(a=rotate([ENCODED],0));";
+        let source = decoder_fixture(
+            declaration,
+            initializers,
+            "function later(){with(obj){ignore();}sink(decode(0));} later();",
+        );
+        let budget = WorkBudget::unlimited("possible-observations");
+        let source = format!("function outer(){{{source}}} outer();");
+        let result = recover_base91_strings(&source, 4, SourceType::cjs(), &budget)?;
+        let recovered = result.unwrap_or_else(|| unreachable!("classic source"));
+        assert!(
+            recovered.source.contains(r#"sink("A");"#),
+            "{}",
+            recovered.source
+        );
+        let source = decoder_fixture(
+            declaration,
+            initializers,
+            "with(obj){ignore=observe;} sink(decode(0));",
+        );
+        let source = format!("function outer(){{{source}}} outer();");
+        let result = recover_base91_strings(&source, 4, SourceType::cjs(), &budget)?;
+        let recovered = result.unwrap_or_else(|| unreachable!("classic source"));
+        assert!(
+            !recovered.transforms.contains_key("base91_decoder_call"),
+            "{}",
+            recovered.source
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn readonly_table_confinement_keeps_known_reads_without_guessing_unknown_keys()
+    -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        for calls in [
+            "const indices=[0]; sink(indices[key]); sink(decode(indices[0]));",
+            "const indices=[0]; sink(indices[key]); sink(decode(indices['0']+0));",
+            "const indices=[0]; function f(key){sink(indices[key]); sink(decode(indices[0]));} f(0);",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{calls}: {}",
+                recovered.source
+            );
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        for calls in [
+            "const indices=[0]; indices[key](); sink(decode(indices[0]));",
+            "const indices=[0]; (indices?.[key])(); sink(decode(indices[0]));",
+            "const indices=[0]; indices[key] = 9; sink(decode(indices[0]));",
+            "const indices=[0]; delete indices[key]; sink(decode(indices[0]));",
+            "const indices=[0]; mutate(indices); sink(decode(indices[0]));",
+            "sink(decode(indices[0])); const indices=[0];",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", calls);
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode("),
+                "{calls}: {}",
+                recovered.source
+            );
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{calls}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alphabet_is_selected_by_lookup_receiver_not_unrelated_literals() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let alternative: String = ('!'..='~')
+            .filter(|&ch| !matches!(ch, '\'' | '\\' | '"'))
+            .rev()
+            .collect();
+        let unrelated = source.replace(
+            "const alphabet = ",
+            &format!("const alternative = '{alternative}'; const alphabet = "),
+        );
+        let recovered = recover_fixture(&unrelated)?;
+        assert!(
+            recovered.source.contains(r#"sink("A");"#),
+            "{}",
+            recovered.source
+        );
+        for rejected in [
+            source
+                .replace("const alphabet = ", "let alphabet = ")
+                .replace(
+                    "let v=-1",
+                    &format!("if(flag) alphabet='{alternative}'; let v=-1"),
+                ),
+            source.replace("alphabet.indexOf(ch)", "'wrong'.indexOf(ch)"),
+            source
+                .replace("const alphabet = ", "const unused = ")
+                .replace("alphabet.indexOf(ch)", "other.indexOf(ch)"),
+            source
+                .replace("const alphabet = ", "let alphabet = ")
+                .replace("let v=-1", "alphabet = other; let v=-1"),
+        ] {
+            let recovered = recover_fixture(&rejected)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_requires_the_complete_bounded_loop_and_stable_helper() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(
+            declaration,
+            "a=rotate(['AA',ENCODED],1);",
+            "sink(decode(0));",
+        );
+        let positive = [
+            original.clone(),
+            original
+                .replace("rotate(a, n)", "rotate(a, n, i)")
+                .replace("let i=0", "i=0"),
+            original.replace("i<n; i++", "n>i; ++i"),
+            original.replace("a.push(a.shift())", "a['push'](a['shift']())"),
+        ];
+        for source in positive {
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{}",
+                recovered.source
+            );
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        let negative = [
+            original.replace("i<n; i++", "i<n; i+=2"),
+            original.replace("i<n; i++", "i<n; i--"),
+            original.replace("i<n; i++", "i<=n; i++"),
+            original.replace("a.push(a.shift());", "if(false) a.push(a.shift());"),
+            original.replace("a.push(a.shift());", "a.push(a.shift()); effect();"),
+            original.replace("a.push(a.shift());", "/* a.push(a.shift()); */ ;"),
+            original.replace("a=rotate(", "rotate = function(a,n){return a;}; a=rotate("),
+            original.replace("],1);", "],9007199254740994);"),
+        ];
+        for source in negative {
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(recovered.decoders.is_empty());
+            assert!(!recovered.transforms.contains_key("base91_decoder_call"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_requires_consistent_numeric_affine_constants() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let affine = original
+            .replace(
+                "let v=-1, b=0, n=0, out=[];",
+                "const table=[8,255,7,8191,13]; let offset=0; let v=-1, b=0, n=0, out=[];",
+            )
+            .replace("v&8191", "v&table[offset+3]")
+            .replace("?13:14", "?table[offset+4]:14")
+            .replace("b&255", "b&table[offset+1]")
+            .replace("b>>=8", "b>>=table[offset]")
+            .replace("n>7", "n>table[offset+2]");
+        let recovered = recover_fixture(&affine)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        for broken in [
+            affine.replace("8191,13", "8190,13"),
+            affine.replace("8191,13", "8191,'13'"),
+            affine.replace("v&table[offset+3]", "v&table[offset+2]"),
+            affine.replace("let offset=0;", "let offset=0; table[3]=8190;"),
+            affine.replace("else {", "else { const table=[8,255,7,8190,13];"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_provider_index_must_derive_from_the_first_argument() -> Result<(), BudgetExceeded> {
+        for declaration in [
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "function decode(...args){args.length=1;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args[1]=7;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains(r#"sink("A");"#),
+                "{}",
+                recovered.source
+            );
+        }
+        for declaration in [
+            "function decode(i){if(typeof i==='number')return transform(a[0]);}",
+            "function decode(i){if(typeof i==='number')return transform(a[i+1]);}",
+            "function decode(i){if(typeof i==='number')return transform(a[i])+transform('other');}",
+            "function decode(i){if(typeof i==='number')return transform(a[i])+transform(a[0],effect());}",
+            "function decode(i,j){if(typeof i==='number')return transform(a[j]);}",
+            "function decode(i){i=0;if(typeof i==='number')return transform(a[i]);}",
+            "function decode(i,j=effect()){if(typeof i==='number')return transform(a[i]);}",
+            "async function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "function* decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "function decode(...args){if(typeof args[0]==='number')return transform(a[args[1]]);}",
+            "function decode(...args){args[0]=0;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args.length=0;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){mutate(args);if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args.shift();if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){delete args[0];if(typeof args[0]==='number')return transform(a[args[0]]);}",
+            "function decode(...args){args[key]=0;if(typeof args[0]==='number')return transform(a[args[0]]);}",
+        ] {
+            let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+            let recovered = recover_fixture(&source)?;
+            assert!(
+                recovered.source.contains("sink(decode(0));"),
+                "{}",
+                recovered.source
+            );
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{declaration}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_requires_lookup_result_to_supply_the_digit() -> Result<(), BudgetExceeded>
+    {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "const other=alphabet.indexOf(ch); const c=0;",
+            ),
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "alphabet.indexOf(ch); const c=0;",
+            ),
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "const c=alphabet.indexOf(ch,1);",
+            ),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        for source in [
+            original.clone(),
+            original.replace(
+                "const c=alphabet.indexOf(ch);",
+                "let c; c=alphabet.indexOf(ch);",
+            ),
+        ] {
+            let recovered = recover_fixture(&source)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.lookup_evidence == Base91EvidenceStrength::Direct)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_recognition_rejects_partial_decoder_evidence() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let source = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed =
+            rolldown_redox::ecmascript::parse_program(&allocator, &source, SourceType::mjs());
+        assert!(parsed.is_clean());
+        let semantic = oxc_semantic::SemanticBuilder::new()
+            .with_check_syntax_error(true)
+            .build(&parsed.program);
+        assert!(semantic.diagnostics.is_empty());
+        let scoping = semantic.semantic.scoping();
+        let budget = WorkBudget::new("base91-recognition", work_budget::BudgetLimits::work(32));
+        assert!(matches!(
+            base91_collect_iteration_proofs(&source, &parsed.program, scoping, &budget),
+            Err(error) if error.kind() == work_budget::BudgetExceededKind::Work
+        ));
+        let recovered = recover_fixture(&source)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_requires_initial_values_in_the_same_state_cells()
+    -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let recovered = recover_fixture(&source)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        assert!(
+            recovered
+                .decoders
+                .iter()
+                .all(|decoder| decoder.initialization_evidence == Base91EvidenceStrength::Direct)
+        );
+        for invalid in [
+            source.replace("let v=-1, b=0", "let v=0, b=0"),
+            source.replace("let v=-1, b=0", "let v=-1, b=1"),
+            source.replace("n=0, out=[]", "n=1, out=[]"),
+            source.replace("n=0, out=[]", "n=0, out=[7]"),
+            source.replace("n=0, out=[]", "n=0, out=[]; b=7"),
+            source.replace("n=0, out=[]", "n=0, other=[], out=other"),
+            source
+                .replace("let v=-1, b=0", "let v=0, b=0")
+                .replace("if(v>-1) out.push", "v=-1; if(v>-1) out.push"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_must_use_the_current_loop_element_or_index() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let indexed = source
+            .replace("for (const ch of s)", "for (let i=0; i<s.length; i++)")
+            .replace("alphabet.indexOf(ch)", "alphabet.indexOf(s[i])");
+        for (valid, evidence) in [
+            (&source, Base91InputEvidence::ForOfElement),
+            (&indexed, Base91InputEvidence::IndexedCharacter),
+        ] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.input_evidence == evidence)
+            );
+        }
+        for invalid in [
+            source.replace("alphabet.indexOf(ch)", "alphabet.indexOf('A')"),
+            source.replace("alphabet.indexOf(ch)", "alphabet.indexOf(s)"),
+            indexed.replace("alphabet.indexOf(s[i])", "alphabet.indexOf(s[0])"),
+            indexed.replace("alphabet.indexOf(s[i])", "alphabet.indexOf(s[n])"),
+            indexed.replace("let i=0; i<s.length", "let i=1; i<s.length"),
+            indexed.replace("i<s.length; i++)", "i<s.length; i--)"),
+            indexed.replace("i<s.length", "n<s.length"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_loop_bound_must_describe_the_same_input_length() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace("for (const ch of s)", "for (let i=0; i<s.length; i++)")
+        .replace("alphabet.indexOf(ch)", "alphabet.indexOf(s[i])");
+        let cached = source.replace(
+            "for (let i=0; i<s.length; i++)",
+            "let len=s.length; for (let i=0; i<len; i++)",
+        );
+        for (valid, evidence) in [
+            (&source, Base91InputEvidence::IndexedCharacter),
+            (&cached, Base91InputEvidence::ConditionalIndexedCharacter),
+        ] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.input_evidence == evidence)
+            );
+        }
+        for invalid in [
+            source.replace("i<s.length", "i<0"),
+            source.replace("i<s.length", "i<s.length-1"),
+            source.replace("i<s.length", "i<other.length"),
+            cached.replace("len=s.length", "len=other.length"),
+            cached
+                .replace("let len=s.length;", "let len=0;")
+                .replace("if(v>-1) out.push", "len=s.length; if(v>-1) out.push"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_input_must_originate_in_the_transform_first_argument() -> Result<(), BudgetExceeded>
+    {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let normalized = source.replace(
+            "for (const ch of s)",
+            "const text=''+(s||''); for (const ch of text)",
+        );
+        for (valid, evidence) in [
+            (&source, Base91EvidenceStrength::Direct),
+            (&normalized, Base91EvidenceStrength::Conditional),
+        ] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.source_origin_evidence == evidence)
+            );
+        }
+        for invalid in [
+            source.replace(
+                "for (const ch of s)",
+                "const text='AA'; for (const ch of text)",
+            ),
+            source
+                .replace("function transform(s)", "function transform(s,other)")
+                .replace("for (const ch of s)", "for (const ch of other)"),
+            normalized.replace("''+(s||'')", "''+(other||'')"),
+            normalized.replace("''+(s||'')", "s+'A'"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transform_rest_slot_must_preserve_the_supplied_input() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace("function transform(s)", "function transform(...args)")
+        .replace("for (const ch of s)", "PREFIX for (const ch of args[0])");
+        for prefix in [
+            "",
+            "args.length=1;",
+            "args[1]=7; args[1]++;",
+            "args[-1]=7; args.scratch=8; delete args[1];",
+            "[args[1]]=[7];",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{prefix}: {}",
+                recovered.source
+            );
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.transform_argument_evidence
+                        == Base91IndexEvidence::ConfinedRestSlot)
+            );
+        }
+        for prefix in [
+            "args[0]='AA';",
+            "args['0']='AA';",
+            "args.length=0;",
+            "args.length--;",
+            "delete args[0];",
+            "args[0]++;",
+            "[args[0]]=['AA'];",
+            "args[k]='AA';",
+            "sink(args);",
+            "args.reverse();",
+            "args.__proto__=other;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{prefix}: {}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_input_witnesses_must_survive_conflicting_writes() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace(
+            "for (const ch of s)",
+            "let text=s, len=text.length; for (let i=0; i<len; i++)",
+        )
+        .replace("alphabet.indexOf(ch)", "alphabet.indexOf(text[i])");
+        let restored = source
+            .replace("len=text.length;", "len=0; len=text.length;")
+            .replace("let text=s,", "let text='bad'; text=s; let ");
+        for valid in [&source, &restored] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{}",
+                recovered.source
+            );
+        }
+        for invalid in [
+            source.replace("len=text.length;", "len=text.length; len=0;"),
+            source.replace("len=text.length;", "len=text.length; if(flag) len=0;"),
+            source.replace("len=text.length;", "len=text.length; flag && (len=0);"),
+            source.replace("len=text.length;", "len=text.length; len--;"),
+            source.replace("len=text.length;", "len=text.length; [len]=[0];"),
+            source.replace("len=text.length;", "len=text.length; text='AA';"),
+            source.replace(
+                "const c=alphabet.indexOf",
+                "len=0; const c=alphabet.indexOf",
+            ),
+            source.replace(
+                "const c=alphabet.indexOf",
+                "text='AA'; const c=alphabet.indexOf",
+            ),
+            source.replace("let text=s,", "let text; flag && (text=s); let "),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loop_input_cell_must_survive_iteration_body_writes() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let element = source.replace("for (const ch of s)", "for (let ch of s)");
+        let indexed = source
+            .replace("for (const ch of s)", "for (let i=0; i<s.length; i++)")
+            .replace("alphabet.indexOf(ch)", "alphabet.indexOf(s[i])");
+        for valid in [&element, &indexed] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        for invalid in [
+            element.replace(
+                "const c=alphabet.indexOf",
+                "ch='!'; const c=alphabet.indexOf",
+            ),
+            element.replace(
+                "const c=alphabet.indexOf",
+                "if(flag) ch='!'; const c=alphabet.indexOf",
+            ),
+            element.replace(
+                "const c=alphabet.indexOf",
+                "[ch]=['!']; const c=alphabet.indexOf",
+            ),
+            indexed.replace("const c=alphabet.indexOf", "i++; const c=alphabet.indexOf"),
+            indexed.replace(
+                "const c=alphabet.indexOf",
+                "if(flag) i=0; const c=alphabet.indexOf",
+            ),
+            indexed.replace("const c=alphabet.indexOf", "i+=2; const c=alphabet.indexOf"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_length_must_describe_the_original_argument_value() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        )
+        .replace("for (const ch of s)", "PREFIX for (let i=0; i<len; i++)")
+        .replace("alphabet.indexOf(ch)", "alphabet.indexOf(text[i])");
+        for prefix in [
+            "let text=s, len=text.length;",
+            "let text=s, len=text.length; text=s;",
+            "let text=s, len=text.length; text=''; text=s;",
+            "let text=s, len=text.length; if(flag) text=s;",
+            "let text='', len=text.length; text=s; len=text.length;",
+            "let text=s, len=text.length; text=''; text=s; len=text.length;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{prefix}: {}",
+                recovered.source
+            );
+        }
+        for prefix in [
+            "let text='', len=text.length; text=s;",
+            "let text=s, len=text.length; text=''; len=text.length; text=s;",
+            "let text=s, len=text.length; if(flag) text=''; len=text.length; text=s;",
+            "let text='', len=text.length; [text]=[s];",
+            "let text='', len=text.length; text=s; if(flag) len=text.length;",
+        ] {
+            let recovered = recover_fixture(&source.replace("PREFIX", prefix))?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{prefix}: {}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initialization_witnesses_must_survive_possible_prefix_writes() -> Result<(), BudgetExceeded>
+    {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        for prefix in [
+            "if(flag) b=7;",
+            "flag && (b=7);",
+            "b++;",
+            "[b]=[7];",
+            "b += 7;",
+        ] {
+            let invalid = source.replace(
+                "for (const ch of s)",
+                &format!("{prefix} for (const ch of s)"),
+            );
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+            let restored = source.replace(
+                "for (const ch of s)",
+                &format!("{prefix} b=0; for (const ch of s)"),
+            );
+            let recovered = recover_fixture(&restored)?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn final_byte_and_return_must_use_the_recognized_kernel_cells() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("if(v>-1)", "if(b>-1)"),
+            original.replace("if(v>-1)", "if(v>0)"),
+            original.replace("(b|v<<n)&255", "(b|v<<n)&127"),
+            original.replace("(b|v<<n)&255", "(b|v<<b)&255"),
+            original.replace("if(v>-1) out.push", "if(v>-1) other.push"),
+            original.replace(
+                "return String.fromCharCode(...out);",
+                "return String.fromCharCode(...other);",
+            ),
+            original.replace("if(v>-1) out.push((b|v<<n)&255);", "if(v>-1) effect();"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let recovered = recover_fixture(&original)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        assert!(
+            recovered
+                .decoders
+                .iter()
+                .all(|decoder| decoder.final_emission_evidence == Base91EvidenceStrength::Direct)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_connects_digit_guard_and_pair_inputs() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("if (c<0) continue;", "if (v<0) continue;"),
+            original.replace("if (c<0) continue;", "if (c<0) effect();"),
+            original.replace("if (v<0) v=c;", "if (v<0) v=b;"),
+            original.replace("if (v<0) v=c;", "if (b<0) v=c;"),
+            original.replace("if (v<0) v=c;", "if (v<0) b=c;"),
+            original.replace("v+=c*91", "v+=b*91"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let equivalent = original
+            .replace("if (c<0) continue;", "if(c===-1){continue;}")
+            .replace("if (v<0) v=c;", "if(v<0){v=c;}");
+        for source in [original, equivalent] {
+            let recovered = recover_fixture(&source)?;
+            assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_requires_consistent_distinct_state_cells() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("b|=v<<n", "b|=v<<b"),
+            original.replace("n-=8", "b-=8"),
+            original.replace("b>>=8", "n>>=8"),
+            original.replace("out.push(b&255)", "out.push(n&255)"),
+            original.replace("n+=(v&8191)", "n+=(b&8191)"),
+            original.replace("while(n>7)", "while(b>7)"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        let recovered = recover_fixture(&original)?;
+        assert_eq!(recovered.transforms.get("base91_decoder_call"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_does_not_match_comments_or_strings() -> Result<(), BudgetExceeded> {
+        let declaration = "function decode(i){if(typeof i==='number')return transform(a[i]);}";
+        let original = decoder_fixture(declaration, "a=rotate([ENCODED],0);", "sink(decode(0));");
+        for broken in [
+            original.replace("v+=c*91;", "/* v+=c*91; */ v+=c*90;"),
+            original.replace("b|=v<<n;", "'b|=v<<n;';"),
+            original.replace("b>>=8;", "function unrelated(){b>>=8;}"),
+            original.replace("n-=8;", "/* n-=8; */ n-=7;"),
+        ] {
+            let recovered = recover_fixture(&broken)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
     }
 }

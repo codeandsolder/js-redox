@@ -1,7 +1,8 @@
 use anyhow::Result;
 use clap::Parser as ClapParser;
+use jsvm_lift::analysis_budget::{AnalysisBudgets, AnalysisOperation};
 use jsvm_lift::sus_scan::{
-    build_report, collect_input_paths, scan_file, SusScanOptions, SusScanReport,
+    SusScanOptions, SusScanReport, build_report, collect_input_paths, scan_file,
 };
 use std::path::PathBuf;
 
@@ -151,9 +152,11 @@ fn main() -> Result<()> {
 
     let paths = collect_input_paths(&args.inputs)?;
 
+    let budgets = AnalysisBudgets::standard("sus-scan");
     let mut files = Vec::with_capacity(paths.len());
     for path in &paths {
-        files.push(scan_file(path, &options)?);
+        let budget = budgets.operation(AnalysisOperation::StructuralScan, path.to_string_lossy());
+        files.push(scan_file(path, &options, &budget)?);
     }
     let report = build_report(files, &options)?;
 

@@ -2,8 +2,8 @@
 //! checksum-controlled rotation. Bindings here are semantic IDs, never
 //! names recovered by a regular expression.
 use super::{
-    assignment_identifier, exact_identifier, js_number_from_i64, js_parse_int,
-    numeric_object_values, unparenthesized, Decoder,
+    Decoder, assignment_identifier, exact_identifier, js_number_from_i64, js_parse_int,
+    numeric_object_values, unparenthesized,
 };
 use crate::{
     binding_facts::BindingFacts,
@@ -111,7 +111,7 @@ struct Setup<'a> {
     facts: &'a BindingFacts,
     scope: ScopeId,
     parameter_provider: Option<SymbolId>,
-    parameter_target: Option<SymbolId>,
+    parameter_target: Option<(SymbolId, i64)>,
     table: Option<(SymbolId, SymbolId, ReferenceId)>,
     initialized: HashSet<SymbolId>,
     aliases: HashMap<SymbolId, SymbolId>,
@@ -129,7 +129,9 @@ impl Setup<'_> {
             .any(|scope| scope == self.scope)
             && self.scoping.symbol_redeclarations(symbol).is_empty()
             && Some(symbol) != self.parameter_provider
-            && Some(symbol) != self.parameter_target
+            && self
+                .parameter_target
+                .is_none_or(|(target, _)| symbol != target)
     }
 
     fn assignment<'a>(
@@ -352,17 +354,22 @@ impl Setup<'_> {
         if !matches!(binary.operator.as_str(), "==" | "===") {
             return None;
         }
-        let target = |expression: &Expression<'_>| {
-            self.parameter_target.map_or_else(
-                || expression_integer(expression),
-                |symbol| (self.identifier(expression) == Some(symbol)).then_some(0),
-            )
-        };
-        let (target, checksum) = if let Some(target) = target(&binary.left) {
-            (target, &binary.right)
-        } else {
-            (target(&binary.right)?, &binary.left)
-        };
+        let argument_target = self.parameter_target.and_then(|(symbol, value)| {
+            if self.identifier(&binary.left) == Some(symbol) {
+                Some((value, &binary.right))
+            } else if self.identifier(&binary.right) == Some(symbol) {
+                Some((value, &binary.left))
+            } else {
+                None
+            }
+        });
+        let (target, checksum) = argument_target.or_else(|| {
+            if let Some(target) = expression_integer(&binary.left) {
+                Some((target, &binary.right))
+            } else {
+                Some((expression_integer(&binary.right)?, &binary.left))
+            }
+        })?;
         if let Some((symbol, value)) = prepared {
             if !self.local(symbol)
                 || self.aliases.contains_key(&symbol)
@@ -507,24 +514,38 @@ fn single_statement<'a>(statement: &'a Statement<'a>) -> Option<&'a Statement<'a
     }
 }
 
+/// The actual invocation supplies either a provider, a provider and a
+/// known checksum target, or neither when the provider is captured.
+#[derive(Clone, Copy)]
+pub(super) enum ChecksumInvocation {
+    CapturedProvider,
+    ProviderArgument,
+    ProviderAndTarget(i64),
+}
+
 /// A single, synchronous loop with a proven infinite test, one local
 /// checksum calculation, a terminating equality guard, and the same
 /// physical shift in both the nonmatching and exceptional paths.
 pub(super) fn prove_checksum_rotation(
     function: &Function<'_>,
-    parameter_target: Option<i64>,
+    invocation: ChecksumInvocation,
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<RotationProof> {
     let scope = function.scope_id.get()?;
     let parameters = simple_parameters(function)?;
-    let (provider, target) = if parameter_target.is_some() {
-        (Some(*parameters.first()?), Some(*parameters.get(1)?))
-    } else {
-        if !parameters.is_empty() {
-            return None;
+    let (provider, target) = match invocation {
+        ChecksumInvocation::CapturedProvider => {
+            if !parameters.is_empty() {
+                return None;
+            }
+            (None, None)
         }
-        (None, None)
+        ChecksumInvocation::ProviderArgument => (Some(*parameters.first()?), None),
+        ChecksumInvocation::ProviderAndTarget(value) => (
+            Some(*parameters.first()?),
+            Some((*parameters.get(1)?, value)),
+        ),
     };
     let mut setup = Setup {
         scoping,
@@ -576,7 +597,7 @@ pub(super) fn prove_checksum_rotation(
     Some(RotationProof {
         provider,
         provider_reference,
-        target: parameter_target.unwrap_or(target),
+        target,
         checksum,
     })
 }
@@ -625,6 +646,106 @@ pub(super) fn simple_parameters(function: &Function<'_>) -> Option<Vec<SymbolId>
     (symbols.iter().collect::<HashSet<_>>().len() == symbols.len()).then_some(symbols)
 }
 
+/// Recognize a bounded, ordinary function returning its rotated input array.
+/// The full body must consist of the induction loop and the return; text
+/// fragments in comments, dead branches, or unrelated scopes are not evidence.
+pub fn prove_returning_rotation(
+    function: &Function<'_>,
+    scoping: &Scoping,
+    facts: &BindingFacts,
+) -> Option<()> {
+    let parameters = simple_parameters(function)?;
+    let [table, count, ..] = parameters.as_slice() else {
+        return None;
+    };
+    let body = function.body.as_ref()?;
+    let [
+        Statement::ForStatement(loop_),
+        Statement::ReturnStatement(returned),
+    ] = body.statements.as_slice()
+    else {
+        return None;
+    };
+    if exact_identifier(returned.argument.as_ref()?, scoping, facts) != Some(*table) {
+        return None;
+    }
+
+    let cursor = rotation_cursor(loop_.init.as_ref()?, &parameters, scoping, facts)?;
+    if cursor == *table || cursor == *count {
+        return None;
+    }
+    let Expression::BinaryExpression(test) = unparenthesized(loop_.test.as_ref()?) else {
+        return None;
+    };
+    let left = exact_identifier(&test.left, scoping, facts)?;
+    let right = exact_identifier(&test.right, scoping, facts)?;
+    if !matches!(
+        (
+            test.operator.as_str(),
+            left == cursor && right == *count,
+            left == *count && right == cursor
+        ),
+        ("<", true, _) | (">", _, true)
+    ) {
+        return None;
+    }
+    let Expression::UpdateExpression(update) = unparenthesized(loop_.update.as_ref()?) else {
+        return None;
+    };
+    let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) =
+        &update.argument
+    else {
+        return None;
+    };
+    if update.operator.as_str() != "++"
+        || facts.fixed_assignment_reference(scoping, identifier.reference_id.get()?) != Some(cursor)
+    {
+        return None;
+    }
+    rotation_step(&loop_.body, *table, scoping, facts)
+}
+
+fn rotation_cursor(
+    initializer: &ForStatementInit<'_>,
+    parameters: &[SymbolId],
+    scoping: &Scoping,
+    facts: &BindingFacts,
+) -> Option<SymbolId> {
+    let cursor = if let ForStatementInit::VariableDeclaration(declaration) = initializer {
+        if !matches!(
+            declaration.kind,
+            VariableDeclarationKind::Var | VariableDeclarationKind::Let
+        ) {
+            return None;
+        }
+        let [declarator] = declaration.declarations.as_slice() else {
+            return None;
+        };
+        let identifier = declarator.id.get_binding_identifier()?;
+        if expression_integer(declarator.init.as_ref()?) != Some(0) {
+            return None;
+        }
+        let symbol = identifier.symbol_id.get()?;
+        if declaration.kind == VariableDeclarationKind::Var
+            && facts.var_initializer_target(scoping, declarator) != Some(symbol)
+        {
+            return None;
+        }
+        symbol
+    } else {
+        let (target, value) = assignment_identifier(initializer.as_expression()?)?;
+        let symbol = facts.fixed_assignment_reference(scoping, target.reference_id.get()?)?;
+        if !parameters.contains(&symbol) || expression_integer(value) != Some(0) {
+            return None;
+        }
+        symbol
+    };
+    scoping
+        .symbol_redeclarations(cursor)
+        .is_empty()
+        .then_some(cursor)
+}
+
 /// Prove a helper implementing an exact nonnegative countdown:
 /// increment the original count once, then decrement before each test.
 /// Restrict the input so both increment and decrement are exact Numbers.
@@ -642,8 +763,10 @@ pub(super) fn prove_fixed_rotation(
         return None;
     };
     let statements = function.body.as_ref()?.statements.as_slice();
-    let [Statement::VariableDeclaration(declaration), Statement::ExpressionStatement(invocation)] =
-        statements
+    let [
+        Statement::VariableDeclaration(declaration),
+        Statement::ExpressionStatement(invocation),
+    ] = statements
     else {
         return None;
     };

@@ -1,19 +1,19 @@
 use crate::{
     analysis_artifacts::{
-        load_artifact, write_artifact, DEOBFUSCATION, SOURCE_INDEX, STRING_RECOVERY,
+        DEOBFUSCATION, SOURCE_INDEX, STRING_RECOVERY, load_artifact, write_artifact,
     },
-    analysis_budget::{recoverable_unit_error, AnalysisBudgets, AnalysisOperation},
+    analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
     content_dedup::{default_jobs, link_or_copy},
-    js_format::{format_readable_source, format_source, PresentationMetrics, ReadableSource},
+    js_format::{PresentationMetrics, ReadableSource, format_readable_source, format_source},
     project_import_names::propagate_imported_names,
     report_file::write_json,
-    safe_deob::{deobfuscate_source, SafeDeobReport, SourceMode},
+    safe_deob::{SafeDeobReport, SourceMode, deobfuscate_source},
     sha256_hex,
     string_recovery::recover_static_strings,
 };
-use anyhow::{bail, Context, Result};
-use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
-use serde_json::{json, Map, Value};
+use anyhow::{Context, Result, bail};
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     fs,
@@ -811,7 +811,7 @@ pub fn materialize_project_deobfuscation(
 mod tests {
     use super::*;
     use crate::analysis_artifacts::{
-        load_artifact, write_artifact, DEOBFUSCATION, SOURCE_INDEX, STRING_RECOVERY,
+        DEOBFUSCATION, SOURCE_INDEX, STRING_RECOVERY, load_artifact, write_artifact,
     };
 
     #[test]
@@ -1005,9 +1005,10 @@ export {v as t, r as decode, c as panel};
         assert!(rows.iter().all(|row| row["exit"] == 0));
         assert!(rows.iter().all(|row| row.get("fallback").is_none()));
         assert!(rows.iter().all(|row| row["changed"] == false));
-        assert!(rows
-            .iter()
-            .all(|row| row["input_sha256"] == row["output_sha256"]));
+        assert!(
+            rows.iter()
+                .all(|row| row["input_sha256"] == row["output_sha256"])
+        );
         assert_eq!(strings["summary"]["unique_input_bodies"], 2);
         assert_eq!(strings["summary"]["failed_units"], 0);
         Ok(())

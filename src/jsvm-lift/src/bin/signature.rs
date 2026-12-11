@@ -208,7 +208,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ranked_clusters, Cluster};
+    use super::{Cluster, ranked_clusters};
     use std::collections::{BTreeSet, HashMap};
 
     #[test]

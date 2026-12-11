@@ -7,7 +7,7 @@
 
 use anyhow::{Error as AnyError, Result};
 use std::time::Duration;
-use work_budget::{find_budget_exceeded, BudgetExceeded, BudgetLimits, WorkBudget};
+use work_budget::{BudgetExceeded, BudgetLimits, WorkBudget, find_budget_exceeded};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisOperation {

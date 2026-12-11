@@ -20,7 +20,11 @@ fn main() -> Result<()> {
     )?;
     println!(
         "materialized {} source unit(s): {} JavaScript / {} unique parsed bodies; {} incomplete; jobs={}",
-        summary.units, summary.javascript_units, summary.unique_javascript_inputs, summary.incomplete_units, summary.jobs
+        summary.units,
+        summary.javascript_units,
+        summary.unique_javascript_inputs,
+        summary.incomplete_units,
+        summary.jobs
     );
     Ok(())
 }

@@ -1,20 +1,20 @@
 use crate::{
-    analysis_artifacts::{write_artifact, WASM_INDEX},
+    analysis_artifacts::{WASM_INDEX, write_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
-    capture_project::{load_manifest, CaptureManifest},
+    capture_project::{CaptureManifest, load_manifest},
     sha256_hex,
     static_bytes::{
-        analyze_webassembly_byte_artifacts, RecoveredByteArtifact, RecoveredInlineWasmArtifact,
+        RecoveredByteArtifact, RecoveredInlineWasmArtifact, analyze_webassembly_byte_artifacts,
     },
 };
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Map, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
-use wasm_redox::wax_view::{write_wax_view, WaxViewOrigin};
+use wasm_redox::wax_view::{WaxViewOrigin, write_wax_view};
 use work_budget::WorkBudget;
 
 const PARSE_REFUSAL: &str = "JavaScript did not parse as unambiguous or CommonJS source";
@@ -88,16 +88,17 @@ fn analyze_module(
 ) -> Result<()> {
     budget.checkpoint()?;
     let bytes = fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
-    let report = wasm_redox::analyze(&bytes, budget)?;
+    let module = wasm_redox::analyze(&bytes, budget)?;
+    let report = module.report();
     budget.checkpoint()?;
-    let wat = wasm_redox::folded_wat(&bytes, budget)?;
+    let wat = module.folded_wat(budget)?;
     budget.checkpoint()?;
-    let deep = wasm_redox::deep_analyze(&bytes, &report, budget)?;
+    let deep = module.deep_analyze(budget)?;
     budget.checkpoint()?;
 
     fs::create_dir_all(output_dir).with_context(|| format!("creating {}", output_dir.display()))?;
     let reports = [
-        crate::report_file::stage_json(&output_dir.join("module.report.json"), &report)?,
+        crate::report_file::stage_json(&output_dir.join("module.report.json"), report)?,
         crate::report_file::stage_text(&output_dir.join("module.readable.wat"), &wat)?,
         crate::report_file::stage_json(&output_dir.join("module.deep.json"), &deep)?,
     ];
@@ -583,12 +584,16 @@ mod tests {
                 module["binary_path"],
                 Value::String("resources/direct.wasm".into())
             );
-            assert!(project
-                .join(format!("src/_wasm/inline/{digest}.wasm"))
-                .is_file());
-            assert!(project
-                .join(format!("analysis/wasm/modules/{digest}/module.report.json"))
-                .is_file());
+            assert!(
+                project
+                    .join(format!("src/_wasm/inline/{digest}.wasm"))
+                    .is_file()
+            );
+            assert!(
+                project
+                    .join(format!("analysis/wasm/modules/{digest}/module.report.json"))
+                    .is_file()
+            );
             Ok(())
         })();
         let cleanup = fs::remove_dir_all(&project);

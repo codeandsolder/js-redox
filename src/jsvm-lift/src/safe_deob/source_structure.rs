@@ -1,13 +1,14 @@
 //! Comparable syntax inventories, deliberately independent of rewrite counts.
 //! These describe parser structure, not proof coverage or functional equivalence.
 
-use anyhow::{bail, Result};
+use super::source_mode_name;
+use anyhow::{Result, bail};
 use oxc_allocator::Allocator;
 use oxc_ast::{
-    ast::{Expression, Statement},
     AstKind,
+    ast::{Expression, Statement},
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
@@ -221,18 +222,6 @@ fn measure(source: &str, source_type: SourceType, budget: &WorkBudget) -> Result
     visitor.visit_program(&parsed.program);
     visitor.poller.finish()?;
     Ok(visitor.profile)
-}
-
-fn source_mode_name(source_type: SourceType) -> &'static str {
-    if source_type.is_module() {
-        "module"
-    } else if source_type.is_commonjs() {
-        "commonjs"
-    } else if source_type.is_script() {
-        "script"
-    } else {
-        "unambiguous"
-    }
 }
 
 pub(super) fn compare(

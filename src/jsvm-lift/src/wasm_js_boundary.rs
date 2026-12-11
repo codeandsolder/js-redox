@@ -1,21 +1,21 @@
 use crate::{
     analysis_artifacts::{
-        load_artifact, write_artifact, DEOBFUSCATION, WASM_INDEX, WASM_JS_BOUNDARY,
+        DEOBFUSCATION, WASM_INDEX, WASM_JS_BOUNDARY, load_artifact, write_artifact,
     },
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     content_dedup::sha256_path,
     wasm_import_semantics::{proven_wasm_import_semantics, proven_wasm_import_semantics_for},
 };
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
 use wasm_redox::fresh_eval::{
-    evaluate_fresh_i32_call, evaluate_fresh_i32_sequence, FreshEvalOutcome, FreshI32Arg,
-    FreshI32CallRequest, FreshTableGrowRequest,
+    FreshEvalOutcome, FreshI32Arg, FreshI32CallRequest, FreshTableGrowRequest,
+    evaluate_fresh_i32_call, evaluate_fresh_i32_sequence,
 };
 use work_budget::WorkBudget;
 
@@ -1935,11 +1935,11 @@ impl BoundaryCorrelation<'_> {
                 .filter(|imported| string_field(imported, "kind") == Some("function"))
                 .cloned()
                 .collect::<Vec<_>>();
-            if string_field(&deep, "schema") != Some("wasm-redox/deep-v14") {
+            if string_field(&deep, "schema") != Some(wasm_redox::DEEP_REPORT_SCHEMA) {
                 skipped_modules.push(json!({
                     "sha256": module.get("sha256").cloned().unwrap_or(Value::Null),
                     "schema": deep.get("schema").cloned().unwrap_or(Value::Null),
-                    "reason": "host-effect/read proof requires wasm-redox/deep-v14",
+                    "reason": format!("host-effect/read proof requires {}", wasm_redox::DEEP_REPORT_SCHEMA),
                 }));
                 return Ok(());
             }
@@ -1961,7 +1961,26 @@ impl BoundaryCorrelation<'_> {
         };
         for export in array_field(&deep, "exports") {
             self.stage_budget.checkpoint()?;
-            let analysis = export.get("analysis").unwrap_or(&Value::Null);
+            let analysis = match string_field(export, "status") {
+                Some("analyzed") => {
+                    anyhow::ensure!(
+                        export.get("error").is_none(),
+                        "analyzed export has an error"
+                    );
+                    export
+                        .get("analysis")
+                        .filter(|value| value.is_object())
+                        .context("missing export analysis")?
+                }
+                Some("failed") => {
+                    anyhow::ensure!(
+                        export.get("analysis").is_none() && string_field(export, "error").is_some(),
+                        "invalid failed export"
+                    );
+                    continue;
+                }
+                _ => anyhow::bail!("invalid deep export status"),
+            };
             let scope = BoundaryExport {
                 module,
                 export,
@@ -2278,25 +2297,26 @@ impl BoundaryCorrelation<'_> {
     ) -> Result<FreshDestinationProof> {
         let mut alignment = None;
         let mut fresh_document = None;
-        if source.module_memory_proven() && source.module_memory_sources.len() == 1 {
-            if let Some(source_path) = source.module_memory_sources.iter().next() {
-                fresh_document = self.full_cache.get(source_path);
-                if let Some(document) = fresh_document {
-                    let context = CopiedInputProofContext {
-                        project: self.project,
-                        module: scope.module,
-                        report: scope.report,
-                        function_imports: scope.function_imports,
-                        document,
-                        module_memory_proofs: &source.module_memory_proofs,
-                        binding_proofs: &source.copied_binding_proofs,
-                        export_name: string_field(scope.export, "export"),
-                        budget: &self.stage_budget,
-                    };
-                    self.stage_budget.checkpoint()?;
-                    alignment = fresh_destination_alignment_proof(&context, candidate);
-                    self.stage_budget.checkpoint()?;
-                }
+        if source.module_memory_proven()
+            && source.module_memory_sources.len() == 1
+            && let Some(source_path) = source.module_memory_sources.iter().next()
+        {
+            fresh_document = self.full_cache.get(source_path);
+            if let Some(document) = fresh_document {
+                let context = CopiedInputProofContext {
+                    project: self.project,
+                    module: scope.module,
+                    report: scope.report,
+                    function_imports: scope.function_imports,
+                    document,
+                    module_memory_proofs: &source.module_memory_proofs,
+                    binding_proofs: &source.copied_binding_proofs,
+                    export_name: string_field(scope.export, "export"),
+                    budget: &self.stage_budget,
+                };
+                self.stage_budget.checkpoint()?;
+                alignment = fresh_destination_alignment_proof(&context, candidate);
+                self.stage_budget.checkpoint()?;
             }
         }
         let cleanup = if requirements.base_destination_byte_integrity_proven
@@ -2547,7 +2567,7 @@ impl BoundaryCorrelation<'_> {
         });
         let document = json!({
             "schema": WASM_JS_BOUNDARY.schema,
-            "wasm_schema_required": "wasm-redox/deep-v14",
+            "wasm_schema_required": wasm_redox::DEEP_REPORT_SCHEMA,
             "js_schema": "jsvm-wasm-import-semantics/v9",
             "safe_static_only": true,
             "bounded_wasm_ir_interpretation": true,
@@ -2634,12 +2654,12 @@ pub fn correlate_project(
 #[cfg(test)]
 mod tests {
     use super::{
-        contextual_handler_usages, source_word_semantic_overlay, BoundaryCorrelation,
-        BoundaryExport, CopiedSourceEvidence, CopyDestinationRequirements, CopyImportNames,
-        CopyWordInterpretation, FreshCleanupRange, FreshCleanupSequence, FreshCleanupSetup,
-        FreshDestinationProof,
+        BoundaryCorrelation, BoundaryExport, CopiedSourceEvidence, CopyDestinationRequirements,
+        CopyImportNames, CopyWordInterpretation, FreshCleanupRange, FreshCleanupSequence,
+        FreshCleanupSetup, FreshDestinationProof, contextual_handler_usages,
+        source_word_semantic_overlay,
     };
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[test]
     fn fresh_cleanup_range_rejects_overlapping_or_unproven_post_copy_accesses() {
@@ -2826,7 +2846,10 @@ mod tests {
             row["module_memory_identity_limitation"],
             "multiple carrier sources prove module-memory identity"
         );
-        assert_eq!(row["ambiguity"], "multiple carrier sources prove the same constructor/set import semantics; multiple exact module/import-object binding proofs; multiple module-memory carrier proofs");
+        assert_eq!(
+            row["ambiguity"],
+            "multiple carrier sources prove the same constructor/set import semantics; multiple exact module/import-object binding proofs; multiple module-memory carrier proofs"
+        );
         assert_eq!(
             row["module_memory_identity_proofs"][0]["source_path"],
             "src/a.js"
@@ -2926,26 +2949,30 @@ mod tests {
             {"kind":"typed_array_set","import_module":"foreign","import_name":"set"},
             ctor
         ]});
-        assert!(BoundaryCorrelation::match_copied_source(
-            &scope,
-            &candidate,
-            names,
-            "src/carrier.js",
-            &wrong_module
-        )
-        .is_none());
+        assert!(
+            BoundaryCorrelation::match_copied_source(
+                &scope,
+                &candidate,
+                names,
+                "src/carrier.js",
+                &wrong_module
+            )
+            .is_none()
+        );
         let invalid_width = json!({"handler_semantics":[
             set,
             {"kind":"uint32_array_constructor","import_module":"wbg","import_name":"ctor","element_width_bits":16}
         ]});
-        assert!(BoundaryCorrelation::match_copied_source(
-            &scope,
-            &candidate,
-            names,
-            "src/carrier.js",
-            &invalid_width
-        )
-        .is_none());
+        assert!(
+            BoundaryCorrelation::match_copied_source(
+                &scope,
+                &candidate,
+                names,
+                "src/carrier.js",
+                &invalid_width
+            )
+            .is_none()
+        );
     }
 
     fn transitive_word_fixture() -> (Value, Vec<Value>) {

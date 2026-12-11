@@ -1,10 +1,10 @@
-use crate::symbolic_integer::{normalize_integer_polynomial, IntegerPolynomial};
+use crate::symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial};
 use jsvm_safe_core::{exact_u32, string_literal_value};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
     Function, FunctionBody, IfStatement, Program, Statement, SwitchStatement, VariableDeclaration,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
 use oxc_syntax::{operator::UnaryOperator, scope::ScopeFlags, symbol::SymbolId};
@@ -206,10 +206,10 @@ impl<'a> Visit<'a> for ArgumentsBoxCollector {
             let ArrayExpressionElement::Identifier(value) = &array.elements[0] else {
                 continue;
             };
-            if value.name.as_str() == "arguments" {
-                if let Some(symbol) = identifier.symbol_id.get() {
-                    self.boxes.insert(symbol, declarator.span.start);
-                }
+            if value.name.as_str() == "arguments"
+                && let Some(symbol) = identifier.symbol_id.get()
+            {
+                self.boxes.insert(symbol, declarator.span.start);
             }
         }
         walk::walk_variable_declaration(self, declaration);
@@ -366,10 +366,10 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
         else {
             return;
         };
-        if let Some(declaration_start) = self.declarations.get(&symbol) {
-            if identifier.span.start < *declaration_start {
-                self.valid = false;
-            }
+        if let Some(declaration_start) = self.declarations.get(&symbol)
+            && identifier.span.start < *declaration_start
+        {
+            self.valid = false;
         }
     }
 
@@ -379,10 +379,11 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
         }) {
             self.valid = false;
         }
-        if let Some((root, path)) = expression_access_path(self.scoping, &assignment.right) {
-            if self.boxes.contains(&root) && path.is_empty() {
-                self.valid = false;
-            }
+        if let Some((root, path)) = expression_access_path(self.scoping, &assignment.right)
+            && self.boxes.contains(&root)
+            && path.is_empty()
+        {
+            self.valid = false;
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -426,12 +427,11 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
     }
 
     fn visit_return_statement(&mut self, statement: &oxc_ast::ast::ReturnStatement<'a>) {
-        if let Some(expression) = &statement.argument {
-            if expression_access_path(self.scoping, expression)
+        if let Some(expression) = &statement.argument
+            && expression_access_path(self.scoping, expression)
                 .is_some_and(|(root, path)| self.boxes.contains(&root) && path.is_empty())
-            {
-                self.valid = false;
-            }
+        {
+            self.valid = false;
         }
         walk::walk_return_statement(self, statement);
     }
@@ -1089,94 +1089,89 @@ impl<'a> Visit<'a> for HelperProbe<'_> {
         self.record_string_assignment(assignment);
 
         if assignment.operator.as_str() == "=" {
-            if self.branch_path.is_empty() {
-                if let Some(left_key) = assignment_target_key(self.scoping, &assignment.left) {
-                    if let Expression::CallExpression(call) = &assignment.right {
-                        if is_resolver_call(self.scoping, call, &self.parameters, &self.boxes) {
-                            self.owner_keys.insert(left_key.clone());
-                        }
-                    }
-                    if selected_target_rhs(
-                        self.scoping,
-                        &assignment.right,
-                        &self.parameters,
-                        &self.boxes,
-                        &self.owner_keys,
-                    ) {
-                        self.target_keys
-                            .entry(left_key)
-                            .or_insert(assignment.span.start);
-                    }
+            if self.branch_path.is_empty()
+                && let Some(left_key) = assignment_target_key(self.scoping, &assignment.left)
+            {
+                if let Expression::CallExpression(call) = &assignment.right
+                    && is_resolver_call(self.scoping, call, &self.parameters, &self.boxes)
+                {
+                    self.owner_keys.insert(left_key.clone());
+                }
+                if selected_target_rhs(
+                    self.scoping,
+                    &assignment.right,
+                    &self.parameters,
+                    &self.boxes,
+                    &self.owner_keys,
+                ) {
+                    self.target_keys
+                        .entry(left_key)
+                        .or_insert(assignment.span.start);
                 }
             }
 
-            if let Some((object, property)) = assignment_member_parts(&assignment.left) {
-                if argument_index_expr(self.scoping, property, &self.parameters, &self.boxes)
+            if let Some((object, property)) = assignment_member_parts(&assignment.left)
+                && argument_index_expr(self.scoping, property, &self.parameters, &self.boxes)
                     == Some(4)
-                {
-                    if let Some(target) = expr_key(self.scoping, object) {
-                        if forwarded_member(
+                && let Some(target) = expr_key(self.scoping, object)
+                && forwarded_member(
+                    self.scoping,
+                    &assignment.right,
+                    &target,
+                    &self.parameters,
+                    &self.boxes,
+                    2,
+                )
+            {
+                self.initialized_targets.push(KeyEvidence {
+                    key: target,
+                    path: self.branch_path.clone(),
+                    start: assignment.span.start,
+                });
+            }
+
+            if let AssignmentTarget::StaticMemberExpression(member) = &assignment.left
+                && !member.optional
+                && let (Some(descriptor), Expression::FunctionExpression(function)) =
+                    (expr_key(self.scoping, &member.object), &assignment.right)
+            {
+                for target in self.target_keys.keys() {
+                    let evidence = PairEvidence {
+                        left: descriptor.clone(),
+                        right: (*target).clone(),
+                        path: self.branch_path.clone(),
+                        start: assignment.span.start,
+                    };
+                    let forwarding = match member.property.name.as_str() {
+                        "set" => setter_forwards(
                             self.scoping,
-                            &assignment.right,
-                            &target,
+                            function,
+                            target,
                             &self.parameters,
                             &self.boxes,
-                            2,
-                        ) {
-                            self.initialized_targets.push(KeyEvidence {
-                                key: target,
-                                path: self.branch_path.clone(),
-                                start: assignment.span.start,
-                            });
+                            &self.budget,
+                        ),
+                        "get" => getter_forwards(
+                            self.scoping,
+                            function,
+                            target,
+                            &self.parameters,
+                            &self.boxes,
+                            &self.budget,
+                        ),
+                        _ => Ok(false),
+                    };
+                    match forwarding {
+                        Ok(true) if member.property.name.as_str() == "set" => {
+                            self.setter_pairs.push(evidence);
                         }
-                    }
-                }
-            }
-
-            if let AssignmentTarget::StaticMemberExpression(member) = &assignment.left {
-                if !member.optional {
-                    if let (Some(descriptor), Expression::FunctionExpression(function)) =
-                        (expr_key(self.scoping, &member.object), &assignment.right)
-                    {
-                        for target in self.target_keys.keys() {
-                            let evidence = PairEvidence {
-                                left: descriptor.clone(),
-                                right: (*target).clone(),
-                                path: self.branch_path.clone(),
-                                start: assignment.span.start,
-                            };
-                            let forwarding = match member.property.name.as_str() {
-                                "set" => setter_forwards(
-                                    self.scoping,
-                                    function,
-                                    target,
-                                    &self.parameters,
-                                    &self.boxes,
-                                    &self.budget,
-                                ),
-                                "get" => getter_forwards(
-                                    self.scoping,
-                                    function,
-                                    target,
-                                    &self.parameters,
-                                    &self.boxes,
-                                    &self.budget,
-                                ),
-                                _ => Ok(false),
-                            };
-                            match forwarding {
-                                Ok(true) if member.property.name.as_str() == "set" => {
-                                    self.setter_pairs.push(evidence);
-                                }
-                                Ok(true) if member.property.name.as_str() == "get" => {
-                                    self.getter_pairs.push(evidence);
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    self.budget_error = Some(error);
-                                    return;
-                                }
-                            }
+                        Ok(true) if member.property.name.as_str() == "get" => {
+                            self.getter_pairs.push(evidence);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.budget_error = Some(error);
+                            return;
                         }
                     }
                 }
@@ -1199,18 +1194,17 @@ impl<'a> Visit<'a> for HelperProbe<'_> {
                 &self.parameters,
                 &self.boxes,
             ) == Some(4)
-        {
-            if let (Some(target), Some(descriptor)) = (
+            && let (Some(target), Some(descriptor)) = (
                 argument_key(self.scoping, &call.arguments[0]),
                 argument_key(self.scoping, &call.arguments[2]),
-            ) {
-                self.define_pairs.push(PairEvidence {
-                    left: target,
-                    right: descriptor,
-                    path: self.branch_path.clone(),
-                    start: call.span.start,
-                });
-            }
+            )
+        {
+            self.define_pairs.push(PairEvidence {
+                left: target,
+                right: descriptor,
+                path: self.branch_path.clone(),
+                start: call.span.start,
+            });
         }
         walk::walk_call_expression(self, call);
     }
@@ -1273,66 +1267,64 @@ impl<'a> Visit<'a> for HelperCollector<'_> {
         if self.budget_error.is_some() {
             return;
         }
-        if !function.r#async && !function.generator {
-            if let (Some(identifier), Some(body), Some(parameters)) =
+        if !function.r#async
+            && !function.generator
+            && let (Some(identifier), Some(body), Some(parameters)) =
                 (&function.id, &function.body, parameter_symbols(function))
-            {
-                if parameters.len() == 5 {
-                    if let Some(symbol) = identifier.symbol_id.get() {
-                        let boxes = match argument_boxes_budgeted(body, &self.budget) {
-                            Ok(boxes) => boxes,
-                            Err(error) => {
-                                self.budget_error = Some(error);
-                                return;
-                            }
-                        };
-                        let stable = match argument_roles_are_stable_budgeted(
-                            self.scoping,
-                            body,
-                            &parameters,
-                            &boxes,
-                            &self.budget,
-                        ) {
-                            Ok(stable) => stable,
-                            Err(error) => {
-                                self.budget_error = Some(error);
-                                return;
-                            }
-                        };
-                        if !stable {
-                            walk::walk_function(self, function, flags);
-                            return;
-                        }
-                        let mut probe = HelperProbe {
-                            scoping: self.scoping,
-                            parameters,
-                            boxes,
-                            owner_keys: HashSet::new(),
-                            target_keys: HashMap::new(),
-                            initialized_targets: Vec::new(),
-                            setter_pairs: Vec::new(),
-                            getter_pairs: Vec::new(),
-                            define_pairs: Vec::new(),
-                            strings: HashMap::new(),
-                            branch_path: Vec::new(),
-                            budget: self.budget.clone(),
-                            poller: BudgetPoller::new(&self.budget, 256),
-                            budget_error: None,
-                        };
-                        probe.visit_function_body(body);
-                        if let Err(error) = probe.poller.finish() {
-                            self.budget_error = Some(error);
-                            return;
-                        }
-                        if let Some(error) = probe.budget_error.take() {
-                            self.budget_error = Some(error);
-                            return;
-                        }
-                        if probe.proven() {
-                            self.helpers.insert(symbol);
-                        }
-                    }
+            && parameters.len() == 5
+            && let Some(symbol) = identifier.symbol_id.get()
+        {
+            let boxes = match argument_boxes_budgeted(body, &self.budget) {
+                Ok(boxes) => boxes,
+                Err(error) => {
+                    self.budget_error = Some(error);
+                    return;
                 }
+            };
+            let stable = match argument_roles_are_stable_budgeted(
+                self.scoping,
+                body,
+                &parameters,
+                &boxes,
+                &self.budget,
+            ) {
+                Ok(stable) => stable,
+                Err(error) => {
+                    self.budget_error = Some(error);
+                    return;
+                }
+            };
+            if !stable {
+                walk::walk_function(self, function, flags);
+                return;
+            }
+            let mut probe = HelperProbe {
+                scoping: self.scoping,
+                parameters,
+                boxes,
+                owner_keys: HashSet::new(),
+                target_keys: HashMap::new(),
+                initialized_targets: Vec::new(),
+                setter_pairs: Vec::new(),
+                getter_pairs: Vec::new(),
+                define_pairs: Vec::new(),
+                strings: HashMap::new(),
+                branch_path: Vec::new(),
+                budget: self.budget.clone(),
+                poller: BudgetPoller::new(&self.budget, 256),
+                budget_error: None,
+            };
+            probe.visit_function_body(body);
+            if let Err(error) = probe.poller.finish() {
+                self.budget_error = Some(error);
+                return;
+            }
+            if let Some(error) = probe.budget_error.take() {
+                self.budget_error = Some(error);
+                return;
+            }
+            if probe.proven() {
+                self.helpers.insert(symbol);
             }
         }
         walk::walk_function(self, function, flags);
@@ -1605,10 +1597,9 @@ impl<'a> Visit<'a> for ParameterReferenceCollector<'_, '_> {
             .parameters
             .iter()
             .position(|parameter| *parameter == symbol)
+            && let Ok(index) = u32::try_from(index)
         {
-            if let Ok(index) = u32::try_from(index) {
-                self.arguments.insert(index);
-            }
+            self.arguments.insert(index);
         }
     }
     fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
@@ -1657,54 +1648,45 @@ impl<'a> Visit<'a> for RegistryWriteCollector<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let AssignmentTarget::ComputedMemberExpression(member) = &assignment.left {
-                if !member.optional {
-                    if let (Some((receiver_argument, registry_path)), Some(key_argument)) = (
-                        parameter_member_path(
-                            self.scoping,
-                            &member.object,
-                            self.parameters,
-                            self.boxes,
-                        ),
-                        argument_index_expr(
-                            self.scoping,
-                            &member.expression,
-                            self.parameters,
-                            self.boxes,
-                        ),
-                    ) {
-                        let mut references = match parameter_references_budgeted(
-                            self.scoping,
-                            &assignment.right,
-                            self.parameters,
-                            &self.budget,
-                        ) {
-                            Ok(references) => references,
-                            Err(error) => {
-                                self.budget_error = Some(error);
-                                return;
-                            }
-                        };
-                        references.remove(&receiver_argument);
-                        references.remove(&key_argument);
-                        if references.len() == 1 {
-                            if let Some(value_argument) = references.iter().next().copied() {
-                                if value_argument != receiver_argument
-                                    && value_argument != key_argument
-                                {
-                                    self.proofs.push(RegistryForwarderProof {
-                                        receiver_argument,
-                                        key_argument,
-                                        value_argument,
-                                        registry_path,
-                                        registry_key_confined: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
+        if assignment.operator.is_assign()
+            && let AssignmentTarget::ComputedMemberExpression(member) = &assignment.left
+            && !member.optional
+            && let (Some((receiver_argument, registry_path)), Some(key_argument)) = (
+                parameter_member_path(self.scoping, &member.object, self.parameters, self.boxes),
+                argument_index_expr(
+                    self.scoping,
+                    &member.expression,
+                    self.parameters,
+                    self.boxes,
+                ),
+            )
+        {
+            let mut references = match parameter_references_budgeted(
+                self.scoping,
+                &assignment.right,
+                self.parameters,
+                &self.budget,
+            ) {
+                Ok(references) => references,
+                Err(error) => {
+                    self.budget_error = Some(error);
+                    return;
                 }
+            };
+            references.remove(&receiver_argument);
+            references.remove(&key_argument);
+            if references.len() == 1
+                && let Some(value_argument) = references.iter().next().copied()
+                && value_argument != receiver_argument
+                && value_argument != key_argument
+            {
+                self.proofs.push(RegistryForwarderProof {
+                    receiver_argument,
+                    key_argument,
+                    value_argument,
+                    registry_path,
+                    registry_key_confined: false,
+                });
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -1941,11 +1923,11 @@ impl<'c, R: RegistryFunctionProofResolver> RegistryFunctionCollector<'c, R> {
         if !self.resolver.should_prove(symbol) || self.budget_error.is_some() {
             return;
         }
-        if R::CHECKPOINT_PER_FUNCTION {
-            if let Err(error) = self.budget.checkpoint() {
-                self.budget_error = Some(error);
-                return;
-            }
+        if R::CHECKPOINT_PER_FUNCTION
+            && let Err(error) = self.budget.checkpoint()
+        {
+            self.budget_error = Some(error);
+            return;
         }
         match self
             .resolver
@@ -1960,10 +1942,10 @@ impl<'c, R: RegistryFunctionProofResolver> RegistryFunctionCollector<'c, R> {
                 return;
             }
         }
-        if R::CHECKPOINT_PER_FUNCTION {
-            if let Err(error) = self.budget.checkpoint() {
-                self.budget_error = Some(error);
-            }
+        if R::CHECKPOINT_PER_FUNCTION
+            && let Err(error) = self.budget.checkpoint()
+        {
+            self.budget_error = Some(error);
         }
     }
 }
@@ -2145,51 +2127,44 @@ impl<'a> Visit<'a> for RegistryDelegateProbe<'_, '_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(delegate) = self.known.get(&symbol) {
-                        let mapped = [
-                            delegate.receiver_argument,
-                            delegate.key_argument,
-                            delegate.value_argument,
-                        ]
-                        .map(|role| {
-                            usize::try_from(role)
-                                .ok()
-                                .and_then(|index| call.arguments.get(index))
-                                .and_then(|argument| {
-                                    argument_index_arg(
-                                        self.scoping,
-                                        argument,
-                                        self.parameters,
-                                        self.boxes,
-                                    )
-                                })
-                        });
-                        if let [Some(receiver_argument), Some(key_argument), Some(value_argument)] =
-                            mapped
-                        {
-                            if receiver_argument != key_argument
-                                && receiver_argument != value_argument
-                                && key_argument != value_argument
-                            {
-                                self.proofs.push(RegistryForwarderProof {
-                                    receiver_argument,
-                                    key_argument,
-                                    value_argument,
-                                    registry_path: delegate.registry_path.clone(),
-                                    registry_key_confined: delegate.registry_key_confined,
-                                });
-                            }
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(delegate) = self.known.get(&symbol)
+        {
+            let mapped = [
+                delegate.receiver_argument,
+                delegate.key_argument,
+                delegate.value_argument,
+            ]
+            .map(|role| {
+                usize::try_from(role)
+                    .ok()
+                    .and_then(|index| call.arguments.get(index))
+                    .and_then(|argument| {
+                        argument_index_arg(self.scoping, argument, self.parameters, self.boxes)
+                    })
+            });
+            if let [
+                Some(receiver_argument),
+                Some(key_argument),
+                Some(value_argument),
+            ] = mapped
+                && receiver_argument != key_argument
+                && receiver_argument != value_argument
+                && key_argument != value_argument
+            {
+                self.proofs.push(RegistryForwarderProof {
+                    receiver_argument,
+                    key_argument,
+                    value_argument,
+                    registry_path: delegate.registry_path.clone(),
+                    registry_key_confined: delegate.registry_key_confined,
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -2310,10 +2285,10 @@ impl<'a> Visit<'a> for RegistryReadProbe<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let Expression::ComputedMemberExpression(member) = &assignment.right {
-                self.record_read(member);
-            }
+        if assignment.operator.is_assign()
+            && let Expression::ComputedMemberExpression(member) = &assignment.right
+        {
+            self.record_read(member);
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -2414,38 +2389,31 @@ impl<'a> Visit<'a> for RegistryCellAssignmentProbe<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        if assignment.operator.is_assign() {
-            if let (
+        if assignment.operator.is_assign()
+            && let (
                 AssignmentTarget::AssignmentTargetIdentifier(target),
                 Expression::ComputedMemberExpression(member),
             ) = (&assignment.left, &assignment.right)
+            && !member.optional
+        {
+            let receiver =
+                parameter_member_path(self.scoping, &member.object, self.parameters, self.boxes);
+            let key = argument_index_expr(
+                self.scoping,
+                &member.expression,
+                self.parameters,
+                self.boxes,
+            );
+            if receiver.as_ref().is_some_and(|(argument, path)| {
+                *argument == self.accessor.receiver_argument && *path == self.accessor.registry_path
+            }) && key == Some(self.accessor.key_argument)
+                && let Some(symbol) = target
+                    .reference_id
+                    .get()
+                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
             {
-                if !member.optional {
-                    let receiver = parameter_member_path(
-                        self.scoping,
-                        &member.object,
-                        self.parameters,
-                        self.boxes,
-                    );
-                    let key = argument_index_expr(
-                        self.scoping,
-                        &member.expression,
-                        self.parameters,
-                        self.boxes,
-                    );
-                    if receiver.as_ref().is_some_and(|(argument, path)| {
-                        *argument == self.accessor.receiver_argument
-                            && *path == self.accessor.registry_path
-                    }) && key == Some(self.accessor.key_argument)
-                    {
-                        if let Some(symbol) = target.reference_id.get().and_then(|reference_id| {
-                            self.scoping.get_reference(reference_id).symbol_id()
-                        }) {
-                            self.matches
-                                .push((symbol, assignment.span.start, assignment.span.end));
-                        }
-                    }
-                }
+                self.matches
+                    .push((symbol, assignment.span.start, assignment.span.end));
             }
         }
         walk::walk_assignment_expression(self, assignment);
@@ -2713,83 +2681,76 @@ impl<'a> Visit<'a> for LazyAccessorShapeCollector<'_> {
     }
 
     fn visit_if_statement(&mut self, statement: &oxc_ast::ast::IfStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some((probe_property, update_property)) = fast_cell_branch_parts(
+        if statement.span.start > self.after
+            && let Some((probe_property, update_property)) = fast_cell_branch_parts(
                 self.scoping,
                 &statement.test,
                 &statement.consequent,
                 self.cell,
-            ) {
-                self.fast.push(LazyAccessorFastCandidate {
-                    span_start: statement.span.start,
-                    probe_property,
-                    update_property,
-                });
-            }
+            )
+        {
+            self.fast.push(LazyAccessorFastCandidate {
+                span_start: statement.span.start,
+                probe_property,
+                update_property,
+            });
         }
         walk::walk_if_statement(self, statement);
     }
 
     fn visit_while_statement(&mut self, statement: &oxc_ast::ast::WhileStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some((probe_property, update_property)) =
+        if statement.span.start > self.after
+            && let Some((probe_property, update_property)) =
                 fast_cell_branch_parts(self.scoping, &statement.test, &statement.body, self.cell)
-            {
-                self.fast.push(LazyAccessorFastCandidate {
-                    span_start: statement.span.start,
-                    probe_property,
-                    update_property,
-                });
-            }
+        {
+            self.fast.push(LazyAccessorFastCandidate {
+                span_start: statement.span.start,
+                probe_property,
+                update_property,
+            });
         }
         walk::walk_while_statement(self, statement);
     }
 
     fn visit_switch_statement(&mut self, statement: &SwitchStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some((probe_property, update_property)) =
+        if statement.span.start > self.after
+            && let Some((probe_property, update_property)) =
                 switch_fast_cell_branch_parts(self.scoping, statement, self.cell)
-            {
-                self.fast.push(LazyAccessorFastCandidate {
-                    span_start: statement.span.start,
-                    probe_property,
-                    update_property,
-                });
-            }
+        {
+            self.fast.push(LazyAccessorFastCandidate {
+                span_start: statement.span.start,
+                probe_property,
+                update_property,
+            });
         }
         walk::walk_switch_statement(self, statement);
     }
 
     fn visit_return_statement(&mut self, statement: &oxc_ast::ast::ReturnStatement<'a>) {
-        if statement.span.start > self.after {
-            if let Some(argument) = statement.argument.as_ref() {
-                if let Some((update_property, projection_property, selector)) =
-                    slow_cell_projection(self.scoping, argument, self.cell)
-                {
-                    if let Some(selector_polynomial) = normalize_integer_polynomial(
-                        selector,
-                        self.scoping,
-                        &HashMap::new(),
-                        &HashMap::new(),
-                        &HashSet::new(),
-                    ) {
-                        if selector_polynomial
-                            .variables()
-                            .into_iter()
-                            .all(|symbol| symbol == self.key)
-                        {
-                            self.slow.push(LazyAccessorSlowCandidate {
-                                span_start: statement.span.start,
-                                update_property,
-                                projection_property,
-                                selector_start: selector.span().start,
-                                selector_end: selector.span().end,
-                                selector_polynomial,
-                            });
-                        }
-                    }
-                }
-            }
+        if statement.span.start > self.after
+            && let Some(argument) = statement.argument.as_ref()
+            && let Some((update_property, projection_property, selector)) =
+                slow_cell_projection(self.scoping, argument, self.cell)
+            && let Some(selector_polynomial) = normalize_integer_polynomial(
+                selector,
+                self.scoping,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+            )
+            && selector_polynomial
+                .variables()
+                .into_iter()
+                .all(|symbol| symbol == self.key)
+        {
+            self.slow.push(LazyAccessorSlowCandidate {
+                span_start: statement.span.start,
+                update_property,
+                projection_property,
+                selector_start: selector.span().start,
+                selector_end: selector.span().end,
+                selector_polynomial,
+            });
         }
         walk::walk_return_statement(self, statement);
     }
@@ -2908,40 +2869,35 @@ impl<'a> Visit<'a> for RegistryReadCallCollector<'_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(proof) = self.proofs.get(&symbol) {
-                        let receiver = usize::try_from(proof.receiver_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .and_then(|expression| {
-                                stable_receiver_expression(self.scoping, expression)
-                            });
-                        let key = usize::try_from(proof.key_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        if let (Some(receiver), Some(key)) = (receiver, key) {
-                            self.calls.push(ProvenRegistryReadCall {
-                                call_start: call.span.start,
-                                call_end: call.span.end,
-                                receiver_start: receiver.span().start,
-                                receiver_end: receiver.span().end,
-                                key_start: key.span().start,
-                                key_end: key.span().end,
-                                registry_path: proof.registry_path.clone(),
-                            });
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(proof) = self.proofs.get(&symbol)
+        {
+            let receiver = usize::try_from(proof.receiver_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
+            let key = usize::try_from(proof.key_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            if let (Some(receiver), Some(key)) = (receiver, key) {
+                self.calls.push(ProvenRegistryReadCall {
+                    call_start: call.span.start,
+                    call_end: call.span.end,
+                    receiver_start: receiver.span().start,
+                    receiver_end: receiver.span().end,
+                    key_start: key.span().start,
+                    key_end: key.span().end,
+                    registry_path: proof.registry_path.clone(),
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -2989,53 +2945,48 @@ impl<'a> Visit<'a> for LazyRegistryReadCallCollector<'_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(proof) = self.proofs.get(&symbol) {
-                        let receiver = usize::try_from(proof.accessor.receiver_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .and_then(|expression| {
-                                stable_receiver_expression(self.scoping, expression)
-                            });
-                        let key = usize::try_from(proof.accessor.key_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        if let (Some(receiver), Some(key)) = (receiver, key) {
-                            self.calls.push(ProvenLazyRegistryReadCall {
-                                read: ProvenRegistryReadCall {
-                                    call_start: call.span.start,
-                                    call_end: call.span.end,
-                                    receiver_start: receiver.span().start,
-                                    receiver_end: receiver.span().end,
-                                    key_start: key.span().start,
-                                    key_end: key.span().end,
-                                    registry_path: proof.accessor.registry_path.clone(),
-                                },
-                                accessor_function_start: proof.function_start,
-                                accessor_function_end: proof.function_end,
-                                cell_assignment_start: proof.cell_assignment_start,
-                                cell_assignment_end: proof.cell_assignment_end,
-                                probe_property: proof.probe_property.clone(),
-                                update_property: proof.update_property.clone(),
-                                projection_property: proof.projection_property.clone(),
-                                selector_start: proof.selector_start,
-                                selector_end: proof.selector_end,
-                                selector_key_symbol: proof.selector_key_symbol,
-                                selector_polynomial: proof.selector_polynomial.clone(),
-                            });
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(proof) = self.proofs.get(&symbol)
+        {
+            let receiver = usize::try_from(proof.accessor.receiver_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
+            let key = usize::try_from(proof.accessor.key_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            if let (Some(receiver), Some(key)) = (receiver, key) {
+                self.calls.push(ProvenLazyRegistryReadCall {
+                    read: ProvenRegistryReadCall {
+                        call_start: call.span.start,
+                        call_end: call.span.end,
+                        receiver_start: receiver.span().start,
+                        receiver_end: receiver.span().end,
+                        key_start: key.span().start,
+                        key_end: key.span().end,
+                        registry_path: proof.accessor.registry_path.clone(),
+                    },
+                    accessor_function_start: proof.function_start,
+                    accessor_function_end: proof.function_end,
+                    cell_assignment_start: proof.cell_assignment_start,
+                    cell_assignment_end: proof.cell_assignment_end,
+                    probe_property: proof.probe_property.clone(),
+                    update_property: proof.update_property.clone(),
+                    projection_property: proof.projection_property.clone(),
+                    selector_start: proof.selector_start,
+                    selector_end: proof.selector_end,
+                    selector_key_symbol: proof.selector_key_symbol,
+                    selector_polynomial: proof.selector_polynomial.clone(),
+                });
             }
         }
         walk::walk_call_expression(self, call);
@@ -3224,39 +3175,34 @@ impl<'a, M: ForwardingCallProof> Visit<'a> for RegistryForwardingCallCollector<'
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional {
-            if let Expression::Identifier(callee) = last_sequence_expression(&call.callee) {
-                if let Some(symbol) = callee
-                    .reference_id
-                    .get()
-                    .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                    .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
-                {
-                    if let Some(proof) = self.proofs.get(&symbol) {
-                        let receiver = usize::try_from(proof.receiver_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .and_then(|expression| {
-                                stable_receiver_expression(self.scoping, expression)
-                            });
-                        let key = usize::try_from(proof.key_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        let value = usize::try_from(proof.value_argument)
-                            .ok()
-                            .and_then(|index| call.arguments.get(index))
-                            .and_then(Argument::as_expression)
-                            .map(last_sequence_expression);
-                        if let (Some(receiver), Some(key), Some(value)) = (receiver, key, value) {
-                            if let Some(evidence) = M::build(call, receiver, key, value, proof) {
-                                self.calls.push(evidence);
-                            }
-                        }
-                    }
-                }
+        if !call.optional
+            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
+                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            && let Some(proof) = self.proofs.get(&symbol)
+        {
+            let receiver = usize::try_from(proof.receiver_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
+            let key = usize::try_from(proof.key_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            let value = usize::try_from(proof.value_argument)
+                .ok()
+                .and_then(|index| call.arguments.get(index))
+                .and_then(Argument::as_expression)
+                .map(last_sequence_expression);
+            if let (Some(receiver), Some(key), Some(value)) = (receiver, key, value)
+                && let Some(evidence) = M::build(call, receiver, key, value, proof)
+            {
+                self.calls.push(evidence);
             }
         }
         walk::walk_call_expression(self, call);
@@ -3345,1070 +3291,4 @@ pub fn structurally_proven_forwarding_installers(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        merge_strings, structurally_proven_forwarding_installers,
-        structurally_proven_registry_forwarding_calls,
-        structurally_proven_registry_forwarding_value_calls,
-        structurally_proven_registry_read_calls, ExprKey,
-    };
-    use crate::test_support::{source_slice, TestFailure, TestResult, TestValue};
-    use oxc_allocator::Allocator;
-    use oxc_semantic::SemanticBuilder;
-    use oxc_span::SourceType;
-    use rolldown_redox::ecmascript::parse_program;
-    use work_budget::{BudgetExceededKind, BudgetLimits, WorkBudget};
-
-    fn test_budget() -> WorkBudget {
-        WorkBudget::unlimited("forwarding-test")
-    }
-
-    struct BindingDiscoveryProof;
-
-    impl super::RegistryFunctionProofResolver for BindingDiscoveryProof {
-        type Proof = u32;
-        const CHECKPOINT_PER_FUNCTION: bool = false;
-
-        fn prove(
-            &self,
-            _scoping: &oxc_semantic::Scoping,
-            _symbol: oxc_syntax::symbol::SymbolId,
-            function: &oxc_ast::ast::Function<'_>,
-            _budget: &WorkBudget,
-        ) -> Result<Option<Self::Proof>, work_budget::BudgetExceeded> {
-            Ok(Some(function.span.start))
-        }
-    }
-
-    #[test]
-    fn registry_function_collector_preserves_binding_discovery() -> TestResult {
-        use oxc_ast_visit::Visit as _;
-        let allocator = Allocator::default();
-        let source = r"
-            function declared() {}
-            const assigned = function() {};
-            const named = function internal() {};
-            const arrow = () => 1;
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let scoping = semantic.semantic.scoping();
-        let mut collector =
-            super::RegistryFunctionCollector::new(scoping, &test_budget(), BindingDiscoveryProof);
-        collector.visit_program(&parsed.program);
-        collector
-            .poller
-            .finish()
-            .test_value("registry collector traversal budget")?;
-        assert!(collector.budget_error.is_none());
-        let bindings = collector
-            .proofs
-            .keys()
-            .map(|symbol| scoping.symbol_name(*symbol))
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(
-            bindings,
-            std::collections::HashSet::from(["declared", "assigned", "named", "internal"])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn string_facts_survive_only_when_both_branches_agree() {
-        use oxc_syntax::symbol::SymbolId;
-        use std::collections::HashMap;
-
-        let shared = ExprKey::Symbol(SymbolId::new(0));
-        let changed = ExprKey::Symbol(SymbolId::new(1));
-        let left_only = ExprKey::Symbol(SymbolId::new(2));
-        let right_only = ExprKey::Symbol(SymbolId::new(3));
-        let left = HashMap::from([
-            (shared.clone(), "constant".to_owned()),
-            (changed.clone(), "left".to_owned()),
-            (left_only, "only in consequent".to_owned()),
-        ]);
-        let right = HashMap::from([
-            (shared.clone(), "constant".to_owned()),
-            (changed, "right".to_owned()),
-            (right_only, "only in alternate".to_owned()),
-        ]);
-        assert_eq!(
-            merge_strings(left, &right),
-            HashMap::from([(shared, "constant".to_owned())])
-        );
-    }
-
-    fn proven_count(source: &str) -> Result<usize, TestFailure> {
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        assert!(semantic_ret.diagnostics.is_empty());
-        structurally_proven_forwarding_installers(
-            &parsed.program,
-            semantic_ret.semantic.scoping(),
-            &test_budget(),
-        )
-        .map(|installers| installers.len())
-        .test_value("forwarding installer proof")
-    }
-
-    fn registry_calls(
-        source: &str,
-    ) -> Result<Vec<super::ProvenRegistryForwardingCall>, TestFailure> {
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        assert!(semantic_ret.diagnostics.is_empty());
-        structurally_proven_registry_forwarding_calls(
-            &parsed.program,
-            semantic_ret.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("registry forwarding proof")
-    }
-
-    #[test]
-    fn proves_non_function_registry_value_forwarding() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r#"
-            function write(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            function install(receiver, key, value) {
-                write(receiver, key, value);
-            }
-            install(state, 7, "payload");
-        "#;
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        let proven = structurally_proven_registry_forwarding_value_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("registry value forwarding proof")?;
-        assert_eq!(proven.len(), 2);
-        let root = proven
-            .iter()
-            .find(|proof| {
-                source_slice(
-                    source,
-                    proof.value_start,
-                    proof.value_end,
-                    "registry value span",
-                )
-                .is_ok_and(|value| value == "\"payload\"")
-            })
-            .test_value("outer literal value")?;
-        assert_eq!(root.registry_path, vec!["handlers"]);
-        assert!(root.registry_key_confined);
-        assert_eq!(
-            structurally_proven_registry_forwarding_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &test_budget(),
-            )
-            .test_value("registry function forwarding proof")?
-            .len(),
-            0
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_parameter_forwarding_into_computed_registry_write() -> TestResult {
-        let calls = registry_calls(
-            r"
-            const wrap = (value) => ({ value });
-            const install = function(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            };
-            const state = { handlers: {} };
-            install(state, 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].registry_path, vec!["handlers"]);
-        assert_eq!(calls[0].handler_params, 1);
-        assert!(calls[0].registry_key_confined);
-
-        Ok(())
-    }
-
-    #[test]
-    fn registry_key_confinement_allows_same_key_reads_and_writes() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                const previous = receiver.handlers[key];
-                receiver.handlers[key] = wrap(receiver, key, value, previous);
-            }
-            install(state, 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].registry_key_confined);
-
-        Ok(())
-    }
-
-    #[test]
-    fn registry_key_confinement_rejects_other_key_access() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                const other = receiver.handlers[0];
-                receiver.handlers[key] = wrap(receiver, key, value, other);
-            }
-            install(state, 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert!(!calls[0].registry_key_confined);
-
-        Ok(())
-    }
-
-    #[test]
-    fn registry_key_confinement_rejects_registry_object_escape() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                observe(receiver.handlers);
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            install(state, 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert!(!calls[0].registry_key_confined);
-
-        Ok(())
-    }
-
-    #[test]
-    fn registry_key_confinement_rejects_nested_cross_key_capture() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                later(function() { return receiver.handlers[0]; });
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            install(state, 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert!(!calls[0].registry_key_confined);
-
-        Ok(())
-    }
-
-    #[test]
-    fn registry_delegate_preserves_forwarding_when_only_some_targets_are_confined() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function good(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            function bad(receiver, key, value) {
-                observe(receiver.handlers);
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            function install(receiver, key, value, choose_good) {
-                if (choose_good) good(receiver, key, value);
-                else bad(receiver, key, value);
-            }
-            install(state, 7, function(a) { return a + 1; }, flag);
-        ",
-        )?;
-        let outer = calls
-            .iter()
-            .find(|call| call.call_start > 0 && call.handler_params == 1)
-            .test_value("outer forwarding call")?;
-        assert_eq!(outer.registry_path, vec!["handlers"]);
-        assert!(!outer.registry_key_confined);
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_registry_forwarding_through_sequence_callee() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            (0, install)(state, 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].registry_path, vec!["handlers"]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_sequence_callee_when_binding_can_be_reassigned() -> TestResult {
-        let calls = registry_calls(
-            r"
-            let install = function(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            };
-            function replace() { install = other; }
-            (replace(), install)(state, 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_registry_forwarding_through_sequence_arguments() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            install(state, (side(), 7), (other(), function(a) { return a + 1; }));
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].registry_path, vec!["handlers"]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_registry_forwarding_through_stable_sequence_receiver() -> TestResult {
-        let source = r"
-            function install(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            const state = {};
-            install((side(), state), 7, function(a) { return a + 1; });
-        ";
-        let calls = registry_calls(source)?;
-        assert_eq!(calls.len(), 1);
-        let receiver = source_slice(
-            source,
-            calls[0].receiver_start,
-            calls[0].receiver_end,
-            "registry receiver span",
-        )?;
-        assert_eq!(receiver, "state");
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_registry_forwarding_through_mutable_sequence_receiver() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            let state = {};
-            function swap() { state = other; }
-            install((swap(), state), 7, function(a) { return a + 1; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_registry_write_when_value_does_not_reach_rhs() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                receiver.handlers[key] = make(receiver, key);
-            }
-            install(state, 7, function(a) { return a; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_registry_write_with_ambiguous_extra_parameter_flow() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value, salt) {
-                receiver.handlers[key] = make(receiver, key, value, salt);
-            }
-            install(state, 7, function(a) { return a; }, 12);
-        ",
-        )?;
-        assert_eq!(calls.len(), 0);
-
-        Ok(())
-    }
-
-    fn registry_reads(source: &str) -> Result<Vec<super::ProvenRegistryReadCall>, TestFailure> {
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .build(&parsed.program);
-        assert!(semantic_ret.diagnostics.is_empty());
-        structurally_proven_registry_read_calls(
-            &parsed.program,
-            semantic_ret.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("registry read proof")
-    }
-
-    #[test]
-    fn proves_computed_registry_accessor_calls() -> TestResult {
-        let reads = registry_reads(
-            r"
-            function get(receiver, key, cell) {
-                cell = receiver.handlers[key];
-                if (cell.value) return cell.create();
-                return cell.prototype;
-            }
-            const a = get(state, opcode);
-            const b = get(other, 17);
-        ",
-        )?;
-        assert_eq!(reads.len(), 2);
-        assert_eq!(reads[0].registry_path, vec!["handlers"]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_lazy_registry_accessor_shape() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r"
-            function get(receiver, key, cell) {
-                if (cell = receiver.handlers[key], cell === undefined) throw Error();
-                while (cell.value) { return cell.create(); }
-                return (cell.create(key * key + 3), cell).prototype;
-            }
-            get(state, opcode);
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        let proven = super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("lazy registry proof")?;
-        assert_eq!(proven.len(), 1);
-        assert_eq!(proven[0].read.registry_path, vec!["handlers"]);
-        assert_eq!(proven[0].probe_property, "value");
-        assert_eq!(proven[0].update_property, "create");
-        assert_eq!(proven[0].projection_property, "prototype");
-        assert_eq!(
-            source_slice(
-                source,
-                proven[0].selector_start,
-                proven[0].selector_end,
-                "lazy selector span",
-            )?,
-            "key * key + 3"
-        );
-        assert_eq!(
-            proven[0].selector_polynomial.variables(),
-            vec![proven[0].selector_key_symbol]
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_switch_negated_truthiness_lazy_accessor() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r"
-            function get(receiver, key, cell) {
-                if (cell = receiver.handlers[key], cell === undefined) throw Error();
-                switch (!cell.value) {
-                    case true: break;
-                    case false: return cell.create();
-                }
-                return (cell.create(key * key + 3), cell).prototype;
-            }
-            get(state, opcode);
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        let proven = super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("switch lazy registry proof")?;
-        assert_eq!(proven.len(), 1);
-        assert_eq!(proven[0].read.registry_path, ["handlers"]);
-        assert_eq!(proven[0].probe_property, "value");
-        assert_eq!(proven[0].update_property, "create");
-        assert_eq!(proven[0].projection_property, "prototype");
-        Ok(())
-    }
-
-    #[test]
-    fn switch_fast_probe_requires_boolean_coercion_and_matching_case() -> TestResult {
-        let sources = [
-            // Direct property value uses strict equality, not truthiness.
-            "switch (cell.value) { case true: return cell.create(); }",
-            // Negation requires the false case for a truthy value.
-            "switch (!cell.value) { case true: return cell.create(); }",
-            // A fast update must be called with zero arguments.
-            "switch (!cell.value) { case false: return cell.create(key); }",
-            // Falling into a return is not a guarded fast-path return.
-            "switch (!cell.value) { case false: sideEffect(); return cell.create(); }",
-            // Alternative branch not proven to be the same update method.
-            "switch (!cell.value) { case false: return cell.replace(); }",
-        ];
-        for statement in sources {
-            let allocator = Allocator::default();
-            let source = format!(
-                "function get(receiver,key,cell) {{
-                    cell=receiver.handlers[key];
-                    {statement}
-                    return (cell.create(key*key+3),cell).prototype;
-                 }}
-                 get(state,opcode);"
-            );
-            let parsed = parse_program(&allocator, &source, SourceType::cjs());
-            assert!(parsed.is_clean(), "source: {source}");
-            let semantic = SemanticBuilder::new().build(&parsed.program);
-            let proven = super::structurally_proven_lazy_registry_read_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &test_budget(),
-            )
-            .test_value("negative switch lazy registry proof")?;
-            assert!(proven.is_empty(), "source: {source}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn proves_double_negated_switch_truthiness() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r"
-            function get(receiver,key,cell) {
-                cell=receiver.handlers[key];
-                switch (!!cell.ready) {
-                    case true: return cell.update();
-                    case false: break;
-                }
-                return (cell.update(key*2+1),cell).handler;
-            }
-            get(state,opcode);
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        let proven = super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("double-not switch lazy registry proof")?;
-        assert_eq!(proven.len(), 1);
-        assert_eq!(proven[0].probe_property, "ready");
-        assert_eq!(proven[0].update_property, "update");
-        assert_eq!(proven[0].projection_property, "handler");
-        Ok(())
-    }
-
-    #[test]
-    fn lazy_registry_accessor_rejects_selector_with_extra_symbol() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r"
-            function get(receiver, key, cell, salt) {
-                cell = receiver.handlers[key];
-                if (cell.value) return cell.create();
-                return (cell.create(key + salt), cell).prototype;
-            }
-            get(state, opcode, null, runtimeSalt);
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert_eq!(
-            super::structurally_proven_lazy_registry_read_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &test_budget(),
-            )
-            .test_value("lazy registry proof")?
-            .len(),
-            0
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn lazy_registry_accessor_rejects_multiple_slow_projections() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r"
-            function get(receiver, key, cell) {
-                cell = receiver.handlers[key];
-                if (cell.value) return cell.create();
-                if (flag) return (cell.create(key), cell).prototype;
-                return (cell.create(key + 1), cell).prototype;
-            }
-            get(state, opcode);
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert_eq!(
-            super::structurally_proven_lazy_registry_read_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &test_budget(),
-            )
-            .test_value("lazy registry proof")?
-            .len(),
-            0
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn lazy_registry_accessor_rejects_dynamic_scope() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r#"
-            function get(receiver, key, cell) {
-                cell = receiver.handlers[key];
-                eval("cell = other");
-                if (cell.value) return cell.create();
-                return (cell.create(key), cell).prototype;
-            }
-            get(state, opcode);
-        "#;
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert_eq!(
-            super::structurally_proven_lazy_registry_read_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &test_budget(),
-            )
-            .test_value("lazy registry proof")?
-            .len(),
-            0
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn lazy_registry_accessor_rejects_mismatched_update_method() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r"
-            function get(receiver, key, cell) {
-                cell = receiver.handlers[key];
-                if (cell.value) return cell.fast();
-                return (cell.slow(key), cell).prototype;
-            }
-            get(state, opcode);
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert_eq!(
-            super::structurally_proven_lazy_registry_read_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &test_budget(),
-            )
-            .test_value("lazy registry proof")?
-            .len(),
-            0
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn lazy_registry_accessor_rejects_cell_reassignment() -> TestResult {
-        let allocator = Allocator::default();
-        let source = r"
-            function get(receiver, key, cell) {
-                cell = receiver.handlers[key];
-                cell = other;
-                if (cell.value) return cell.create();
-                return (cell.create(key), cell).prototype;
-            }
-            get(state, opcode);
-        ";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert_eq!(
-            super::structurally_proven_lazy_registry_read_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &test_budget(),
-            )
-            .test_value("lazy registry proof")?
-            .len(),
-            0
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_registry_read_through_sequence_callee() -> TestResult {
-        let reads = registry_reads(
-            r"
-            function get(receiver, key, cell) {
-                cell = receiver.handlers[key];
-                return cell;
-            }
-            const result = (0, get)(state, opcode);
-        ",
-        )?;
-        assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0].registry_path, vec!["handlers"]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_accessor_when_receiver_role_is_reassigned() -> TestResult {
-        let reads = registry_reads(
-            r"
-            function get(receiver, key, cell) {
-                receiver = other;
-                cell = receiver.handlers[key];
-                return cell;
-            }
-            get(state, opcode);
-        ",
-        )?;
-        assert_eq!(reads.len(), 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_registry_forwarding_through_delegate_fixed_point() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            function delegate(selector, receiver, value, key) {
-                if (selector) install(receiver, key, value);
-            }
-            function outer(receiver, value, key, selector) {
-                delegate(selector, receiver, value, key);
-            }
-            outer(state, function(a) { return a; }, 9, true);
-        ",
-        )?;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].registry_path, vec!["handlers"]);
-        assert_eq!(calls[0].handler_params, 1);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_delegate_when_forwarded_value_role_is_reassigned() -> TestResult {
-        let calls = registry_calls(
-            r"
-            function install(receiver, key, value) {
-                receiver.handlers[key] = wrap(receiver, key, value);
-            }
-            function delegate(receiver, key, value) {
-                value = replacement;
-                install(receiver, key, value);
-            }
-            delegate(state, 9, function(a) { return a; });
-        ",
-        )?;
-        assert_eq!(calls.len(), 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn proves_live_accessor_forwarding_through_argument_boxes() -> TestResult {
-        let source = r#"
-            function helper(root, resolver, source, selector, alias) {
-                var r = [arguments];
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) {
-                    target[r[0][2]] = value;
-                };
-                descriptor.get = function() {
-                    return typeof target[r[0][2]] == "undefined"
-                        ? undefined
-                        : target[r[0][2]];
-                };
-                var method; method = "define";
-                method += "Property";
-                r[0][0].Object[method](target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        "#;
-        assert_eq!(proven_count(source)?, 1);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_non_forwarding_getter() -> TestResult {
-        let source = r"
-            function helper(root, resolver, source, selector, alias) {
-                var r = [arguments];
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) {
-                    target[r[0][2]] = value;
-                };
-                descriptor.get = function() { return 123; };
-                root.Object.defineProperty(target, r[0][4], descriptor);
-            }
-            function install(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            }
-        ";
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_non_forwarding_setter() -> TestResult {
-        let source = r"
-            function helper(root, resolver, source, selector, alias) {
-                var r = [arguments];
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) { target[r[0][2]] = 123; };
-                descriptor.get = function() { return target[r[0][2]]; };
-                root.Object.defineProperty(target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        ";
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_wrong_definition_method() -> TestResult {
-        let source = r#"
-            function helper(root, resolver, source, selector, alias) {
-                var r = [arguments];
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) { target[r[0][2]] = value; };
-                descriptor.get = function() { return target[r[0][2]]; };
-                var method; method = "define"; method += "Properties";
-                root.Object[method](target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        "#;
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_mutated_argument_role_box() -> TestResult {
-        let source = r"
-            function helper(root, resolver, source, selector, alias) {
-                var r = [arguments];
-                r[0][1] = evil;
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) { target[r[0][2]] = value; };
-                descriptor.get = function() { return target[r[0][2]]; };
-                root.Object.defineProperty(target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        ";
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_reassigned_role_parameter() -> TestResult {
-        let source = r"
-            function helper(root, resolver, source, selector, alias) {
-                resolver = evil;
-                var r = [arguments];
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) { target[r[0][2]] = value; };
-                descriptor.get = function() { return target[r[0][2]]; };
-                root.Object.defineProperty(target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        ";
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_argument_box_escape() -> TestResult {
-        let source = r"
-            function helper(root, resolver, source, selector, alias) {
-                var r = [arguments];
-                unknown(r);
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) { target[r[0][2]] = value; };
-                descriptor.get = function() { return target[r[0][2]]; };
-                root.Object.defineProperty(target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        ";
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_argument_box_use_before_initialization() -> TestResult {
-        let source = r"
-            function helper(root, resolver, source, selector, alias) {
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var r = [arguments];
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                descriptor.set = function(value) { target[r[0][2]] = value; };
-                descriptor.get = function() { return target[r[0][2]]; };
-                root.Object.defineProperty(target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        ";
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_mutually_exclusive_descriptor_halves() -> TestResult {
-        let source = r"
-            function helper(root, resolver, source, selector, alias) {
-                var r = [arguments];
-                var owner; owner = (1, r[0][1])(r[0][0]);
-                var target; target = [owner, owner.prototype][r[0][3]];
-                target[r[0][4]] = target[r[0][2]];
-                var descriptor = {};
-                if (flag) {
-                    descriptor.set = function(value) { target[r[0][2]] = value; };
-                } else {
-                    descriptor.get = function() { return target[r[0][2]]; };
-                }
-                root.Object.defineProperty(target, r[0][4], descriptor);
-            }
-            var install = function(resolver, source, selector, alias) {
-                var q = [arguments];
-                helper(globalThis, q[0][0], q[0][1], q[0][2], q[0][3]);
-            };
-        ";
-        assert_eq!(proven_count(source)?, 0);
-
-        Ok(())
-    }
-    #[test]
-    fn forwarding_installers_propagate_work_budget_exhaustion() -> TestResult {
-        let allocator = Allocator::default();
-        let source = "function helper(a, b, c, d, e) { return a; }";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        let budget = WorkBudget::new("forwarding-installer-fuel", BudgetLimits::work(0));
-        let error = structurally_proven_forwarding_installers(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &budget,
-        )
-        .err()
-        .test_value("forwarding installer budget exhaustion")?;
-        assert_eq!(error.kind(), BudgetExceededKind::Work);
-        assert_eq!(error.scope(), "forwarding-installer-fuel");
-        Ok(())
-    }
-
-    #[test]
-    fn registry_forwarding_propagates_work_budget_exhaustion() {
-        let allocator = Allocator::default();
-        let source = "function install(receiver,key,value){receiver.handlers[key]=value;} install(state,7,function(){});";
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let budget = WorkBudget::new("forwarding-fuel", BudgetLimits::work(0));
-        assert!(matches!(
-            structurally_proven_registry_forwarding_calls(
-                &parsed.program,
-                semantic.semantic.scoping(),
-                &budget,
-            ),
-            Err(ref error)
-                if error.kind() == BudgetExceededKind::Work
-                    && error.scope() == "forwarding-fuel"
-        ));
-    }
-}
+mod tests;

@@ -1,7 +1,7 @@
 //! Publish complete generated reports without truncating the previous snapshot.
-use crate::content_dedup::{digest_stream, FileDigest};
-use anyhow::{ensure, Context, Result};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use crate::content_dedup::{FileDigest, digest_stream};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File},
     io::{BufWriter, ErrorKind, Read, Write},
@@ -481,7 +481,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn existing_permissions_are_preserved_and_symlinks_are_not_followed() -> Result<()> {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let directory = tempfile::tempdir()?;
         let destination = directory.path().join("report.md");
         let alias = directory.path().join("alias.md");

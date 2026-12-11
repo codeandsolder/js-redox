@@ -6,12 +6,12 @@
 //! No assumption about a reachable body's completion value is necessary:
 //! the same body executes under the same `IfStatement` `UpdateEmpty` boundary.
 use super::{
-    fragment, private_exception_state, state_test, unparen, ExceptionStateWrites, HoistedVars,
+    ExceptionStateWrites, HoistedVars, fragment, private_exception_state, state_test, unparen,
 };
 use crate::{
-    numeric::js_number_from_u64,
-    value_eval::{known_bool_with_resolver, Value},
     BindingFacts,
+    numeric::js_number_from_u64,
+    value_eval::{Value, known_bool_with_resolver},
 };
 use oxc_ast::ast::{Expression, IfStatement, Statement, WhileStatement};
 use oxc_ast_visit::Visit;

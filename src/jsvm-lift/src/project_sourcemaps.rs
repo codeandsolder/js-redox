@@ -1,14 +1,14 @@
 use crate::{
-    analysis_artifacts::{write_artifact, SOURCEMAPS},
+    analysis_artifacts::{SOURCEMAPS, write_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     capture_project::load_manifest,
     sha256_hex,
     source_directive::source_directives,
 };
-use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rolldown_redox::sourcemap::{compose_sourcemap_source, OwnedSourceMap};
-use serde_json::{json, Map, Value};
+use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rolldown_redox::sourcemap::{OwnedSourceMap, compose_sourcemap_source};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -94,10 +94,10 @@ fn safe_source_path(raw: &str, ordinal: usize) -> PathBuf {
     if components.is_empty() {
         components.push(format!("source-{ordinal:04}.js"));
     }
-    if components.last().is_some_and(|last| !last.contains('.')) {
-        if let Some(last) = components.last_mut() {
-            last.push_str(".js");
-        }
+    if components.last().is_some_and(|last| !last.contains('.'))
+        && let Some(last) = components.last_mut()
+    {
+        last.push_str(".js");
     }
     components.into_iter().collect()
 }
@@ -116,14 +116,14 @@ fn percent_decode_bytes(data: &str) -> Vec<u8> {
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) =
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
                 (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-            {
-                output.push((high << 4) | low);
-                index += 3;
-                continue;
-            }
+        {
+            output.push((high << 4) | low);
+            index += 3;
+            continue;
         }
         output.push(bytes[index]);
         index += 1;
@@ -1090,7 +1090,7 @@ mod tests {
     }
 
     fn shared_map_fixture(project: &Path, second: &str, root_map: &str) -> Result<()> {
-        use crate::capture_project::{write_manifest, CaptureManifest, CaptureSource, SCHEMA};
+        use crate::capture_project::{CaptureManifest, CaptureSource, SCHEMA, write_manifest};
         fs::create_dir_all(project.join("resources"))?;
         let script = "console.log(1);\n//# sourceMappingURL=app.js.map";
         let map_a = root_map;
@@ -1309,9 +1309,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0]["to"], "sourcemap-source:1:0");
-        assert!(edges
-            .iter()
-            .all(|edge| !(edge["kind"] == "source_map" && edge["from"] == "resource:1")));
+        assert!(
+            edges
+                .iter()
+                .all(|edge| !(edge["kind"] == "source_map" && edge["from"] == "resource:1"))
+        );
         Ok(())
     }
 
@@ -1422,10 +1424,12 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from(["resource:4", "resource:5"]),
         );
-        assert!(edges
-            .iter()
-            .all(|edge| edge["from"] != "sourcemap-chain:1:0"
-                || edge["kind"] != "source_map_chain_resource_candidate"));
+        assert!(
+            edges
+                .iter()
+                .all(|edge| edge["from"] != "sourcemap-chain:1:0"
+                    || edge["kind"] != "source_map_chain_resource_candidate")
+        );
         Ok(())
     }
 
@@ -1501,11 +1505,13 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from(["resource:4", "resource:5"]),
         );
-        assert!(edges
-            .iter()
-            .any(|edge| edge["from"] == "sourcemap-chain:1:0"
-                && edge["kind"] == "source_map_chain_resource"
-                && edge["to"] == "resource:6"));
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge["from"] == "sourcemap-chain:1:0"
+                    && edge["kind"] == "source_map_chain_resource"
+                    && edge["to"] == "resource:6")
+        );
         Ok(())
     }
 

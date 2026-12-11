@@ -2,9 +2,9 @@
 //! certificates and cursor-effect certificates. Inline only statically
 //! resolved simple synchronous activations; every other effect is rejected.
 use super::{
+    BindSite, Coordinates, OriginIndex, StreamOrigin,
     fetch::dispatch_fetch,
     trace::{Affine, Event, HeaderRead, Value},
-    BindSite, Coordinates, OriginIndex, StreamOrigin,
 };
 use crate::{
     framed_handlers::{
@@ -257,17 +257,17 @@ impl<'a> Evaluator<'_, 'a> {
                 self.origin,
                 self.budget,
             ))?;
-            if let Some(evidence) = effect {
-                if let Some((dispatch_base, opcode)) = dispatch_fetch(&evidence) {
-                    self.trace.events.push(Event::Fetch {
-                        span,
-                        dispatch_base,
-                        opcode,
-                        callable_span: super::coordinates(callable.span()),
-                        evidence,
-                    });
-                    return Some(Value::Undefined);
-                }
+            if let Some(evidence) = effect
+                && let Some((dispatch_base, opcode)) = dispatch_fetch(&evidence)
+            {
+                self.trace.events.push(Event::Fetch {
+                    span,
+                    dispatch_base,
+                    opcode,
+                    callable_span: super::coordinates(callable.span()),
+                    evidence,
+                });
+                return Some(Value::Undefined);
             }
         }
         let arguments = call

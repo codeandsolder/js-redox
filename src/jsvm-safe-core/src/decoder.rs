@@ -6,11 +6,12 @@ mod fixed_base64_proof;
 mod rotation_proof;
 
 use crate::binding_facts::{BindingFacts, ReferenceIdentity};
+use crate::execution_regions::{CompletionRegion, guaranteed_statement_expressions};
 use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
-    canonical_array_index_key, eval, exact_computed_property_key, identical_primitive_values,
-    js_to_uint32, literal_property_key, render_value_array, Value,
+    Value, canonical_array_index_key, eval, exact_computed_property_key,
+    identical_primitive_values, js_to_uint32, literal_property_key, render_value_array,
 };
 use crate::{
     argument_integer, array_element, expression_integer, fragment, statically_resolved_symbol,
@@ -22,14 +23,18 @@ use fixed_base64_proof::prove_fixed_base64_algorithm;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Expression, Statement, VariableDeclarationKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
-use rotation_proof::{prove_checksum_rotation, prove_fixed_rotation, ChecksumExpression};
+pub use rotation_proof::prove_returning_rotation;
+use rotation_proof::{
+    ChecksumExpression, ChecksumInvocation, RotationProof, prove_checksum_rotation,
+    prove_fixed_rotation,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
@@ -273,7 +278,10 @@ fn provider_tail(
     facts: &BindingFacts,
 ) -> Option<ReferenceId> {
     let installation = match statements {
-        [Statement::ExpressionStatement(install), Statement::ReturnStatement(ret)] => {
+        [
+            Statement::ExpressionStatement(install),
+            Statement::ReturnStatement(ret),
+        ] => {
             if exact_identifier(zero_argument_call(ret.argument.as_ref()?)?, scoping, facts)
                 != Some(provider)
             {
@@ -522,8 +530,12 @@ fn sequence_decoder_shape(
     let Expression::SequenceExpression(sequence) = unparenthesized(ret.argument.as_ref()?) else {
         return None;
     };
-    let [offset_assignment, table_assignment, value_assignment, returned] =
-        sequence.expressions.as_slice()
+    let [
+        offset_assignment,
+        table_assignment,
+        value_assignment,
+        returned,
+    ] = sequence.expressions.as_slice()
     else {
         return None;
     };
@@ -664,8 +676,11 @@ fn statement_decoder_shape(
     facts: &BindingFacts,
 ) -> Option<PlainDecoderShape> {
     let index = *parameters.first()?;
-    let [Statement::ExpressionStatement(adjustment), declaration, remaining @ ..] =
-        function.body.as_ref()?.statements.as_slice()
+    let [
+        Statement::ExpressionStatement(adjustment),
+        declaration,
+        remaining @ ..,
+    ] = function.body.as_ref()?.statements.as_slice()
     else {
         return None;
     };
@@ -694,9 +709,10 @@ fn replacement_decoder_shape(
     let (table, initializer) = local_initializer(declaration, scoping, parameters)?;
     let provider_symbol = provider_initializer(initializer, scoping, facts)?;
     let (installation, invocation, named_tail) = match tail {
-        [Statement::ExpressionStatement(install), Statement::ReturnStatement(result)] => {
-            (&install.expression, result.argument.as_ref()?, true)
-        }
+        [
+            Statement::ExpressionStatement(install),
+            Statement::ReturnStatement(result),
+        ] => (&install.expression, result.argument.as_ref()?, true),
         [Statement::ReturnStatement(result)] => {
             let returned = unparenthesized(result.argument.as_ref()?);
             if let Expression::SequenceExpression(sequence) = returned {
@@ -1046,11 +1062,17 @@ fn standard_base64_table_for_function(
             let (alias, table) = local_assignment(assignment)?;
             atob_of_symbol(decode, alias).then_some(table)
         }
-        [Statement::ExpressionStatement(load), Statement::ReturnStatement(ret)] => {
+        [
+            Statement::ExpressionStatement(load),
+            Statement::ReturnStatement(ret),
+        ] => {
             let (alias, table) = local_assignment(&load.expression)?;
             atob_of_symbol(ret.argument.as_ref()?, alias).then_some(table)
         }
-        [Statement::VariableDeclaration(declaration), Statement::ReturnStatement(ret)] => {
+        [
+            Statement::VariableDeclaration(declaration),
+            Statement::ReturnStatement(ret),
+        ] => {
             let [declarator] = declaration.declarations.as_slice() else {
                 return None;
             };
@@ -1117,53 +1139,51 @@ impl<'a> Visit<'a> for ExactBodyReferences<'_> {
 
 impl<'a> Visit<'a> for DirectFnInfoCollector<'_> {
     fn visit_function(&mut self, f: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
-        if let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get()) {
-            if self.facts.binding_has_stable_value(self.scoping, symbol)
-                && !f.r#async
-                && !f.generator
-                && function_parameters_have_no_runtime_effects(f)
-            {
-                let parameters = f
-                    .params
-                    .items
-                    .iter()
-                    .filter_map(|parameter| {
-                        parameter.pattern.get_binding_identifier()?.symbol_id.get()
-                    })
-                    .collect::<HashSet<_>>();
-                if parameters.len() == f.params.items.len() {
-                    let candidate = standard_base64_table_for_function(f, self.scoping)
-                        .map(|table| (table, DecoderTransform::StandardBase64))
-                        .or_else(|| {
-                            prove_fixed_base64_algorithm(f, self.scoping, self.facts, self.aliases)
-                                .map(|proof| {
-                                    (
-                                        proof.table,
-                                        DecoderTransform::FixedBase64 {
-                                            alphabet: proof.alphabet,
-                                            sanitized: proof.sanitized,
-                                        },
-                                    )
-                                })
+        if let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get())
+            && self.facts.binding_has_stable_value(self.scoping, symbol)
+            && !f.r#async
+            && !f.generator
+            && function_parameters_have_no_runtime_effects(f)
+        {
+            let parameters = f
+                .params
+                .items
+                .iter()
+                .filter_map(|parameter| parameter.pattern.get_binding_identifier()?.symbol_id.get())
+                .collect::<HashSet<_>>();
+            if parameters.len() == f.params.items.len() {
+                let candidate = standard_base64_table_for_function(f, self.scoping)
+                    .map(|table| (table, DecoderTransform::StandardBase64))
+                    .or_else(|| {
+                        prove_fixed_base64_algorithm(f, self.scoping, self.facts, self.aliases).map(
+                            |proof| {
+                                (
+                                    proof.table,
+                                    DecoderTransform::FixedBase64 {
+                                        alphabet: proof.alphabet,
+                                        sanitized: proof.sanitized,
+                                    },
+                                )
+                            },
+                        )
+                    });
+                if let Some((table, transform)) = candidate {
+                    let mut probe = ExactBodyReferences {
+                        scoping: self.scoping,
+                        facts: self.facts,
+                        aliases: self.aliases,
+                        required_initializers: HashSet::new(),
+                        valid: true,
+                    };
+                    probe.visit_function(f, flags);
+                    if probe.valid {
+                        self.out.push(DirectFnInfo {
+                            symbol,
+                            span: f.span,
+                            table,
+                            transform,
+                            required_initializers: probe.required_initializers,
                         });
-                    if let Some((table, transform)) = candidate {
-                        let mut probe = ExactBodyReferences {
-                            scoping: self.scoping,
-                            facts: self.facts,
-                            aliases: self.aliases,
-                            required_initializers: HashSet::new(),
-                            valid: true,
-                        };
-                        probe.visit_function(f, flags);
-                        if probe.valid {
-                            self.out.push(DirectFnInfo {
-                                symbol,
-                                span: f.span,
-                                table,
-                                transform,
-                                required_initializers: probe.required_initializers,
-                            });
-                        }
                     }
                 }
             }
@@ -1205,8 +1225,11 @@ fn fixed_direct_decoder(
 ) -> Option<FixedDirectDecoder> {
     let parameters = rotation_proof::simple_parameters(function)?;
     let index = *parameters.first()?;
-    let [Statement::ExpressionStatement(adjust), Statement::VariableDeclaration(declaration), Statement::ReturnStatement(result)] =
-        function.body.as_ref()?.statements.as_slice()
+    let [
+        Statement::ExpressionStatement(adjust),
+        Statement::VariableDeclaration(declaration),
+        Statement::ReturnStatement(result),
+    ] = function.body.as_ref()?.statements.as_slice()
     else {
         return None;
     };
@@ -1264,12 +1287,10 @@ impl<'a> Visit<'a> for FixedDirectDecoderCollector<'_> {
                         .get_binding_identifier()
                         .and_then(|id| id.symbol_id.get()),
                     declaration.init.as_ref(),
-                ) {
-                    if let Some(proof) =
-                        fixed_direct_decoder(symbol, function, self.scoping, self.facts)
-                    {
-                        self.out.push(proof);
-                    }
+                ) && let Some(proof) =
+                    fixed_direct_decoder(symbol, function, self.scoping, self.facts)
+                {
+                    self.out.push(proof);
                 }
             }
         }
@@ -1785,19 +1806,21 @@ pub fn js_parse_int(text: &str, mut radix: u32) -> Option<f64> {
 
 #[derive(Debug, Clone)]
 enum RotationOperation {
-    Checksum(ChecksumExpression),
-    FixedCount,
+    Checksum {
+        target: i64,
+        expression: ChecksumExpression,
+    },
+    FixedCount(i64),
 }
 
 #[derive(Debug, Clone)]
 struct RotationIife {
     provider: SymbolId,
     provider_reference: ReferenceId,
-    target: i64,
     operation: Option<RotationOperation>,
     statement_span: Span,
     call_span: Span,
-    execution: Option<RotationExecution>,
+    execution: Option<CompletionRegion>,
 }
 
 fn rotation_iife_function<'a>(expr: &'a Expression<'a>) -> Option<&'a oxc_ast::ast::Function<'a>> {
@@ -1823,54 +1846,11 @@ fn rotation_iife_call<'a>(expr: &'a Expression<'a>) -> Option<&'a CallExpression
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RotationExecution {
-    owner: ScopeId,
-    after: Span,
-}
-
-/// Collect calls that execute once on the normal-completion path of a
-/// statement. In particular, do not descend into short-circuited arms,
-/// deferred function bodies, or repeating loop tests and updates.
-fn guaranteed_expression_calls(expression: &Expression<'_>, visit: &mut impl FnMut(Span)) {
-    match unparenthesized(expression) {
-        Expression::CallExpression(call) if !call.optional => {
-            guaranteed_expression_calls(&call.callee, visit);
-            for argument in &call.arguments {
-                if let Some(value) = argument.as_expression() {
-                    guaranteed_expression_calls(value, visit);
-                }
-            }
-            if rotation_iife_function(&call.callee).is_some() {
-                visit(call.span);
-            }
-        }
-        Expression::SequenceExpression(sequence) => {
-            for expression in &sequence.expressions {
-                guaranteed_expression_calls(expression, visit);
-            }
-        }
-        Expression::UnaryExpression(unary) => guaranteed_expression_calls(&unary.argument, visit),
-        Expression::BinaryExpression(binary) => {
-            guaranteed_expression_calls(&binary.left, visit);
-            guaranteed_expression_calls(&binary.right, visit);
-        }
-        Expression::LogicalExpression(logical) => guaranteed_expression_calls(&logical.left, visit),
-        Expression::ConditionalExpression(conditional) => {
-            guaranteed_expression_calls(&conditional.test, visit);
-        }
-        Expression::AssignmentExpression(assignment) if !assignment.operator.is_logical() => {
-            guaranteed_expression_calls(&assignment.right, visit);
-        }
-        _ => {}
-    }
-}
-
 #[derive(Default)]
 struct RotationStatementSpanCollector {
     scopes: Vec<Option<ScopeId>>,
     spans: HashMap<(u32, u32), Span>,
-    executions: HashMap<(u32, u32), RotationExecution>,
+    executions: HashMap<(u32, u32), CompletionRegion>,
 }
 
 impl<'a> Visit<'a> for RotationStatementSpanCollector {
@@ -1887,53 +1867,25 @@ impl<'a> Visit<'a> for RotationStatementSpanCollector {
             let owner = *owner;
             let end = last.span().end;
             for statement in statements {
-                let span = statement.span();
-                let mut record = |call: Span| {
-                    self.executions.insert(
-                        (call.start, call.end),
-                        RotationExecution {
-                            owner,
-                            after: Span::new(call.end, end),
-                        },
-                    );
-                };
-                match statement {
-                    Statement::ExpressionStatement(expression) => {
-                        guaranteed_expression_calls(&expression.expression, &mut record);
-                        if let Some(call) = rotation_iife_call(&expression.expression) {
-                            self.spans.insert((call.span.start, call.span.end), span);
-                        }
+                guaranteed_statement_expressions(statement, &mut |expression| {
+                    if let Expression::CallExpression(call) = expression
+                        && !call.optional
+                        && rotation_iife_function(&call.callee).is_some()
+                    {
+                        self.executions.insert(
+                            (call.span.start, call.span.end),
+                            CompletionRegion {
+                                owner,
+                                after: Span::new(call.span.end, end),
+                            },
+                        );
                     }
-                    Statement::VariableDeclaration(declaration) => {
-                        for declarator in &declaration.declarations {
-                            if let Some(init) = &declarator.init {
-                                guaranteed_expression_calls(init, &mut record);
-                            }
-                        }
-                    }
-                    Statement::ForStatement(statement) => {
-                        if let Some(init) = &statement.init {
-                            if let Some(expression) = init.as_expression() {
-                                guaranteed_expression_calls(expression, &mut record);
-                            } else if let oxc_ast::ast::ForStatementInit::VariableDeclaration(
-                                declaration,
-                            ) = init
-                            {
-                                for declarator in &declaration.declarations {
-                                    if let Some(value) = &declarator.init {
-                                        guaranteed_expression_calls(value, &mut record);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Statement::IfStatement(statement) => {
-                        guaranteed_expression_calls(&statement.test, &mut record);
-                    }
-                    Statement::SwitchStatement(statement) => {
-                        guaranteed_expression_calls(&statement.discriminant, &mut record);
-                    }
-                    _ => {}
+                });
+                if let Statement::ExpressionStatement(expression) = statement
+                    && let Some(call) = rotation_iife_call(&expression.expression)
+                {
+                    self.spans
+                        .insert((call.span.start, call.span.end), statement.span());
                 }
             }
         }
@@ -1971,90 +1923,101 @@ struct RotationIifeCollector<'c, 's> {
     out: Vec<RotationIife>,
 }
 
+impl RotationIifeCollector<'_, '_> {
+    fn record(
+        &mut self,
+        call: &CallExpression<'_>,
+        provider: SymbolId,
+        provider_reference: ReferenceId,
+        operation: Option<RotationOperation>,
+    ) {
+        let span = (call.span.start, call.span.end);
+        self.out.push(RotationIife {
+            provider,
+            provider_reference,
+            operation,
+            statement_span: self
+                .statement_spans
+                .spans
+                .get(&span)
+                .copied()
+                .unwrap_or(call.span),
+            call_span: call.span,
+            execution: self.statement_spans.executions.get(&span).copied(),
+        });
+    }
+
+    fn checksum_operation(proof: RotationProof) -> RotationOperation {
+        RotationOperation::Checksum {
+            target: proof.target,
+            expression: proof.checksum,
+        }
+    }
+
+    fn probe(&mut self, call: &CallExpression<'_>) -> Option<()> {
+        if call.optional {
+            return None;
+        }
+        let function = rotation_iife_function(&call.callee)?;
+        let Some(argument) = call.arguments.first() else {
+            let proof = prove_checksum_rotation(
+                function,
+                ChecksumInvocation::CapturedProvider,
+                self.scoping,
+                self.facts,
+            )?;
+            self.record(
+                call,
+                proof.provider,
+                proof.provider_reference,
+                Some(Self::checksum_operation(proof)),
+            );
+            return Some(());
+        };
+        let Expression::Identifier(provider) = unparenthesized(argument.as_expression()?) else {
+            return None;
+        };
+        let provider_reference = provider.reference_id.get()?;
+        let provider_symbol = self.scoping.get_reference(provider_reference).symbol_id()?;
+        // A provider passed to an unproved activation is an observation too.
+        // Retain the candidate even when its loop shape or target is unknown.
+        let operation = if self.facts.resolved_symbol(self.scoping, provider_reference)
+            == Some(provider_symbol)
+        {
+            match call.arguments.as_slice() {
+                [_] => prove_checksum_rotation(
+                    function,
+                    ChecksumInvocation::ProviderArgument,
+                    self.scoping,
+                    self.facts,
+                )
+                .map(Self::checksum_operation),
+                [_, target] => argument_integer(target).and_then(|target| {
+                    prove_checksum_rotation(
+                        function,
+                        ChecksumInvocation::ProviderAndTarget(target),
+                        self.scoping,
+                        self.facts,
+                    )
+                    .map(Self::checksum_operation)
+                    .or_else(|| {
+                        prove_fixed_rotation(function, target, self.scoping, self.facts)?;
+                        Some(RotationOperation::FixedCount(target))
+                    })
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.record(call, provider_symbol, provider_reference, operation);
+        Some(())
+    }
+}
+
 impl<'a> Visit<'a> for RotationIifeCollector<'_, '_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional && call.arguments.is_empty() {
-            if let Some(function) = rotation_iife_function(&call.callee) {
-                if let Some(proof) =
-                    prove_checksum_rotation(function, None, self.scoping, self.facts)
-                {
-                    self.out.push(RotationIife {
-                        provider: proof.provider,
-                        provider_reference: proof.provider_reference,
-                        target: proof.target,
-                        operation: Some(RotationOperation::Checksum(proof.checksum)),
-                        statement_span: self
-                            .statement_spans
-                            .spans
-                            .get(&(call.span.start, call.span.end))
-                            .copied()
-                            .unwrap_or(call.span),
-                        call_span: call.span,
-                        execution: self
-                            .statement_spans
-                            .executions
-                            .get(&(call.span.start, call.span.end))
-                            .copied(),
-                    });
-                }
-            }
-        }
-        if !call.optional && call.arguments.len() == 2 {
-            let provider = match &call.arguments[0] {
-                Argument::Identifier(identifier) => Some(identifier),
-                _ => None,
-            };
-            let target = argument_integer(&call.arguments[1]);
-            let function = rotation_iife_function(&call.callee);
-            if let (Some(provider), Some(target), Some(function)) = (provider, target, function) {
-                if let Some(provider_reference) = provider.reference_id.get() {
-                    let Some(provider_symbol) =
-                        self.scoping.get_reference(provider_reference).symbol_id()
-                    else {
-                        walk::walk_call_expression(self, call);
-                        return;
-                    };
-                    let operation = if self.facts.resolved_symbol(self.scoping, provider_reference)
-                        == Some(provider_symbol)
-                    {
-                        if let Some(proof) = prove_checksum_rotation(
-                            function,
-                            Some(target),
-                            self.scoping,
-                            self.facts,
-                        ) {
-                            Some(RotationOperation::Checksum(proof.checksum))
-                        } else if prove_fixed_rotation(function, target, self.scoping, self.facts)
-                            .is_some()
-                        {
-                            Some(RotationOperation::FixedCount)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let standalone_statement = self
-                        .statement_spans
-                        .spans
-                        .get(&(call.span.start, call.span.end))
-                        .copied();
-                    self.out.push(RotationIife {
-                        provider: provider_symbol,
-                        provider_reference,
-                        target,
-                        operation,
-                        statement_span: standalone_statement.unwrap_or(call.span),
-                        call_span: call.span,
-                        execution: self
-                            .statement_spans
-                            .executions
-                            .get(&(call.span.start, call.span.end))
-                            .copied(),
-                    });
-                }
-            }
-        }
+        let _ = self.probe(call);
         walk::walk_call_expression(self, call);
     }
 }
@@ -2077,12 +2040,13 @@ fn collect_rotation_iifes(
 }
 
 fn fixed_count_rotation(iife: &RotationIife, table_len: usize) -> Option<usize> {
-    if !matches!(iife.operation, Some(RotationOperation::FixedCount)) || table_len == 0 {
+    let Some(RotationOperation::FixedCount(count)) = iife.operation else {
+        return None;
+    };
+    if table_len == 0 {
         return None;
     }
-    usize::try_from(iife.target)
-        .ok()
-        .map(|count| count % table_len)
+    usize::try_from(count).ok().map(|count| count % table_len)
 }
 
 const fn span_contains(outer: Span, inner: Span) -> bool {
@@ -2291,7 +2255,11 @@ fn prove_rotation_iife(
     decoders: &mut HashMap<SymbolId, Decoder>,
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
-    let Some(RotationOperation::Checksum(checksum)) = &iife.operation else {
+    let Some(RotationOperation::Checksum {
+        target,
+        expression: checksum,
+    }) = &iife.operation
+    else {
         return Ok(false);
     };
     let mut table: Option<&Decoder> = None;
@@ -2320,7 +2288,7 @@ fn prove_rotation_iife(
             return Ok(false);
         };
         if value.is_finite()
-            && (value - js_number_from_i64(iife.target)).abs() <= 0.0
+            && (value - js_number_from_i64(*target)).abs() <= 0.0
             && amount.replace(rotation).is_some()
         {
             return Ok(false);
@@ -3325,10 +3293,10 @@ impl<'a> Visit<'a> for AliasCandidateCollector<'_, '_> {
     }
 
     fn visit_function(&mut self, function: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
-        if function_parameters_have_no_runtime_effects(function) {
-            if let Some(body) = &function.body {
-                self.execution_prefix(&body.statements, function.scope_id.get(), body.span);
-            }
+        if function_parameters_have_no_runtime_effects(function)
+            && let Some(body) = &function.body
+        {
+            self.execution_prefix(&body.statements, function.scope_id.get(), body.span);
         }
         walk::walk_function(self, function, flags);
     }
@@ -3382,13 +3350,15 @@ mod tests {
         let iife = RotationIife {
             provider,
             provider_reference: ReferenceId::new(0),
-            target: 22,
-            operation: Some(RotationOperation::Checksum(ChecksumExpression::ParseInt {
-                decoder: first,
-                raw: 0,
-                key: None,
-                radix: 0,
-            })),
+            operation: Some(RotationOperation::Checksum {
+                target: 22,
+                expression: ChecksumExpression::ParseInt {
+                    decoder: first,
+                    raw: 0,
+                    key: None,
+                    radix: 0,
+                },
+            }),
             statement_span: Span::new(0, 10),
             call_span: Span::new(0, 10),
             execution: None,

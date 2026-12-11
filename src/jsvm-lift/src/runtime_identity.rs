@@ -17,7 +17,7 @@ pub fn session_name(value: Option<&Value>) -> Option<&str> {
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::{BTreeMap, btree_map::Entry};
 use work_budget::WorkBudget;
 
 /// A conflicting identity remains unresolved even if a later row repeats one
@@ -63,10 +63,10 @@ impl<T: Eq> ScriptIdentityIndex<T> {
                 entry.insert(IdentityState::Unique(identity));
             }
             Entry::Occupied(mut entry) => {
-                if let IdentityState::Unique(previous) = entry.get_mut() {
-                    if !merge(previous, identity) {
-                        entry.insert(IdentityState::Conflict);
-                    }
+                if let IdentityState::Unique(previous) = entry.get_mut()
+                    && !merge(previous, identity)
+                {
+                    entry.insert(IdentityState::Conflict);
                 }
             }
         }

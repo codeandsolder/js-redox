@@ -9,7 +9,7 @@ use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, Expression, ForStatementInit, Function,
     ObjectPropertyKind, SimpleAssignmentTarget, Statement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
@@ -482,12 +482,11 @@ impl<'a> Visit<'a> for HelperCollector<'_> {
         if !self.poller.poll(1) {
             return;
         }
-        if let Some(identifier) = &function.id {
-            if let Some(symbol) = identifier.symbol_id.get() {
-                if let Some(helper) = classify_copy_helper(function, self.scoping, 0) {
-                    self.insert_if_stable(symbol, helper);
-                }
-            }
+        if let Some(identifier) = &function.id
+            && let Some(symbol) = identifier.symbol_id.get()
+            && let Some(helper) = classify_copy_helper(function, self.scoping, 0)
+        {
+            self.insert_if_stable(symbol, helper);
         }
         walk::walk_function(self, function, flags);
     }
@@ -525,10 +524,10 @@ impl<'a> Visit<'a> for DirectCalleeReferenceCollector {
         if !self.poller.poll(1) {
             return;
         }
-        if let Expression::Identifier(identifier) = unparenthesized(&call.callee) {
-            if let Some(reference_id) = identifier.reference_id.get() {
-                self.references.insert(reference_id);
-            }
+        if let Expression::Identifier(identifier) = unparenthesized(&call.callee)
+            && let Some(reference_id) = identifier.reference_id.get()
+        {
+            self.references.insert(reference_id);
         }
         walk::walk_call_expression(self, call);
     }
@@ -1071,10 +1070,10 @@ fn expression_buffer_ids(
             let Some(symbol) = statically_resolved_symbol(self.scoping, reference_id) else {
                 return;
             };
-            if let Some(StaticValue::Buffer(id)) = self.state.values.get(&symbol) {
-                if !self.out.contains(id) {
-                    self.out.push(*id);
-                }
+            if let Some(StaticValue::Buffer(id)) = self.state.values.get(&symbol)
+                && !self.out.contains(id)
+            {
+                self.out.push(*id);
             }
         }
     }
@@ -1720,10 +1719,12 @@ mod tests {
             analysis.inline_wasm_literals[3].carrier_path.as_deref(),
             Some("/2/nested")
         );
-        assert!(analysis
-            .inline_wasm_literals
-            .iter()
-            .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0"));
+        assert!(
+            analysis
+                .inline_wasm_literals
+                .iter()
+                .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0")
+        );
     }
 
     #[test]
@@ -1964,10 +1965,12 @@ mod tests {
             ],
         );
         assert_eq!(analysis.artifacts.len(), 4);
-        assert!(analysis
-            .artifacts
-            .iter()
-            .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0"));
+        assert!(
+            analysis
+                .artifacts
+                .iter()
+                .all(|artifact| artifact.bytes == b"\0asm\x01\0\0\0")
+        );
         Ok(())
     }
     #[test]

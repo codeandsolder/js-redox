@@ -6,10 +6,10 @@ members = [
     "src/wasm-redox",
     "src/work-budget",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 rust-version = "1.100"
 
 [workspace.lints.rust]
@@ -36,56 +36,56 @@ html-escape = "0.3"
 mime_guess = { version = "2", default-features = false }
 rustix = "1.1.6"
 # Direct consumers use the fork, never an independently updated registry version.
-oxc_allocator = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_ast = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_ast_visit = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_codegen = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_compat = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_cfg = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_diagnostics = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_ecmascript = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_parser = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_regular_expression = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_semantic = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_span = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_syntax = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
+oxc_allocator = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_ast = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_ast_visit = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_codegen = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_compat = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_cfg = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_diagnostics = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_ecmascript = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_parser = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_regular_expression = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_semantic = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_span = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_syntax = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 sha2 = "0.11"
-string_wizard = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "63a0cb86c905016d77d9c93efb2be2c45715a5cf", default-features = false }
-rolldown_redox = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "63a0cb86c905016d77d9c93efb2be2c45715a5cf", default-features = false }
+string_wizard = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "75916cb3425dc179233cd984f8f59fef4a1f4c10", default-features = false }
+rolldown_redox = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "75916cb3425dc179233cd984f8f59fef4a1f4c10", default-features = false }
 url = "2"
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "e19454f0e797c31c7b61814926ea96bf3af55682", default-features = false, features = ["tokio-rt", "cookies", "cookies-psl", "gzip", "brotli", "deflate", "stream"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "367060a452ce57328ddb36435d97478d53f31946", default-features = false, features = ["tokio-rt", "cookies", "cookies-psl", "gzip", "brotli", "deflate", "stream"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 futures-util = { version = "0.3", default-features = false }
 rustls-native-certs = "0.8"
 wasmparser = "0.264.0"
 wasmprinter = "0.264.0"
-waffle = { git = "https://github.com/codeandsolder/waffle.git", rev = "7516b741da931fb51fa24938939ef3f63f7ec3a2" }
+waffle = { git = "https://github.com/codeandsolder/waffle.git", rev = "109596547a47580e0b707d904387852f1e509d4b" }
 work-budget = { path = "src/work-budget" }
 
 [patch.crates-io]
 # Use one fork revision for the complete Oxc type universe, including transitive Rolldown dependencies.
-oxc_allocator = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_ast = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_ast_macros = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_ast_visit = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_cfg = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_codegen = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_compat = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_data_structures = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_diagnostics = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_ecmascript = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_estree = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_parser = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_regular_expression = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_semantic = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_span = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_str = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
-oxc_syntax = { git = "https://github.com/codeandsolder/oxc.git", rev = "0b4ff571638f15be2d82b70bc8621744219641c1" }
+oxc_allocator = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_ast = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_ast_macros = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_ast_visit = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_cfg = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_codegen = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_compat = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_data_structures = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_diagnostics = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_ecmascript = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_estree = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_parser = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_regular_expression = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_semantic = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_span = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_str = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
+oxc_syntax = { git = "https://github.com/codeandsolder/oxc.git", rev = "aca494fb23097bfdb843a49a943e0f500fa33a99" }
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast.git", rev = "1ec3a5612ee28803a7756fa52bd013389507a2db" }
 # Shared reviewed registry patch queues; Cargo.lock pins the generated snapshots.
 compact_str = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/js-redox-deps" }

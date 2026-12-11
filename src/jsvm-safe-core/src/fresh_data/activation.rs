@@ -1,14 +1,14 @@
 //! Local invocation proofs share the ordinary statement/heap interpreter.
 //! The call itself remains in the output; only reaching facts cross its exit.
 use super::{
-    arguments::ArgumentsSpec, cells::CellId, scope_instances::ClosureOrigin, Analyzer, Environment,
-    Evaluation, Fact, Value,
+    Analyzer, Environment, Evaluation, Fact, Value, arguments::ArgumentsSpec, cells::CellId,
+    scope_instances::ClosureOrigin,
 };
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, CallExpression, Expression, FormalParameters,
     Function, FunctionBody, FunctionType, Program, ThisExpression,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
 use oxc_syntax::{
@@ -105,7 +105,8 @@ impl<D: ReturnDomain> ExitCollector for Option<ReturnSummary<D>> {
         entry: usize,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        *self = Some(if let Some(previous) = self.take() {
+        let prior = self.take();
+        *self = Some(if let Some(previous) = prior {
             let mut environment = previous.environment;
             environment.join_activation_exits(
                 &exit.environment,
@@ -194,10 +195,10 @@ impl<'a> Visit<'a> for CallableCollector<'_, 'a> {
                 .nodes
                 .insert(scope, CallableNode::Ordinary(function));
         }
-        if function.r#type == FunctionType::FunctionDeclaration {
-            if let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                self.functions.declarations.insert(symbol, function);
-            }
+        if function.r#type == FunctionType::FunctionDeclaration
+            && let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get())
+        {
+            self.functions.declarations.insert(symbol, function);
         }
         let previous = std::mem::replace(&mut self.this_owner, function.scope_id.get());
         walk::walk_function(self, function, flags);
@@ -553,19 +554,14 @@ impl<'ast> Analyzer<'_, 'ast> {
         let mut activation = Activation::from_node(node, self.scoping, publish)?;
         // Preserve a declaration's actual identity when the current
         // reaching cell establishes it; never invent it after a barrier.
-        if let Some(symbol) = symbol {
-            if let Some(Fact::Objects(locations)) =
+        if let Some(symbol) = symbol
+            && let Some(Fact::Objects(locations)) =
                 self.cell_id(symbol).and_then(|cell| environment.get(cell))
-            {
-                if let [id] = locations.as_ref() {
-                    if let Some(origin) = environment.callable_origin(*id) {
-                        if origin.scope == activation.scope {
-                            activation.capture =
-                                Some((origin, Fact::Objects(Rc::clone(locations))));
-                        }
-                    }
-                }
-            }
+            && let [id] = locations.as_ref()
+            && let Some(origin) = environment.callable_origin(*id)
+            && origin.scope == activation.scope
+        {
+            activation.capture = Some((origin, Fact::Objects(Rc::clone(locations))));
         }
         Some((activation, symbol))
     }
@@ -659,18 +655,20 @@ impl<'ast> Analyzer<'_, 'ast> {
             .arguments
             .iter()
             .any(|argument| argument.as_expression().is_none())
+            && let Some((activation, named)) = self.direct_activation(call, environment)
         {
-            if let Some((activation, named)) = self.direct_activation(call, environment) {
-                return self.invoke_resolved_call(
-                    call,
-                    Some((CallTargets::Single(activation), named)),
-                    Some(&Fact::Primitive(Value::Undefined)),
-                    environment,
-                );
-            }
+            return self.invoke_resolved_call(
+                call,
+                Some((CallTargets::Single(activation), named)),
+                Some(&Fact::Primitive(Value::Undefined)),
+                environment,
+            );
         }
         let (callee, receiver) = self.evaluate_callee(&call.callee, environment);
-        self.invoke_captured_call(call, callee.fact.as_ref(), receiver.as_ref(), environment)
+        let mut result =
+            self.invoke_captured_call(call, callee.fact.as_ref(), receiver.as_ref(), environment);
+        result.inert &= callee.inert;
+        result
     }
 
     /// Used by optional chains once a preceding member/call evaluation
@@ -709,13 +707,13 @@ impl<'ast> Analyzer<'_, 'ast> {
         }
         let Some((activations, named)) = resolved else {
             self.arguments(&call.arguments, environment);
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         if !self.can_enter()
             || matches!(&activations, CallTargets::Single(activation) if activation.reflective && self.bindings.implicit_arguments_exposed(activation.scope))
         {
             self.arguments(&call.arguments, environment);
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         }
 
         // Consume each finite argument sequence before joining its heap.
@@ -749,18 +747,18 @@ impl<'ast> Analyzer<'_, 'ast> {
         inert: bool,
         environment: &mut Environment,
     ) -> Evaluation {
-        if let Some(symbol) = named {
-            if let Some(function) = self.pure_functions.get(&symbol) {
-                let values = arguments.iter().map(|fact| match fact {
-                    Some(Fact::Primitive(value)) => Some(value),
-                    _ => None,
-                });
-                if let Some(value) = function.evaluate(values, self.budget) {
-                    return Evaluation::primitive(value, inert);
-                }
-                if !self.checkpoint() {
-                    return self.barrier(environment);
-                }
+        if let Some(symbol) = named
+            && let Some(function) = self.pure_functions.get(&symbol)
+        {
+            let values = arguments.iter().map(|fact| match fact {
+                Some(Fact::Primitive(value)) => Some(value),
+                _ => None,
+            });
+            if let Some(value) = function.evaluate(values, self.budget) {
+                return Evaluation::primitive(value, inert);
+            }
+            if !self.checkpoint() {
+                return self.barrier(environment);
             }
         }
         if self.activation_depth == 0 {
@@ -922,7 +920,8 @@ impl<'ast> Analyzer<'_, 'ast> {
             if !alternative.reachable() {
                 continue;
             }
-            if let Some(previous) = result.take() {
+            let prior = result.take();
+            if let Some(previous) = prior {
                 if !self.join_heap(environment, &alternative, first_new) {
                     self.invalidate(environment);
                     return D::default();

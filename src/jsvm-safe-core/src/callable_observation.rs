@@ -1,14 +1,15 @@
 //! Source-local callable observation and alias-use proofs.
 //! Invocation-only values cannot be exposed through an ordinary value read;
 //! the same proof supports installation elision and captured-value rewrites.
-use crate::completion::CompletionLiveness;
-use crate::{control_flow::assignment_identifier, BindingFacts};
+use crate::completion::discarded_value_roots;
+use crate::{BindingFacts, control_flow::assignment_identifier};
 use oxc_ast::ast::{
-    CallExpression, Expression, ExpressionStatement, ForStatement, Function, FunctionType,
-    VariableDeclaration, VariableDeclarationKind,
+    CallExpression, Expression, Function, FunctionType, VariableDeclaration,
+    VariableDeclarationKind,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
@@ -19,7 +20,7 @@ use work_budget::{BudgetExceeded, WorkBudget};
 pub struct CallableUses<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
-    completion: CompletionLiveness,
+    discarded_roots: HashSet<Span>,
     calls: HashSet<ReferenceId>,
     copies: HashMap<ReferenceId, SymbolId>,
     candidates: HashMap<ScopeId, Vec<SymbolId>>,
@@ -34,7 +35,7 @@ impl<'c> CallableUses<'c> {
         let mut uses = Self {
             scoping,
             facts,
-            completion: CompletionLiveness::analyze(program),
+            discarded_roots: discarded_value_roots(program),
             calls: HashSet::new(),
             copies: HashMap::new(),
             candidates: HashMap::new(),
@@ -44,10 +45,10 @@ impl<'c> CallableUses<'c> {
     }
 
     fn copy(&mut self, destination: SymbolId, expression: &Expression<'_>) {
-        if let Expression::Identifier(source) = expression.without_parentheses() {
-            if let Some(reference) = source.reference_id.get() {
-                self.copies.insert(reference, destination);
-            }
+        if let Expression::Identifier(source) = expression.without_parentheses()
+            && let Some(reference) = source.reference_id.get()
+        {
+            self.copies.insert(reference, destination);
         }
     }
 
@@ -60,14 +61,14 @@ impl<'c> CallableUses<'c> {
             for expression in &sequence.expressions {
                 self.discarded(expression);
             }
-        } else if let Some((target, source)) = assignment_identifier(expression) {
-            if let Some(symbol) = target.reference_id.get().and_then(|reference| {
+        } else if let Some((target, source)) = assignment_identifier(expression)
+            && let Some(symbol) = target.reference_id.get().and_then(|reference| {
                 self.facts
                     .fixed_assignment_reference(self.scoping, reference)
-            }) {
-                self.copy(symbol, source);
-                self.record_expression(source, Some(symbol));
-            }
+            })
+        {
+            self.copy(symbol, source);
+            self.record_expression(source, Some(symbol));
         }
     }
 
@@ -187,13 +188,12 @@ impl<'a> Visit<'a> for CallableUses<'_> {
             && self
                 .facts
                 .inert_function_declaration(self.scoping, function)
-        {
-            if let (Some(scope), Some(symbol)) = (
+            && let (Some(scope), Some(symbol)) = (
                 function.scope_id.get(),
                 function.id.as_ref().and_then(|id| id.symbol_id.get()),
-            ) {
-                self.candidates.entry(scope).or_default().push(symbol);
-            }
+            )
+        {
+            self.candidates.entry(scope).or_default().push(symbol);
         }
         walk::walk_function(self, function, flags);
     }
@@ -236,43 +236,10 @@ impl<'a> Visit<'a> for CallableUses<'_> {
         walk::walk_variable_declaration(self, declaration);
     }
 
-    fn visit_expression_statement(&mut self, statement: &ExpressionStatement<'a>) {
-        if !self.completion.needs_value(statement.span) {
-            self.discarded(&statement.expression);
-        }
-        walk::walk_expression_statement(self, statement);
-    }
-
     fn visit_expression(&mut self, expression: &Expression<'a>) {
-        // Nonfinal sequence operands and void operands have discarded
-        // values even when their enclosing script completion is live.
-        match expression {
-            Expression::SequenceExpression(sequence) => {
-                if let Some((_, prefix)) = sequence.expressions.split_last() {
-                    for expression in prefix {
-                        self.discarded(expression);
-                    }
-                }
-            }
-            Expression::UnaryExpression(unary) if unary.operator.as_str() == "void" => {
-                self.discarded(&unary.argument);
-            }
-            _ => {}
-        }
-        walk::walk_expression(self, expression);
-    }
-
-    fn visit_for_statement(&mut self, statement: &ForStatement<'a>) {
-        if let Some(expression) = statement
-            .init
-            .as_ref()
-            .and_then(|initializer| initializer.as_expression())
-        {
+        if self.discarded_roots.contains(&expression.span()) {
             self.discarded(expression);
         }
-        if let Some(update) = &statement.update {
-            self.discarded(update);
-        }
-        walk::walk_for_statement(self, statement);
+        walk::walk_expression(self, expression);
     }
 }

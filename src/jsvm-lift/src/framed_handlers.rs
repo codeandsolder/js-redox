@@ -12,14 +12,14 @@ mod materialize;
 mod operand_reader;
 mod reader_consumption;
 mod straight_line;
-pub use context_linkage::{analyze_generated_contexts, GeneratedContextReport};
-pub use materialize::{materialize_handler_prefix, LayoutSelection};
-pub use reader_consumption::{analyze_handler_reader_paths, HandlerReaderPathsReport};
+pub use context_linkage::{GeneratedContextReport, analyze_generated_contexts};
+pub use materialize::{LayoutSelection, materialize_handler_prefix};
+pub use reader_consumption::{HandlerReaderPathsReport, analyze_handler_reader_paths};
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Statement, StringLiteral};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{SourceType, Span};
 use rolldown_redox::ecmascript::parse_program;
@@ -334,10 +334,12 @@ mod tests {
         assert_eq!(result.stop_reason, StopReason::DifferentOpcode);
         assert_eq!(result.stop_offset, end);
         assert_eq!(result.records[0].key, result.records[1].key);
-        assert!(result.records[1]
-            .wrapper
-            .as_ref()
-            .is_some_and(|s| s.contains('é')));
+        assert!(
+            result.records[1]
+                .wrapper
+                .as_ref()
+                .is_some_and(|s| s.contains('é'))
+        );
         let record = &result.records[1];
         assert_eq!(
             record.body_sha256,
@@ -361,24 +363,28 @@ mod tests {
             extract_handler_prefix(&[0xa5, 1], layout(), &budget)?.stop_reason,
             StopReason::TruncatedHeader
         );
-        assert!(extract_handler_prefix(
-            &bytes,
-            HandlerLayout {
-                key: field(0, 1, ByteOrder::Big),
-                ..layout()
-            },
-            &budget
-        )
-        .is_err());
-        assert!(extract_handler_prefix(
-            &bytes,
-            HandlerLayout {
-                install_opcode: 256,
-                ..layout()
-            },
-            &budget
-        )
-        .is_err());
+        assert!(
+            extract_handler_prefix(
+                &bytes,
+                HandlerLayout {
+                    key: field(0, 1, ByteOrder::Big),
+                    ..layout()
+                },
+                &budget
+            )
+            .is_err()
+        );
+        assert!(
+            extract_handler_prefix(
+                &bytes,
+                HandlerLayout {
+                    install_opcode: 256,
+                    ..layout()
+                },
+                &budget
+            )
+            .is_err()
+        );
         Ok(())
     }
 

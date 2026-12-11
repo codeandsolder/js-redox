@@ -1,21 +1,21 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use jsvm_lift::{
     forwarding_semantics::structurally_proven_lazy_registry_read_calls,
-    function_surface::{analyze_function_source_surfaces, FunctionSourceSurface},
+    function_surface::{FunctionSourceSurface, analyze_function_source_surfaces},
     lazy_cell::{
-        proven_slow_lazy_cell_captured_handler_install,
+        SlowLazyCellFactoryShape, proven_slow_lazy_cell_captured_handler_install,
         proven_slow_lazy_cell_exact_registry_assignments, proven_slow_lazy_cell_factory_call,
         proven_slow_lazy_cell_registry_assignment, proven_slow_lazy_cell_update_state,
-        structurally_proven_slow_lazy_cell_factory_shapes, SlowLazyCellFactoryShape,
+        structurally_proven_slow_lazy_cell_factory_shapes,
     },
     lexical_mutation::audit_lexical_binding_mutation,
     receiver_identity::{
-        structurally_proven_prototype_method_phase_closures,
-        structurally_proven_runtime_origin_flow, ProvenOriginFlow,
+        ProvenOriginFlow, structurally_proven_prototype_method_phase_closures,
+        structurally_proven_runtime_origin_flow,
     },
     registry_identity::{
-        proven_origin_registry_handler_installs, ProvenOriginRegistryHandlerInstall,
+        ProvenOriginRegistryHandlerInstall, proven_origin_registry_handler_installs,
     },
 };
 use jsvm_lift::{js_format::format_source, safe_deob::SourceMode, sha256_hex};
@@ -25,7 +25,7 @@ use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::Span;
 use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::{
     fs,
@@ -370,8 +370,8 @@ For the complete evidence, see the per-handler evidence JSON files and analysis.
             );
             fs::write(handlers_dir.join(&name), format!("{header}{readable}"))?;
         }
-        let _ =
-            writeln!(index,
+        let _ = writeln!(
+            index,
             "| {} | [view](handlers/{name}) | [evidence](handlers/{evidence_name}) | {eval_sites} | {} | {start}..{end} | {}..{} |",
             capture.exact_key,
             surface.external_references.len(),

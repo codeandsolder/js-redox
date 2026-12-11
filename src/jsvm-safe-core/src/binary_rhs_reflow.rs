@@ -3,7 +3,7 @@
 //! after those effects. This emits fresh block-local value captures, in order.
 //! All output is analyst-only and never replaces the original executable.
 use oxc_ast::ast::{CallExpression, Expression, Function, FunctionType, IfStatement};
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::scope::ScopeFlags;
 
@@ -204,8 +204,8 @@ mod tests {
 
     fn rewritten(source: &str) -> Result<(String, usize), BudgetExceeded> {
         let result = deobfuscate(source, 20, &WorkBudget::unlimited("binary-rhs-reflow"))?;
-        assert!(result.is_some(), "unparsed fixture: {source}");
-        let Some(result) = result else {
+        assert!(result.is_ok(), "unparsed fixture: {source}");
+        let Ok(result) = result else {
             return Ok((source.to_owned(), 0));
         };
         let count = result

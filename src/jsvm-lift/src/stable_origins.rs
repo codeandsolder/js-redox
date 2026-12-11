@@ -1,8 +1,8 @@
 //! Source origins through initialized, stable lexical cells.
 use jsvm_safe_core::BindingFacts;
 use oxc_ast::{
-    ast::{Expression, Function},
     AstKind,
+    ast::{Expression, Function},
 };
 use oxc_semantic::{Scoping, Semantic};
 use oxc_syntax::symbol::SymbolId;

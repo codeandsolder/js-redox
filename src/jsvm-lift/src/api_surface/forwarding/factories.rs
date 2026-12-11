@@ -1,9 +1,9 @@
 //! Source-local factory results and allocation-site provenance.
 use super::super::callables::BindingSite;
 use super::{
-    append_local_witnesses, instantiate, member_parts, unparenthesized, ApiBindingWitness, AstKind,
-    BTreeSet, CallExpression, Callable, CallableIndex, Expression, FrameContext, GetSpan,
-    ProvenConstantEnvironment, Result, Semantic, ValueBuilder, WorkBudget, WrapperIndex,
+    ApiBindingWitness, AstKind, BTreeSet, CallExpression, Callable, CallableIndex, Expression,
+    FrameContext, GetSpan, ProvenConstantEnvironment, Result, Semantic, ValueBuilder, WorkBudget,
+    WrapperIndex, append_local_witnesses, instantiate, member_parts, unparenthesized,
 };
 use super::{Span, Wrapper};
 

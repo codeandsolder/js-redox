@@ -3,17 +3,16 @@
 //! all selector/case evaluations and the enclosing iteration. The finite path
 //! requires a fresh, private dense array and a proved exit before exhaustion.
 use crate::{
-    completion, fragment,
+    Collector, completion, fragment,
     numeric::exact_usize,
     reference_is_statically_resolved_read,
     statement_hazards::DeclarationHazard,
     statically_resolved_symbol,
     trivial_loops::LoopBodyControl,
     value_eval::{
-        canonical_array_index, eval, eval_with_resolver, inert_literal_value,
-        known_bool_with_resolver, strict_primitive_equal, Value,
+        Value, canonical_array_index, eval, eval_with_resolver, inert_literal_value,
+        known_bool_with_resolver, strict_primitive_equal,
     },
-    Collector,
 };
 use oxc_ast::ast::{
     BindingPattern, Expression, ForStatement, ForStatementInit, Statement, SwitchStatement,
@@ -67,8 +66,11 @@ fn dispatch_switch<'a>(
     let Statement::BlockStatement(block) = body else {
         return None;
     };
-    let [.., Statement::SwitchStatement(switch), Statement::BreakStatement(tail)] =
-        block.body.as_slice()
+    let [
+        ..,
+        Statement::SwitchStatement(switch),
+        Statement::BreakStatement(tail),
+    ] = block.body.as_slice()
     else {
         return None;
     };
@@ -222,15 +224,15 @@ impl Collector<'_, '_> {
         loop_span: Span,
     ) -> Option<(Span, String)> {
         let switch = dispatch_switch(body, self, loop_span)?;
-        if let [case] = switch.cases.as_slice() {
-            if case.test.is_none() {
-                let selector = fragment(self.source, switch.discriminant.span());
-                let arm = statement_text(self.source, &case.consequent)?;
-                return Some((
-                    switch.span,
-                    format!("{{\nvoid ({selector}\n);\n{{\n{arm}\n}}\n}}"),
-                ));
-            }
+        if let [case] = switch.cases.as_slice()
+            && case.test.is_none()
+        {
+            let selector = fragment(self.source, switch.discriminant.span());
+            let arm = statement_text(self.source, &case.consequent)?;
+            return Some((
+                switch.span,
+                format!("{{\nvoid ({selector}\n);\n{{\n{arm}\n}}\n}}"),
+            ));
         }
 
         let mut serial = 0;
@@ -497,11 +499,11 @@ impl Collector<'_, '_> {
                 let mut matched = None;
                 for (index, case) in switch.cases.iter().enumerate() {
                     self.budget.checkpoint().ok()?;
-                    if let Some(test) = &case.test {
-                        if strict_primitive_equal(value, &environment.value(test)?) {
-                            matched = Some(index);
-                            break;
-                        }
+                    if let Some(test) = &case.test
+                        && strict_primitive_equal(value, &environment.value(test)?)
+                    {
+                        matched = Some(index);
+                        break;
                     }
                 }
                 matched
@@ -563,7 +565,7 @@ mod tests {
     fn bounded_dispatch_requires_owned_exit_and_private_bindings() -> Result<(), BudgetExceeded> {
         let bounded = "for(let a=[1,'1',true,0],i=0;;){switch(a[i++]){case '1':work('B');continue;case 1:work('A');continue;case true:work('C');continue;case 0:work('D');break;}break;}";
         let result = deobfuscate(bounded, 32, &WorkBudget::unlimited("bounded-dispatch"))?
-            .unwrap_or_else(|| unreachable!());
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
         assert_eq!(result.transforms.get("ordered_switch_unflatten"), Some(&1));
         let positions = ["work('A')", "work('B')", "work('C')", "work('D')"]
             .map(|text| result.source.find(text));
@@ -576,9 +578,20 @@ mod tests {
             "const a=[1,2];const i=0;while(true){switch(a[i++]){case 1:work();continue;case 2:other();break;}break;}",
             "for(var a=[1,2],i=0;;){switch(a[i++]){case 1:work();continue;case 2:other();break;}break;}",
         ] {
-            let result = deobfuscate(input, 32, &WorkBudget::unlimited("dynamic-dispatch"))?.unwrap_or_else(|| unreachable!());
-            assert_eq!(result.transforms.get("ordered_switch_unflatten"), None, "{}", result.source);
-            assert_eq!(result.transforms.get("dispatch_switch_structured"), Some(&1), "{}", result.source);
+            let result = deobfuscate(input, 32, &WorkBudget::unlimited("dynamic-dispatch"))?
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+            assert_eq!(
+                result.transforms.get("ordered_switch_unflatten"),
+                None,
+                "{}",
+                result.source
+            );
+            assert_eq!(
+                result.transforms.get("dispatch_switch_structured"),
+                Some(&1),
+                "{}",
+                result.source
+            );
             assert!(result.source.contains("a[i++]"), "{}", result.source);
         }
         Ok(())
@@ -599,10 +612,20 @@ mod tests {
             "for(let a=[1,2],i=0,unused=void 0;i<a.length;){switch(a[i++]){case 1:if(check())break;work();continue;case 2:other();}break;}",
             "again:for(let a=[1,2],i=0;i<a.length;){switch(a[i++]){case 1:work();continue again;case 2:other();continue again;}break;}",
         ] {
-            let result = deobfuscate(source, 32, &WorkBudget::unlimited("private-dispatch-values"))?.unwrap_or_else(|| unreachable!());
-            assert_eq!(result.transforms.get("ordered_switch_unflatten"), Some(&1), "{source} -> {}",result.source);
+            let result = deobfuscate(
+                source,
+                32,
+                &WorkBudget::unlimited("private-dispatch-values"),
+            )?
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+            assert_eq!(
+                result.transforms.get("ordered_switch_unflatten"),
+                Some(&1),
+                "{source} -> {}",
+                result.source
+            );
             assert!(!result.source.contains("switch"), "{}", result.source);
-            assert!(result.analysis_complete);
+            assert!(result.outcome.is_fixed_point());
         }
         for source in [
             "for(let a=[1,2],i=0;i<a.length;effect()){switch(a[i++]){case 1:work();continue;case 2:other();continue;}break;}",
@@ -610,9 +633,22 @@ mod tests {
             "for(let a=[1,2],i=0;i<a.length;){switch(a[i++]){case effect():other();continue;case 1:work();continue;}break;}",
             "for(let a=[1,2],i=0;i<a.length;){switch(a[i++]){case 1:if(check())continue;work();continue;case 2:other();continue;}break;}",
         ] {
-            let result = deobfuscate(source, 32, &WorkBudget::unlimited("dynamic-dispatch-values"))?.unwrap_or_else(|| unreachable!());
-            assert!(!result.transforms.contains_key("ordered_switch_unflatten"), "{source} -> {}",result.source);
-            assert!(result.transforms.contains_key("dispatch_switch_structured"), "{}", result.source);
+            let result = deobfuscate(
+                source,
+                32,
+                &WorkBudget::unlimited("dynamic-dispatch-values"),
+            )?
+            .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+            assert!(
+                !result.transforms.contains_key("ordered_switch_unflatten"),
+                "{source} -> {}",
+                result.source
+            );
+            assert!(
+                result.transforms.contains_key("dispatch_switch_structured"),
+                "{}",
+                result.source
+            );
         }
         Ok(())
     }
@@ -622,8 +658,8 @@ mod tests {
     /// undefined completion, and an abrupt path may bypass a trailing arm.
     #[test]
     #[ignore = "requires Node; script completion and exception differential oracle"]
-    fn bounded_dispatch_preserves_script_completion_across_exit_shapes(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn bounded_dispatch_preserves_script_completion_across_exit_shapes()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::process::Command;
 
         fn observe(source: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -676,8 +712,7 @@ try {
                 source,
                 16,
                 &WorkBudget::unlimited("completion-dispatch-oracle"),
-            )?
-            .ok_or_else(|| std::io::Error::other("valid source must recover"))?;
+            )??;
             transformations += recovered
                 .transforms
                 .get("ordered_switch_unflatten")
@@ -709,8 +744,13 @@ TRANSFORMS: {:?}",
             "while(true){switch(next()){case 0:work();case 1:other();continue;}break;}",
             "while(true){switch(next()){case 0:(eval)('work()');continue;case 1:other();break;}break;}",
         ] {
-            let result = deobfuscate(source, 32, &WorkBudget::unlimited("dispatch-hazards"))?.unwrap_or_else(|| unreachable!());
-            assert!(!result.transforms.contains_key("dispatch_switch_structured"), "{}", result.source);
+            let result = deobfuscate(source, 32, &WorkBudget::unlimited("dispatch-hazards"))?
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
+            assert!(
+                !result.transforms.contains_key("dispatch_switch_structured"),
+                "{}",
+                result.source
+            );
             assert!(result.source.contains("switch"));
         }
         Ok(())

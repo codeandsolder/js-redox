@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
 use jsvm_lift::{
     parse_int::{parse_int_aliases, resolve_literal_parse_int},
-    pipeline::{read_json_records, BindingInfo, NormalizedPath, NormalizedVm},
-    report_file::{resolve_report_source, ReportPathBase},
+    pipeline::{BindingInfo, NormalizedPath, NormalizedVm, read_json_records},
+    report_file::{ReportPathBase, resolve_report_source},
 };
 use serde::{Deserialize, Serialize};
 use std::{

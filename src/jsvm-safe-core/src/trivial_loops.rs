@@ -3,7 +3,7 @@
 //! whose precise number of iterations is established by their own AST.
 
 use crate::{
-    completion, fragment,
+    completion, effectful_constant, fragment,
     statement_hazards::DeclarationHazard,
     value_eval::{inert_literal_value, known_bool},
 };
@@ -11,7 +11,7 @@ use oxc_ast::ast::{
     BlockStatement, DoWhileStatement, Expression, ForStatement, ForStatementInit, IfStatement,
     SequenceExpression, Statement, VariableDeclarationKind, WhileStatement,
 };
-use oxc_ast_visit::{walk, Visit};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 
@@ -138,9 +138,14 @@ pub fn inherently_value(expr: &Expression<'_>) -> bool {
         | Expression::PrivateInExpression(_)
         | Expression::ImportMeta(_)
         | Expression::NewTarget(_) => true,
-        // Identifier, member, super, optional chain and unmodelled syntax
-        // may produce a Reference. Do not turn an indirect eval into direct
-        // eval or change the this-binding of an extracted method.
+        // A chain ending in a call produces a value on both paths:
+        // the call result, or undefined when the chain short-circuits.
+        Expression::ChainExpression(chain) => matches!(
+            chain.expression,
+            oxc_ast::ast::ChainElement::CallExpression(_)
+        ),
+        // Identifier, member, super, member-ending chains and unmodelled
+        // syntax may produce a Reference. Preserve reference consumers.
         _ => false,
     }
 }
@@ -233,11 +238,11 @@ pub fn flatten_standalone_block(
         } else {
             pending.push((current, true));
             for statement in current.body.iter().rev() {
-                if let Statement::BlockStatement(child) = statement {
-                    if block_is_flattenable(child, scoping) {
-                        nested.push(child.span);
-                        pending.push((child, false));
-                    }
+                if let Statement::BlockStatement(child) = statement
+                    && block_is_flattenable(child, scoping)
+                {
+                    nested.push(child.span);
+                    pending.push((child, false));
                 }
             }
             (current.span.start as usize, "\n;")
@@ -292,13 +297,35 @@ pub fn normalize_empty_if(
     ))
 }
 
-/// A pure false test never enters the body. Preserve hoisted declarations
-/// rather than discarding binding effects along with unreachable statements.
-pub fn never_entered_while(it: &WhileStatement<'_>) -> Option<String> {
-    if known_bool(&it.test) != Some(false) {
-        return None;
+/// Render an initializer without lexical per-iteration bindings. Evaluate
+/// expression initializers for their effects, not their completion value.
+fn nonlexical_for_init(init: Option<&ForStatementInit<'_>>, source: &str) -> Option<String> {
+    match init {
+        None => Some(String::new()),
+        Some(ForStatementInit::VariableDeclaration(decl)) => (decl.kind
+            == VariableDeclarationKind::Var)
+            .then(|| format!("{};", fragment(source, decl.span))),
+        Some(init) => {
+            let expr = init.as_expression()?;
+            Some(if inert_literal_value(expr) {
+                String::new()
+            } else {
+                format!("void ({});", fragment(source, expr.span()))
+            })
+        }
     }
-    (!DeclarationHazard::Discard.present(&[&it.body])).then_some("{}".to_owned())
+}
+
+fn after_initializer(init: &str, body: String) -> String {
+    if init.is_empty() {
+        body
+    } else {
+        format!("{{\n{init}\n{body}\n}}")
+    }
+}
+
+fn zero_iteration_completion(live: bool) -> String {
+    if live { "void 0;" } else { "{}" }.to_owned()
 }
 
 struct SingleIterationBody {
@@ -368,71 +395,96 @@ impl SingleIterationBody {
     }
 }
 
-pub fn single_iteration_for(
+/// Select the zero- or one-iteration proof using the same condition analysis.
+/// Lexical for headers must retain their first-iteration environment even
+/// when no body execution is possible.
+pub fn bounded_for(
     it: &ForStatement<'_>,
     source: &str,
     completion_live: bool,
     labels: &[(Span, String)],
-) -> Option<String> {
-    if it
-        .test
-        .as_ref()
-        .is_some_and(|test| known_bool(test) != Some(true))
-    {
-        return None;
-    }
-    let body = SingleIterationBody::analyze(&it.body, source, false, it.span, labels)?;
-    let init = match &it.init {
-        None => String::new(),
+) -> Option<(&'static str, String)> {
+    let plan = match &it.test {
+        Some(test) => effectful_constant::condition_plan(test)?,
+        None => effectful_constant::ConditionPlan::always_true(),
+    };
+    let lexical = match &it.init {
         Some(ForStatementInit::VariableDeclaration(decl))
-            if decl.kind == VariableDeclarationKind::Var =>
+            if decl.kind != VariableDeclarationKind::Var =>
         {
-            format!("{};", fragment(source, decl.span))
+            Some(decl)
         }
-        Some(ForStatementInit::VariableDeclaration(decl)) => {
-            // `let` loop variables have a distinct first-iteration environment.
-            // In particular a closure created in the initializer observes the
-            // original binding, not its per-iteration clone. Keep this lexical
-            // loop, but remove the pure test and unreachable update.
-            if it.test.is_none() && it.update.is_none() {
+        _ => None,
+    };
+    if !plan.truthiness {
+        if DeclarationHazard::Discard.present(&[&it.body]) {
+            return None;
+        }
+        let text = if let Some(decl) = lexical {
+            // The test observes the first-iteration clone of let bindings,
+            // not the environment captured by closures in the initializer.
+            if it.update.is_none() && empty_statement(&it.body) {
                 return None;
             }
-            return Some(format!(
-                "for ({};;) {}",
+            format!(
+                "for ({};{};) {{}}",
                 fragment(source, decl.span),
-                fragment(source, it.body.span())
-            ));
-        }
-        Some(init) => {
-            let expr = init.as_expression()?;
-            if inert_literal_value(expr) {
-                String::new()
-            } else {
-                format!("void ({});", fragment(source, expr.span()))
-            }
-        }
-    };
-    let body = body.render(completion_live);
-    if init.is_empty() {
-        Some(body)
-    } else {
-        Some(format!("{{\n{init}\n{body}\n}}"))
+                fragment(source, it.test.as_ref()?.span())
+            )
+        } else {
+            let init = nonlexical_for_init(it.init.as_ref(), source)?;
+            let body = plan.before_statement(zero_iteration_completion(completion_live), source);
+            after_initializer(&init, body)
+        };
+        return Some(("never_entered_loop", text));
     }
+    let body = SingleIterationBody::analyze(&it.body, source, false, it.span, labels)?;
+    let text = if let Some(decl) = lexical {
+        // Keep the iteration environment and any effectful test. A terminal
+        // break proves that the update and the next iteration cannot run.
+        let test = if plan.is_inert() {
+            ""
+        } else {
+            fragment(source, it.test.as_ref()?.span())
+        };
+        if it.update.is_none() && (it.test.is_none() || !test.is_empty()) {
+            return None;
+        }
+        format!(
+            "for ({};{test};) {}",
+            fragment(source, decl.span),
+            fragment(source, it.body.span())
+        )
+    } else {
+        let init = nonlexical_for_init(it.init.as_ref(), source)?;
+        let body = plan.before_statement(body.render(completion_live), source);
+        after_initializer(&init, body)
+    };
+    Some(("single_iteration_for", text))
 }
 
-pub fn single_iteration_while(
+pub fn bounded_while(
     it: &WhileStatement<'_>,
     source: &str,
     completion_live: bool,
     labels: &[(Span, String)],
-) -> Option<String> {
-    if known_bool(&it.test) != Some(true) {
-        return None;
+) -> Option<(&'static str, String)> {
+    let plan = effectful_constant::condition_plan(&it.test)?;
+    if !plan.truthiness {
+        if DeclarationHazard::Discard.present(&[&it.body]) {
+            return None;
+        }
+        return Some((
+            "never_entered_loop",
+            plan.before_statement(zero_iteration_completion(completion_live), source),
+        ));
     }
-    Some(
-        SingleIterationBody::analyze(&it.body, source, false, it.span, labels)?
-            .render(completion_live),
-    )
+    let body = SingleIterationBody::analyze(&it.body, source, false, it.span, labels)?
+        .render(completion_live);
+    Some((
+        "single_iteration_while",
+        plan.before_statement(body, source),
+    ))
 }
 
 pub fn single_iteration_do_while(
@@ -461,7 +513,7 @@ mod tests {
     fn rewritten(input: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(input, 12, &WorkBudget::unlimited("trivial-loops"))?
-                .map_or_else(|| input.to_owned(), |result| result.source),
+                .map_or_else(|_| input.to_owned(), |result| result.source),
         )
     }
 
@@ -536,8 +588,8 @@ mod tests {
     }
 
     #[test]
-    fn single_iteration_proof_tracks_the_actual_break_and_continue_targets(
-    ) -> Result<(), BudgetExceeded> {
+    fn single_iteration_proof_tracks_the_actual_break_and_continue_targets()
+    -> Result<(), BudgetExceeded> {
         for input in [
             "function f(x){while(1){switch(x){case 1:work();break;}break;}}",
             "function f(){for(;;){for(var i=0;i<2;i++){continue;}work();break;}}",
@@ -548,7 +600,7 @@ mod tests {
             "function f(){again:do {if(check())continue again;break;}while(false);}",
         ] {
             let result = deobfuscate(input, 16, &WorkBudget::unlimited("single-iteration"))?
-                .unwrap_or_else(|| unreachable!());
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert!(
                 result
                     .transforms
@@ -557,7 +609,7 @@ mod tests {
                 "{input} -> {}",
                 result.source
             );
-            assert!(result.analysis_complete, "{}", result.source);
+            assert!(result.outcome.is_fixed_point(), "{}", result.source);
         }
         for input in [
             "function f(x){while(true){switch(x){case 1:continue;}break;}}",
@@ -565,7 +617,7 @@ mod tests {
             "function f(x){first:second:while(true){while(x){continue first;}break;}}",
         ] {
             let result = deobfuscate(input, 16, &WorkBudget::unlimited("single-iteration"))?
-                .unwrap_or_else(|| unreachable!());
+                .unwrap_or_else(|rejection| unreachable!("{rejection}"));
             assert!(
                 !result
                     .transforms
@@ -579,8 +631,8 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_exactly_one_iteration_but_not_a_possible_second_iteration(
-    ) -> Result<(), BudgetExceeded> {
+    fn unwraps_exactly_one_iteration_but_not_a_possible_second_iteration()
+    -> Result<(), BudgetExceeded> {
         let source = "function f(x){for(0;true;true){x++;break;}return x;}";
         let result = rewritten(source)?;
         assert!(!result.contains("for(0;"), "{result}");
