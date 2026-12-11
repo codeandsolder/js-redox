@@ -912,6 +912,61 @@ mod tests {
             None,
         ),
         (
+            "abstract-switch-selector-refinement",
+            "function f(x){switch(x){case 7:emit('case',x*3);break;default:emit('default',0);}}f(choice?7:9);",
+            Some("x*3"),
+        ),
+        (
+            "abstract-switch-normal-join",
+            "function f(x){let y;switch(x){case 1:y=7;break;default:y=7;}emit('result',y*3);}f(choice?1:2);",
+            Some("y*3"),
+        ),
+        (
+            "abstract-switch-no-match",
+            "function f(x){let y=9;switch(x){case 1:y=7;break;}emit('result',y*3);}f(choice?1:2);",
+            None,
+        ),
+        (
+            "abstract-switch-fallthrough-join",
+            "function f(x){let y=7;switch(x){case 1:y=9;case 2:emit('result',y*3);}}f(choice?1:2);",
+            None,
+        ),
+        (
+            "abstract-switch-default-later-test",
+            "function f(x){let y=0;switch(x){default:emit('default',y*3);break;case (y=7,2):emit('case',0);}}f(choice?1:2);",
+            Some("y*3"),
+        ),
+        (
+            "abstract-switch-saved-selector",
+            "function f(x){switch(x){case (x=9,7):emit('result',x*3);break;default:emit('default',0);}}f(choice?7:9);",
+            Some("x*3"),
+        ),
+        (
+            "abstract-switch-label-refinement",
+            "function f(x){switch(7){case x:emit('result',x*3);break;default:emit('default',0);}}f(choice?7:9);",
+            Some("x*3"),
+        ),
+        (
+            "abstract-switch-exhaustive-boolean",
+            "function f(x){let y=0;switch(!x){case true:y=7;break;case false:y=7;break;default:y=9;}emit('result',y*3);}f(choice);",
+            Some("y*3"),
+        ),
+        (
+            "abstract-switch-test-throw",
+            "function f(x){let y=0;try{switch(x){case 1:y=7;break;case (y=9,null.x):break;}}catch(e){emit('caught',y*3);}emit('after',y);}f(choice?1:2);",
+            Some("y*3"),
+        ),
+        (
+            "abstract-switch-labelled-break",
+            "function f(x){let y=0;outer:switch(x){case 1:y=7;break outer;default:y=7;}emit('result',y*3);}f(choice?1:2);",
+            Some("y*3"),
+        ),
+        (
+            "abstract-switch-signed-zero",
+            "function f(x){switch(x){case 0:emit('zero',1/x);break;default:emit('default',0);}}f(choice?0:-0);",
+            None,
+        ),
+        (
             "opaque-region-loop-private-cell",
             "function f(n){let x=2;x=7;while(n--){emit('loop',n);}return x*3;}emit('result',f(choice?2:0));",
             Some("x*3"),

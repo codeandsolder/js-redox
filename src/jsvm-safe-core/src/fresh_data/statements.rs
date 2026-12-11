@@ -5,7 +5,6 @@ use super::{
 };
 use oxc_ast::ast::{
     BlockStatement, Declaration, Expression, ForStatementLeft, IfStatement, Statement,
-    SwitchStatement,
 };
 use oxc_span::GetSpan;
 
@@ -153,44 +152,6 @@ impl Analyzer<'_, '_> {
             || Some(Flow::empty()),
             |alternate| self.statement(alternate, environment),
         )
-    }
-
-    fn switch_statement(
-        &mut self,
-        switch: &SwitchStatement<'_>,
-        environment: &mut Environment,
-    ) -> Option<Flow> {
-        // Discriminant evaluation precedes switch lexical instantiation.
-        let discriminant = self.expression(&switch.discriminant, environment).fact;
-        if !environment.reachable() {
-            return Some(Flow::no_paths());
-        }
-        let ticket = self.enter_instance(switch.scope_id.get(), environment);
-        let disposes = switch
-            .scope_id
-            .get()
-            .is_some_and(|scope| self.bindings.scope_may_dispose(scope));
-        let flow = discriminant.and_then(|discriminant| {
-            let selection = self.select_cases(switch, &discriminant, false, environment);
-            if !environment.reachable() {
-                return Some(Flow::no_paths());
-            }
-            let selection = selection?;
-            let mut flow = Flow::normal(CompletionValue::undefined());
-            if let super::dispatch::Selection::Case(start) = selection {
-                for case in switch.cases.iter().skip(start) {
-                    self.statement_list(&case.consequent, &mut flow, environment)?;
-                    if flow.normal.is_none() {
-                        break;
-                    }
-                }
-            }
-            self.heap_result(flow.consume(&Transfer::Break(None), environment, self.budget))?;
-            self.dispose_paths(disposes, &mut flow, environment);
-            Some(flow)
-        });
-        let exited = self.leave_instance(ticket, environment);
-        flow.filter(|_| exited)
     }
 
     fn labelled_statement(

@@ -336,7 +336,11 @@ fn typeof_refinement(
     (equal && matches!(name, "number" | "string" | "boolean")).then(|| ResultFacts::of_type(types))
 }
 
-fn strict_refinement(previous: Option<ResultFacts>, value: &Value, equal: bool) -> Option<Fact> {
+pub(super) fn strict_refinement(
+    previous: Option<ResultFacts>,
+    value: &Value,
+    equal: bool,
+) -> Option<Fact> {
     let exact = ResultFacts::exact(value);
     if equal {
         if previous.is_some_and(|facts| facts.disjoint(exact)) {
