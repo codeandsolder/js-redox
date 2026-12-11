@@ -827,6 +827,10 @@ impl BindingFacts {
             })
     }
 
+    pub(crate) fn is_named_function_expression(&self, symbol: SymbolId) -> bool {
+        self.named_function_expressions.contains(&symbol)
+    }
+
     pub(crate) fn is_parameter(&self, symbol: SymbolId) -> bool {
         self.parameters.contains(&symbol)
     }
