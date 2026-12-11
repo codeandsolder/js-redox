@@ -5602,6 +5602,48 @@ fn self_installing_decoder_calls_require_unobservable_function_identity() {
 }
 
 #[test]
+#[ignore = "requires Node"]
+fn callable_forwarding_tracks_invocation_and_every_stored_identity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let prefix = "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i){const t=p();return (d=function(x){return t[x-=16]})(i)}";
+    let mut cases = Vec::new();
+    for suffix in [
+        "let a;(a=d)(16);emit('result',d(17),a(16));",
+        "let a,b;(a=b=d)(16);emit('result',d(17),a(16),b(17));",
+        "let a;((emit('before',0),a=d))(16);emit('result',d(17),a(16));",
+        "let a;(true?(a=d):d)(16);emit('result',d(17));",
+        "let a=d;emit('result',typeof a,!a,void a,d(17));",
+        "let a=d;a&&emit('first',a(16));emit('result',d(17));",
+        "let a=(true?d:d);emit('result',a(16),d(17));",
+    ] {
+        let source = format!("(function(){{{prefix}{suffix}}})();");
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert!(!result.source.contains("d(17)"), "{}", result.source);
+        cases.push(serde_json::json!([
+            "callable-forwarding",
+            source,
+            result.source
+        ]));
+    }
+    for suffix in [
+        "let a;(a=d)(16);emit('result',a===d,d(17));",
+        "let a,b;(a=b=d)(16);emit('result',a,d(17));",
+        "let a,b;(a=b=d)(16);emit('result',b,d(17));",
+        "let a;emit('result',a=d,d(17));",
+        "let a=d;emit('result',a||0,d(17));",
+        "let a=d;emit('result',a??0,d(17));",
+        "let a=d;emit('result',+a,d(17));",
+        "let a=d;emit('result',new a(16),d(17));",
+        "let a=d;emit('result',a.name,d(17));",
+    ] {
+        let source = format!("(function(){{{prefix}{suffix}}})();");
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(result.source, source, "{suffix}");
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
 fn decoder_only_recovery_proves_inline_self_rewriting_plain_decoder() {
     let source = r#"
 function provider() {
@@ -6752,9 +6794,12 @@ const ASSIGNMENT_DECODER_ALIAS_CASES: &[(&str, usize)] = &[
     ("let a=side();a=d;sink(a(16));", 1),
     ("var a;side(),a=d,sink(a(16));", 1),
     ("var a;var x=(side(),a=d);sink(a(17));", 1),
-    ("var a;if((side(),a=d))sink(a(16));sink(a(17));", 2),
     (
-        "var a;switch((side(),a=d)){default:sink(a(16));}sink(a(17));",
+        "var a;if((emit('before',0),a=d))sink(a(16));sink(a(17));",
+        2,
+    ),
+    (
+        "var a;switch((emit('before',0),a=d)){default:sink(a(16));}sink(a(17));",
         2,
     ),
     ("var a;for(side(),a=d;false;){}sink(a(16));", 1),

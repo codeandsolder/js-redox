@@ -22,7 +22,8 @@ pub struct CallableUses<'c> {
     facts: &'c BindingFacts,
     discarded_roots: HashSet<Span>,
     calls: HashSet<ReferenceId>,
-    copies: HashMap<ReferenceId, SymbolId>,
+    copies: HashMap<ReferenceId, Vec<SymbolId>>,
+    identity_free: HashSet<ReferenceId>,
     candidates: HashMap<ScopeId, Vec<SymbolId>>,
 }
 
@@ -38,38 +39,81 @@ impl<'c> CallableUses<'c> {
             discarded_roots: discarded_value_roots(program),
             calls: HashSet::new(),
             copies: HashMap::new(),
+            identity_free: HashSet::new(),
             candidates: HashMap::new(),
         };
         uses.visit_program(program);
         uses
     }
 
-    fn copy(&mut self, destination: SymbolId, expression: &Expression<'_>) {
-        if let Expression::Identifier(source) = expression.without_parentheses()
-            && let Some(reference) = source.reference_id.get()
-        {
-            self.copies.insert(reference, destination);
+    /// Trace an expression result that is invoked, copied to declarative
+    /// bindings, or discarded. One value can have several observations:
+    /// `(a = b = f)()` copies into both cells and invokes the original.
+    /// Unknown operations are not transparent forwarding edges.
+    fn forwarded(
+        &mut self,
+        expression: &Expression<'_>,
+        invoked: bool,
+        destinations: &mut Vec<SymbolId>,
+    ) {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                if let Some(reference) = identifier.reference_id.get() {
+                    if invoked {
+                        self.calls.insert(reference);
+                    }
+                    if destinations.is_empty() && !invoked {
+                        self.identity_free.insert(reference);
+                    } else if !destinations.is_empty() {
+                        let copies = self.copies.entry(reference).or_default();
+                        for &destination in destinations.iter() {
+                            if !copies.contains(&destination) {
+                                copies.push(destination);
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::SequenceExpression(sequence) => {
+                // Earlier operands have their own discarded-value roots.
+                if let Some(last) = sequence.expressions.last() {
+                    self.forwarded(last, invoked, destinations);
+                }
+            }
+            Expression::ConditionalExpression(conditional) => {
+                self.forwarded(&conditional.consequent, invoked, destinations);
+                self.forwarded(&conditional.alternate, invoked, destinations);
+            }
+            Expression::LogicalExpression(logical) => {
+                // An ordinary callable is truthy. The left operand of &&
+                // cannot forward that callable as the expression result.
+                if logical.operator.as_str() != "&&" {
+                    self.forwarded(&logical.left, invoked, destinations);
+                }
+                self.forwarded(&logical.right, invoked, destinations);
+            }
+            Expression::AssignmentExpression(_) => {
+                let Some((target, source)) =
+                    assignment_identifier(expression.without_parentheses())
+                else {
+                    return;
+                };
+                let Some(symbol) = target.reference_id.get().and_then(|reference| {
+                    self.facts
+                        .fixed_assignment_reference(self.scoping, reference)
+                }) else {
+                    return;
+                };
+                destinations.push(symbol);
+                self.forwarded(source, invoked, destinations);
+                destinations.pop();
+            }
+            _ => self.record_expression(expression, destinations),
         }
     }
 
-    /// A discarded assignment result cannot expose the captured identity
-    /// through an additional enclosing expression. Sequence arms before the
-    /// last are discarded as well; this entry point only accepts expressions
-    /// whose outer result is already discarded.
     fn discarded(&mut self, expression: &Expression<'_>) {
-        if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
-            for expression in &sequence.expressions {
-                self.discarded(expression);
-            }
-        } else if let Some((target, source)) = assignment_identifier(expression)
-            && let Some(symbol) = target.reference_id.get().and_then(|reference| {
-                self.facts
-                    .fixed_assignment_reference(self.scoping, reference)
-            })
-        {
-            self.copy(symbol, source);
-            self.record_expression(source, Some(symbol));
-        }
+        self.forwarded(expression, false, &mut Vec::new());
     }
 
     pub(super) fn installation_unobservable(
@@ -149,14 +193,15 @@ impl<'c> CallableUses<'c> {
                 if !info.is_read() || info.is_write() || info.flags().is_member_write_target() {
                     return Ok(None);
                 }
-                if self.calls.contains(&reference) {
+                let invoked = self.calls.contains(&reference);
+                if invoked {
                     calls.push(reference);
-                    continue;
                 }
-                let Some(&destination) = self.copies.get(&reference) else {
+                if let Some(destinations) = self.copies.get(&reference) {
+                    pending.extend(destinations);
+                } else if !invoked && !self.identity_free.contains(&reference) {
                     return Ok(None);
-                };
-                pending.push_back(destination);
+                }
             }
         }
         Ok(Some(calls))
@@ -190,7 +235,7 @@ impl<'c> CallableUses<'c> {
         Ok(scopes)
     }
 
-    fn record_expression(&mut self, expression: &Expression<'_>, binding: Option<SymbolId>) {
+    fn record_expression(&mut self, expression: &Expression<'_>, destinations: &[SymbolId]) {
         let (scope, self_binding) = match expression.without_parentheses() {
             Expression::FunctionExpression(function) => (
                 function.scope_id.get(),
@@ -201,7 +246,7 @@ impl<'c> CallableUses<'c> {
         };
         if let Some(scope) = scope {
             let bindings = self.candidates.entry(scope).or_default();
-            bindings.extend(binding);
+            bindings.extend(destinations);
             bindings.extend(self_binding);
         }
     }
@@ -223,10 +268,7 @@ impl<'a> Visit<'a> for CallableUses<'_> {
         walk::walk_function(self, function, flags);
     }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::Identifier(identifier) = call.callee.without_parentheses() {
-            self.calls.extend(identifier.reference_id.get());
-        }
-        self.record_expression(&call.callee, None);
+        self.forwarded(&call.callee, true, &mut Vec::new());
         walk::walk_call_expression(self, call);
     }
 
@@ -252,8 +294,7 @@ impl<'a> Visit<'a> for CallableUses<'_> {
                         identifier.symbol_id.get()
                     };
                     if let Some(symbol) = symbol {
-                        self.copy(symbol, initializer);
-                        self.record_expression(initializer, Some(symbol));
+                        self.forwarded(initializer, false, &mut vec![symbol]);
                     }
                 }
             }
@@ -264,6 +305,18 @@ impl<'a> Visit<'a> for CallableUses<'_> {
     fn visit_expression(&mut self, expression: &Expression<'a>) {
         if self.discarded_roots.contains(&expression.span()) {
             self.discarded(expression);
+        }
+        match expression {
+            Expression::UnaryExpression(unary)
+                if matches!(unary.operator.as_str(), "!" | "typeof" | "void") =>
+            {
+                self.discarded(&unary.argument);
+            }
+            Expression::ConditionalExpression(conditional) => self.discarded(&conditional.test),
+            Expression::LogicalExpression(logical) if logical.operator.as_str() == "&&" => {
+                self.discarded(&logical.left);
+            }
+            _ => {}
         }
         walk::walk_expression(self, expression);
     }
