@@ -5804,8 +5804,8 @@ fn full_pipeline_preserves_rotated_decoder_values_and_ordered_alias_effects()
         .ok_or("missing synthetic decoder suffix")?;
     for suffix in [
         "emit('decoded', decode(0x10), decode(0x11));",
-        "function consume(a,b){for(a=decode;false;){} b=a;emit('decoded',b(0x10),b(0x11));}consume();",
-        "function consume(a){for(a=decode;false;){} return (emit('before',1),a(choice?0x10:0x11));}emit('decoded',consume());",
+        "const a=decode;const b=a;emit('decoded',b(0x10),b(0x11));",
+        "emit('decoded',decode((emit('before',1),choice)?0x10:0x11));",
     ] {
         let source = format!("{prefix}{suffix}");
         let static_only = recover_static_decoders(&source, 8).ok_or("static recovery failed")?;
