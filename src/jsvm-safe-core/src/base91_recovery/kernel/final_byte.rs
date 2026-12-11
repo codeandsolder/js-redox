@@ -11,7 +11,7 @@ use oxc_ast::ast::{
     Argument, CallExpression, Expression, Function, IfStatement, ReturnStatement, Statement,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::Span;
+use oxc_span::GetSpan;
 use std::collections::HashMap;
 
 pub(super) fn matches_place(
@@ -99,8 +99,15 @@ fn returns_output(
     constants: &mut Constants<'_>,
     states: &HashMap<StateRole, ResolvedPlace>,
     statement: &ReturnStatement<'_>,
+    conditional: bool,
 ) -> Option<()> {
-    let Expression::CallExpression(call) = last_expression(statement.argument.as_ref()?)? else {
+    let argument = statement.argument.as_ref()?;
+    let expression = if conditional {
+        last_expression(argument)?
+    } else {
+        argument.without_parentheses()
+    };
+    let Expression::CallExpression(call) = expression else {
         return None;
     };
     if call.optional {
@@ -120,11 +127,53 @@ fn returns_output(
         .then_some(())
 }
 
+fn guarded_push(
+    constants: &Constants<'_>,
+    states: &HashMap<StateRole, ResolvedPlace>,
+    statement: &IfStatement<'_>,
+) -> Option<()> {
+    if statement.alternate.is_some() || !pending_guard(&mut constants.clone(), states, statement) {
+        return None;
+    }
+    let Statement::ExpressionStatement(expression) = single_statement(&statement.consequent)?
+    else {
+        return None;
+    };
+    let Expression::CallExpression(call) = expression.expression.without_parentheses() else {
+        return None;
+    };
+    final_push(&mut constants.clone(), states, call)
+}
+
+/// A direct input loop has one normal-completion continuation. The final
+/// emission must precede the returned output on that continuation, not
+/// merely occur somewhere later in the source.
+fn direct_tail(
+    statements: &[Statement<'_>],
+    constants: &Constants<'_>,
+    states: &HashMap<StateRole, ResolvedPlace>,
+) -> Option<EvidenceStrength> {
+    let mut statements = statements
+        .iter()
+        .filter(|statement| !matches!(statement, Statement::EmptyStatement(_)));
+    let Statement::IfStatement(guard) = single_statement(statements.next()?)? else {
+        return None;
+    };
+    guarded_push(constants, states, guard)?;
+    let Statement::ReturnStatement(returned) = single_statement(statements.next()?)? else {
+        return None;
+    };
+    returns_output(&mut constants.clone(), states, returned, false)?;
+    statements
+        .next()
+        .is_none()
+        .then_some(EvidenceStrength::Direct)
+}
+
 #[derive(Default)]
 struct Observations {
     pending_guard: bool,
-    final_push: Option<Span>,
-    direct_guarded_push: Option<Span>,
+    final_push: bool,
     returned_output: bool,
 }
 
@@ -143,15 +192,6 @@ impl<'a> Visit<'a> for FinalScanner<'_> {
             && pending_guard(&mut self.constants.clone(), self.states, statement)
         {
             self.observations.pending_guard = true;
-            if statement.alternate.is_none()
-                && let Some(Statement::ExpressionStatement(expression)) =
-                    single_statement(&statement.consequent)
-                && let Expression::CallExpression(call) =
-                    expression.expression.without_parentheses()
-                && final_push(&mut self.constants.clone(), self.states, call).is_some()
-            {
-                self.observations.direct_guarded_push = Some(call.span);
-            }
         }
         walk::walk_if_statement(self, statement);
     }
@@ -160,14 +200,14 @@ impl<'a> Visit<'a> for FinalScanner<'_> {
         if call.span.start >= self.loop_end
             && final_push(&mut self.constants.clone(), self.states, call).is_some()
         {
-            self.observations.final_push = Some(call.span);
+            self.observations.final_push = true;
         }
         walk::walk_call_expression(self, call);
     }
 
     fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
         if statement.span.start >= self.loop_end
-            && returns_output(&mut self.constants.clone(), self.states, statement).is_some()
+            && returns_output(&mut self.constants.clone(), self.states, statement, true).is_some()
         {
             self.observations.returned_output = true;
         }
@@ -182,6 +222,14 @@ pub(super) fn recognize(
     loop_end: u32,
 ) -> Option<EvidenceStrength> {
     let body = function.body.as_ref()?;
+    if let Some(position) = body.statements.iter().position(|statement| {
+        matches!(
+            statement,
+            Statement::ForStatement(_) | Statement::ForOfStatement(_)
+        ) && statement.span().end == loop_end
+    }) {
+        return direct_tail(&body.statements[position + 1..], constants, states);
+    }
     let mut scanner = FinalScanner {
         // The flattened final case can have different affine state
         // values from the input loop; use a fresh hypothesis per witness.
@@ -192,13 +240,6 @@ pub(super) fn recognize(
     };
     scanner.visit_function_body(body);
     let observations = scanner.observations;
-    if !observations.pending_guard || !observations.returned_output {
-        return None;
-    }
-    let emitted = observations.final_push?;
-    Some(if observations.direct_guarded_push == Some(emitted) {
-        EvidenceStrength::Direct
-    } else {
-        EvidenceStrength::Conditional
-    })
+    (observations.pending_guard && observations.final_push && observations.returned_output)
+        .then_some(EvidenceStrength::Conditional)
 }
