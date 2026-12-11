@@ -7,7 +7,6 @@ use crate::fresh_data::{
     opaque_regions::{Inventory, RegionKey},
 };
 use oxc_ast_visit::Visit;
-use oxc_span::Span;
 
 fn iteration_target_writes(left: &ForStatementLeft<'_>, inventory: &mut Inventory<'_>) {
     if let ForStatementLeft::VariableDeclaration(declaration) = left {
@@ -39,15 +38,13 @@ fn iteration_writes(node: Loop<'_, '_>, inventory: &mut Inventory<'_>) {
 }
 
 impl Analyzer<'_, '_> {
-    /// Isolate the probe's heap and transfers: only source observations
-    /// can escape. An arbitrary iteration must never assert an actual
-    /// completion, effect, or number of executions to the caller.
-    pub(super) fn observe_invariant_loop(
+    /// Isolate speculative heap interpretation and transfer bookkeeping.
+    /// The identity allocator stays monotonic; no trial identity may be
+    /// reused by a later committed path.
+    pub(super) fn isolated_loop_probe(
         &mut self,
-        node: Loop<'_, '_>,
-        labels: &[Transfer],
-        span: Span,
-        environment: &Environment,
+        publish: bool,
+        evaluate: impl FnOnce(&mut Self) -> Option<bool>,
     ) -> Option<bool> {
         if !self.checkpoint() {
             return None;
@@ -59,26 +56,60 @@ impl Analyzer<'_, '_> {
         let activation_fuel = self.activation_fuel;
         let loop_fuel = self.loop_fuel;
         let loop_failed = self.loop_failed;
-        let mut candidate = environment.clone();
-        let ticket = self.enter_instance(node.scope(), &mut candidate);
-        let result = self.probe_loop_iteration(node, labels, span, &mut candidate);
-        let exited = self.leave_instance(ticket, &mut candidate);
+        let scopes = self.scope_instances.clone();
+        let traces = std::mem::take(&mut self.control_traces);
+        let probing = self.probing_loop_progress;
+        self.probing_loop_progress |= !publish;
+        let result = evaluate(self).unwrap_or(false);
         self.expression_transfers = transfers;
         self.exception_generation = exception;
         self.opaque_generation = opaque;
         self.activation_fuel = activation_fuel;
         self.loop_fuel = loop_fuel;
         self.loop_failed = loop_failed;
-        let complete = result.is_some() && exited;
-        self.finish_observations(observations, complete)?;
-        Some(complete)
+        self.scope_instances = scopes;
+        self.control_traces = traces;
+        self.probing_loop_progress = probing;
+        self.finish_observations(observations, publish && result)?;
+        Some(result)
+    }
+
+    /// An arbitrary iteration is an observation domain only. It cannot
+    /// assert an actual completion or number of executions.
+    pub(super) fn observe_invariant_loop(
+        &mut self,
+        node: Loop<'_, '_>,
+        labels: &[Transfer],
+        environment: &Environment,
+    ) -> Option<bool> {
+        self.isolated_loop_probe(true, |analyzer| {
+            let mut candidate = environment.clone();
+            let ticket = analyzer.enter_instance(node.scope(), &mut candidate);
+            let result = analyzer.probe_loop_iteration(node, labels, &mut candidate);
+            let exited = analyzer.leave_instance(ticket, &mut candidate);
+            result.map(|()| exited)
+        })
+    }
+
+    pub(super) fn project_loop_head(
+        &mut self,
+        node: Loop<'_, '_>,
+        environment: &mut Environment,
+    ) -> Option<()> {
+        self.project_region_invariants(
+            RegionKey::LoopIteration(node.span()),
+            environment,
+            |inventory| {
+                iteration_writes(node, inventory);
+            },
+        )?;
+        Some(())
     }
 
     fn probe_loop_iteration(
         &mut self,
         node: Loop<'_, '_>,
         labels: &[Transfer],
-        span: Span,
         environment: &mut Environment,
     ) -> Option<()> {
         // Evaluate the prefix once, before forgetting iteration-varying
@@ -102,9 +133,7 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(());
         }
-        self.project_region_invariants(RegionKey::LoopIteration(span), environment, |inventory| {
-            iteration_writes(node, inventory);
-        })?;
+        self.project_loop_head(node, environment)?;
 
         // A pre-test's true alternative is required for every body entry.
         // This can prove values even in cells that vary between iterations.

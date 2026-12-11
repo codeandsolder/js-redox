@@ -120,9 +120,8 @@ impl Analyzer<'_, '_> {
             if inert_required && !label.inert {
                 return None;
             }
-            let equal =
-                self.heap_result(discriminant.strict_equal(&label.fact?, self.budget))??;
-            if equal {
+            let equal = self.heap_result(discriminant.strict_equal(&label.fact?, self.budget))?;
+            if self.control_decision(test.span(), equal)? {
                 return Some(Selection::Case(index));
             }
         }
@@ -265,7 +264,7 @@ impl Analyzer<'_, '_> {
                 if !result.inert {
                     return None;
                 }
-                if !result.fact?.truthy()? {
+                if !self.control_decision(test.span(), result.fact?.truthy())? {
                     trace.test_exit = true;
                     break;
                 }

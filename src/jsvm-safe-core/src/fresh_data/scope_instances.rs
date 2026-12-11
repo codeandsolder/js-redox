@@ -58,7 +58,7 @@ impl ScopeTicket {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ScopeInstances {
     active: HashMap<ScopeId, EnvironmentIdentity>,
 }

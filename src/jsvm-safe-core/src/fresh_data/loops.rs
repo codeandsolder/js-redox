@@ -1,11 +1,9 @@
 //! Shared bounded loop execution and target-aware completion accumulation.
 use super::{
     Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
-    cells::InstanceId,
     flow::{CompletionValue, Flow, Path, Transfer},
-    heap::{AllocationId, EnumerationPlan, charge},
+    heap::EnumerationPlan,
     iterators::{IteratorPath, IteratorRecord},
-    scope_instances::ScopeInstances,
 };
 use oxc_ast::ast::{
     DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
@@ -16,6 +14,10 @@ use oxc_syntax::scope::ScopeId;
 use work_budget::{BudgetExceeded, WorkBudget};
 
 mod invariants;
+mod progress;
+/// Ordered outcomes of actual branch decisions, including nested control.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct ControlTrace(Vec<(oxc_span::Span, Option<bool>)>);
 
 pub(super) const MAX_ITERATIONS: usize = 4096;
 
@@ -59,6 +61,16 @@ impl<'a, 'ast> Loop<'a, 'ast> {
         }
     }
 
+    const fn span(self) -> oxc_span::Span {
+        match self {
+            Self::For(statement) => statement.span,
+            Self::ForIn(statement) => statement.span,
+            Self::ForOf(statement) => statement.span,
+            Self::While(statement) => statement.span,
+            Self::DoWhile(statement) => statement.span,
+        }
+    }
+
     const fn test(self) -> Option<&'a Expression<'ast>> {
         match self {
             Self::For(statement) => statement.test.as_ref(),
@@ -69,82 +81,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
     }
 }
 
-/// Brent-style exponentially spaced checkpoints bound retained heap
-/// snapshots while detecting stalled or cyclic abstract continuations.
-/// An identical abstract state may represent different concrete states,
-/// so stop speculation and leave the source unchanged rather than infer
-/// termination or divergence.
-struct ProgressProbe {
-    checkpoint: Environment,
-    roots: Vec<InstanceId>,
-    entry: AllocationId,
-    interval: usize,
-    elapsed: usize,
-}
-
-impl ProgressProbe {
-    fn new(
-        environment: &Environment,
-        scopes: &ScopeInstances,
-        entry: AllocationId,
-        budget: &WorkBudget,
-    ) -> Result<Self, BudgetExceeded> {
-        Ok(Self {
-            checkpoint: environment.clone(),
-            roots: Self::roots(scopes, budget)?,
-            entry,
-            interval: 1,
-            elapsed: 0,
-        })
-    }
-
-    fn roots(
-        scopes: &ScopeInstances,
-        budget: &WorkBudget,
-    ) -> Result<Vec<InstanceId>, BudgetExceeded> {
-        let mut roots = scopes.roots().collect::<Vec<_>>();
-        charge(
-            budget,
-            roots.len().saturating_mul(
-                usize::try_from(roots.len().bit_width())
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(1),
-            ),
-        )?;
-        roots.sort_unstable();
-        Ok(roots)
-    }
-
-    fn stalled(
-        &mut self,
-        environment: &Environment,
-        scopes: &ScopeInstances,
-        budget: &WorkBudget,
-    ) -> Result<bool, BudgetExceeded> {
-        if self.checkpoint.same_reaching_state(environment, budget)? {
-            return Ok(true);
-        }
-        let roots = Self::roots(scopes, budget)?;
-        // A lexical for-loop can create a genuinely distinct active
-        // iteration environment. Do not equate its identity with the
-        // checkpoint's, or overlook references capturing the older cell.
-        if roots == self.roots
-            && self
-                .checkpoint
-                .same_live_loop_state(environment, &roots, self.entry, budget)?
-        {
-            return Ok(true);
-        }
-        self.elapsed += 1;
-        if self.elapsed == self.interval {
-            self.checkpoint = environment.clone();
-            self.roots = roots;
-            self.interval = self.interval.saturating_mul(2);
-            self.elapsed = 0;
-        }
-        Ok(false)
-    }
-}
+use progress::ProgressProbe;
 
 struct LoopRun {
     flow: Flow,
@@ -257,10 +194,8 @@ impl Analyzer<'_, '_> {
 
     fn loop_test(&mut self, node: Loop<'_, '_>, environment: &mut Environment) -> Option<bool> {
         node.test().map_or(Some(true), |test| {
-            self.expression(test, environment)
-                .fact
-                .as_ref()
-                .and_then(super::Fact::truthy)
+            let result = self.expression(test, environment);
+            self.control_decision(test.span(), result.fact.as_ref().and_then(Fact::truthy))
         })
     }
 
@@ -527,57 +462,80 @@ impl Analyzer<'_, '_> {
         ))?;
         while run.flow.normal.is_some() {
             self.consume_iteration()?;
-            if !matches!(node, Loop::DoWhile(_)) {
-                let test = self.loop_test(node, environment);
-                if !environment.reachable() {
-                    run.flow.normal = None;
-                    break;
-                }
-                if !test? {
-                    self.heap_result(run.record_test_exit(environment, self.budget))?;
-                    break;
-                }
-            }
-            let body = self.statement(node.body(), environment)?;
-            if body.unproved || self.loop_failed {
-                return None;
-            }
-            self.heap_result(run.accept_body(body, labels, environment, self.budget))?;
+            self.control_traces.push(ControlTrace::default());
+            let result = self.simulate_iteration(node, labels, &mut run, environment);
+            let trace = self.control_traces.pop()?;
+            result?;
             if run.flow.normal.is_none() {
                 break;
             }
-            if let Loop::For(statement) = node {
-                self.refresh_iteration_scope(statement, environment)?;
-                if let Some(update) = &statement.update {
-                    self.expression(update, environment);
-                }
+            if !self.collect_heap(environment) {
+                return None;
             }
-            if !environment.reachable() {
-                run.flow.normal = None;
-                break;
-            }
-            if matches!(node, Loop::DoWhile(_)) {
-                let test = self.loop_test(node, environment);
-                if !environment.reachable() {
-                    run.flow.normal = None;
-                    break;
-                }
-                if !test? {
-                    self.heap_result(run.record_test_exit(environment, self.budget))?;
-                    break;
-                }
-            }
-            if !self.collect_heap(environment)
-                || self.heap_result(progress.stalled(
-                    environment,
-                    &self.scope_instances,
-                    self.budget,
-                ))?
+            if progress.widening_due()
+                && trace.unresolved()
+                && !self.probing_loop_progress
+                && self.widening_stalls(node, labels, &progress, &trace, environment)?
             {
+                return None;
+            }
+            if self.heap_result(progress.stalled(
+                environment,
+                &self.scope_instances,
+                self.budget,
+            ))? {
                 return None;
             }
         }
         self.heap_result(run.finish(environment, self.budget))
+    }
+
+    fn simulate_iteration(
+        &mut self,
+        node: Loop<'_, '_>,
+        labels: &[Transfer],
+        run: &mut LoopRun,
+        environment: &mut Environment,
+    ) -> Option<()> {
+        if !matches!(node, Loop::DoWhile(_)) {
+            let test = self.loop_test(node, environment);
+            if !environment.reachable() {
+                run.flow.normal = None;
+                return Some(());
+            }
+            if !test? {
+                return self.heap_result(run.record_test_exit(environment, self.budget));
+            }
+        }
+        let body = self.statement(node.body(), environment)?;
+        if body.unproved || self.loop_failed {
+            return None;
+        }
+        self.heap_result(run.accept_body(body, labels, environment, self.budget))?;
+        if run.flow.normal.is_none() {
+            return Some(());
+        }
+        if let Loop::For(statement) = node {
+            self.refresh_iteration_scope(statement, environment)?;
+            if let Some(update) = &statement.update {
+                self.expression(update, environment);
+            }
+        }
+        if !environment.reachable() {
+            run.flow.normal = None;
+            return Some(());
+        }
+        if matches!(node, Loop::DoWhile(_)) {
+            let test = self.loop_test(node, environment);
+            if !environment.reachable() {
+                run.flow.normal = None;
+                return Some(());
+            }
+            if !test? {
+                return self.heap_result(run.record_test_exit(environment, self.budget));
+            }
+        }
+        Some(())
     }
 
     fn execute_loop_attempt(
@@ -671,8 +629,7 @@ impl Analyzer<'_, '_> {
         // A failed exact simulation says nothing about the possible number
         // of iterations. An independent abstract iteration can still prove
         // values reached on every iteration, without certifying a loop exit.
-        let observed =
-            outermost && self.observe_invariant_loop(node, &labels, span, environment)?;
+        let observed = outermost && self.observe_invariant_loop(node, &labels, environment)?;
         if matches!(node, Loop::ForIn(_) | Loop::ForOf(_)) {
             self.enumeration_statement(statement, environment, observed)
         } else if observed {

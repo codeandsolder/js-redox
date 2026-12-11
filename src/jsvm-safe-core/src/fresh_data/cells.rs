@@ -75,6 +75,35 @@ fn charge_cells(cells: &InstanceCells, budget: &WorkBudget) -> Result<(), Budget
     Ok(())
 }
 
+/// Widening is used only by an isolated loop-progress trial; ordinary
+/// reaching joins retain their exact primitive refinements.
+#[derive(Clone, Copy)]
+pub(super) enum CellJoin {
+    Reaching,
+    Widening,
+}
+
+impl CellJoin {
+    fn merge(
+        self,
+        left: &Fact,
+        right: &Fact,
+        budget: &WorkBudget,
+    ) -> Result<Option<Fact>, BudgetExceeded> {
+        let joined = left.join(right, budget)?;
+        if let (Self::Widening, Some(Fact::PartialPrimitive(facts))) = (self, joined.as_ref())
+            && !left.same_fact(right, budget)?
+        {
+            // Different exact scalar values need not share their incidental
+            // truthiness forever (for instance two positive loop counters).
+            return Ok(Some(Fact::from_primitive_facts(
+                crate::value_eval::ResultFacts::of_type(facts.types),
+            )));
+        }
+        Ok(joined)
+    }
+}
+
 impl CellStore {
     fn charge_copy(&self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
         if Rc::strong_count(&self.instances) > 1 {
@@ -271,6 +300,7 @@ impl CellStore {
         other: &Self,
         absent_left: impl Fn(InstanceId) -> Result<bool, BudgetExceeded>,
         absent_right: impl Fn(InstanceId) -> Result<bool, BudgetExceeded>,
+        mode: CellJoin,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         if Rc::ptr_eq(&self.instances, &other.instances) {
@@ -296,7 +326,7 @@ impl CellStore {
             if Rc::ptr_eq(left, right) {
                 return true;
             }
-            failure = join_cells(left, right, budget);
+            failure = join_cells(left, right, mode, budget);
             true
         });
         failure?;
@@ -319,6 +349,7 @@ impl CellStore {
 fn join_cells(
     left: &mut Rc<InstanceCells>,
     right: &InstanceCells,
+    mode: CellJoin,
     budget: &WorkBudget,
 ) -> Result<(), BudgetExceeded> {
     charge(budget, left.capacity())?;
@@ -333,7 +364,7 @@ fn join_cells(
         let Some(right) = right.get(symbol) else {
             return false;
         };
-        match fact.join(right, budget) {
+        match mode.merge(fact, right, budget) {
             Ok(Some(joined)) => {
                 *fact = joined;
                 true
