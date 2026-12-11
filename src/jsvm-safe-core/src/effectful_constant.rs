@@ -832,6 +832,26 @@ mod tests {
             None,
         ),
         (
+            "escaping-search-returns",
+            "function search(a){let i=0;for(;;){if(i<a.length){if(a[i])return true;i++;}else return false;}}emit('search',search(choice?[0,1]:[0,0]));",
+            None,
+        ),
+        (
+            "escaping-return-in-finally",
+            "function search(a){let i=0;try{for(;;){if(i<a.length){if(a[i])return true;i++;}else return false;}}finally{emit('cleanup',i);}}emit('search',search(choice?[0,1]:[0,0]));",
+            None,
+        ),
+        (
+            "escaping-throw-after-catch",
+            "function f(x){try{if(x)throw 7;else throw 9;}catch(e){let r=typeof e;emit('type',r);throw e;}finally{emit('cleanup',1);}}try{f(choice)}catch(e){emit('caught',e);}",
+            None,
+        ),
+        (
+            "escaping-return-closes-iterator",
+            "function f(){let iterator={ [Symbol.iterator](){return this},next(){return {done:false,value:7}},return(){emit('close',1);return {}}};for(let x of iterator){return x*3;}}emit('result',f());",
+            None,
+        ),
+        (
             "opaque-exception-private-prefix",
             "function f(){let x=2;x=7;try{JSON.parse('bad');x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
             Some("x*3"),

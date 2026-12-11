@@ -379,7 +379,7 @@ impl Analyzer<'_, '_> {
                     .and_then(|fact| Self::logical_decision(logical.operator.as_str(), fact));
                 match decision {
                     Some(true) => self.expression_transfer(&logical.right, kind, environment),
-                    Some(false) => Some(Flow::abrupt(
+                    Some(false) => Some(self.terminal_flow(
                         kind,
                         CompletionValue::value(left.fact),
                         environment,
@@ -391,8 +391,11 @@ impl Analyzer<'_, '_> {
                             logical.operator.as_str(),
                             environment,
                         )?;
-                        let mut flow =
-                            Flow::abrupt(kind.clone(), CompletionValue::value(bypass), &skipped);
+                        let mut flow = self.terminal_flow(
+                            kind.clone(),
+                            CompletionValue::value(bypass),
+                            &skipped,
+                        );
                         let right = self.expression_transfer(&logical.right, kind, environment)?;
                         self.heap_result(flow.merge_abrupt(right, self.budget))?;
                         Some(flow)
@@ -404,11 +407,7 @@ impl Analyzer<'_, '_> {
                 if !environment.reachable() {
                     return Some(Flow::no_paths());
                 }
-                Some(Flow::abrupt(
-                    kind,
-                    CompletionValue::value(value),
-                    environment,
-                ))
+                Some(self.terminal_flow(kind, CompletionValue::value(value), environment))
             }
         }
     }
@@ -461,7 +460,7 @@ impl Analyzer<'_, '_> {
                 return if let Some(argument) = &ret.argument {
                     self.expression_transfer(argument, Transfer::Return, environment)
                 } else {
-                    Some(Flow::abrupt(
+                    Some(self.terminal_flow(
                         Transfer::Return,
                         CompletionValue::undefined(),
                         environment,
