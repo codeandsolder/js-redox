@@ -2500,33 +2500,26 @@ impl Environment {
         let left_origins = self.origins.as_ref();
         let right_origins = other.origins.as_ref();
         let absent = |id, origins: Option<&IdentityOrigins>, trace: Option<&Reachability<'_>>| {
-            trace.is_some_and(|trace| {
+            if trace.is_some_and(|trace| {
                 projection.is_some_and(|projection| id >= projection.entry)
                     && !trace.marked.contains(&id)
                     && !trace.marked_instances.contains(&id)
-            }) || first_new.map_or_else(
-                || origins.is_some_and(|history| !history.may_exist(id)),
-                |floor| id >= floor,
-            )
+            }) {
+                return Ok(true);
+            }
+            if let Some(floor) = first_new {
+                return Ok(id >= floor);
+            }
+            if let Some(history) = origins {
+                return Ok(!history.may_exist(id, budget)?);
+            }
+            Ok(false)
         };
         let absent_left = |id| absent(id, left_origins, projection.map(|p| p.left));
         let absent_right = |id| absent(id, right_origins, projection.map(|p| p.right));
-        if first_new.is_none() {
-            charge(
-                budget,
-                self.allocations
-                    .len()
-                    .saturating_add(self.bindings.len())
-                    .saturating_mul(right_origins.map_or(1, IdentityOrigins::search_cost))
-                    .saturating_add(
-                        other
-                            .allocations
-                            .len()
-                            .saturating_add(other.bindings.len())
-                            .saturating_mul(left_origins.map_or(1, IdentityOrigins::search_cost)),
-                    ),
-            )?;
-        }
+        // Shared entries require no birth-history query. Check membership
+        // only for genuinely absent identities, charging each visited radix
+        // node instead of precharging all entries in both maps.
         self.bindings
             .join(&other.bindings, absent_left, absent_right, budget)?;
         if !Rc::ptr_eq(&self.allocations, &other.allocations) {
@@ -2544,7 +2537,13 @@ impl Environment {
                     return true;
                 }
                 let Some(right) = other.allocations.get(id) else {
-                    return absent_right(*id);
+                    return match absent_right(*id) {
+                        Ok(keep) => keep,
+                        Err(error) => {
+                            failure = Err(error);
+                            true
+                        }
+                    };
                 };
                 if !Rc::ptr_eq(data, right) {
                     failure = (|| {
@@ -2558,8 +2557,10 @@ impl Environment {
             });
             failure?;
             for (&id, data) in other.allocations.iter() {
-                if absent_left(id) {
-                    allocations.entry(id).or_insert_with(|| Rc::clone(data));
+                if let std::collections::hash_map::Entry::Vacant(entry) = allocations.entry(id)
+                    && absent_left(id)?
+                {
+                    entry.insert(Rc::clone(data));
                 }
             }
         }

@@ -17,7 +17,6 @@ type Tree = Option<Rc<Node>>;
 struct Node {
     base: usize,
     bits: u32,
-    depth: usize,
     kind: Kind,
 }
 
@@ -39,7 +38,6 @@ impl Node {
         Rc::new(Self {
             base,
             bits,
-            depth: 1,
             kind: Kind::Full,
         })
     }
@@ -60,7 +58,6 @@ impl Node {
         Rc::new(Self {
             base,
             bits,
-            depth: left.depth.max(right.depth) + 1,
             kind: Kind::Split { left, right },
         })
     }
@@ -73,14 +70,15 @@ impl Node {
         self.bits >= other.bits && prefix(other.base, self.bits) == self.base
     }
 
-    fn contains(&self, id: usize) -> bool {
+    fn contains(&self, id: usize, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
         let mut node = self;
         loop {
+            charge(budget, 1)?;
             if prefix(id, node.bits) != node.base {
-                return false;
+                return Ok(false);
             }
             match &node.kind {
-                Kind::Full => return true,
+                Kind::Full => return Ok(true),
                 Kind::Split { left, right } => {
                     node = if Self::right_half(id, node.bits) {
                         right
@@ -96,10 +94,10 @@ impl Node {
     /// subtrees and traverse only the differing branches of overlapping
     /// prefixes, even when either side is a compressed full range.
     fn union(a: &Rc<Self>, b: &Rc<Self>, budget: &WorkBudget) -> Result<Rc<Self>, BudgetExceeded> {
-        charge(budget, 1)?;
         if Rc::ptr_eq(a, b) {
             return Ok(Rc::clone(a));
         }
+        charge(budget, 1)?;
         if a.base == b.base && a.bits == b.bits {
             return match (&a.kind, &b.kind) {
                 (Kind::Full, _) => Ok(Rc::clone(a)),
@@ -205,12 +203,14 @@ impl IdentityOrigins {
     }
 
     /// Identities older than this history may have existed on every path.
-    pub(super) fn may_exist(&self, id: usize) -> bool {
-        id < self.floor || self.births.as_ref().is_some_and(|node| node.contains(id))
-    }
-
-    pub(super) fn search_cost(&self) -> usize {
-        self.births.as_ref().map_or(1, |node| node.depth + 1)
+    pub(super) fn may_exist(&self, id: usize, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
+        charge(budget, 1)?;
+        if id < self.floor {
+            return Ok(true);
+        }
+        self.births
+            .as_ref()
+            .map_or(Ok(false), |node| node.contains(id, budget))
     }
 
     pub(super) fn record(&mut self, id: usize, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
@@ -272,14 +272,17 @@ mod tests {
             right.record(id, &budget)?;
         }
         let retained = left.clone();
-        assert!(!left.may_exist(12));
-        assert!(!right.may_exist(10));
+        assert!(!left.may_exist(12, &budget)?);
+        assert!(!right.may_exist(10, &budget)?);
         left.join(&right, &budget)?;
         let expected = [10, 11, 12, 14, 15, 17, 18, 19];
         for id in 0..32 {
-            assert_eq!(left.may_exist(id), id < 10 || expected.contains(&id));
+            assert_eq!(
+                left.may_exist(id, &budget)?,
+                id < 10 || expected.contains(&id)
+            );
         }
-        assert!(!retained.may_exist(12));
+        assert!(!retained.may_exist(12, &budget)?);
         Ok(())
     }
 
@@ -291,13 +294,15 @@ mod tests {
         for id in 0..1024 {
             origins.record(id, &budget)?;
         }
-        assert!((0..1024).all(|id| origins.may_exist(id)));
-        assert!(!origins.may_exist(1024));
+        for id in 0..1024 {
+            assert!(origins.may_exist(id, &budget)?);
+        }
+        assert!(!origins.may_exist(1024, &budget)?);
         let mut other = origins.clone();
         let bounded = WorkBudget::new("origin-copy", BudgetLimits::work(1));
         assert!(other.record(1024, &bounded).is_err());
-        assert!(!other.may_exist(1024));
-        assert!(!origins.may_exist(1024));
+        assert!(!other.may_exist(1024, &budget)?);
+        assert!(!origins.may_exist(1024, &budget)?);
         Ok(())
     }
 
@@ -308,7 +313,9 @@ mod tests {
         let mut histories = vec![(IdentityOrigins::new(0), BTreeSet::new(), 0)];
         let mut random = 0x7d31_4a5b_u64;
         for index in 0..300usize {
-            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             let first = usize::try_from(random >> 32).unwrap_or_default() % histories.len();
             let second = usize::try_from(random & 0xffff).unwrap_or_default() % histories.len();
             let (mut history, mut expected, mut floor) = histories[first].clone();
@@ -328,7 +335,7 @@ mod tests {
             }
             for candidate in 0..2048 {
                 assert_eq!(
-                    history.may_exist(candidate),
+                    history.may_exist(candidate, &budget)?,
                     candidate < floor || expected.contains(&candidate),
                     "history {index}, identity {candidate}"
                 );
@@ -338,9 +345,9 @@ mod tests {
         let mut edges = IdentityOrigins::new(0);
         edges.record(0, &budget)?;
         edges.record(usize::MAX, &budget)?;
-        assert!(edges.may_exist(0));
-        assert!(edges.may_exist(usize::MAX));
-        assert!(!edges.may_exist(usize::MAX - 1));
+        assert!(edges.may_exist(0, &budget)?);
+        assert!(edges.may_exist(usize::MAX, &budget)?);
+        assert!(!edges.may_exist(usize::MAX - 1, &budget)?);
         Ok(())
     }
 
@@ -359,8 +366,9 @@ mod tests {
             other.record(iteration * 4 + 2, &budget)?;
             history.join(&other, &budget)?;
         }
+        let verification = WorkBudget::unlimited("origin-membership");
         for id in 0..16384 {
-            assert_eq!(history.may_exist(id), id % 2 == 0);
+            assert_eq!(history.may_exist(id, &verification)?, id % 2 == 0);
         }
         Ok(())
     }
