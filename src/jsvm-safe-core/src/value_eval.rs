@@ -567,13 +567,29 @@ impl ResultFacts {
 
     /// Restrict the LHS result to the branch where the RHS is skipped.
     pub fn short_circuit_left(self, op: &str) -> Option<Self> {
-        let (excluded, truthiness) = match op {
-            "&&" => (ResultTypes::TRUTHY_ONLY, Some(false)),
-            "||" => (ResultTypes::FALSY_ONLY, Some(true)),
-            "??" => (ResultTypes::NULLISH, self.truthiness),
+        self.logical_branch(op, false)
+    }
+
+    /// Restrict the input to the path which does (or does not) evaluate
+    /// the right operand. Keep nullishness separate from truthiness.
+    pub fn logical_branch(self, op: &str, evaluate_right: bool) -> Option<Self> {
+        if let Some(decision) = logical_evaluates_right(op, self.truthiness, self.nullish()) {
+            return (decision == evaluate_right).then_some(self);
+        }
+        let (types, truthiness) = match op {
+            "&&" | "||" => {
+                let truthy = evaluate_right == (op == "&&");
+                let excluded = if truthy {
+                    ResultTypes::FALSY_ONLY
+                } else {
+                    ResultTypes::TRUTHY_ONLY
+                };
+                (self.types.without(excluded), Some(truthy))
+            }
+            "??" if evaluate_right => (self.types.intersection(ResultTypes::NULLISH), Some(false)),
+            "??" => (self.types.without(ResultTypes::NULLISH), self.truthiness),
             _ => return None,
         };
-        let types = self.types.without(excluded);
         (types.0 != 0).then_some(Self {
             types,
             truthiness: truthiness.or_else(|| types.truthiness()),
@@ -596,7 +612,9 @@ impl ResultFacts {
         }
         if self.types.subset_of(ResultTypes::NULLISH) {
             Some(true)
-        } else if !self.types.includes(ResultTypes::NULLISH) {
+        } else if matches!(self.truthiness, Some(true))
+            || !self.types.includes(ResultTypes::NULLISH)
+        {
             Some(false)
         } else {
             None

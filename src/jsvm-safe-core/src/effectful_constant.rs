@@ -832,6 +832,91 @@ mod tests {
             None,
         ),
         (
+            "partial-compound-numeric",
+            "let x=choice?1:2;x*=3;let r=typeof x;emit('result',r);emit('value',x);",
+            Some("typeof x"),
+        ),
+        (
+            "partial-compound-concatenation",
+            "let x=choice?1:2;x+='';let r=typeof x;emit('result',r);emit('value',x);",
+            Some("typeof x"),
+        ),
+        (
+            "partial-compound-property",
+            "let x=choice?1:2;let o={x};o.x*=3;let r=typeof o.x;emit('result',r);emit('value',o.x);",
+            Some("typeof o.x"),
+        ),
+        (
+            "partial-postfix-converted-result",
+            "let x=choice?'1':2;let y=x++;let r=typeof y;emit('result',r);emit('old',y);emit('new',x);",
+            Some("typeof y"),
+        ),
+        (
+            "partial-prefix-written-value",
+            "let x=choice?'1':2;let y=--x;let r=typeof x;emit('result',r);emit('prefix',y);emit('binding',x);",
+            Some("typeof x"),
+        ),
+        (
+            "logical-assignment-truthy-join",
+            "let x=choice?0:1;x||=2;if(x)emit('selected',x);else emit('dead-assignment-or',0);",
+            Some("dead-assignment-or"),
+        ),
+        (
+            "logical-assignment-nullish-join",
+            "let x=choice?null:7;x??=9;let r=typeof x;emit('type',r);emit('binding',x);",
+            Some("typeof x"),
+        ),
+        (
+            "logical-assignment-result",
+            "let x=choice?null:7;let r=x??=9;let t=typeof r;emit('type',t);emit('binding',x);",
+            Some("typeof r"),
+        ),
+        (
+            "logical-assignment-refined-rhs",
+            "let x=choice?null:7;x??=(x==null?9:emit('dead-assignment-rhs',0));emit('binding',x);",
+            Some("dead-assignment-rhs"),
+        ),
+        (
+            "logical-read-refined-rhs",
+            "let x=choice?null:7;let r=x??(x==null?9:emit('dead-logical-rhs',0));emit('value',r);",
+            Some("dead-logical-rhs"),
+        ),
+        (
+            "conditional-refined-arms",
+            "let x=choice?true:false;let r=x?(!x?emit('dead-conditional-arm',1):7):(!x?9:emit('dead-conditional-arm',2));emit('result',r);",
+            Some("dead-conditional-arm"),
+        ),
+        (
+            "if-refined-arm",
+            "let x=choice?true:false;if(x){if(!x)emit('dead-if-arm',0);else emit('yes',1);}else{if(x)emit('dead-if-arm',1);else emit('no',0);}",
+            Some("dead-if-arm"),
+        ),
+        (
+            "logical-assignment-rhs-writes-same-cell",
+            "let x=choice?0:1;let r=x||=(x=0,3);emit('result',r);emit('binding',x);",
+            None,
+        ),
+        (
+            "logical-assignment-abrupt-rhs",
+            "let x=choice?null:7;try{x??=(()=>{throw 'x'})()}catch(e){emit('caught',e)}emit('binding',x);",
+            None,
+        ),
+        (
+            "logical-assignment-getter-setter",
+            "let flag=!!choice,n=0,o={get x(){n++;return flag?0:1},set x(v){n+=v}};let r=(o.x||=(n++,3));emit('result',r);emit('count',n);",
+            None,
+        ),
+        (
+            "logical-assignment-falsy-number-not-singleton",
+            "let x=choice?-0:0/0;let r=x&&=emit('unexpected',1);emit('reciprocal',1/r);emit('binding',x);",
+            None,
+        ),
+        (
+            "refined-binding-deferred-writer",
+            "let x=choice?true:false;const mutate=()=>{x=false};if(x){[0].forEach(mutate);emit('after',x);}else emit('other',x);",
+            None,
+        ),
+        (
             "partial-primitive-branch-number",
             "let x=choice?1:2;let r=typeof x;emit('result',r);",
             Some("typeof x"),
@@ -1858,6 +1943,58 @@ mod tests {
             "{} generated cases; {rewrites} reaching-value rewrites",
             cases.len()
         );
+        crate::completion_runtime::verify_runtime_cases(&cases)
+    }
+
+    #[test]
+    #[ignore = "requires Node; differential audit of partial primitive assignment paths"]
+    fn node_confirms_reaching_assignment_operator_matrix() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let pairs = [
+            ("0", "-0"),
+            ("1", "2"),
+            ("0", "7"),
+            ("0/0", "1/0"),
+            ("'1'", "'2'"),
+            ("''", "'x'"),
+            ("null", "void 0"),
+            ("null", "7"),
+            ("false", "true"),
+            ("1n", "2n"),
+            ("1n", "1"),
+            ("Symbol('v')", "2"),
+        ];
+        let operators = [
+            "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=",
+            "||=", "??=",
+        ];
+        let mut cases = Vec::new();
+        let mut add_case = |source: String| -> Result<(), Box<dyn std::error::Error>> {
+            let result = crate::deobfuscate_with_source_mode(
+                &source,
+                32,
+                crate::SafeSourceMode::CommonJs,
+                &WorkBudget::unlimited("reaching-assignment-matrix"),
+            )??;
+            assert!(result.outcome.is_fixed_point(), "{source}");
+            cases.push(serde_json::json!([source, source, result.source]));
+            Ok(())
+        };
+        for (left, right) in pairs {
+            for operator in operators {
+                for rhs in ["-0", "3", "'2'", "1n"] {
+                    add_case(format!(
+                        "let a=choice?({left}):({right}),n=0;try{{let r=a {operator} (n++,({rhs}));emit('result',r);}}catch(e){{emit('caught',e.name);}}emit('binding',a);emit('count',n);"
+                    ))?;
+                }
+            }
+            for expression in ["a++", "a--", "++a", "--a"] {
+                add_case(format!(
+                    "let a=choice?({left}):({right});try{{let r={expression};emit('result',r);}}catch(e){{emit('caught',e.name);}}emit('binding',a);"
+                ))?;
+            }
+        }
+        println!("{} generated assignment cases", cases.len());
         crate::completion_runtime::verify_runtime_cases(&cases)
     }
 

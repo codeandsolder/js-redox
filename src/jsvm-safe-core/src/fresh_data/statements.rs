@@ -110,8 +110,9 @@ impl Analyzer<'_, '_> {
                 self.alternate(branch, environment)?
             }
         } else {
-            let mut other = environment.clone();
             let first_new = self.next_identity;
+            let cell = self.direct_read_cell(&branch.test);
+            let (mut other, _) = self.split_logical(cell, test.fact.as_ref(), "&&", environment)?;
             let previous_floor = environment.protect_before(first_new);
             other.protect_before(first_new);
             let left = self.statement(&branch.consequent, environment);
