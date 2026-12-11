@@ -13,6 +13,20 @@ use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
 use std::{collections::HashSet, rc::Rc};
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum RegionKey {
+    Whole(Span),
+    LoopIteration(Span),
+}
+
+impl RegionKey {
+    const fn span(self) -> Span {
+        match self {
+            Self::Whole(span) | Self::LoopIteration(span) => span,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RegionWrites {
     symbols: HashSet<SymbolId>,
@@ -20,7 +34,7 @@ pub(super) struct RegionWrites {
     can_suspend_generator: bool,
 }
 
-struct Inventory<'a> {
+pub(super) struct Inventory<'a> {
     scoping: &'a Scoping,
     bindings: &'a BindingFacts,
     writes: RegionWrites,
@@ -82,14 +96,15 @@ impl<'a> Visit<'a> for Inventory<'_> {
 impl Analyzer<'_, '_> {
     fn region_writes(
         &mut self,
-        span: Span,
+        key: RegionKey,
         visit: impl FnOnce(&mut Inventory<'_>),
     ) -> Option<Rc<RegionWrites>> {
-        if let Some(writes) = self.opaque_region_writes.get(&span) {
+        if let Some(writes) = self.opaque_region_writes.get(&key) {
             return Some(Rc::clone(writes));
         }
         // Charge the source extent before walking its AST. Cache the
         // immutable inventory for repeated attempts at the same region.
+        let span = key.span();
         self.heap_result(self.budget.consume(u64::from(span.end - span.start).max(1)))?;
         let mut inventory = Inventory {
             scoping: self.scoping,
@@ -99,24 +114,20 @@ impl Analyzer<'_, '_> {
         };
         visit(&mut inventory);
         let writes = Rc::new(inventory.writes);
-        self.opaque_region_writes.insert(span, Rc::clone(&writes));
+        self.opaque_region_writes.insert(key, Rc::clone(&writes));
         Some(writes)
     }
 
-    fn opaque_source_region(
+    /// Project the input onto cells that are invariant across an arbitrary
+    /// execution of this source region. This is a state abstraction, not an
+    /// evaluated runtime effect; callers decide how to model completions.
+    pub(super) fn project_region_invariants(
         &mut self,
-        span: Span,
+        key: RegionKey,
         environment: &mut Environment,
         visit: impl FnOnce(&mut Inventory<'_>),
-    ) -> Evaluation {
-        if !environment.reachable() {
-            return Evaluation::default();
-        }
-        self.unobserved(span);
-        let Some(writes) = self.region_writes(span, visit) else {
-            return self.barrier(environment);
-        };
-        self.opaque_generation = self.opaque_generation.saturating_add(1);
+    ) -> Option<bool> {
+        let writes = self.region_writes(key, visit)?;
         let budget = self.budget;
         let result = environment.opaque_effect(
             |cell| {
@@ -134,13 +145,29 @@ impl Analyzer<'_, '_> {
             },
             budget,
         );
+        self.heap_result(result)?;
+        Some(writes.can_suspend_generator)
+    }
+
+    fn opaque_source_region(
+        &mut self,
+        span: Span,
+        environment: &mut Environment,
+        visit: impl FnOnce(&mut Inventory<'_>),
+    ) -> Evaluation {
+        if !environment.reachable() {
+            return Evaluation::default();
+        }
+        let Some(can_suspend) =
+            self.project_region_invariants(RegionKey::Whole(span), environment, visit)
+        else {
+            return self.barrier(environment);
+        };
+        self.opaque_generation = self.opaque_generation.saturating_add(1);
         // Every possible evaluation prefix preserves these same cells,
-        // including prefixes ending in an exception. All object edges and
-        // potentially written cells have already been forgotten.
-        if self.heap_result(result).is_none()
-            || self.possible_throw(environment).is_none()
-            || (writes.can_suspend_generator
-                && self.possible_generator_return(environment).is_none())
+        // including prefixes ending in an exception.
+        if self.possible_throw(environment).is_none()
+            || (can_suspend && self.possible_generator_return(environment).is_none())
         {
             self.invalidate(environment);
         }
@@ -164,6 +191,7 @@ impl Analyzer<'_, '_> {
         environment: &mut Environment,
     ) -> Evaluation {
         use oxc_span::GetSpan;
+        self.unobserved(expression.span());
         self.opaque_source_region(expression.span(), environment, |inventory| {
             inventory.visit_expression(expression);
         })
