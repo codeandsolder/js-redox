@@ -43,6 +43,18 @@ const BASES: &[(&str, &str)] = &[
         "boolean_switch_structured",
         "switch(!!choice){case true:emit('yes',1);break;case emit('dynamic',false):;break;default:emit('default',3);}",
     ),
+    (
+        "constant_switch",
+        "switch(1){case 0:{let q=emit('skip',8);class C{} emit('q',q);}break;case 1:emit('chosen',-0);break;}",
+    ),
+    (
+        "constant_switch",
+        "switch(1){case 0:emit('skip',function(){var q=1;return q;});break;case 1:emit('chosen',-0);break;}",
+    ),
+    (
+        "boolean_switch_structured",
+        "switch(!!choice){case true:{let q=emit('yes',-0);emit('value',q);}break;case false:{const q=emit('no',0);emit('value',q);}break;}",
+    ),
     ("never_entered_loop", "while(false){emit('skip',9);}"),
     (
         "single_iteration_while",
