@@ -2234,8 +2234,9 @@ struct ProvenRotationIife {
 }
 
 /// One physical rotation must agree with every view of the provider.
-/// Check the entire bounded orbit: unknown results are not negative
-/// witnesses, while a known NaN can safely fail the equality comparison.
+/// Follow the bounded orbit in execution order, stopping at the first
+/// exact matching checksum. Unknown earlier results are not negative
+/// witnesses; later rotations are unreachable after a proved break.
 fn prove_rotation_iife(
     iife: &RotationIife,
     decoders: &mut HashMap<SymbolId, Decoder>,
@@ -2273,11 +2274,9 @@ fn prove_rotation_iife(
         let Some(value) = checksum.evaluate(decoders, iife.provider, rotation) else {
             return Ok(false);
         };
-        if value.is_finite()
-            && (value - js_number_from_i64(*target)).abs() <= 0.0
-            && amount.replace(rotation).is_some()
-        {
-            return Ok(false);
+        if value.is_finite() && (value - js_number_from_i64(*target)).abs() <= 0.0 {
+            amount = Some(rotation);
+            break;
         }
     }
     let Some(amount) = amount else {

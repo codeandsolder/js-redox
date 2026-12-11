@@ -6120,6 +6120,49 @@ const CHECKSUM_SETUP: &str = "var alias=d,table=provider();";
 const CHECKSUM_LOOP: &str = "while(true){try{var checksum=parseInt(alias(0));if(checksum===target)break;else table.push(table.shift());}catch(err){table.push(table.shift());}}";
 
 #[test]
+#[ignore = "requires Node"]
+fn checksum_rotation_stops_at_the_first_matching_table_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    for (table, expected) in [
+        (
+            "['11','22','33','22']",
+            r#"emit('result',"22","33","22","11")"#,
+        ),
+        (
+            "['22','11','22','33']",
+            r#"emit('result',"22","11","22","33")"#,
+        ),
+        (
+            "['bad','22','33','22']",
+            r#"emit('result',"22","33","22","bad")"#,
+        ),
+    ] {
+        let prefix = CHECKSUM_PREFIX.replace("['11','22','33']", table);
+        let source = format!(
+            "(function(){{{prefix}(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p,22);emit('result',d(0),d(1),d(2),d(3));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1)
+        );
+        assert!(result.source.contains(expected), "{}", result.source);
+        cases.push(serde_json::json!([
+            "first-checksum-match",
+            source,
+            result.source
+        ]));
+    }
+    let source = format!(
+        "{CHECKSUM_PREFIX}(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p,55);sink(d(0));"
+    );
+    let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+    assert_eq!(result.source, source);
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
 fn decoder_rotation_requires_complete_structural_effect_proof() {
     let prefix = CHECKSUM_PREFIX;
     let setup = CHECKSUM_SETUP;
