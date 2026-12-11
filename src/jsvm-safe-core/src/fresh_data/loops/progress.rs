@@ -69,7 +69,7 @@ impl Analyzer<'_, '_> {
             analyzer.project_loop_head(node, &mut candidate)?;
             analyzer.matching_backedge(node, labels, exact, &mut candidate)
         })?;
-        if projected == Some(true) {
+        if projected {
             return Some(true);
         }
 
@@ -80,7 +80,7 @@ impl Analyzer<'_, '_> {
         if roots != progress.roots {
             return Some(false);
         }
-        let result = self.isolated_loop_probe(false, |analyzer| {
+        self.isolated_loop_probe(false, |analyzer| {
             let mut candidate = environment.clone();
             analyzer
                 .heap_result(candidate.widen_loop_head(&progress.checkpoint, analyzer.budget))?;
@@ -103,8 +103,7 @@ impl Analyzer<'_, '_> {
                 progress.entry,
                 analyzer.budget,
             ))
-        })?;
-        Some(result.unwrap_or(false))
+        })
     }
 
     fn matching_backedge(

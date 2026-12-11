@@ -61,7 +61,7 @@ impl<'a, 'ast> Loop<'a, 'ast> {
         }
     }
 
-    fn span(self) -> oxc_span::Span {
+    const fn span(self) -> oxc_span::Span {
         match self {
             Self::For(statement) => statement.span,
             Self::ForIn(statement) => statement.span,

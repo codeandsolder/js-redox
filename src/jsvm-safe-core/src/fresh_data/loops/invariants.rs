@@ -41,11 +41,11 @@ impl Analyzer<'_, '_> {
     /// Isolate speculative heap interpretation and transfer bookkeeping.
     /// The identity allocator stays monotonic; no trial identity may be
     /// reused by a later committed path.
-    pub(super) fn isolated_loop_probe<T>(
+    pub(super) fn isolated_loop_probe(
         &mut self,
         publish: bool,
-        evaluate: impl FnOnce(&mut Self) -> Option<T>,
-    ) -> Option<Option<T>> {
+        evaluate: impl FnOnce(&mut Self) -> Option<bool>,
+    ) -> Option<bool> {
         if !self.checkpoint() {
             return None;
         }
@@ -60,7 +60,7 @@ impl Analyzer<'_, '_> {
         let traces = std::mem::take(&mut self.control_traces);
         let probing = self.probing_loop_progress;
         self.probing_loop_progress |= !publish;
-        let result = evaluate(self);
+        let result = evaluate(self).unwrap_or(false);
         self.expression_transfers = transfers;
         self.exception_generation = exception;
         self.opaque_generation = opaque;
@@ -70,7 +70,7 @@ impl Analyzer<'_, '_> {
         self.scope_instances = scopes;
         self.control_traces = traces;
         self.probing_loop_progress = probing;
-        self.finish_observations(observations, publish && result.is_some())?;
+        self.finish_observations(observations, publish && result)?;
         Some(result)
     }
 
@@ -82,14 +82,13 @@ impl Analyzer<'_, '_> {
         labels: &[Transfer],
         environment: &Environment,
     ) -> Option<bool> {
-        let result = self.isolated_loop_probe(true, |analyzer| {
+        self.isolated_loop_probe(true, |analyzer| {
             let mut candidate = environment.clone();
             let ticket = analyzer.enter_instance(node.scope(), &mut candidate);
             let result = analyzer.probe_loop_iteration(node, labels, &mut candidate);
             let exited = analyzer.leave_instance(ticket, &mut candidate);
-            result.filter(|_| exited)
-        })?;
-        Some(result.is_some())
+            result.map(|()| exited)
+        })
     }
 
     pub(super) fn project_loop_head(
