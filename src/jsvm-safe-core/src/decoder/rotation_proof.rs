@@ -111,7 +111,7 @@ struct Setup<'a> {
     facts: &'a BindingFacts,
     scope: ScopeId,
     parameter_provider: Option<SymbolId>,
-    parameter_target: Option<SymbolId>,
+    parameter_target: Option<(SymbolId, i64)>,
     table: Option<(SymbolId, SymbolId, ReferenceId)>,
     initialized: HashSet<SymbolId>,
     aliases: HashMap<SymbolId, SymbolId>,
@@ -129,7 +129,9 @@ impl Setup<'_> {
             .any(|scope| scope == self.scope)
             && self.scoping.symbol_redeclarations(symbol).is_empty()
             && Some(symbol) != self.parameter_provider
-            && Some(symbol) != self.parameter_target
+            && self
+                .parameter_target
+                .is_none_or(|(target, _)| symbol != target)
     }
 
     fn assignment<'a>(
@@ -352,17 +354,22 @@ impl Setup<'_> {
         if !matches!(binary.operator.as_str(), "==" | "===") {
             return None;
         }
-        let target = |expression: &Expression<'_>| {
-            self.parameter_target.map_or_else(
-                || expression_integer(expression),
-                |symbol| (self.identifier(expression) == Some(symbol)).then_some(0),
-            )
-        };
-        let (target, checksum) = if let Some(target) = target(&binary.left) {
-            (target, &binary.right)
-        } else {
-            (target(&binary.right)?, &binary.left)
-        };
+        let argument_target = self.parameter_target.and_then(|(symbol, value)| {
+            if self.identifier(&binary.left) == Some(symbol) {
+                Some((value, &binary.right))
+            } else if self.identifier(&binary.right) == Some(symbol) {
+                Some((value, &binary.left))
+            } else {
+                None
+            }
+        });
+        let (target, checksum) = argument_target.or_else(|| {
+            if let Some(target) = expression_integer(&binary.left) {
+                Some((target, &binary.right))
+            } else {
+                Some((expression_integer(&binary.right)?, &binary.left))
+            }
+        })?;
         if let Some((symbol, value)) = prepared {
             if !self.local(symbol)
                 || self.aliases.contains_key(&symbol)
@@ -507,24 +514,38 @@ fn single_statement<'a>(statement: &'a Statement<'a>) -> Option<&'a Statement<'a
     }
 }
 
+/// The actual invocation supplies either a provider, a provider and a
+/// known checksum target, or neither when the provider is captured.
+#[derive(Clone, Copy)]
+pub(super) enum ChecksumInvocation {
+    CapturedProvider,
+    ProviderArgument,
+    ProviderAndTarget(i64),
+}
+
 /// A single, synchronous loop with a proven infinite test, one local
 /// checksum calculation, a terminating equality guard, and the same
 /// physical shift in both the nonmatching and exceptional paths.
 pub(super) fn prove_checksum_rotation(
     function: &Function<'_>,
-    parameter_target: Option<i64>,
+    invocation: ChecksumInvocation,
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<RotationProof> {
     let scope = function.scope_id.get()?;
     let parameters = simple_parameters(function)?;
-    let (provider, target) = if parameter_target.is_some() {
-        (Some(*parameters.first()?), Some(*parameters.get(1)?))
-    } else {
-        if !parameters.is_empty() {
-            return None;
+    let (provider, target) = match invocation {
+        ChecksumInvocation::CapturedProvider => {
+            if !parameters.is_empty() {
+                return None;
+            }
+            (None, None)
         }
-        (None, None)
+        ChecksumInvocation::ProviderArgument => (Some(*parameters.first()?), None),
+        ChecksumInvocation::ProviderAndTarget(value) => (
+            Some(*parameters.first()?),
+            Some((*parameters.get(1)?, value)),
+        ),
     };
     let mut setup = Setup {
         scoping,
@@ -576,7 +597,7 @@ pub(super) fn prove_checksum_rotation(
     Some(RotationProof {
         provider,
         provider_reference,
-        target: parameter_target.unwrap_or(target),
+        target,
         checksum,
     })
 }

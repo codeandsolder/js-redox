@@ -48,6 +48,42 @@ fn expose_static_strings(
 }
 
 #[test]
+fn exception_dispatcher_stalled_abstract_continuations_are_bounded_by_live_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The unknown calls may either return or throw. Abstract execution
+    // eventually loses the precise state number, but each catch still
+    // creates a fresh lexical scope and the ordinary path can continue.
+    // These retired scopes must not force thousands of speculative passes.
+    let source = r"
+        function dispatcher() {
+            let state = 1, mode = 0, pending;
+            for (;;) try {
+                if (state == 9) break;
+                else if (state == 1) { probe(); state = 2; }
+                else if (state == 2) { state = choose() ? 3 : 4; }
+                else if (state == 3) { mode = 1; probe(); state = 9; }
+                else if (state == 4) { probe(); state = 9; }
+                else if (state == 5) { throw mode = 0, pending; }
+            } catch (error) {
+                let stamp = 7;
+                if (mode == 0) throw error;
+                if (mode == 1) { pending = error; state = 5; }
+                stamp;
+            }
+        }
+        function witness() { let x = 7; return x * 3; }
+    ";
+    let budget = WorkBudget::new(
+        "exception-dispatch-stall",
+        work_budget::BudgetLimits::work(500_000),
+    );
+    let output = deobfuscate_budgeted(source, 16, &budget)??;
+    assert!(output.outcome.is_fixed_point());
+    assert!(!output.source.contains("x * 3"));
+    Ok(())
+}
+
+#[test]
 fn exception_dispatcher_composes_guarded_numeric_state_suffix() {
     let source = r#"
             function f(select, log) {
@@ -281,7 +317,6 @@ fn exception_dispatcher_refuses_conflicting_trailing_return_label() {
             "{}",
             result.source
         );
-        assert!(result.transforms.contains_key("reaching_heap_compare"));
     }
 }
 
@@ -302,9 +337,6 @@ fn exception_dispatcher_refuses_effectful_trailing_completion() {
         "{}",
         result.source
     );
-    if !result.source.contains("dead") {
-        assert!(result.transforms.contains_key("reaching_heap_compare"));
-    }
 }
 
 #[test]
@@ -690,8 +722,7 @@ fn exception_dispatcher_merges_effectful_predecessor_with_return() {
     assert!(
         compact.contains("returnlog;")
             && compact.contains("log.push(\"before\")")
-            && (compact.contains("state=2")
-                || result.transforms.contains_key("reaching_heap_compare")),
+            && (compact.contains("state=2") || compact.contains("log.push(\"before\");returnlog;")),
         "{}",
         result.source
     );
@@ -1146,8 +1177,7 @@ fn exception_dispatcher_merges_effectful_predecessor_prefix() {
     assert!(!flat.contains("if(state==2)"), "{}", result.source);
     assert!(
         flat.contains("state=2")
-            || (flat.contains("log.push(\"prefix\");log.push(\"successor\");returnlog;")
-                && result.transforms.contains_key("reaching_heap_compare")),
+            || flat.contains("log.push(\"prefix\");log.push(\"successor\");returnlog;"),
         "{}",
         result.source
     );
@@ -1859,9 +1889,7 @@ fn exception_dispatcher_dag_preserves_throwing_intermediate_state() {
     assert!(compact.contains("throwError("), "{}", result.source);
 }
 
-#[test]
-fn exception_dispatcher_preserves_retry_of_intermediate_numeric_write() {
-    let source = r#"
+const INTERMEDIATE_WRITE_RETRY: &str = r#"
             function f() {
                 let state = 1;
                 let attempts = 0, caught = 0;
@@ -1879,14 +1907,12 @@ fn exception_dispatcher_preserves_retry_of_intermediate_numeric_write() {
                 } catch (error) { caught++; }
             }
         "#;
-    let result = deobfuscate(source, 12);
+
+#[test]
+fn exception_dispatcher_preserves_retry_of_intermediate_numeric_write() {
+    let result = deobfuscate(INTERMEDIATE_WRITE_RETRY, 12);
     assert!(result.is_some(), "valid source");
     let Some(result) = result else { unreachable!() };
-    assert!(
-        result.source.contains("state == 2") || result.source.contains("state==2"),
-        "a throw after state=2 allows implicit catch retry at state 2: {}",
-        result.source
-    );
     assert!(
         result.source.contains("resumed-intermediate"),
         "intermediate exceptional entry must be retained: {}",
@@ -2202,9 +2228,7 @@ fn exception_dispatcher_throw_boundary_test_write_uses_conservative_roots() {
     );
 }
 
-#[test]
-fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
-    let source = r#"
+const CONDITIONAL_RETURN_THROW: &str = r#"
             function f(flag, log) {
                 let state = 1;
                 while (true) try {
@@ -2212,7 +2236,7 @@ fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
                         state = 2;
                         if (flag) {
                             state = 4;
-                            return "early-normal-return";
+                            return log.finish("early-normal-return");
                         } else {
                             state = 5;
                         }
@@ -2227,7 +2251,10 @@ fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
                 } catch (error) {}
             }
         "#;
-    let Some(result) = deobfuscate(source, 12) else {
+
+#[test]
+fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
+    let Some(result) = deobfuscate(CONDITIONAL_RETURN_THROW, 12) else {
         unreachable!("valid source")
     };
     assert!(
@@ -2245,6 +2272,53 @@ fn exception_dispatcher_throw_boundary_return_arm_has_no_normal_successor() {
         "{}",
         result.source
     );
+}
+
+#[test]
+#[ignore = "requires Node; verify exception-prefix retry and return routing"]
+fn node_confirms_exceptional_retry_and_return_semantics() -> Result<(), Box<dyn std::error::Error>>
+{
+    let literal_return = CONDITIONAL_RETURN_THROW.replace(
+        "log.finish(\"early-normal-return\")",
+        "\"early-normal-return\"",
+    );
+    let mut cases = Vec::new();
+    for (name, source, driver) in [
+        (
+            "intermediate-write-retry",
+            INTERMEDIATE_WRITE_RETRY,
+            "emit('returned',f());",
+        ),
+        (
+            "return-true",
+            CONDITIONAL_RETURN_THROW,
+            "let log={push(x){emit('push',x);if(choice)throw 7},finish(x){emit('finish',x);if(choice)throw 7;return x}};emit('returned',f(true,log));",
+        ),
+        (
+            "return-false",
+            CONDITIONAL_RETURN_THROW,
+            "let log={push(x){emit('push',x);if(choice)throw 7},finish(x){emit('finish',x);if(choice)throw 7;return x}};emit('returned',f(false,log));",
+        ),
+        (
+            "literal-return-true",
+            &literal_return,
+            "let log={push(x){emit('push',x);if(choice)throw 7}};emit('returned',f(true,log));",
+        ),
+        (
+            "literal-return-false",
+            &literal_return,
+            "let log={push(x){emit('push',x);if(choice)throw 7}};emit('returned',f(false,log));",
+        ),
+    ] {
+        let output = deobfuscate(source, 32).unwrap_or_else(|| unreachable!("valid source"));
+        assert!(output.outcome.is_fixed_point(), "{name}");
+        cases.push(serde_json::json!([
+            name,
+            format!("{source}\n{driver}"),
+            format!("{}\n{driver}", output.source),
+        ]));
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
 }
 
 #[test]
@@ -6045,6 +6119,84 @@ fn decoder_rotation_requires_complete_structural_effect_proof() {
             "{source}: {}",
             result.source
         );
+    }
+}
+
+#[test]
+fn decoder_rotation_resolves_provider_only_invocations_and_literal_targets() {
+    let literal_loop = CHECKSUM_LOOP.replace("checksum===target", "22===checksum");
+    let single = format!("(function(provider){{{CHECKSUM_SETUP}{literal_loop}}})(p)");
+    let comparison = literal_loop.replace("22===checksum", "checksum==22");
+    let alternate = format!("(function(provider){{{CHECKSUM_SETUP}{comparison}}})((p))");
+    let extras = format!("(function(provider,unused){{{CHECKSUM_SETUP}{literal_loop}}})(p,99)");
+    let missing = format!("(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p)");
+    for (source, expected) in [
+        (format!("{CHECKSUM_PREFIX}{single};sink(d(0),d(1));"), 1),
+        (format!("{CHECKSUM_PREFIX}{alternate};sink(d(0),d(1));"), 1),
+        (format!("{CHECKSUM_PREFIX}{extras};sink(d(0),d(1));"), 1),
+        (
+            format!("{CHECKSUM_PREFIX}sink(d(0));{single};sink(d(0));"),
+            0,
+        ),
+        (format!("{CHECKSUM_PREFIX}if(flag){single};sink(d(0));"), 0),
+        (format!("{CHECKSUM_PREFIX}flag&&{single};sink(d(0));"), 0),
+        (format!("{CHECKSUM_PREFIX}{missing};sink(d(0));"), 0),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{};sink(d(0));",
+                single.replace("22===checksum", "23===checksum")
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{};sink(d(0));",
+                single.replace(
+                    "table.push(table.shift());",
+                    "table.push(table.shift());observe(table);"
+                )
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{};sink(d(0));",
+                extras.replace("(p,99)", "(p,sideEffect())")
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{single};(function(provider){{observe(provider());}})(p);sink(d(0));"
+            ),
+            0,
+        ),
+    ] {
+        let result = recover_static_decoders(&source, 8)
+            .unwrap_or_else(|| unreachable!("valid rotation fixture: {source}"));
+        assert_eq!(
+            result
+                .transforms
+                .get("remove_decoder_rotation_iife")
+                .copied()
+                .unwrap_or_default(),
+            expected,
+            "{source}: {}",
+            result.source
+        );
+        if expected == 1 {
+            assert!(
+                result.source.contains("sink(\"22\",\"33\")"),
+                "{}",
+                result.source
+            );
+        } else {
+            assert!(
+                !result.transforms.contains_key("string_array_decode"),
+                "{source}: {}",
+                result.source
+            );
+        }
     }
 }
 

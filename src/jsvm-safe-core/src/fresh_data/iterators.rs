@@ -189,7 +189,7 @@ impl Analyzer<'_, '_> {
     ) -> Option<Vec<ReturnSummary<Option<Fact>>>> {
         let methods = &method.candidates;
         if methods.invalid || (requirement.requires_method() && methods.missing) {
-            self.intrinsic_throw_path(&environment)?;
+            self.possible_throw(&environment)?;
         }
         let mut paths = Vec::new();
         if methods.missing && !requirement.requires_method() {
@@ -206,9 +206,10 @@ impl Analyzer<'_, '_> {
                 environment,
             )? {
                 if requirement.requires_object() && !matches!(path.value, Some(Fact::Objects(_))) {
-                    self.intrinsic_throw_path(&path.environment)?;
+                    self.possible_throw(&path.environment)?;
                 }
-                if !requirement.requires_object() || !matches!(path.value, Some(Fact::Primitive(_)))
+                if !requirement.requires_object()
+                    || !path.value.as_ref().is_some_and(Fact::is_primitive)
                 {
                     paths.push(path);
                 }
@@ -558,7 +559,7 @@ impl Analyzer<'_, '_> {
                     );
                     continue;
                 }
-                let decision = done.value.as_ref().map(Fact::truthy);
+                let decision = done.value.as_ref().and_then(Fact::truthy);
                 if decision != Some(false) {
                     paths.push((
                         IteratorPath {
