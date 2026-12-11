@@ -8,8 +8,8 @@
 use crate::binding_facts::{BindingFacts, ReferenceIdentity};
 use crate::pure_function::PureFunction;
 use crate::value_eval::{
-    ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
-    identical_primitive_value, is_prototype_setter, logical_evaluates_right,
+    ResultFacts, ResultTypes, Value, eval, eval_unary_value, identical_primitive_value,
+    is_prototype_setter, logical_evaluates_right,
 };
 use oxc_ast::ast::{
     BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
@@ -45,6 +45,7 @@ mod patterns;
 mod scope_instances;
 mod sequences;
 mod statements;
+mod value_ops;
 use cells::CellId;
 use heap::{
     Access, AllocationId, AllocationKind, Environment, Fact, Locations, OwnData, value_weight,
@@ -1105,6 +1106,64 @@ impl Analyzer<'_, '_> {
         logical_evaluates_right(operator, fact.truthy(), fact.nullish())
     }
 
+    fn direct_read_cell(&self, expression: &Expression<'_>) -> Option<CellId> {
+        let Expression::Identifier(identifier) = expression.without_parentheses() else {
+            return None;
+        };
+        self.lexical_reference(identifier)
+            .and_then(|symbol| self.cell_id(symbol))
+            .or_else(|| self.implicit_arguments_cell(identifier))
+    }
+
+    /// Refine only declarative storage whose already evaluated read is
+    /// known to have selected this path; member getters are not cells.
+    fn refine_branch_cell(
+        &mut self,
+        cell: Option<CellId>,
+        fact: Option<Fact>,
+        environment: &mut Environment,
+    ) -> Option<()> {
+        if let (Some(cell), Some(fact)) = (cell, fact) {
+            self.heap_result(environment.insert(cell, fact, self.budget))?;
+        }
+        Some(())
+    }
+
+    /// Split the abstract input before either alternative evaluates any
+    /// subsequent source. Return the skipped normal result independently
+    /// of the refined storage.
+    fn split_logical(
+        &mut self,
+        cell: Option<CellId>,
+        previous: Option<&Fact>,
+        operator: &str,
+        environment: &mut Environment,
+    ) -> Option<(Environment, Option<Fact>)> {
+        let mut skip = environment.clone();
+        let bypass = value_ops::logical_branch(previous, operator, false);
+        self.refine_branch_cell(cell, bypass.clone(), &mut skip)?;
+        self.refine_branch_cell(
+            cell,
+            value_ops::logical_branch(previous, operator, true),
+            environment,
+        )?;
+        Some((skip, bypass))
+    }
+
+    fn merge_bypass(
+        &mut self,
+        bypass: Option<Fact>,
+        result: Option<&Fact>,
+        evaluated_reached: bool,
+    ) -> Option<Fact> {
+        if evaluated_reached {
+            self.heap_result(bypass.as_ref()?.join(result?, self.budget))
+                .flatten()
+        } else {
+            bypass
+        }
+    }
+
     fn assignment(
         &mut self,
         assignment: &oxc_ast::ast::AssignmentExpression<'_>,
@@ -1146,55 +1205,30 @@ impl Analyzer<'_, '_> {
             return self.barrier(environment);
         };
         if let Some(logical) = operator.to_logical_operator() {
-            let decision = previous
-                .as_ref()
-                .and_then(|fact| Self::logical_decision(logical.as_str(), fact));
-            if decision == Some(false) {
-                return Evaluation {
-                    fact: previous,
-                    inert: false,
-                };
-            }
-            let skipped = (decision.is_none()).then(|| (environment.clone(), self.next_identity));
-            let value = self.expression(&assignment.right, environment);
-            if !reference
-                .write(self, environment, value.fact.as_ref())
-                .unwrap_or(false)
-            {
-                self.invalidate(environment);
-            }
-            if let Some((skipped, first_new)) = skipped {
-                if !self.join_heap(environment, &skipped, first_new) {
-                    return self.barrier(environment);
-                }
-                return Evaluation {
-                    fact: None,
-                    inert: false,
-                };
-            }
-            return Evaluation {
-                fact: value.fact,
-                inert: false,
-            };
+            return self.logical_assignment(
+                &reference,
+                previous,
+                logical.as_str(),
+                &assignment.right,
+                environment,
+            );
         }
 
         let right = self.expression(&assignment.right, environment);
-        let value = if let (Some(binary), Some(left), Some(right)) = (
-            operator.to_binary_operator(),
-            previous.as_ref().and_then(Fact::primitive),
-            right.primitive_value(),
-        ) {
-            if !self.charge_values([left, right]) {
-                return self.barrier(environment);
-            }
-            eval_binary(binary.as_str(), left, right)
-        } else {
-            None
+        let Some(binary) = operator.to_binary_operator() else {
+            return self.barrier(environment);
         };
-        let Some(value) = value else {
+        let Some(fact) = self.heap_result(value_ops::binary(
+            binary.as_str(),
+            previous.as_ref(),
+            right.fact.as_ref(),
+            self.budget,
+        )) else {
+            return self.barrier(environment);
+        };
+        let Some(fact) = fact else {
             return reference.opaque_update(self, environment);
         };
-        let fact = Fact::Primitive(value);
         if !reference
             .write(self, environment, Some(&fact))
             .unwrap_or(false)
@@ -1205,6 +1239,56 @@ impl Analyzer<'_, '_> {
             fact: Some(fact),
             inert: false,
         }
+    }
+
+    fn logical_assignment(
+        &mut self,
+        reference: &Reference,
+        previous: Option<Fact>,
+        operator: &str,
+        right: &Expression<'_>,
+        environment: &mut Environment,
+    ) -> Evaluation {
+        let decision = previous
+            .as_ref()
+            .and_then(|fact| Self::logical_decision(operator, fact));
+        if decision == Some(false) {
+            return Evaluation {
+                fact: previous,
+                inert: false,
+            };
+        }
+        let first_new = self.next_identity;
+        let skipped = if decision.is_none() {
+            let cell = match reference {
+                Reference::Binding(cell) => Some(*cell),
+                _ => None,
+            };
+            let Some(paths) = self.split_logical(cell, previous.as_ref(), operator, environment)
+            else {
+                return self.barrier(environment);
+            };
+            Some(paths)
+        } else {
+            None
+        };
+        let value = self.expression(right, environment);
+        if !reference
+            .write(self, environment, value.fact.as_ref())
+            .unwrap_or(false)
+        {
+            self.invalidate(environment);
+        }
+        let fact = if let Some((skip, bypass)) = skipped {
+            let reached = environment.reachable();
+            if !self.join_heap(environment, &skip, first_new) {
+                return self.barrier(environment);
+            }
+            self.merge_bypass(bypass, value.fact.as_ref(), reached)
+        } else {
+            value.fact
+        };
+        Evaluation { fact, inert: false }
     }
 
     fn update_expression(
@@ -1219,29 +1303,29 @@ impl Analyzer<'_, '_> {
         let Some(previous) = reference
             .read(self, environment)
             .and_then(|evaluation| evaluation.fact)
-            .and_then(|fact| Some(fact.primitive()?.number()))
         else {
             return reference.opaque_update(self, environment);
         };
-        let next = if update.operator.as_str() == "++" {
-            previous + 1.0
-        } else {
-            previous - 1.0
+        let Some(values) = self.heap_result(value_ops::update(
+            &previous,
+            update.operator.as_str() == "++",
+            self.budget,
+        )) else {
+            return self.barrier(environment);
+        };
+        let Some((old, new)) = values else {
+            return reference.opaque_update(self, environment);
         };
         if !reference
-            .write(
-                self,
-                environment,
-                Some(&Fact::Primitive(Value::Number(next))),
-            )
+            .write(self, environment, Some(&new))
             .unwrap_or(false)
         {
             self.invalidate(environment);
         }
-        Evaluation::primitive(
-            Value::Number(if update.prefix { next } else { previous }),
-            false,
-        )
+        Evaluation {
+            fact: Some(if update.prefix { new } else { old }),
+            inert: false,
+        }
     }
 
     fn delete_expression(
@@ -1455,63 +1539,18 @@ impl Analyzer<'_, '_> {
                 _ => self.opaque_effect(environment),
             };
         }
-        if let (Some(left_value), Some(right_value)) =
-            (left.primitive_value(), right.primitive_value())
-        {
-            if !self.charge_values([left_value, right_value]) {
-                return self.barrier(environment);
-            }
-            if let Some(value) = eval_binary(operator, left_value, right_value) {
-                return Evaluation::primitive(value, left.inert && right.inert);
-            }
-        }
-        if matches!(operator, "==" | "!=")
-            && let Some(equal) = left
-                .fact
-                .as_ref()
-                .and_then(Fact::primitive_facts)
-                .zip(right.fact.as_ref().and_then(Fact::primitive_facts))
-                .and_then(|(left, right)| {
-                    crate::value_eval::nullish_primitive_equality(left, right)
-                })
-        {
-            return Evaluation::primitive(
-                Value::Bool(equal == (operator == "==")),
-                left.inert && right.inert,
-            );
-        }
-        let object_pair = matches!(left.fact, Some(Fact::Objects(_)))
-            && matches!(right.fact, Some(Fact::Objects(_)));
-        if matches!(operator, "===" | "!==") || (object_pair && matches!(operator, "==" | "!=")) {
-            let equal = if let (Some(left), Some(right)) = (left.fact.as_ref(), right.fact.as_ref())
-            {
-                self.heap_result(left.strict_equal(right, self.budget))
-                    .flatten()
-            } else {
-                None
-            };
-            Evaluation {
-                fact: Some(Fact::from_primitive_facts(ResultFacts {
-                    types: ResultTypes::BOOLEAN,
-                    truthiness: equal.map(|equal| equal == matches!(operator, "===" | "==")),
-                })),
+        match self.heap_result(value_ops::binary(
+            operator,
+            left.fact.as_ref(),
+            right.fact.as_ref(),
+            self.budget,
+        )) {
+            Some(Some(fact)) => Evaluation {
+                fact: Some(fact),
                 inert: left.inert && right.inert,
-            }
-        } else if let Some(types) = left
-            .fact
-            .as_ref()
-            .and_then(Fact::primitive_facts)
-            .zip(right.fact.as_ref().and_then(Fact::primitive_facts))
-            .and_then(|(left, right)| {
-                crate::value_eval::ordinary_binary_result(operator, left.types, right.types)
-            })
-        {
-            Evaluation {
-                fact: Some(Fact::from_primitive_facts(ResultFacts::of_type(types))),
-                inert: left.inert && right.inert,
-            }
-        } else {
-            self.opaque_effect(environment)
+            },
+            Some(None) => self.opaque_effect(environment),
+            None => self.barrier(environment),
         }
     }
 
@@ -1536,31 +1575,23 @@ impl Analyzer<'_, '_> {
                 right
             }
             None => {
-                let skip = environment.clone();
                 let first_new = self.next_identity;
+                let cell = self.direct_read_cell(&logical.left);
+                let Some((skip, bypass)) = self.split_logical(
+                    cell,
+                    left.fact.as_ref(),
+                    logical.operator.as_str(),
+                    environment,
+                ) else {
+                    return self.barrier(environment);
+                };
                 let right = self.expression(&logical.right, environment);
                 let reached = environment.reachable();
                 if !self.join_heap(environment, &skip, first_new) {
                     return self.barrier(environment);
                 }
-                let bypass = left
-                    .fact
-                    .as_ref()
-                    .and_then(Fact::primitive_facts)
-                    .and_then(|facts| facts.short_circuit_left(logical.operator.as_str()))
-                    .map(Fact::from_primitive_facts);
-                let fact = if reached {
-                    bypass
-                        .as_ref()
-                        .zip(right.fact.as_ref())
-                        .and_then(|(left, right)| {
-                            self.heap_result(left.join(right, self.budget)).flatten()
-                        })
-                } else {
-                    bypass
-                };
                 Evaluation {
-                    fact,
+                    fact: self.merge_bypass(bypass, right.fact.as_ref(), reached),
                     inert: reached && left.inert && right.inert,
                 }
             }
@@ -1586,8 +1617,12 @@ impl Analyzer<'_, '_> {
             result.inert &= test.inert;
             return result;
         }
-        let mut other = environment.clone();
         let first_new = self.next_identity;
+        let cell = self.direct_read_cell(&conditional.test);
+        let Some((mut other, _)) = self.split_logical(cell, test.fact.as_ref(), "&&", environment)
+        else {
+            return self.barrier(environment);
+        };
         let left = self.expression(&conditional.consequent, environment);
         let right = self.expression(&conditional.alternate, &mut other);
         let reached = (environment.reachable(), other.reachable());
