@@ -208,7 +208,8 @@ impl Analyzer<'_, '_> {
                 if requirement.requires_object() && !matches!(path.value, Some(Fact::Objects(_))) {
                     self.intrinsic_throw_path(&path.environment)?;
                 }
-                if !requirement.requires_object() || !matches!(path.value, Some(Fact::Primitive(_)))
+                if !requirement.requires_object()
+                    || !path.value.as_ref().is_some_and(Fact::is_primitive)
                 {
                     paths.push(path);
                 }
@@ -558,7 +559,7 @@ impl Analyzer<'_, '_> {
                     );
                     continue;
                 }
-                let decision = done.value.as_ref().map(Fact::truthy);
+                let decision = done.value.as_ref().and_then(Fact::truthy);
                 if decision != Some(false) {
                     paths.push((
                         IteratorPath {

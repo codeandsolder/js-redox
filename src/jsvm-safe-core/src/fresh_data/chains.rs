@@ -52,7 +52,7 @@ pub(super) fn join_prefix(left: &mut Span, right: Span) -> bool {
 }
 
 fn nullish(value: &Evaluation) -> Option<bool> {
-    value.fact.as_ref().map(Fact::is_nullish)
+    value.fact.as_ref().and_then(Fact::nullish)
 }
 
 impl Analyzer<'_, '_> {

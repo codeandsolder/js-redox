@@ -103,8 +103,8 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Some(Flow::no_paths());
         }
-        let mut flow = if let Some(value) = &test.fact {
-            if value.truthy() {
+        let mut flow = if let Some(truthy) = test.fact.as_ref().and_then(super::Fact::truthy) {
+            if truthy {
                 self.statement(&branch.consequent, environment)?
             } else {
                 self.alternate(branch, environment)?
@@ -337,8 +337,8 @@ impl Analyzer<'_, '_> {
                 if !environment.reachable() {
                     return Some(Flow::no_paths());
                 }
-                if let Some(value) = test.fact {
-                    let selected = if value.truthy() {
+                if let Some(truthy) = test.fact.as_ref().and_then(super::Fact::truthy) {
+                    let selected = if truthy {
                         &branch.consequent
                     } else {
                         &branch.alternate

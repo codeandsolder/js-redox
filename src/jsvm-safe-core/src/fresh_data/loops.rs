@@ -217,7 +217,7 @@ impl Analyzer<'_, '_> {
             self.expression(test, environment)
                 .fact
                 .as_ref()
-                .map(super::Fact::truthy)
+                .and_then(super::Fact::truthy)
         })
     }
 

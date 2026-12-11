@@ -350,7 +350,7 @@ pub fn inert_literal_value(expr: &Expression<'_>) -> bool {
 /// Possible types of an expression on normal completion. The constructor
 /// refinement is useful to the independent inert-literal proof; membership
 /// in this domain alone never implies a reference was freshly allocated.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResultTypes(u16);
 
 impl ResultTypes {
@@ -393,12 +393,16 @@ impl ResultTypes {
         self.0 & !other.0 == 0
     }
 
-    const fn includes(self, other: Self) -> bool {
+    pub const fn includes(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 
     const fn without(self, excluded: Self) -> Self {
         Self(self.0 & !excluded.0)
+    }
+
+    pub const fn ordinary_primitive(self) -> bool {
+        self.subset_of(Self::ORDINARY_PRIMITIVE)
     }
 
     pub const fn typeof_name(self) -> Option<&'static str> {
@@ -500,7 +504,7 @@ impl ResultTypes {
 /// Normal-result type set and independent truthiness refinement. The
 /// inert-literal evaluator returns these facts only with an effect proof;
 /// other consumers must retain evaluation separately.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResultFacts {
     pub types: ResultTypes,
     pub truthiness: Option<bool>,
@@ -573,6 +577,16 @@ impl ResultFacts {
         (types.0 != 0).then_some(Self {
             types,
             truthiness: truthiness.or_else(|| types.truthiness()),
+        })
+    }
+
+    /// Remove the undefined alternative for a default initializer's
+    /// bypass path. A singleton may become an exact value.
+    pub fn without_undefined(self) -> Option<Self> {
+        let types = self.types.without(ResultTypes::UNDEFINED);
+        (types.0 != 0).then_some(Self {
+            types,
+            truthiness: self.truthiness.or_else(|| types.truthiness()),
         })
     }
 
@@ -820,6 +834,37 @@ fn inert_equality(op: &str, left: InertResult, right: InertResult) -> Option<boo
     Some(equal != negated)
 }
 
+/// Abstract equality of ordinary primitive result domains when nullish
+/// membership alone establishes the result. Other primitive combinations
+/// may coerce to the same value despite disjoint types.
+pub const fn nullish_primitive_equality(left: ResultFacts, right: ResultFacts) -> Option<bool> {
+    if !left.types.union(right.types).ordinary_primitive() {
+        return None;
+    }
+    match (left.nullish(), right.nullish()) {
+        (Some(true), Some(other)) | (Some(other), Some(true)) => Some(other),
+        _ => None,
+    }
+}
+
+/// Result type of an ordinary primitive binary operation. Both operands
+/// have already been evaluated; these operators cannot call user code.
+pub fn ordinary_binary_result(
+    op: &str,
+    left: ResultTypes,
+    right: ResultTypes,
+) -> Option<ResultTypes> {
+    if !left.union(right).ordinary_primitive() {
+        return None;
+    }
+    Some(match op {
+        "+" => left.addition(right),
+        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" => ResultTypes::NUMBER,
+        "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" => ResultTypes::BOOLEAN,
+        _ => return None,
+    })
+}
+
 fn binary_inert_facts<'a, F>(binary: &BinaryExpression<'a>, resolve: &F) -> Option<InertResult>
 where
     F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
@@ -834,13 +879,8 @@ where
     }
     let left = left_facts.facts.types;
     let right = right_facts.facts.types;
-    let ordinary = left.union(right).subset_of(ResultTypes::ORDINARY_PRIMITIVE);
     let types = match binary.operator.as_str() {
         "===" | "!==" => ResultTypes::BOOLEAN,
-        "+" if ordinary => left.addition(right),
-        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" if ordinary => {
-            ResultTypes::NUMBER
-        }
         // Abstract equality between two primitives or two references
         // does not invoke object conversion. Nullish comparisons likewise
         // never call user code, even when the other operand is HTMLDDA.
@@ -852,8 +892,7 @@ where
         {
             ResultTypes::BOOLEAN
         }
-        "<" | "<=" | ">" | ">=" if ordinary => ResultTypes::BOOLEAN,
-        _ => return None,
+        operator => ordinary_binary_result(operator, left, right)?,
     };
     Some(InertResult::literal(ResultFacts::of_type(types)))
 }

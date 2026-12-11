@@ -5,10 +5,11 @@
 //! evaluation prefixes. Unknown evaluation invalidates reaching facts;
 //! branch joins keep only facts common to the reaching normal paths. Deferred
 //! bodies and unsupported control regions are analyzed from an empty state.
-use crate::binding_facts::BindingFacts;
+use crate::binding_facts::{BindingFacts, ReferenceIdentity};
 use crate::pure_function::PureFunction;
 use crate::value_eval::{
-    Value, eval, eval_binary, eval_unary_value, identical_primitive_value, is_prototype_setter,
+    ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
+    identical_primitive_value, is_prototype_setter, logical_evaluates_right,
 };
 use oxc_ast::ast::{
     BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
@@ -52,6 +53,11 @@ use heap::{
 enum Reference {
     Binding(CellId),
     Member { receiver: Fact, key: String },
+    // The source reference has been evaluated, but GetValue/PutValue
+    // may run arbitrary external code. It cannot directly name a private
+    // declarative cell (mapped arguments and deferred writers are excluded
+    // by opaque-effect invalidation).
+    External,
     // Reference creation does not perform ToObject. In particular a
     // simple assignment must evaluate its RHS before PutValue throws.
     NullishMember,
@@ -70,7 +76,15 @@ impl Reference {
             Self::Binding(symbol) => analyzer
                 .heap_result(environment.read_binding(*symbol, analyzer.budget))
                 .map(|fact| Evaluation { fact, inert: true }),
-            Self::Member { receiver, key } => analyzer.read_descriptor(receiver, key, environment),
+            Self::Member { receiver, key } => {
+                let read = analyzer.read_descriptor(receiver, key, environment);
+                if read.is_none() && environment.reachable() {
+                    Some(analyzer.opaque_effect(environment))
+                } else {
+                    read
+                }
+            }
+            Self::External => Some(analyzer.opaque_effect(environment)),
             Self::NullishMember => {
                 analyzer.intrinsic_throw(environment)?;
                 None
@@ -98,26 +112,57 @@ impl Reference {
                 analyzer.heap_result(result)?;
                 Some(true)
             }
-            Self::Member { receiver, key } => match receiver {
-                Fact::Objects(locations) => {
-                    analyzer.write_descriptor(locations, key, value, environment)
+            Self::Member { receiver, key } => {
+                let written = match receiver {
+                    Fact::PartialPrimitive(_) => None,
+                    Fact::Objects(locations) => {
+                        analyzer.write_descriptor(locations, key, value, environment)
+                    }
+                    Fact::Primitive(receiver) => {
+                        let plan = analyzer.heap_result(heap::plan_primitive_write(
+                            receiver,
+                            key,
+                            analyzer.strict_execution,
+                            analyzer.budget,
+                        ))?;
+                        let normal = analyzer.access_normal(plan, environment).is_some();
+                        Some(normal || !environment.reachable())
+                    }
+                };
+                if written != Some(true) && environment.reachable() {
+                    analyzer.opaque_effect(environment);
+                    Some(true)
+                } else {
+                    written
                 }
-                Fact::Primitive(receiver) => {
-                    let plan = analyzer.heap_result(heap::plan_primitive_write(
-                        receiver,
-                        key,
-                        analyzer.strict_execution,
-                        analyzer.budget,
-                    ))?;
-                    let normal = analyzer.access_normal(plan, environment).is_some();
-                    Some(normal || !environment.reachable())
-                }
-            },
+            }
+            Self::External => {
+                analyzer.opaque_effect(environment);
+                Some(true)
+            }
             Self::NullishMember => {
                 analyzer.intrinsic_throw(environment)?;
                 Some(true)
             }
         }
+    }
+
+    /// An unmodeled coercion followed by a write can change the target
+    /// itself even when no external writer can reach that cell. Forget
+    /// the direct target before retaining unrelated primitive bindings.
+    fn opaque_update(
+        &self,
+        analyzer: &mut Analyzer<'_, '_>,
+        environment: &mut Environment,
+    ) -> Evaluation {
+        if let Self::Binding(cell) = self
+            && analyzer
+                .heap_result(environment.remove(*cell, analyzer.budget))
+                .is_none()
+        {
+            return analyzer.barrier(environment);
+        }
+        analyzer.opaque_effect(environment)
     }
 }
 
@@ -214,11 +259,51 @@ impl<T> ReachingObservations<T> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    Member,
+    Comparison,
+    Computed,
+    Operand,
+}
+
+/// Evidence on all reached normal paths. Exact values are optional;
+/// neither exact nor partial normal results imply inert evaluation.
+pub struct ReachingResult {
+    kind: ResultKind,
+    pub facts: ResultFacts,
+    pub exact: Option<Value>,
+    pub inert: bool,
+}
+
+impl ReachingResult {
+    fn join(&mut self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        self.facts = self.facts.join(other.facts);
+        self.inert &= other.inert;
+        if !self
+            .exact
+            .as_ref()
+            .zip(other.exact.as_ref())
+            .is_some_and(|(left, right)| identical_primitive_value(left, right))
+        {
+            self.exact = None;
+        }
+        true
+    }
+
+    fn inert_value(&self, kind: ResultKind) -> Option<&Value> {
+        (self.inert && self.kind == kind)
+            .then_some(self.exact.as_ref())
+            .flatten()
+    }
+}
+
 #[derive(Default)]
 pub struct FreshDataReads {
-    members: ReachingObservations<Value>,
-    comparisons: ReachingObservations<Value>,
-    chain_values: ReachingObservations<Value>,
+    results: ReachingObservations<ReachingResult>,
     chain_prefixes: ReachingObservations<Span>,
     dispatches: ReachingObservations<dispatch::DispatchTrace>,
     loop_completions: ReachingObservations<Value>,
@@ -239,16 +324,21 @@ impl FreshDataReads {
     }
 
     pub(crate) fn get(&self, span: Span) -> Option<&Value> {
-        self.members.get(span)
+        self.normal_result(span)?.inert_value(ResultKind::Member)
     }
 
     pub(crate) fn comparison(&self, span: Span) -> Option<&Value> {
-        self.comparisons.get(span)
+        self.normal_result(span)?
+            .inert_value(ResultKind::Comparison)
     }
 
-    /// Whole-chain value or delete result, never an individual chain link.
-    pub fn chain_value(&self, span: Span) -> Option<&Value> {
-        self.chain_values.get(span)
+    /// Exact inert computed value, including whole chains but never their individual links.
+    pub fn computed_value(&self, span: Span) -> Option<&Value> {
+        self.normal_result(span)?.inert_value(ResultKind::Computed)
+    }
+
+    pub fn normal_result(&self, span: Span) -> Option<&ReachingResult> {
+        self.results.get(span)
     }
 
     /// Prefix sufficient to reproduce every short-circuited evaluation.
@@ -307,11 +397,10 @@ impl FreshDataReads {
     }
 
     fn merge(&mut self, other: Self) {
-        self.members.merge(other.members, identical_primitive_value);
-        self.comparisons
-            .merge(other.comparisons, identical_primitive_value);
-        self.chain_values
-            .merge(other.chain_values, identical_primitive_value);
+        for (key, observation) in other.results.values {
+            self.results
+                .observe_join(key, observation, ReachingResult::join);
+        }
         for (key, observation) in other.chain_prefixes.values {
             self.chain_prefixes
                 .observe_join(key, observation, |left, right| {
@@ -330,11 +419,9 @@ impl FreshDataReads {
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         let count = self
-            .members
+            .results
             .values
             .capacity()
-            .saturating_add(self.comparisons.values.capacity())
-            .saturating_add(self.chain_values.values.capacity())
             .saturating_add(self.chain_prefixes.values.capacity())
             .saturating_add(self.dispatches.values.capacity())
             .saturating_add(self.loop_completions.values.capacity())
@@ -342,13 +429,7 @@ impl FreshDataReads {
         let Some(excluded) = std::mem::take(&mut self.gaps).normalize(count, budget)? else {
             return Ok(());
         };
-        self.members
-            .values
-            .retain(|&key, _| !excluded.contains(key));
-        self.comparisons
-            .values
-            .retain(|&key, _| !excluded.contains(key));
-        self.chain_values
+        self.results
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.chain_prefixes
@@ -375,6 +456,8 @@ struct Analyzer<'c, 'ast> {
     scope_instances: scope_instances::ScopeInstances,
     lexical_scopes: Vec<Option<scope_instances::ScopeTicket>>,
     strict_execution: Option<bool>,
+    execution_owner: Option<ScopeId>,
+    opaque_binding_owners: HashMap<SymbolId, Option<ScopeId>>,
     activation_depth: usize,
     activation_fuel: usize,
     reads: FreshDataReads,
@@ -406,6 +489,8 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             scope_instances: scope_instances::ScopeInstances::default(),
             lexical_scopes: Vec::new(),
             strict_execution: None,
+            execution_owner: None,
+            opaque_binding_owners: HashMap::new(),
             activation_depth: 0,
             activation_fuel: 0,
             reads: FreshDataReads::default(),
@@ -433,9 +518,12 @@ impl Analyzer<'_, '_> {
         evaluate: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let strict = scope.map(|scope| self.scoping.scope_flags(scope).is_strict_mode());
+        let owner = scope.map(|scope| self.execution_owner_of(scope));
         let previous = std::mem::replace(&mut self.strict_execution, strict);
+        let previous_owner = std::mem::replace(&mut self.execution_owner, owner);
         let result = evaluate(self);
         self.strict_execution = previous;
+        self.execution_owner = previous_owner;
         result
     }
 
@@ -509,6 +597,66 @@ impl Analyzer<'_, '_> {
         Evaluation::default()
     }
 
+    fn execution_owner_of(&self, scope: ScopeId) -> ScopeId {
+        self.scoping
+            .scope_ancestors(scope)
+            .find(|&ancestor| self.scoping.scope_flags(ancestor).is_function())
+            .unwrap_or_else(|| self.scoping.root_scope_id())
+    }
+
+    /// A runtime operation after its source operands have been evaluated
+    /// can run unknown code, but cannot execute an arbitrary statement of
+    /// the current activation. This differs from abandoning AST evaluation.
+    /// Keep primitive cells only when no external writer can reach them.
+    fn opaque_effect(&mut self, environment: &mut Environment) -> Evaluation {
+        if !environment.reachable() {
+            return Evaluation::default();
+        }
+        self.note_exception();
+        self.opaque_generation = self.opaque_generation.saturating_add(1);
+        let budget = self.budget;
+        let result = environment.opaque_effect(|cell| self.opaque_preserves_cell(cell), budget);
+        if self.heap_result(result).is_none() {
+            environment.clear();
+        }
+        Evaluation::default()
+    }
+
+    fn opaque_preserves_cell(&mut self, cell: CellId) -> Result<bool, BudgetExceeded> {
+        let (Some(symbol), Some(execution)) = (cell.symbol_id(), self.execution_owner) else {
+            return Ok(false);
+        };
+        // A lexical symbol can have multiple live cells, including suspended
+        // or recursively entered activations and prior loop iterations.
+        if self.cell_id(symbol) != Some(cell) {
+            return Ok(false);
+        }
+        let owner = if let Some(&cached) = self.opaque_binding_owners.get(&symbol) {
+            cached
+        } else {
+            let references = self.scoping.get_resolved_reference_ids(symbol);
+            self.budget.consume(
+                u64::try_from(references.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+            )?;
+            let scope = self.scoping.symbol_scope_id(symbol);
+            let owner = (self.bindings.is_private(self.scoping, symbol)
+                && self.bindings.has_declarative_storage(self.scoping, symbol)
+                && !self.scoping.symbol_flags(symbol).is_import()
+                && !self
+                    .bindings
+                    .is_mapped_arguments_exposed(self.scoping, symbol)
+                && !self
+                    .bindings
+                    .binding_has_deferred_write(self.scoping, symbol))
+            .then(|| self.execution_owner_of(scope));
+            self.opaque_binding_owners.insert(symbol, owner);
+            owner
+        };
+        Ok(owner == Some(execution))
+    }
+
     fn lexical_reference(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolId> {
         let reference = identifier.reference_id.get()?;
         let symbol = crate::statically_resolved_symbol(self.scoping, reference)?;
@@ -566,7 +714,9 @@ impl Analyzer<'_, '_> {
             .and_then(|symbol| self.cell_id(symbol))
             .or_else(|| self.implicit_arguments_cell(identifier))
         else {
-            return self.barrier(environment);
+            // Resolving an ambient or dynamic read can invoke user code,
+            // but does not execute a skipped local assignment.
+            return self.opaque_effect(environment);
         };
         let Some(fact) = self.heap_result(environment.read_binding(cell, self.budget)) else {
             return self.barrier(environment);
@@ -829,15 +979,15 @@ impl Analyzer<'_, '_> {
             return self.intrinsic_failure(environment);
         }
         let Some(name) = key.primitive_value().map(Value::js_string) else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         let Some(receiver) = object.fact else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         // The receiver was evaluated before the key, but its contents must
         // be read *after* key evaluation, including any effects on aliases.
         let Some(mut result) = self.read_descriptor(&receiver, &name, environment) else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         result.inert &= object.inert && key.inert;
         result
@@ -888,10 +1038,12 @@ impl Analyzer<'_, '_> {
         if object.fact.as_ref().is_some_and(Fact::is_nullish) {
             return Some(Reference::NullishMember);
         }
-        let key = key.primitive_value()?.js_string();
-        Some(Reference::Member {
-            receiver: object.fact?,
-            key,
+        Some(match (object.fact, key.primitive_value()) {
+            (Some(receiver), Some(key)) => Reference::Member {
+                receiver,
+                key: key.js_string(),
+            },
+            _ => Reference::External,
         })
     }
 
@@ -909,12 +1061,31 @@ impl Analyzer<'_, '_> {
     fn identifier_reference(
         &mut self,
         identifier: &IdentifierReference<'_>,
-        environment: &Environment,
+        environment: &mut Environment,
     ) -> Option<Reference> {
         if let Some(cell) = self.implicit_arguments_cell(identifier) {
             return Some(Reference::Binding(cell));
         }
-        let symbol = self.lexical_reference(identifier)?;
+        let Some(symbol) = self.lexical_reference(identifier) else {
+            // An unresolvable/ambient name may throw or invoke a global
+            // object trap, but an intercepted lexical name could directly
+            // write a local binding. Only the former has an external target.
+            let external = match self
+                .bindings
+                .resolve_reference(self.scoping, identifier.reference_id.get()?)
+            {
+                ReferenceIdentity::Global => true,
+                ReferenceIdentity::Lexical(symbol) => {
+                    !self.bindings.has_declarative_storage(self.scoping, symbol)
+                }
+                ReferenceIdentity::Dynamic => false,
+            };
+            if external {
+                self.opaque_effect(environment);
+                return Some(Reference::External);
+            }
+            return None;
+        };
         let flags = self.scoping.symbol_flags(symbol);
         // Declaration bindings are mutable; a named function expression's
         // self name is an immutable binding outside its parameter cells.
@@ -931,15 +1102,7 @@ impl Analyzer<'_, '_> {
     }
 
     fn logical_decision(operator: &str, fact: &Fact) -> Option<bool> {
-        match operator {
-            "&&" => Some(fact.truthy()),
-            "||" => Some(!fact.truthy()),
-            "??" => Some(matches!(
-                fact.primitive(),
-                Some(Value::Null | Value::Undefined)
-            )),
-            _ => None,
-        }
+        logical_evaluates_right(operator, fact.truthy(), fact.nullish())
     }
 
     fn assignment(
@@ -1029,7 +1192,7 @@ impl Analyzer<'_, '_> {
             None
         };
         let Some(value) = value else {
-            return self.barrier(environment);
+            return reference.opaque_update(self, environment);
         };
         let fact = Fact::Primitive(value);
         if !reference
@@ -1058,7 +1221,7 @@ impl Analyzer<'_, '_> {
             .and_then(|evaluation| evaluation.fact)
             .and_then(|fact| Some(fact.primitive()?.number()))
         else {
-            return self.barrier(environment);
+            return reference.opaque_update(self, environment);
         };
         let next = if update.operator.as_str() == "++" {
             previous + 1.0
@@ -1127,8 +1290,14 @@ impl Analyzer<'_, '_> {
         if object.fact.as_ref().is_some_and(Fact::is_nullish) {
             return Some(self.intrinsic_failure(environment));
         }
-        let name = key.primitive_value()?.js_string();
-        Some(match object.fact? {
+        let Some(name) = key.primitive_value().map(Value::js_string) else {
+            return Some(self.opaque_effect(environment));
+        };
+        let Some(receiver) = object.fact else {
+            return Some(self.opaque_effect(environment));
+        };
+        Some(match receiver {
+            Fact::PartialPrimitive(_) => self.opaque_effect(environment),
             Fact::Objects(locations) => self.delete_reference(&locations, &name, environment),
             Fact::Primitive(value) => {
                 let access = self.heap_result(heap::delete_primitive(
@@ -1160,7 +1329,7 @@ impl Analyzer<'_, '_> {
             return self.barrier(environment);
         };
         let Some(plan) = self.access_normal(plan, environment) else {
-            return self.barrier(environment);
+            return self.opaque_effect(environment);
         };
         if !self
             .heap_result(environment.apply_delete(&plan, key, self.budget))
@@ -1196,28 +1365,51 @@ impl Analyzer<'_, '_> {
             return Evaluation::primitive(value, argument.inert);
         }
         match operator {
-            "!" => argument.fact.as_ref().map_or(
-                Evaluation {
-                    fact: None,
-                    inert: argument.inert,
-                },
-                |value| Evaluation::primitive(Value::Bool(!value.truthy()), argument.inert),
-            ),
+            "!" => Evaluation {
+                fact: Some(Fact::from_primitive_facts(ResultFacts {
+                    types: ResultTypes::BOOLEAN,
+                    truthiness: argument
+                        .fact
+                        .as_ref()
+                        .and_then(Fact::truthy)
+                        .map(|value| !value),
+                })),
+                inert: argument.inert,
+            },
             "void" => Evaluation::primitive(Value::Undefined, argument.inert),
             "typeof" => {
-                let fact = if let Some(Fact::Objects(locations)) = argument.fact {
-                    self.heap_result(environment.reference_type(&locations, self.budget))
-                        .flatten()
-                        .map(|kind| Fact::Primitive(Value::String(kind.into())))
-                } else {
-                    None
+                let kind = match argument.fact {
+                    Some(Fact::Objects(locations)) => self
+                        .heap_result(environment.reference_type(&locations, self.budget))
+                        .flatten(),
+                    Some(fact) => fact
+                        .primitive_facts()
+                        .and_then(|facts| facts.types.typeof_name()),
+                    None => None,
                 };
+                let fact = Some(kind.map_or_else(
+                    || {
+                        Fact::from_primitive_facts(ResultFacts::with_truthiness(
+                            ResultTypes::STRING,
+                            true,
+                        ))
+                    },
+                    |kind| Fact::Primitive(Value::String(kind.into())),
+                ));
                 Evaluation {
                     fact,
                     inert: argument.inert,
                 }
             }
-            _ => self.barrier(environment),
+            "+" | "-" | "~" if argument.fact.as_ref().is_some_and(Fact::is_primitive) => {
+                Evaluation {
+                    fact: Some(Fact::from_primitive_facts(ResultFacts::of_type(
+                        ResultTypes::NUMBER,
+                    ))),
+                    inert: argument.inert,
+                }
+            }
+            _ => self.opaque_effect(environment),
         }
     }
 
@@ -1232,7 +1424,8 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Evaluation::default();
         }
-        if matches!(operator, "in" | "instanceof") && matches!(right.fact, Some(Fact::Primitive(_)))
+        if matches!(operator, "in" | "instanceof")
+            && right.fact.as_ref().is_some_and(Fact::is_primitive)
         {
             // Both operands have already been evaluated. The right-hand
             // object check precedes property-key conversion or @@hasInstance.
@@ -1242,7 +1435,7 @@ impl Analyzer<'_, '_> {
             let (Some(key), Some(Fact::Objects(locations))) =
                 (left.primitive_value(), right.fact.as_ref())
             else {
-                return self.barrier(environment);
+                return self.opaque_effect(environment);
             };
             if !self.charge_values([key]) {
                 return self.barrier(environment);
@@ -1259,7 +1452,7 @@ impl Analyzer<'_, '_> {
                     fact: result.map(|value| Fact::Primitive(Value::Bool(value))),
                     inert: left.inert && right.inert,
                 },
-                _ => self.barrier(environment),
+                _ => self.opaque_effect(environment),
             };
         }
         if let (Some(left_value), Some(right_value)) =
@@ -1272,6 +1465,21 @@ impl Analyzer<'_, '_> {
                 return Evaluation::primitive(value, left.inert && right.inert);
             }
         }
+        if matches!(operator, "==" | "!=")
+            && let Some(equal) = left
+                .fact
+                .as_ref()
+                .and_then(Fact::primitive_facts)
+                .zip(right.fact.as_ref().and_then(Fact::primitive_facts))
+                .and_then(|(left, right)| {
+                    crate::value_eval::nullish_primitive_equality(left, right)
+                })
+        {
+            return Evaluation::primitive(
+                Value::Bool(equal == (operator == "==")),
+                left.inert && right.inert,
+            );
+        }
         let object_pair = matches!(left.fact, Some(Fact::Objects(_)))
             && matches!(right.fact, Some(Fact::Objects(_)));
         if matches!(operator, "===" | "!==") || (object_pair && matches!(operator, "==" | "!=")) {
@@ -1283,13 +1491,27 @@ impl Analyzer<'_, '_> {
                 None
             };
             Evaluation {
-                fact: equal.map(|equal| {
-                    Fact::Primitive(Value::Bool(equal == matches!(operator, "===" | "==")))
-                }),
+                fact: Some(Fact::from_primitive_facts(ResultFacts {
+                    types: ResultTypes::BOOLEAN,
+                    truthiness: equal.map(|equal| equal == matches!(operator, "===" | "==")),
+                })),
+                inert: left.inert && right.inert,
+            }
+        } else if let Some(types) = left
+            .fact
+            .as_ref()
+            .and_then(Fact::primitive_facts)
+            .zip(right.fact.as_ref().and_then(Fact::primitive_facts))
+            .and_then(|(left, right)| {
+                crate::value_eval::ordinary_binary_result(operator, left.types, right.types)
+            })
+        {
+            Evaluation {
+                fact: Some(Fact::from_primitive_facts(ResultFacts::of_type(types))),
                 inert: left.inert && right.inert,
             }
         } else {
-            self.barrier(environment)
+            self.opaque_effect(environment)
         }
     }
 
@@ -1317,12 +1539,29 @@ impl Analyzer<'_, '_> {
                 let skip = environment.clone();
                 let first_new = self.next_identity;
                 let right = self.expression(&logical.right, environment);
+                let reached = environment.reachable();
                 if !self.join_heap(environment, &skip, first_new) {
                     return self.barrier(environment);
                 }
+                let bypass = left
+                    .fact
+                    .as_ref()
+                    .and_then(Fact::primitive_facts)
+                    .and_then(|facts| facts.short_circuit_left(logical.operator.as_str()))
+                    .map(Fact::from_primitive_facts);
+                let fact = if reached {
+                    bypass
+                        .as_ref()
+                        .zip(right.fact.as_ref())
+                        .and_then(|(left, right)| {
+                            self.heap_result(left.join(right, self.budget)).flatten()
+                        })
+                } else {
+                    bypass
+                };
                 Evaluation {
-                    fact: None,
-                    inert: left.inert && right.inert,
+                    fact,
+                    inert: reached && left.inert && right.inert,
                 }
             }
         }
@@ -1337,8 +1576,8 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             return Evaluation::default();
         }
-        if let Some(fact) = &test.fact {
-            let selected = if fact.truthy() {
+        if let Some(truthy) = test.fact.as_ref().and_then(Fact::truthy) {
+            let selected = if truthy {
                 &conditional.consequent
             } else {
                 &conditional.alternate
@@ -1475,40 +1714,67 @@ impl Analyzer<'_, '_> {
         // A reached expression that throws is not an absent observation.
         // It must invalidate an exact observation from another execution.
         let reachable = environment.reachable();
-        let member = expression.is_member_expression();
-        let comparison = matches!(expression, Expression::BinaryExpression(binary)
-            if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"));
-        let chain = matches!(expression, Expression::ChainExpression(_))
-            || matches!(expression, Expression::UnaryExpression(unary)
-                if unary.operator.as_str() == "delete"
-                    && matches!(unary.argument.without_parentheses(), Expression::ChainExpression(_)));
-        if member || comparison || chain {
+        let kind = if expression.is_member_expression() {
+            Some(ResultKind::Member)
+        } else if matches!(expression, Expression::BinaryExpression(binary)
+            if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"))
+        {
+            Some(ResultKind::Comparison)
+        } else if matches!(
+            expression,
+            Expression::UnaryExpression(_)
+                | Expression::BinaryExpression(_)
+                | Expression::LogicalExpression(_)
+                | Expression::ConditionalExpression(_)
+                | Expression::SequenceExpression(_)
+                | Expression::CallExpression(_)
+                | Expression::ChainExpression(_)
+        ) {
+            Some(ResultKind::Computed)
+        } else if matches!(
+            expression,
+            Expression::Identifier(_)
+                | Expression::ThisExpression(_)
+                | Expression::AssignmentExpression(_)
+                | Expression::UpdateExpression(_)
+        ) {
+            Some(ResultKind::Operand)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
             if self.heap_result(self.budget.consume(1)).is_none() {
                 return self.barrier(environment);
             }
-            let observation = if let Some(value) = evaluation
-                .primitive_value()
-                .filter(|_| reachable && evaluation.inert)
-            {
-                if !self.charge_values([value]) {
+            let observation = if let Some(fact) = evaluation.fact.as_ref().filter(|_| reachable) {
+                let exact = fact.primitive();
+                if let Some(value) = exact
+                    && !self.charge_values([value])
+                {
                     return self.barrier(environment);
                 }
-                Observation::Exact(value.clone())
+                let facts = fact.primitive_facts().unwrap_or_else(|| {
+                    // Modeled allocation identities are ordinary references,
+                    // never the host's exceptional HTMLDDA object.
+                    ResultFacts::with_truthiness(
+                        ResultTypes::OBJECT.union(ResultTypes::FUNCTION),
+                        true,
+                    )
+                });
+                Observation::Exact(ReachingResult {
+                    kind,
+                    facts,
+                    exact: exact.cloned(),
+                    inert: evaluation.inert,
+                })
             } else {
                 Observation::Unknown
             };
-            let observations = if member {
-                &mut self.reads.members
-            } else if comparison {
-                &mut self.reads.comparisons
-            } else {
-                &mut self.reads.chain_values
-            };
             let span = expression.span();
-            observations.observe(
+            self.reads.results.observe_join(
                 (span.start, span.end),
                 observation,
-                identical_primitive_value,
+                ReachingResult::join,
             );
         }
         if reachable {
@@ -1625,7 +1891,7 @@ impl Analyzer<'_, '_> {
                 if nonconstructor {
                     self.intrinsic_failure(environment)
                 } else {
-                    self.barrier(environment)
+                    self.opaque_effect(environment)
                 }
             }
             Expression::AssignmentExpression(assignment) => {
@@ -1871,12 +2137,12 @@ mod tests {
             analyzer.visit_program(program);
             analyzer.failure.map_or(Ok(analyzer.reads), Err)
         })?;
-        let observations = if comparisons {
-            analysis.comparisons
+        let kind = if comparisons {
+            ResultKind::Comparison
         } else {
-            analysis.members
+            ResultKind::Member
         };
-        let mut facts = observations.values.into_iter().collect::<Vec<_>>();
+        let mut facts = analysis.results.values.into_iter().collect::<Vec<_>>();
         facts.sort_by_key(|(span, _)| *span);
         Ok(facts
             .into_iter()
@@ -1886,7 +2152,7 @@ mod tests {
                 };
                 Some((
                     source.get(start as usize..end as usize)?.to_owned(),
-                    value.render()?,
+                    value.inert_value(kind)?.render()?,
                 ))
             })
             .collect())
@@ -4225,7 +4491,7 @@ mod tests {
             let actual = with_analyzer(source, |program, mut analyzer| {
                 analyzer.visit_program(program);
                 analyzer.failure.map_or_else(
-                    || Ok(analyzer.reads.chain_value(span).and_then(Value::render)),
+                    || Ok(analyzer.reads.computed_value(span).and_then(Value::render)),
                     Err,
                 )
             })?;
