@@ -2077,6 +2077,57 @@ impl Environment {
         self.bindings.same_state(&other.bindings, budget)
     }
 
+    /// Repeated loop bodies can leave unreachable lexical instances and
+    /// allocations in otherwise identical heaps. Collection is deliberately
+    /// amortized (and can be suspended while a caller holds temporaries),
+    /// so raw map equality alone cannot detect an abstract stall.
+    ///
+    /// Compare the reachable graph without mutating either continuation.
+    /// Pre-loop identities include suspended caller references and pending
+    /// expression temporaries. Birth history itself does not represent a
+    /// live value; it remains untouched for subsequent actual path joins.
+    pub(super) fn same_live_loop_state(
+        &self,
+        other: &Self,
+        roots: &[InstanceId],
+        entry: AllocationId,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        // A changing induction or state cell is usually enough to decide
+        // inequality, without tracing an entire live object graph.
+        charge(budget, roots.len())?;
+        for &id in roots {
+            if !self.bindings.same_instance(&other.bindings, id, budget)? {
+                return Ok(false);
+            }
+        }
+        let floor = entry.max(self.collection_floor).max(other.collection_floor);
+        let left = self.trace_reachable(roots.iter().copied(), floor, None, budget)?;
+        let right = other.trace_reachable(roots.iter().copied(), floor, None, budget)?;
+        charge(
+            budget,
+            left.marked
+                .capacity()
+                .saturating_add(left.marked_instances.capacity()),
+        )?;
+        if left.marked != right.marked || left.marked_instances != right.marked_instances {
+            return Ok(false);
+        }
+        for id in left.marked {
+            match (self.allocations.get(&id), other.allocations.get(&id)) {
+                (Some(a), Some(b)) if Rc::ptr_eq(a, b) => {}
+                (None, None) => {}
+                _ => return Ok(false),
+            }
+        }
+        for id in left.marked_instances {
+            if !self.bindings.same_instance(&other.bindings, id, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn clear(&mut self) {
         self.bindings.clear();
         clear_shared(&mut self.allocations);
@@ -4244,6 +4295,39 @@ mod tests {
         heap.join(&invalidated, 1, &budget)?;
         assert!(heap.get(symbol).is_none());
         assert!(heap.allocations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn loop_progress_ignores_only_unreachable_new_identities() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("loop-progress");
+        let mut checkpoint = Environment::new();
+        checkpoint.insert(cell(0), Fact::Primitive(Value::Number(7.0)), &budget)?;
+        let mut caller_data = OwnData::new(AllocationKind::Ordinary);
+        caller_data.define_data("x".into(), Some(Fact::Primitive(Value::Undefined)));
+        let caller_object = checkpoint.allocate(1, caller_data, &budget)?;
+        let mut next = checkpoint.clone();
+        let retired = CellId::symbol(2, SymbolId::new(1));
+        next.insert(retired, Fact::Primitive(Value::Number(9.0)), &budget)?;
+        let local = next.allocate(3, OwnData::new(AllocationKind::Ordinary), &budget)?;
+        assert!(checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
+
+        // A pre-loop allocation may be held by the suspended caller even
+        // without a lexical alias in this activation.
+        let Fact::Objects(locations) = caller_object else {
+            unreachable!();
+        };
+        assert!(next.write_normal(&locations, "x", Some(&local), &budget)?);
+        assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
+
+        // Changes to a root or a reachable allocation are real progress.
+        let mut next = checkpoint.clone();
+        next.insert(cell(0), Fact::Primitive(Value::Number(8.0)), &budget)?;
+        assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
+        let mut next = checkpoint.clone();
+        let local = next.allocate(3, OwnData::new(AllocationKind::Ordinary), &budget)?;
+        next.insert(cell(1), local, &budget)?;
+        assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
         Ok(())
     }
 
