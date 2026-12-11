@@ -897,6 +897,66 @@ mod tests {
             Some("dead-throw-arm"),
         ),
         (
+            "predicate-conjunction",
+            "function f(x,y){if(x===7&&y===9){let r=x*y;emit('value',r);}else emit('other',x+y);}f(choice?7:1,choice?9:2);",
+            Some("x*y"),
+        ),
+        (
+            "predicate-disjunction-common-type",
+            "function f(x){if(x===7||x===9){let r=typeof x;emit('type',r);}else emit('other',x);}f(choice?7:'str');",
+            Some("let r=typeof x"),
+        ),
+        (
+            "predicate-negated-disjunction",
+            "function f(x,y){if(!(x!==7||y!==9)){let r=x*y;emit('value',r);}else emit('other',x+y);}f(choice?7:1,choice?9:2);",
+            Some("x*y"),
+        ),
+        (
+            "predicate-conditional-common-type",
+            "function f(flag,x){if(flag?x===7:x===9){let r=typeof x;emit('type',r);}else emit('other',x);}f(choice,choice?7:'str');",
+            Some("let r=typeof x"),
+        ),
+        (
+            "predicate-effectful-prefix",
+            "function f(x){if((emit('prefix',1),x===7)){let r=x*3;emit('value',r);}else emit('other',x);}f(choice?7:9);",
+            Some("x*3"),
+        ),
+        (
+            "predicate-effectful-logical-prefix",
+            "function f(x){if(emit('prefix',choice)&&x===7){let r=x*3;emit('value',r);}else emit('other',x);}f(choice?7:9);",
+            Some("x*3"),
+        ),
+        (
+            "predicate-effectful-logical-suffix",
+            "function f(x){if(x===7&&(x=9,true))emit('value',x*3);else emit('other',x);}f(choice?7:9);",
+            None,
+        ),
+        (
+            "predicate-effectful-disjunction",
+            "function f(x){if(x===7||(x=9,true))emit('value',x*3);else emit('other',x);}f(choice?7:9);",
+            None,
+        ),
+        (
+            "predicate-effectful-conditional",
+            "function f(x,y){if(choice?(x=9,y===7):x===7)emit('value',x*3);else emit('other',x);}f(choice?7:1,7);",
+            None,
+        ),
+        (
+            "predicate-loose-coercion-mutates-earlier-cell",
+            "function f(x){let y={toString(){x=9;return '7'}};if(x===7&&x==y)emit('value',x*3);else emit('other',x);}f(choice?7:9);",
+            None,
+        ),
+        (
+            "predicate-repeated-conditional-cells",
+            "function f(x){for(let i=0;i<2;i++){if(x===7||x===9)emit('type',typeof x);else emit('other',x);x='str';}}f(choice?7:9);",
+            None,
+        ),
+        (
+            "predicate-unselected-tdz",
+            "function f(x){try{if(x===7||y===9)emit('selected',x);let y=9;}catch(e){emit('caught',e.name);}}f(choice?7:1);",
+            None,
+        ),
+        (
             "predicate-strict-equality-unknown-input",
             "function f(x){if(x===7){let r=x*3;emit('value',r);}else emit('other',x);}f(choice?7:9);",
             Some("x*3"),
