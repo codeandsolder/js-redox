@@ -36,8 +36,8 @@ pub(super) fn binary(
         })));
     }
     if abstract_equality
-        && (left.is_some_and(|fact| fact.is_nullish())
-            || right.is_some_and(|fact| fact.is_nullish()))
+        && (left.is_some_and(Fact::is_nullish)
+            || right.is_some_and(Fact::is_nullish))
     {
         let equal = left
             .and_then(Fact::nullish)
