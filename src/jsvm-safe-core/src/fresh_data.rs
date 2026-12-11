@@ -3901,11 +3901,11 @@ mod tests {
     fn unresolved_loop_controls_do_not_exhaust_the_budget_on_irrelevant_progress()
     -> Result<(), BudgetExceeded> {
         for source in [
-            "function f(xs){let i=0,x=7;while(true){switch(xs[i++]){case 0:let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
-            "function f(xs){let i=0,x=7;for(;;){switch(xs[i++]){case 0:let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
-            "function f(xs){let i=0,x=7;do{switch(xs[i++]){case 0:let a=[x*3];emit(a[0]);continue;}break;}while(true);return [x*3][0];}",
-            "function f(xs){let x=7;for(let i=0;;i++){switch(xs[i]){case 0:let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
-            "function f(xs){let i=0,x=7;while(true){if(xs[i++]){let a=[x*3];emit(a[0]);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=0,x=7;while(true){switch(xs[i++]){case 0:let a=[x*3];let q=a[0];emit(q);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=0,x=7;for(;;){switch(xs[i++]){case 0:let a=[x*3];let q=a[0];emit(q);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=0,x=7;do{switch(xs[i++]){case 0:let a=[x*3];let q=a[0];emit(q);continue;}break;}while(true);return [x*3][0];}",
+            "function f(xs){let x=7;for(let i=0;;i++){switch(xs[i]){case 0:let a=[x*3];let q=a[0];emit(q);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=0,x=7;while(true){if(xs[i++]){let a=[x*3];let q=a[0];emit(q);continue;}break;}return [x*3][0];}",
         ] {
             let budget = WorkBudget::new(
                 "unresolved-loop-progress",
@@ -3936,11 +3936,15 @@ mod tests {
     fn widening_does_not_replace_exact_finite_control_with_unknown() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             (
+                "function f(flag){let i=0,x=0;while(true){i++;x=7;if(flag)break;if(i===10)break;}return [x][0];}",
+                &[("[x][0]", "7")],
+            ),
+            (
                 "function f(xs){let i=0,x=0;while(i<10){i++;x=7;if(xs[i])break;}return [x][0];}",
                 &[("[x][0]", "7")],
             ),
             (
-                "function f(flag){let i=0,x=0;while(true){i++;x=7;if(flag||i===10)break;}return [x][0];}",
+                "function f(flag){flag=!!flag;let i=0,x=0;while(true){i++;x=7;if(flag||i===10)break;}return [x][0];}",
                 &[("[x][0]", "7")],
             ),
             (
@@ -3956,7 +3960,7 @@ mod tests {
                 &[("[x][0]", "7")],
             ),
             (
-                "function f(flag){let i=0,x=0;while(true){i++;x=7;try{if(flag||i===10)break;}finally{x=9;}}return [x][0];}",
+                "function f(flag){flag=!!flag;let i=0,x=0;while(true){i++;x=7;try{if(flag||i===10)break;}finally{x=9;}}return [x][0];}",
                 &[("[x][0]", "9")],
             ),
         ])
