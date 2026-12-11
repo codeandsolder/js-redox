@@ -48,12 +48,13 @@ fn expose_static_strings(
 }
 
 #[test]
-fn exception_dispatcher_stalled_abstract_continuations_are_bounded_by_live_state() {
+fn exception_dispatcher_stalled_abstract_continuations_are_bounded_by_live_state()
+-> Result<(), Box<dyn std::error::Error>> {
     // The unknown calls may either return or throw. Abstract execution
     // eventually loses the precise state number, but each catch still
     // creates a fresh lexical scope and the ordinary path can continue.
     // These retired scopes must not force thousands of speculative passes.
-    let source = r#"
+    let source = r"
         function dispatcher() {
             let state = 1, mode = 0, pending;
             for (;;) try {
@@ -71,16 +72,15 @@ fn exception_dispatcher_stalled_abstract_continuations_are_bounded_by_live_state
             }
         }
         function witness() { let x = 7; return x * 3; }
-    "#;
+    ";
     let budget = WorkBudget::new(
         "exception-dispatch-stall",
         work_budget::BudgetLimits::work(500_000),
     );
-    let output = deobfuscate_budgeted(source, 16, &budget)
-        .unwrap_or_else(|error| panic!("stalled loop exhausted the budget: {error}"))
-        .unwrap_or_else(|error| panic!("valid source rejected: {error}"));
+    let output = deobfuscate_budgeted(source, 16, &budget)??;
     assert!(output.outcome.is_fixed_point());
     assert!(!output.source.contains("x * 3"));
+    Ok(())
 }
 
 #[test]
