@@ -124,7 +124,7 @@ impl Node {
         if b.covers(a) {
             return Self::union_nested(b, a, budget);
         }
-        let bits = usize::BITS - (a.base ^ b.base).leading_zeros();
+        let bits = (a.base ^ b.base).bit_width();
         let base = prefix(a.base, bits);
         let (left, right) = if a.base < b.base { (a, b) } else { (b, a) };
         Ok(Self::split(base, bits, Rc::clone(left), Rc::clone(right)))
