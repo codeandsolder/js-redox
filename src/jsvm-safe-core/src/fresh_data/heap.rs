@@ -2,7 +2,7 @@
 //! allocation identities, never snapshots of object contents. Consequently an
 //! effect or a write through an alias also affects previously captured refs.
 use super::{
-    cells::{CellId, CellStore, InstanceId},
+    cells::{CellId, CellJoin, CellStore, InstanceId},
     origins::IdentityOrigins,
     scope_instances::ClosureOrigin,
 };
@@ -2437,7 +2437,9 @@ impl Environment {
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         match (self.reachable, other.reachable) {
-            (true, true) => self.join_paths(other, Some(first_new), None, budget),
+            (true, true) => {
+                self.join_paths(other, Some(first_new), None, CellJoin::Reaching, budget)
+            }
             (false, true) => {
                 *self = other.clone();
                 Ok(())
@@ -2454,7 +2456,17 @@ impl Environment {
         other: &Self,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        self.join_paths(other, None, None, budget)
+        self.join_paths(other, None, None, CellJoin::Reaching, budget)
+    }
+
+    /// Join loop-head alternatives while widening changing scalar cells.
+    /// No ordinary control-flow join uses this less precise domain.
+    pub(super) fn widen_loop_head(
+        &mut self,
+        other: &Self,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.join_paths(other, None, None, CellJoin::Widening, budget)
     }
 
     /// Project each completed invocation onto every caller-held identity
@@ -2485,7 +2497,7 @@ impl Environment {
             left: &left,
             right: &right,
         };
-        self.join_paths(&other, None, Some(&projection), budget)
+        self.join_paths(&other, None, Some(&projection), CellJoin::Reaching, budget)
     }
 
     fn join_paths(
@@ -2493,6 +2505,7 @@ impl Environment {
         other: &Self,
         first_new: Option<AllocationId>,
         projection: Option<&ExitProjection<'_, '_>>,
+        mode: CellJoin,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         // A failed join is not a usable abstract state: its caller aborts
@@ -2521,7 +2534,7 @@ impl Environment {
         // only for genuinely absent identities, charging each visited radix
         // node instead of precharging all entries in both maps.
         self.bindings
-            .join(&other.bindings, absent_left, absent_right, budget)?;
+            .join(&other.bindings, absent_left, absent_right, mode, budget)?;
         if !Rc::ptr_eq(&self.allocations, &other.allocations) {
             self.charge_allocation_copy(budget)?;
             charge(

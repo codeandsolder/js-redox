@@ -3906,6 +3906,7 @@ mod tests {
             "function f(xs){let i=0,x=7;do{switch(xs[i++]){case 0:let a=[x*3];let q=a[0];emit(q);continue;}break;}while(true);return [x*3][0];}",
             "function f(xs){let x=7;for(let i=0;;i++){switch(xs[i]){case 0:let a=[x*3];let q=a[0];emit(q);continue;}break;}return [x*3][0];}",
             "function f(xs){let i=0,x=7;while(true){if(xs[i++]){let a=[x*3];let q=a[0];emit(q);continue;}break;}return [x*3][0];}",
+            "function f(xs){let i=20,x=7,active=true;for(;active;){switch(xs[i++]){case 0:let a=[x*3];let q=a[0];emit(q);active=true;continue;}break;}return [x*3][0];}",
         ] {
             let budget = WorkBudget::new(
                 "unresolved-loop-progress",

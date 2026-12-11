@@ -60,30 +60,33 @@ impl Analyzer<'_, '_> {
         exact: &ControlTrace,
         environment: &Environment,
     ) -> Option<bool> {
+        // The invariant projection is a sound abstraction of every loop
+        // head, including fresh lexical iteration identities. If it loses
+        // no observed control precision, a more expensive heap recurrence
+        // is unnecessary.
+        let projected = self.isolated_loop_probe(false, |analyzer| {
+            let mut candidate = environment.clone();
+            analyzer.project_loop_head(node, &mut candidate)?;
+            analyzer.matching_backedge(node, labels, exact, &mut candidate)
+        })?;
+        if projected == Some(true) {
+            return Some(true);
+        }
+
+        // Projection may erase a stable heap object or a value which
+        // changes in the source but not on the continuing path. Try the
+        // more precise widening when the live instance identities agree.
         let roots = self.heap_result(ProgressProbe::roots(&self.scope_instances, self.budget))?;
-        let same_instances = roots == progress.roots;
-        let mut candidate = environment.clone();
+        if roots != progress.roots {
+            return Some(false);
+        }
         let result = self.isolated_loop_probe(false, |analyzer| {
-            if same_instances {
-                analyzer
-                    .heap_result(candidate.join_returns(&progress.checkpoint, analyzer.budget))?;
-            } else {
-                // A lexical for-loop renews its cells. Do not equate old
-                // and new closure identities by joining their raw maps.
-                // The independent invariant projection covers every head.
-                analyzer.project_loop_head(node, &mut candidate)?;
-            }
+            let mut candidate = environment.clone();
+            analyzer
+                .heap_result(candidate.widen_loop_head(&progress.checkpoint, analyzer.budget))?;
             let head = candidate.clone();
-            analyzer.control_traces.push(ControlTrace::default());
-            let mut run = LoopRun::new();
-            let result = analyzer.simulate_iteration(node, labels, &mut run, &mut candidate);
-            let trace = analyzer.control_traces.pop()?;
-            result?;
-            if trace != *exact || run.flow.normal.is_none() {
+            if !analyzer.matching_backedge(node, labels, exact, &mut candidate)? {
                 return Some(false);
-            }
-            if !same_instances {
-                return Some(true);
             }
             let after = analyzer.heap_result(ProgressProbe::roots(
                 &analyzer.scope_instances,
@@ -102,6 +105,21 @@ impl Analyzer<'_, '_> {
             ))
         })?;
         Some(result.unwrap_or(false))
+    }
+
+    fn matching_backedge(
+        &mut self,
+        node: Loop<'_, '_>,
+        labels: &[Transfer],
+        exact: &ControlTrace,
+        candidate: &mut Environment,
+    ) -> Option<bool> {
+        self.control_traces.push(ControlTrace::default());
+        let mut run = LoopRun::new();
+        let result = self.simulate_iteration(node, labels, &mut run, candidate);
+        let trace = self.control_traces.pop()?;
+        result?;
+        Some(trace == *exact && run.flow.normal.is_some())
     }
 }
 
