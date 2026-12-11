@@ -36,8 +36,25 @@ impl Analyzer<'_, '_> {
         self.heap_result(result)
     }
 
+    /// Record a possible throw at the actual evaluation prefix. Opaque
+    /// runtime effects have already discarded externally mutable facts;
+    /// their surviving private cells describe exceptional continuations
+    /// just as soundly as ordinary continuations.
+    ///
+    /// An independent statement-list analysis has no exceptional consumer.
+    /// Avoid building an unused path list there. A protected region includes
+    /// activation summaries, iterator closing, handlers and finalizers.
+    pub(super) fn possible_runtime_throw(&mut self, environment: &Environment) -> Option<()> {
+        if self.protected_depth == 0 {
+            self.note_exception();
+            return Some(());
+        }
+        self.intrinsic_throw_path(environment)
+    }
+
     /// Intrinsic error allocation does not invoke user code. Preserve the
-    /// exact reaching heap and leave the newly created error value opaque.
+    /// reaching heap and leave the newly created error value opaque. Also
+    /// used after an opaque effect to record the already filtered heap.
     pub(super) fn intrinsic_throw_path(&mut self, environment: &Environment) -> Option<()> {
         if environment.reachable() {
             self.record_expression_throws(vec![Path {
@@ -88,7 +105,9 @@ impl Analyzer<'_, '_> {
         evaluate: impl FnOnce(&mut Self, &mut Environment) -> Option<Flow>,
     ) -> Option<Flow> {
         let before = self.exception_generation;
+        self.protected_depth += 1;
         let flow = self.capture_expression_exceptions(environment, evaluate);
+        self.protected_depth -= 1;
         let uncertain = self.exception_generation != before;
         // Explicit exceptional paths now represent this region's failures.
         self.exception_generation = before;
