@@ -218,7 +218,7 @@ impl<T> ReachingObservations<T> {
 pub struct FreshDataReads {
     members: ReachingObservations<Value>,
     comparisons: ReachingObservations<Value>,
-    chain_values: ReachingObservations<Value>,
+    computed_values: ReachingObservations<Value>,
     chain_prefixes: ReachingObservations<Span>,
     dispatches: ReachingObservations<dispatch::DispatchTrace>,
     loop_completions: ReachingObservations<Value>,
@@ -246,9 +246,9 @@ impl FreshDataReads {
         self.comparisons.get(span)
     }
 
-    /// Whole-chain value or delete result, never an individual chain link.
-    pub fn chain_value(&self, span: Span) -> Option<&Value> {
-        self.chain_values.get(span)
+    /// Exact inert computed value, including whole chains but never their individual links.
+    pub fn computed_value(&self, span: Span) -> Option<&Value> {
+        self.computed_values.get(span)
     }
 
     /// Prefix sufficient to reproduce every short-circuited evaluation.
@@ -310,8 +310,8 @@ impl FreshDataReads {
         self.members.merge(other.members, identical_primitive_value);
         self.comparisons
             .merge(other.comparisons, identical_primitive_value);
-        self.chain_values
-            .merge(other.chain_values, identical_primitive_value);
+        self.computed_values
+            .merge(other.computed_values, identical_primitive_value);
         for (key, observation) in other.chain_prefixes.values {
             self.chain_prefixes
                 .observe_join(key, observation, |left, right| {
@@ -334,7 +334,7 @@ impl FreshDataReads {
             .values
             .capacity()
             .saturating_add(self.comparisons.values.capacity())
-            .saturating_add(self.chain_values.values.capacity())
+            .saturating_add(self.computed_values.values.capacity())
             .saturating_add(self.chain_prefixes.values.capacity())
             .saturating_add(self.dispatches.values.capacity())
             .saturating_add(self.loop_completions.values.capacity())
@@ -348,7 +348,7 @@ impl FreshDataReads {
         self.comparisons
             .values
             .retain(|&key, _| !excluded.contains(key));
-        self.chain_values
+        self.computed_values
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.chain_prefixes
@@ -1478,11 +1478,21 @@ impl Analyzer<'_, '_> {
         let member = expression.is_member_expression();
         let comparison = matches!(expression, Expression::BinaryExpression(binary)
             if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"));
-        let chain = matches!(expression, Expression::ChainExpression(_))
-            || matches!(expression, Expression::UnaryExpression(unary)
-                if unary.operator.as_str() == "delete"
-                    && matches!(unary.argument.without_parentheses(), Expression::ChainExpression(_)));
-        if member || comparison || chain {
+        // These expressions produce ordinary values. Publish the exact
+        // primitive result of any modeled operation, not just comparisons
+        // and optional chains. Keep reference-bearing member observations
+        // separate from their enclosing chain.
+        let computed = matches!(
+            expression,
+            Expression::UnaryExpression(_)
+                | Expression::BinaryExpression(_)
+                | Expression::LogicalExpression(_)
+                | Expression::ConditionalExpression(_)
+                | Expression::SequenceExpression(_)
+                | Expression::CallExpression(_)
+                | Expression::ChainExpression(_)
+        );
+        if member || comparison || computed {
             if self.heap_result(self.budget.consume(1)).is_none() {
                 return self.barrier(environment);
             }
@@ -1502,7 +1512,7 @@ impl Analyzer<'_, '_> {
             } else if comparison {
                 &mut self.reads.comparisons
             } else {
-                &mut self.reads.chain_values
+                &mut self.reads.computed_values
             };
             let span = expression.span();
             observations.observe(
@@ -4225,7 +4235,7 @@ mod tests {
             let actual = with_analyzer(source, |program, mut analyzer| {
                 analyzer.visit_program(program);
                 analyzer.failure.map_or_else(
-                    || Ok(analyzer.reads.chain_value(span).and_then(Value::render)),
+                    || Ok(analyzer.reads.computed_value(span).and_then(Value::render)),
                     Err,
                 )
             })?;

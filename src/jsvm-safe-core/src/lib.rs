@@ -997,6 +997,18 @@ impl Collector<'_, '_> {
         }
     }
 
+    fn try_reaching_value(&mut self, span: Span, kind: &'static str) -> bool {
+        let Some(value) = self.fresh_data.computed_value(span) else {
+            return false;
+        };
+        if rewrite::comments::has_comment(self.comments, span) {
+            return false;
+        }
+        let before = self.replacements.len();
+        self.push_primitive(span, value, kind);
+        self.replacements.len() != before
+    }
+
     fn push_arithmetic(&mut self, span: Span, text: String, mut proof: ArithmeticStateProof) {
         let start = span.start as usize;
         let end = span.end as usize;
@@ -1284,12 +1296,12 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span(), replacement, "effectful_constant_fold");
             return;
         }
-        if matches!(
-            it,
-            Expression::ChainExpression(_) | Expression::UnaryExpression(_)
-        ) && let Some(value) = self.fresh_data.chain_value(it.span())
+        if (matches!(it, Expression::ChainExpression(_))
+            || matches!(it, Expression::UnaryExpression(unary)
+                if unary.operator.as_str() == "delete"
+                    && matches!(unary.argument.without_parentheses(), Expression::ChainExpression(_))))
+            && self.try_reaching_value(it.span(), "reaching_heap_chain")
         {
-            self.push_primitive(it.span(), value, "reaching_heap_chain");
             return;
         }
         if let Some(replacement) = self
@@ -1335,6 +1347,8 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         }
         if let Some(value) = eval_binary_expression(it) {
             self.push_primitive(it.span, &value, "constant_fold");
+        } else if self.try_reaching_value(it.span, "reaching_heap_value") {
+            return;
         }
         walk::walk_binary_expression(self, it);
     }
@@ -1343,12 +1357,15 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         if it.operator.as_str() == "delete"
             && matches!(it.argument.without_parentheses(), Expression::Identifier(_))
         {
-            // Delete uses a Reference rather than GetValue. In sloppy code,
-            // even a lexical const identifier cannot be substituted here.
+            // DeleteBinding is not GetValue: only a complete reaching
+            // declarative-reference proof can replace the whole operation.
+            self.try_reaching_value(it.span, "reaching_heap_value");
             return;
         }
         if let Some(value) = eval_unary(it) {
             self.push_primitive(it.span, &value, "constant_fold");
+        } else if self.try_reaching_value(it.span, "reaching_heap_value") {
+            return;
         }
         walk::walk_unary_expression(self, it);
     }
@@ -1356,6 +1373,8 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
         if let Some(value) = eval_logical(it) {
             self.push_primitive(it.span, &value, "constant_fold");
+        } else if self.try_reaching_value(it.span, "reaching_heap_value") {
+            return;
         }
         walk::walk_logical_expression(self, it);
     }
@@ -1363,6 +1382,9 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     fn visit_sequence_expression(&mut self, it: &oxc_ast::ast::SequenceExpression<'a>) {
         if let Some(replacement) = trivial_loops::prune_inert_sequence_values(it, self.source) {
             self.push(it.span, replacement, "prune_inert_sequence_values");
+            return;
+        }
+        if self.try_reaching_value(it.span, "reaching_heap_value") {
             return;
         }
         walk::walk_sequence_expression(self, it);
@@ -1383,6 +1405,8 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                 format!("(0, {selected_text})")
             };
             self.push(it.span, text, "constant_branch");
+        } else if self.try_reaching_value(it.span, "reaching_heap_value") {
+            return;
         }
         walk::walk_conditional_expression(self, it);
     }
@@ -1753,6 +1777,7 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
         match rewrite {
             Some(CallRewriteTraversal::Stop) => {}
+            None if self.try_reaching_value(it.span, "reaching_heap_value") => {}
             Some(CallRewriteTraversal::WalkChildren) | None => {
                 walk::walk_call_expression(self, it);
             }

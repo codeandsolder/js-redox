@@ -675,6 +675,76 @@ mod tests {
             None,
         ),
         (
+            "heap-value-mutated-arithmetic",
+            "let x=2;x=5;let r=x*3;emit('result',r);",
+            Some("x*3"),
+        ),
+        (
+            "heap-value-mutated-bitwise",
+            "let x=2;x=8;let r=~x;emit('result',r);",
+            Some("~x"),
+        ),
+        (
+            "heap-value-object-type",
+            "let a=[];let r=typeof a;emit('result',r);",
+            Some("typeof a"),
+        ),
+        (
+            "heap-value-callable-type",
+            "let f=function(){};let r=typeof f;emit('result',r);",
+            Some("typeof f"),
+        ),
+        (
+            "heap-value-object-truth",
+            "let a=[];let r=!a;emit('result',r);",
+            Some("!a"),
+        ),
+        (
+            "heap-value-logical",
+            "let x=1;x=0;let r=x&&emit('dead-logical',choice);emit('result',r);",
+            Some("dead-logical"),
+        ),
+        (
+            "heap-value-conditional",
+            "let x=0;x=1;let r=x?7:emit('dead-conditional',choice);emit('result',r);",
+            Some("dead-conditional"),
+        ),
+        (
+            "heap-value-sequence",
+            "let x=1;x=2;let r=(x,x+5);emit('result',r);",
+            Some("x+5"),
+        ),
+        (
+            "heap-value-declarative-delete",
+            "let x=1;let r=delete x;emit('result',r);emit('still',x);",
+            Some("delete x"),
+        ),
+        (
+            "heap-value-local-call",
+            "function twice(x){return x*2;}let a=1;a=4;let r=twice(a);emit('result',r);",
+            Some("twice(a)"),
+        ),
+        (
+            "heap-value-varying-repeated",
+            "let a=0,results=[];for(let i=0;i<2;i++){let r=a+1;results[i]=r;a++;}emit('results',results);",
+            None,
+        ),
+        (
+            "heap-value-abrupt-repeated",
+            "let a={x:{y:7}},caught=0;for(let i=0;i<2;i++){try{typeof a.x.y;}catch(e){caught++;}a.x=null;}emit('caught',caught);",
+            None,
+        ),
+        (
+            "heap-value-tdz-typeof",
+            "try{let r=typeof x;let x=1;emit('result',r);}catch(e){emit('caught',e.name);}",
+            None,
+        ),
+        (
+            "heap-value-effectful-typeof",
+            "let n=0,a={get x(){n++;return 7}};let r=typeof a.x;emit('count',n);emit('result',r);",
+            None,
+        ),
+        (
             "heap-chain-real-delete",
             "let a={x:{y:7}};emit('result',delete a?.x?.y);emit('still',a.x.y);",
             None,
