@@ -1400,18 +1400,13 @@ impl Decoder {
     }
 }
 
-pub struct DecoderCallRewrite {
-    pub(super) text: String,
-    pub(super) stop: bool,
-}
-
-pub fn decoder_call_rewrite(
+fn decoder_call_rewrite(
     source: &str,
     scoping: &Scoping,
     facts: &BindingFacts,
     decoders: &HashMap<SymbolId, Decoder>,
     call: &CallExpression<'_>,
-) -> Option<DecoderCallRewrite> {
+) -> Option<String> {
     if call.optional
         || !(1..=2).contains(&call.arguments.len())
         || call.arguments.iter().any(Argument::is_spread)
@@ -1437,17 +1432,12 @@ pub fn decoder_call_rewrite(
     let primitive_number =
         |expression: &Expression<'_>| eval(expression).map(|value| value.number());
     if let Some(raw) = argument.as_expression().and_then(primitive_number) {
-        return literal_decoder_rewrite(&decoder.value_for_call(raw, key.as_deref())?);
+        return decoder
+            .value_for_call(raw, key.as_deref())?
+            .render_expression();
     }
     conditional_decoder_rewrite(source, argument, |expression| {
         decoder.value_for_call(primitive_number(expression)?, key.as_deref())
-    })
-}
-
-fn literal_decoder_rewrite(value: &Value) -> Option<DecoderCallRewrite> {
-    Some(DecoderCallRewrite {
-        text: value.render_expression()?,
-        stop: false,
     })
 }
 
@@ -1455,7 +1445,7 @@ fn conditional_decoder_rewrite(
     source: &str,
     argument: &Argument<'_>,
     value: impl Fn(&Expression<'_>) -> Option<Value>,
-) -> Option<DecoderCallRewrite> {
+) -> Option<String> {
     let Expression::ConditionalExpression(conditional) =
         argument.as_expression()?.without_parentheses()
     else {
@@ -1464,10 +1454,7 @@ fn conditional_decoder_rewrite(
     let consequent = value(&conditional.consequent)?.render()?;
     let alternate = value(&conditional.alternate)?.render()?;
     let test = fragment(source, conditional.test.span());
-    Some(DecoderCallRewrite {
-        text: format!("(({test}) ? ({consequent}) : ({alternate}))"),
-        stop: true,
-    })
+    Some(format!("(({test}) ? ({consequent}) : ({alternate}))"))
 }
 
 struct DecoderOnlyCallCollector<'c> {
@@ -1505,7 +1492,7 @@ impl<'a> Visit<'a> for DecoderOnlyCallCollector<'_> {
         self.replacements.push(Replacement {
             start: call.span.start as usize,
             end: call.span.end as usize,
-            text: rewrite.text,
+            text: rewrite,
             kind: "string_array_decode",
             arithmetic_state_proof: None,
         });
@@ -1527,17 +1514,8 @@ pub fn static_decoder_pass(
     let facts = BindingFacts::analyze(program, scoping);
     let analysis = analyze_decoders(source, program, scoping, &facts, reference_spans, budget)?;
     let decoder_count = analysis.decoder_count;
-    let mut collector = DecoderOnlyCallCollector {
-        source,
-        scoping,
-        facts: &facts,
-        decoders: &analysis.decoders,
-        protected_spans: &analysis.protected_spans,
-        replacements: analysis.replacements,
-    };
-    collector.visit_program(program);
     Ok(StaticDecoderPass {
-        replacements: collector.replacements,
+        replacements: analysis.replacements,
         decoder_count,
     })
 }
@@ -1603,7 +1581,7 @@ impl DirectTableDecoder {
             .transform_value(self.values.get(index)?.clone()?, None)
     }
 
-    fn rewrite(&self, source: &str, call: &CallExpression<'_>) -> Option<DecoderCallRewrite> {
+    fn rewrite(&self, source: &str, call: &CallExpression<'_>) -> Option<String> {
         if call.optional
             || !(1..=2).contains(&call.arguments.len())
             || call.arguments.iter().any(Argument::is_spread)
@@ -1616,7 +1594,7 @@ impl DirectTableDecoder {
         }
         let argument = call.arguments.first()?;
         if let Some(value) = self.value(argument.as_expression()?) {
-            return literal_decoder_rewrite(&value);
+            return value.render_expression();
         }
         conditional_decoder_rewrite(source, argument, |expression| self.value(expression))
     }
@@ -1695,10 +1673,7 @@ struct DirectTableCallCollector<'c> {
 }
 
 impl DirectTableCallCollector<'_> {
-    fn rewrite(
-        &self,
-        call: &CallExpression<'_>,
-    ) -> Result<Option<DecoderCallRewrite>, BudgetExceeded> {
+    fn rewrite(&self, call: &CallExpression<'_>) -> Result<Option<String>, BudgetExceeded> {
         let Expression::Identifier(callee) = call.callee.without_parentheses() else {
             return Ok(None);
         };
@@ -1740,7 +1715,7 @@ impl<'a> Visit<'a> for DirectTableCallCollector<'_> {
             Ok(Some(rewrite)) => self.replacements.push(Replacement {
                 start: call.span.start as usize,
                 end: call.span.end as usize,
-                text: rewrite.text,
+                text: rewrite,
                 kind: "string_array_decode",
                 arithmetic_state_proof: None,
             }),
@@ -2953,7 +2928,6 @@ fn detect_decoders(
 }
 
 pub struct DecoderAnalysis {
-    pub(super) decoders: HashMap<SymbolId, Decoder>,
     pub(super) protected_spans: Vec<(usize, usize)>,
     pub(super) replacements: Vec<Replacement>,
     pub(super) removable_helpers: HashMap<SymbolId, Span>,
@@ -3023,8 +2997,20 @@ pub fn analyze_decoders(
         .map(|function| (function.symbol, function.span))
         .collect();
 
+    if !decoders.is_empty() {
+        let mut collector = DecoderOnlyCallCollector {
+            source,
+            scoping,
+            facts,
+            decoders: &decoders,
+            protected_spans: &protected_spans,
+            replacements,
+        };
+        collector.visit_program(program);
+        replacements = collector.replacements;
+    }
+
     Ok(DecoderAnalysis {
-        decoders,
         protected_spans,
         replacements,
         removable_helpers,
