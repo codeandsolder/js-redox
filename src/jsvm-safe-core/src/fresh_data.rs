@@ -216,11 +216,51 @@ impl<T> ReachingObservations<T> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    Member,
+    Comparison,
+    Computed,
+    Operand,
+}
+
+/// Evidence on all reached normal paths. Exact values are optional;
+/// neither exact nor partial normal results imply inert evaluation.
+pub struct ReachingResult {
+    kind: ResultKind,
+    pub facts: ResultFacts,
+    pub exact: Option<Value>,
+    pub inert: bool,
+}
+
+impl ReachingResult {
+    fn join(&mut self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        self.facts = self.facts.join(other.facts);
+        self.inert &= other.inert;
+        if !self
+            .exact
+            .as_ref()
+            .zip(other.exact.as_ref())
+            .is_some_and(|(left, right)| identical_primitive_value(left, right))
+        {
+            self.exact = None;
+        }
+        true
+    }
+
+    fn inert_value(&self, kind: ResultKind) -> Option<&Value> {
+        (self.inert && self.kind == kind)
+            .then_some(self.exact.as_ref())
+            .flatten()
+    }
+}
+
 #[derive(Default)]
 pub struct FreshDataReads {
-    members: ReachingObservations<Value>,
-    comparisons: ReachingObservations<Value>,
-    computed_values: ReachingObservations<Value>,
+    results: ReachingObservations<ReachingResult>,
     chain_prefixes: ReachingObservations<Span>,
     dispatches: ReachingObservations<dispatch::DispatchTrace>,
     loop_completions: ReachingObservations<Value>,
@@ -241,16 +281,21 @@ impl FreshDataReads {
     }
 
     pub(crate) fn get(&self, span: Span) -> Option<&Value> {
-        self.members.get(span)
+        self.normal_result(span)?.inert_value(ResultKind::Member)
     }
 
     pub(crate) fn comparison(&self, span: Span) -> Option<&Value> {
-        self.comparisons.get(span)
+        self.normal_result(span)?
+            .inert_value(ResultKind::Comparison)
     }
 
     /// Exact inert computed value, including whole chains but never their individual links.
     pub fn computed_value(&self, span: Span) -> Option<&Value> {
-        self.computed_values.get(span)
+        self.normal_result(span)?.inert_value(ResultKind::Computed)
+    }
+
+    pub fn normal_result(&self, span: Span) -> Option<&ReachingResult> {
+        self.results.get(span)
     }
 
     /// Prefix sufficient to reproduce every short-circuited evaluation.
@@ -309,11 +354,10 @@ impl FreshDataReads {
     }
 
     fn merge(&mut self, other: Self) {
-        self.members.merge(other.members, identical_primitive_value);
-        self.comparisons
-            .merge(other.comparisons, identical_primitive_value);
-        self.computed_values
-            .merge(other.computed_values, identical_primitive_value);
+        for (key, observation) in other.results.values {
+            self.results
+                .observe_join(key, observation, ReachingResult::join);
+        }
         for (key, observation) in other.chain_prefixes.values {
             self.chain_prefixes
                 .observe_join(key, observation, |left, right| {
@@ -332,11 +376,9 @@ impl FreshDataReads {
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         let count = self
-            .members
+            .results
             .values
             .capacity()
-            .saturating_add(self.comparisons.values.capacity())
-            .saturating_add(self.computed_values.values.capacity())
             .saturating_add(self.chain_prefixes.values.capacity())
             .saturating_add(self.dispatches.values.capacity())
             .saturating_add(self.loop_completions.values.capacity())
@@ -344,13 +386,7 @@ impl FreshDataReads {
         let Some(excluded) = std::mem::take(&mut self.gaps).normalize(count, budget)? else {
             return Ok(());
         };
-        self.members
-            .values
-            .retain(|&key, _| !excluded.contains(key));
-        self.comparisons
-            .values
-            .retain(|&key, _| !excluded.contains(key));
-        self.computed_values
+        self.results
             .values
             .retain(|&key, _| !excluded.contains(key));
         self.chain_prefixes
@@ -1609,14 +1645,13 @@ impl Analyzer<'_, '_> {
         // A reached expression that throws is not an absent observation.
         // It must invalidate an exact observation from another execution.
         let reachable = environment.reachable();
-        let member = expression.is_member_expression();
-        let comparison = matches!(expression, Expression::BinaryExpression(binary)
-            if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"));
-        // These expressions produce ordinary values. Publish the exact
-        // primitive result of any modeled operation, not just comparisons
-        // and optional chains. Keep reference-bearing member observations
-        // separate from their enclosing chain.
-        let computed = matches!(
+        let kind = if expression.is_member_expression() {
+            Some(ResultKind::Member)
+        } else if matches!(expression, Expression::BinaryExpression(binary)
+            if matches!(binary.operator.as_str(), "==" | "!=" | "===" | "!==" | "in"))
+        {
+            Some(ResultKind::Comparison)
+        } else if matches!(
             expression,
             Expression::UnaryExpression(_)
                 | Expression::BinaryExpression(_)
@@ -1625,34 +1660,52 @@ impl Analyzer<'_, '_> {
                 | Expression::SequenceExpression(_)
                 | Expression::CallExpression(_)
                 | Expression::ChainExpression(_)
-        );
-        if member || comparison || computed {
+        ) {
+            Some(ResultKind::Computed)
+        } else if matches!(
+            expression,
+            Expression::Identifier(_)
+                | Expression::ThisExpression(_)
+                | Expression::AssignmentExpression(_)
+                | Expression::UpdateExpression(_)
+        ) {
+            Some(ResultKind::Operand)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
             if self.heap_result(self.budget.consume(1)).is_none() {
                 return self.barrier(environment);
             }
-            let observation = if let Some(value) = evaluation
-                .primitive_value()
-                .filter(|_| reachable && evaluation.inert)
-            {
-                if !self.charge_values([value]) {
+            let observation = if let Some(fact) = evaluation.fact.as_ref().filter(|_| reachable) {
+                let exact = fact.primitive();
+                if let Some(value) = exact
+                    && !self.charge_values([value])
+                {
                     return self.barrier(environment);
                 }
-                Observation::Exact(value.clone())
+                let facts = fact.primitive_facts().unwrap_or_else(|| {
+                    // Modeled allocation identities are ordinary references,
+                    // never the host's exceptional HTMLDDA object.
+                    ResultFacts::with_truthiness(
+                        ResultTypes::OBJECT.union(ResultTypes::FUNCTION),
+                        true,
+                    )
+                });
+                Observation::Exact(ReachingResult {
+                    kind,
+                    facts,
+                    exact: exact.cloned(),
+                    inert: evaluation.inert,
+                })
             } else {
                 Observation::Unknown
             };
-            let observations = if member {
-                &mut self.reads.members
-            } else if comparison {
-                &mut self.reads.comparisons
-            } else {
-                &mut self.reads.computed_values
-            };
             let span = expression.span();
-            observations.observe(
+            self.reads.results.observe_join(
                 (span.start, span.end),
                 observation,
-                identical_primitive_value,
+                ReachingResult::join,
             );
         }
         if reachable {
@@ -2015,12 +2068,12 @@ mod tests {
             analyzer.visit_program(program);
             analyzer.failure.map_or(Ok(analyzer.reads), Err)
         })?;
-        let observations = if comparisons {
-            analysis.comparisons
+        let kind = if comparisons {
+            ResultKind::Comparison
         } else {
-            analysis.members
+            ResultKind::Member
         };
-        let mut facts = observations.values.into_iter().collect::<Vec<_>>();
+        let mut facts = analysis.results.values.into_iter().collect::<Vec<_>>();
         facts.sort_by_key(|(span, _)| *span);
         Ok(facts
             .into_iter()
@@ -2030,7 +2083,7 @@ mod tests {
                 };
                 Some((
                     source.get(start as usize..end as usize)?.to_owned(),
-                    value.render()?,
+                    value.inert_value(kind)?.render()?,
                 ))
             })
             .collect())

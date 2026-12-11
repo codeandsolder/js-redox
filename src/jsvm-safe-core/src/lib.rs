@@ -1292,7 +1292,11 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        if let Some(replacement) = effectful_constant::fold(it, self.source, self.comments) {
+        if let Some(replacement) =
+            effectful_constant::fold(it, self.source, self.comments, &|span| {
+                self.fresh_data.normal_result(span)
+            })
+        {
             self.push(it.span(), replacement, "effectful_constant_fold");
             return;
         }
@@ -1471,7 +1475,9 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
             self.push(it.span, replacement, "normalize_empty_if");
             return;
         }
-        if let Some(plan) = effectful_constant::condition_plan(&it.test) {
+        if let Some(plan) = effectful_constant::condition_plan_with_resolver(&it.test, &|span| {
+            self.fresh_data.normal_result(span)
+        }) {
             let (selected, discarded) = if plan.truthiness {
                 (Some(&it.consequent), it.alternate.as_ref())
             } else {
@@ -1633,7 +1639,10 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         // Preserve the demanded terminal value while lowering discarded
         // prefixes. The plan introduces no bindings or directives.
         if self.allow_effect_statements
-            && effectful_constant::fold(&it.expression, self.source, self.comments).is_none()
+            && effectful_constant::fold(&it.expression, self.source, self.comments, &|span| {
+                self.fresh_data.normal_result(span)
+            })
+            .is_none()
         {
             // A known-result effectful expression can eliminate enormous
             // dead RHS subtrees. Give it precedence over presentation-only
