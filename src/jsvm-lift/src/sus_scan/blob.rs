@@ -74,7 +74,7 @@ fn data_payload<'a>(value: &'a [u8], poller: &mut BudgetPoller) -> Option<&'a [u
     None
 }
 
-fn valid_base64(byte: u8) -> bool {
+const fn valid_base64(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'_' | b'-' | b'=')
 }
 

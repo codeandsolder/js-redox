@@ -5,9 +5,7 @@ use crate::{
     source_text::{SourceLineIndex, clip_chars},
 };
 use anyhow::{Context, Result, ensure};
-use jsvm_safe_core::{
-    eval_static_primitive, recover_browser_legacy_call_assignments, string_literal_value,
-};
+use jsvm_safe_core::{eval_static_primitive, recover_browser_legacy_call_assignments};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionExpression,
@@ -1470,7 +1468,7 @@ mod tests {
         let source = format!("sink({encoded:?});");
         let large_minimum = SusScanOptions {
             blob_min_len: 10_000,
-            ..options.clone()
+            ..options
         };
         let report = analyze_source(&source, path, &large_minimum)?;
         assert_eq!(kind_count(&report, "base64_blob"), 1);
