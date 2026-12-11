@@ -1403,6 +1403,102 @@ mod tests {
         crate::completion_runtime::verify_runtime_cases(&completion_cases()?)
     }
 
+    /// Compare observable completions, not the analyzer's internal value facts.
+    /// Mutable bindings force reaching-value proofs. Additional cases
+    /// evaluate expressions after effects and on multiple loop iterations.
+    #[test]
+    #[ignore = "requires Node; generated differential audit of primitive operators"]
+    fn node_confirms_reaching_primitive_operator_matrix() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let operands = [
+            "-0",
+            "0",
+            "1.5",
+            "2147483648",
+            "0/0",
+            "1/0",
+            "'0'",
+            "'x'",
+            "false",
+            "null",
+            "void 0",
+            "1n",
+        ];
+        let operators = [
+            "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "<", "<=", ">", ">=",
+            "==", "!=", "===", "!==", "&&", "||", "??",
+        ];
+        let mut cases = Vec::new();
+        let mut rewrites = 0;
+        let mut add_case =
+            |name: String, source: String| -> Result<(), Box<dyn std::error::Error>> {
+                let result = crate::deobfuscate_with_source_mode(
+                    &source,
+                    32,
+                    crate::SafeSourceMode::CommonJs,
+                    &WorkBudget::unlimited("reaching-primitive-matrix"),
+                )??;
+                assert!(
+                    result.outcome.is_fixed_point(),
+                    "{name}: analysis did not converge"
+                );
+                rewrites += result
+                    .transforms
+                    .get("reaching_heap_value")
+                    .copied()
+                    .unwrap_or_default();
+                cases.push(serde_json::json!([name, source, result.source]));
+                Ok(())
+            };
+        // One operator per operand pair, with mutable reaching inputs.
+        for left in operands {
+            for right in operands {
+                for operator in operators {
+                    add_case(
+                        format!("binary {left} {operator} {right}"),
+                        format!(
+                            "let a=3,b=4;a=({left});b=({right});emit('result',a {operator} b);"
+                        ),
+                    )?;
+                }
+            }
+        }
+        for operand in operands {
+            for operator in ["!", "~", "+", "-", "typeof", "void"] {
+                add_case(
+                    format!("unary {operator} {operand}"),
+                    format!("let a=7;a=({operand});emit('result',{operator} a);"),
+                )?;
+            }
+            for expression in [
+                "a+1", "a>>>1", "!a", "typeof a", "a??7", "a&&9", "a?1:2", "(a,a+3)",
+            ] {
+                add_case(
+                    format!("repeated {operand} {expression}"),
+                    format!(
+                        "let a=2;for(let i=0;i<2;i++){{try{{emit('result',{expression});}}catch(e){{emit('caught',e.name);}}a=({operand});}}"
+                    ),
+                )?;
+                add_case(
+                    format!("effectful {operand} {expression}"),
+                    format!(
+                        "let a=2;a=({operand});try{{emit('result',(emit('prefix',choice),{expression}));}}catch(e){{emit('caught',e.name);}}"
+                    ),
+                )?;
+            }
+        }
+        // Ensure this audit exercises actual reaching-value rewrites.
+        assert!(
+            rewrites > 0,
+            "matrix never exercised reaching-value recovery"
+        );
+        println!(
+            "{} generated cases; {rewrites} reaching-value rewrites",
+            cases.len()
+        );
+        crate::completion_runtime::verify_runtime_cases(&cases)
+    }
+
     fn rewritten(source: &str) -> Result<String, BudgetExceeded> {
         Ok(
             deobfuscate(source, 12, &WorkBudget::unlimited("effectful-constant"))?
