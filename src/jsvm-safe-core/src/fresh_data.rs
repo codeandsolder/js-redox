@@ -3967,6 +3967,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Node"]
+    fn widened_loop_speculation_preserves_runtime_control_and_effects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sources = [
+            "function f(xs){let i=0,x=7;while(true){switch(xs[i++]){case 0:{let a=[x*3];let q=a[0];emit('iter',q);continue;}}break;}return [x*3][0];}emit('result',f(choice?[0,0,1]:[1]));",
+            "function f(xs){let x=7;for(let i=0;;i++){switch(xs[i]){case 0:{let a=[x*3];let q=a[0];emit('iter',q);continue;}}break;}return [x*3][0];}emit('result',f(choice?[0,0,1]:[1]));",
+            "function f(xs){let i=0,x=7;do{try{if(xs[i++]){let a=[x*3];let q=a[0];emit('iter',q);continue;}break;}finally{emit('finally',i);}}while(true);return [x*3][0];}emit('result',f(choice?[1,1,0]:[0]));",
+            "function f(flag){flag=!!flag;let i=0,x=0;while(true){i++;x=7;try{if(flag||i===10)break;}finally{x=9;}}return [x][0];}emit('result',f(choice));",
+            "function f(xs){let callbacks=[];for(let i=0;;i++){if(xs[i]){callbacks.push(()=>i);continue;}break;}return callbacks.map(fn=>fn());}emit('result',f(choice?[1,1,0]:[0]));",
+            "function f(xs){let i=0,x=7;while(true){switch(xs[i++]){case emit('label',0):{let a=[x*3];let q=a[0];emit('iter',q);continue;}}break;}return [x*3][0];}emit('result',f(choice?[0,0,1]:[1]));",
+            "function f(xs){let i=0,x=7;try{while(true){if(xs[i++]){let a=[x*3];let q=a[0];emit('iter',q);continue;}break;}}catch(e){return [x][0];}return [x*3][0];}emit('result',f(choice?[1,0]:null));",
+            "function f(xs){let x=7;outer:for(let i=0;;i++){try{if(xs[i]){emit('iteration',i);continue outer;}break outer;}finally{emit('cleanup',x);}}return [x][0];}emit('result',f(choice?[1,1,0]:[0]));",
+        ];
+        let mut cases = Vec::new();
+        for source in sources {
+            let result = crate::deobfuscate_with_source_mode(
+                source,
+                16,
+                crate::SafeSourceMode::CommonJs,
+                &WorkBudget::new(
+                    "loop-progress-runtime",
+                    work_budget::BudgetLimits::work(5_000_000),
+                ),
+            )?
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+            cases.push(serde_json::json!(["loop-progress", source, result.source]));
+        }
+        crate::completion_runtime::verify_runtime_cases(&cases)
+    }
+
+    #[test]
     fn generator_resumption_paths_preserve_finalizer_agreement() -> Result<(), BudgetExceeded> {
         assert_intrinsic_failures(&[
             (
