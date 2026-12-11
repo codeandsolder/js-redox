@@ -314,7 +314,7 @@ impl Analyzer<'_, '_> {
             return Some(Flow::no_paths());
         }
         self.heap_result(self.budget.consume(1))?;
-        self.capture_expression_exceptions(environment, |analyzer, environment| {
+        self.capture_expression_transfers(environment, |analyzer, environment| {
             analyzer.evaluate_statement(statement, environment)
         })
     }

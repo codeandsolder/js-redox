@@ -9,18 +9,18 @@ use super::{
 use oxc_ast::ast::{BlockStatement, CatchClause, TryStatement};
 
 impl Analyzer<'_, '_> {
-    /// A statement or speculative attempt owns its expression exception
-    /// edges until it has established a usable completion. Nested statement
-    /// flows already own their edges. Abandoned speculation must not leak
-    /// exceptional heaps into a different attempt.
-    pub(super) fn capture_expression_exceptions(
+    /// A statement or speculative attempt owns the abrupt transfers from
+    /// its expressions until it establishes a usable completion. Nested
+    /// statement flows already own their edges. Abandoned speculation must
+    /// not leak pending return or throw heaps into a different attempt.
+    pub(super) fn capture_expression_transfers(
         &mut self,
         environment: &mut Environment,
         evaluate: impl FnOnce(&mut Self, &mut Environment) -> Option<Flow>,
     ) -> Option<Flow> {
-        let outer = std::mem::replace(&mut self.expression_exceptions, Flow::no_paths());
+        let outer = std::mem::replace(&mut self.expression_transfers, Flow::no_paths());
         let flow = evaluate(self, environment);
-        let exceptions = std::mem::replace(&mut self.expression_exceptions, outer);
+        let transfers = std::mem::replace(&mut self.expression_transfers, outer);
         let mut flow = flow?;
         if !environment.reachable() {
             flow.normal = None;
@@ -33,22 +33,43 @@ impl Analyzer<'_, '_> {
             flow.abrupt
                 .retain(|kind, _| matches!(kind, Transfer::Break(_) | Transfer::Continue(_)));
         } else {
-            self.heap_result(flow.merge_abrupt(exceptions, self.budget))?;
+            self.heap_result(flow.merge_abrupt(transfers, self.budget))?;
         }
         Some(flow)
     }
 
-    pub(super) fn record_expression_throws(&mut self, paths: Vec<Path>) -> Option<()> {
+    pub(super) fn record_expression_transfers(
+        &mut self,
+        kind: Transfer,
+        paths: Vec<Path>,
+    ) -> Option<()> {
+        debug_assert!(matches!(kind, Transfer::Return | Transfer::Throw));
         if self.protected_depth == 0 {
-            if !paths.is_empty() {
+            if kind == Transfer::Throw && !paths.is_empty() {
                 self.note_exception();
             }
             return Some(());
         }
         let result = self
-            .expression_exceptions
-            .extend_abrupt(Transfer::Throw, paths, self.budget);
+            .expression_transfers
+            .extend_abrupt(kind, paths, self.budget);
         self.heap_result(result)
+    }
+
+    /// Generator resumption with ReturnCompletion bypasses catches but
+    /// executes finally and iterator cleanup. It is not a throw, and its
+    /// payload is supplied by the caller rather than the yield operand.
+    pub(super) fn possible_generator_return(&mut self, environment: &Environment) -> Option<()> {
+        if self.protected_depth == 0 || !environment.reachable() {
+            return Some(());
+        }
+        self.record_expression_transfers(
+            Transfer::Return,
+            vec![Path {
+                value: CompletionValue::value(None),
+                environment: environment.clone(),
+            }],
+        )
     }
 
     /// Record a possible throw at the actual evaluation prefix. Intrinsic
@@ -65,10 +86,13 @@ impl Analyzer<'_, '_> {
             self.note_exception();
             return Some(());
         }
-        self.record_expression_throws(vec![Path {
-            value: CompletionValue::value(None),
-            environment: environment.clone(),
-        }])
+        self.record_expression_transfers(
+            Transfer::Throw,
+            vec![Path {
+                value: CompletionValue::value(None),
+                environment: environment.clone(),
+            }],
+        )
     }
 
     /// A terminal completion escaping independent analysis needs no heap
@@ -130,7 +154,7 @@ impl Analyzer<'_, '_> {
     ) -> Option<Flow> {
         let before = self.exception_generation;
         self.protected_depth += 1;
-        let flow = self.capture_expression_exceptions(environment, evaluate);
+        let flow = self.capture_expression_transfers(environment, evaluate);
         self.protected_depth -= 1;
         let uncertain = self.exception_generation != before;
         // Explicit exceptional paths now represent this region's failures.

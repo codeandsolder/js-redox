@@ -305,7 +305,7 @@ impl Analyzer<'_, '_> {
         } else {
             None
         };
-        let flow = self.capture_expression_exceptions(environment, |analyzer, environment| {
+        let flow = self.capture_expression_transfers(environment, |analyzer, environment| {
             analyzer.bind_iteration_value(left, value, environment)?;
             if environment.reachable() {
                 analyzer.statement(body, environment)
@@ -588,7 +588,7 @@ impl Analyzer<'_, '_> {
         let scope = node.scope();
         let ticket = self.enter_instance(scope, environment);
         let disposes = scope.is_some_and(|scope| self.bindings.scope_may_dispose(scope));
-        let flow = self.capture_expression_exceptions(environment, |analyzer, environment| {
+        let flow = self.capture_expression_transfers(environment, |analyzer, environment| {
             match node {
                 Loop::For(statement) if dispatch => {
                     analyzer.simulate_dispatch(statement, environment)

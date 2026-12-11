@@ -700,8 +700,9 @@ impl Analyzer<'_, '_> {
     }
 
     /// Only target construction, default evaluation, and assignment/
-    /// binding can close on throw. Step failures have their own completion
-    /// and never run return. Once done, even those targets do not close.
+    /// binding can close on an abrupt completion. Step failures have their
+    /// own completion and never run return. Once done, even those targets
+    /// do not close. Generator return during a target's yield also closes.
     pub(super) fn iterator_prefix<T>(
         &mut self,
         iterator: &IteratorRecord,
@@ -712,24 +713,27 @@ impl Analyzer<'_, '_> {
             return evaluate(self, environment);
         }
         let mut result = None;
-        let mut pending = self.protected_region(environment, |analyzer, environment| {
+        let pending = self.protected_region(environment, |analyzer, environment| {
             result = evaluate(analyzer, environment);
             Some(Flow::empty())
         })?;
-        let throws = pending.abrupt.remove(&Transfer::Throw).unwrap_or_default();
         let mut closed = Flow::no_paths();
-        for path in throws {
-            match iterator {
-                IteratorRecord::Known(record) => {
-                    self.close_protocol_path(record, &Transfer::Throw, path, &mut closed)?;
+        for (kind, paths) in pending.abrupt {
+            for path in paths {
+                match iterator {
+                    IteratorRecord::Known(record) => {
+                        self.close_protocol_path(record, &kind, path, &mut closed)?;
+                    }
+                    IteratorRecord::Opaque => {
+                        self.opaque_close_path(&kind, path, &mut closed)?;
+                    }
+                    IteratorRecord::Done => unreachable!(),
                 }
-                IteratorRecord::Opaque => {
-                    self.opaque_close_path(&Transfer::Throw, path, &mut closed)?;
-                }
-                IteratorRecord::Done => unreachable!(),
             }
         }
-        self.record_expression_throws(closed.abrupt.remove(&Transfer::Throw).unwrap_or_default())?;
+        for (kind, paths) in closed.abrupt {
+            self.record_expression_transfers(kind, paths)?;
+        }
         result
     }
 

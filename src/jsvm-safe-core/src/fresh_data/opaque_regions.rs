@@ -4,26 +4,47 @@
 //! write in the region (including a declaration initializer).
 use super::{Analyzer, Environment, Evaluation};
 use crate::binding_facts::BindingFacts;
-use oxc_ast::ast::{BindingIdentifier, IdentifierReference};
-use oxc_ast_visit::Visit;
+use oxc_ast::ast::{
+    ArrowFunctionExpression, BindingIdentifier, Function, IdentifierReference, YieldExpression,
+};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
 use oxc_span::Span;
-use oxc_syntax::symbol::SymbolId;
+use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
 use std::{collections::HashSet, rc::Rc};
 
 #[derive(Default)]
 pub(super) struct RegionWrites {
     symbols: HashSet<SymbolId>,
     ambiguous_names: HashSet<String>,
+    can_suspend_generator: bool,
 }
 
 struct Inventory<'a> {
     scoping: &'a Scoping,
     bindings: &'a BindingFacts,
     writes: RegionWrites,
+    nested_functions: usize,
 }
 
 impl<'a> Visit<'a> for Inventory<'_> {
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        self.nested_functions += 1;
+        walk::walk_function(self, function, flags);
+        self.nested_functions -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, function: &ArrowFunctionExpression<'a>) {
+        self.nested_functions += 1;
+        walk::walk_arrow_function_expression(self, function);
+        self.nested_functions -= 1;
+    }
+
+    fn visit_yield_expression(&mut self, expression: &YieldExpression<'a>) {
+        self.writes.can_suspend_generator |= self.nested_functions == 0;
+        walk::walk_yield_expression(self, expression);
+    }
+
     fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
         if let Some(id) = identifier.reference_id.get() {
             if !self.scoping.get_reference(id).is_write() {
@@ -74,6 +95,7 @@ impl Analyzer<'_, '_> {
             scoping: self.scoping,
             bindings: self.bindings,
             writes: RegionWrites::default(),
+            nested_functions: 0,
         };
         visit(&mut inventory);
         let writes = Rc::new(inventory.writes);
@@ -115,7 +137,11 @@ impl Analyzer<'_, '_> {
         // Every possible evaluation prefix preserves these same cells,
         // including prefixes ending in an exception. All object edges and
         // potentially written cells have already been forgotten.
-        if self.heap_result(result).is_none() || self.possible_throw(environment).is_none() {
+        if self.heap_result(result).is_none()
+            || self.possible_throw(environment).is_none()
+            || (writes.can_suspend_generator
+                && self.possible_generator_return(environment).is_none())
+        {
             self.invalidate(environment);
         }
         Evaluation::default()

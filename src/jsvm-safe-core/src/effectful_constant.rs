@@ -917,6 +917,41 @@ mod tests {
             None,
         ),
         (
+            "generator-return-bypasses-catch",
+            "function* f(){let x=2;x=7;try{try{yield 1;x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();emit('first',g.next().value);if(choice)g.return(0);else g.next();",
+            None,
+        ),
+        (
+            "generator-throw-enters-catch",
+            "function* f(){let x=2;x=7;try{try{yield 1;x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();g.next();if(choice)g.throw(0);else g.return(0);",
+            None,
+        ),
+        (
+            "generator-suspension-private-cell",
+            "function* f(){let x=2;x=7;yield 1;return x*3;}let g=f();emit('first',g.next().value);emit('result',g.next().value);",
+            Some("x*3"),
+        ),
+        (
+            "generator-yield-operand-before-suspension",
+            "function* f(){let x=2;x=7;try{try{yield (x=9);}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();emit('first',g.next().value);if(choice)g.return(0);else g.next();",
+            Some("x*3"),
+        ),
+        (
+            "generator-return-through-opaque-loop",
+            "function* f(n){let x=2;x=7;try{try{while(n--){yield 1;}x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f(1);g.next();if(choice)g.return(0);else g.next();",
+            None,
+        ),
+        (
+            "generator-delegated-return",
+            "function* f(){let x=2;x=7;try{try{yield* [1,2];x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();g.next();if(choice)g.return(0);else{g.next();g.next();}",
+            None,
+        ),
+        (
+            "generator-return-closes-pattern-iterator",
+            "function* f(){let i={ [Symbol.iterator](){return this},next(){return {done:false,value:void 0}},return(){emit('close',1);return {}}};let [v=yield 7]=i;return v;}let g=f();emit('first',g.next().value);emit('result',(choice?g.return(9):g.next(8)).value);",
+            None,
+        ),
+        (
             "opaque-exception-private-prefix",
             "function f(){let x=2;x=7;try{JSON.parse('bad');x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
             Some("x*3"),
