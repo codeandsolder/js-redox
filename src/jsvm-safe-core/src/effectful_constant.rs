@@ -852,6 +852,101 @@ mod tests {
             None,
         ),
         (
+            "opaque-region-loop-private-cell",
+            "function f(n){let x=2;x=7;while(n--){emit('loop',n);}return x*3;}emit('result',f(choice?2:0));",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-shadowed-cell",
+            "function f(n){let x=2;x=7;while(n--){let x=9;emit('loop',x);}return x*3;}emit('result',f(choice?2:0));",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-exception-private-cell",
+            "function f(n){let x=2;x=7;try{while(n--){throw 1;}}catch(e){return x*3;}return 0;}emit('result',f(choice?1:0));",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-written-cell",
+            "function f(n){let x=2;x=7;while(n--){x=9;}return x*3;}emit('result',f(choice?2:0));",
+            None,
+        ),
+        (
+            "opaque-region-hoisted-reinitializer",
+            "function f(n){var x=2;x=7;while(n--){var x=9;}return x*3;}emit('result',f(choice?2:0));",
+            None,
+        ),
+        (
+            "opaque-region-destructuring-target",
+            "function f(n){let x=2;x=7;while(n--){({a:x}={a:9});}return x*3;}emit('result',f(choice?2:0));",
+            None,
+        ),
+        (
+            "opaque-region-iteration-target",
+            "function f(a){let x=2;x=7;for(x of a){}return x*3;}emit('result',f(choice?[9]:[]));",
+            None,
+        ),
+        (
+            "opaque-region-mapped-parameter",
+            "function f(x,n){x=7;while(n--){arguments[0]=9;}return x*3;}emit('result',f(2,choice?1:0));",
+            None,
+        ),
+        (
+            "opaque-region-template-substitution",
+            "function f(){let x=2;x=7;String.raw`a${x=9}`;return x*3;}emit('result',f());",
+            None,
+        ),
+        (
+            "opaque-region-tagged-template",
+            "function f(){let x=2;x=7;String.raw`a`;return x*3;}emit('result',f());",
+            Some("x*3"),
+        ),
+        (
+            "opaque-region-class-static-write",
+            "function f(){let x=2;x=7;class C{static{x=9;}}return x*3;}emit('result',f());",
+            None,
+        ),
+        (
+            "opaque-region-catch-var-alias",
+            "function f(n){try{throw 7;}catch(x){while(n--){var x=9;}return x*3;}}emit('result',f(choice?1:0));",
+            None,
+        ),
+        (
+            "generator-return-bypasses-catch",
+            "function* f(){let x=2;x=7;try{try{yield 1;x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();emit('first',g.next().value);if(choice)g.return(0);else g.next();",
+            None,
+        ),
+        (
+            "generator-throw-enters-catch",
+            "function* f(){let x=2;x=7;try{try{yield 1;x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();g.next();if(choice)g.throw(0);else g.return(0);",
+            None,
+        ),
+        (
+            "generator-suspension-private-cell",
+            "function* f(){let x=2;x=7;yield 1;return x*3;}let g=f();emit('first',g.next().value);emit('result',g.next().value);",
+            Some("x*3"),
+        ),
+        (
+            "generator-yield-operand-before-suspension",
+            "function* f(){let x=2;x=7;try{try{yield (x=9);}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();emit('first',g.next().value);if(choice)g.return(0);else g.next();",
+            Some("x*3"),
+        ),
+        (
+            "generator-return-through-opaque-loop",
+            "function* f(n){let x=2;x=7;try{try{while(n--){yield 1;}x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f(1);g.next();if(choice)g.return(0);else g.next();",
+            None,
+        ),
+        (
+            "generator-delegated-return",
+            "function* f(){let x=2;x=7;try{try{yield* [1,2];x=9;}catch(e){x=9;}}finally{emit('finally',x*3);}}let g=f();g.next();if(choice)g.return(0);else{g.next();g.next();}",
+            None,
+        ),
+        (
+            "generator-return-closes-pattern-iterator",
+            "function* f(){let i={ [Symbol.iterator](){return this},next(){return {done:false,value:void 0}},return(){emit('close',1);return {}}};let [v=yield 7]=i;return v;}let g=f();emit('first',g.next().value);emit('result',(choice?g.return(9):g.next(8)).value);",
+            None,
+        ),
+        (
             "opaque-exception-private-prefix",
             "function f(){let x=2;x=7;try{JSON.parse('bad');x=9;}catch(e){let r=x*3;emit('result',r);}}f();",
             Some("x*3"),

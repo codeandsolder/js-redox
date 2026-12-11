@@ -1040,7 +1040,10 @@ impl<'ast> Analyzer<'_, 'ast> {
             for path in &mut summary.throws {
                 path.environment.leave_activation(environment);
             }
-            if self.record_expression_throws(summary.throws).is_none() {
+            if self
+                .record_expression_transfers(super::flow::Transfer::Throw, summary.throws)
+                .is_none()
+            {
                 self.invalidate(environment);
                 return None;
             }

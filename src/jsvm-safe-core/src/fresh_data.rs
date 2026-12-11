@@ -39,6 +39,7 @@ mod flow;
 mod heap;
 mod iterators;
 mod loops;
+mod opaque_regions;
 mod origins;
 mod parameters;
 mod patterns;
@@ -460,6 +461,7 @@ struct Analyzer<'c, 'ast> {
     strict_execution: Option<bool>,
     execution_owner: Option<ScopeId>,
     opaque_binding_owners: HashMap<SymbolId, Option<ScopeId>>,
+    opaque_region_writes: HashMap<Span, std::rc::Rc<opaque_regions::RegionWrites>>,
     activation_depth: usize,
     activation_fuel: usize,
     reads: FreshDataReads,
@@ -472,7 +474,7 @@ struct Analyzer<'c, 'ast> {
     opaque_generation: u64,
     exception_generation: u64,
     protected_depth: usize,
-    expression_exceptions: flow::Flow,
+    expression_transfers: flow::Flow,
     repeated_depth: usize,
 }
 
@@ -494,6 +496,7 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             strict_execution: None,
             execution_owner: None,
             opaque_binding_owners: HashMap::new(),
+            opaque_region_writes: HashMap::new(),
             activation_depth: 0,
             activation_fuel: 0,
             reads: FreshDataReads::default(),
@@ -506,7 +509,7 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             opaque_generation: 0,
             exception_generation: 0,
             protected_depth: 0,
-            expression_exceptions: flow::Flow::no_paths(),
+            expression_transfers: flow::Flow::no_paths(),
             repeated_depth: 0,
         })
     }
@@ -1920,6 +1923,24 @@ impl Analyzer<'_, '_> {
             Expression::ObjectExpression(object) => self.object_expression(object, environment),
             Expression::CallExpression(call) => self.local_call(call, environment),
             Expression::ChainExpression(chain) => self.chain_expression(chain, environment).0,
+            Expression::AwaitExpression(await_expression) => {
+                self.expression(&await_expression.argument, environment);
+                // Thenable resolution and async resumption can execute
+                // external code, but the operand has already run.
+                self.opaque_effect(environment)
+            }
+            Expression::YieldExpression(yield_expression) => {
+                if let Some(argument) = &yield_expression.argument {
+                    self.expression(argument, environment);
+                }
+                // During suspension or delegation, unknown code can run.
+                // Resume may supply a normal value, throw, or return.
+                let result = self.opaque_effect(environment);
+                if self.possible_generator_return(environment).is_none() {
+                    return self.barrier(environment);
+                }
+                result
+            }
             Expression::NewExpression(call) => {
                 let callee = self.expression(&call.callee, environment);
                 let nonconstructor =
@@ -1942,10 +1963,7 @@ impl Analyzer<'_, '_> {
                 self.allocate_callable(function.scope_id.get(), environment)
             }
             _ => eval(expression).map_or_else(
-                || {
-                    self.unobserved(expression.span());
-                    self.barrier(environment)
-                },
+                || self.opaque_expression_effect(expression, environment),
                 |value| Evaluation::primitive(value, true),
             ),
         }
@@ -3664,6 +3682,102 @@ mod tests {
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         Ok(())
+    }
+
+    #[test]
+    fn opaque_source_regions_preserve_only_unwritten_private_cells() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            (
+                "function f(n){let x=2;x=7;while(n--){unknown();}let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){let x=9;unknown(x);}let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;try{while(n--){unknown();}}catch(e){let r=[x*3];return r[0];}}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){x=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){var x=2;x=7;while(n--){var x=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){({a:x}=unknown());}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;for(x of n){}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){unknown(()=>{x=9});}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;while(n--){eval('x=9');}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(x,n){x=7;while(n--){arguments[0]=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;with(n){x=9;}let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;unknownTag`value`;let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function f(n){let x=2;x=7;unknownTag`value ${x=9}`;let r=[x*3];return r[0];}",
+                &[],
+            ),
+            (
+                "function f(n){let x=2;x=7;class C {static {x=9;}}let r=[x*3];return r[0];}",
+                &[],
+            ),
+        ])
+    }
+
+    #[test]
+    fn generator_resumption_paths_preserve_finalizer_agreement() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            (
+                "function* f(){let x=2;x=7;yield 1;let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "function* f(){let x=2;x=7;try{try{yield 1;x=9;}catch(e){x=9;}}finally{let r=[x*3];r[0];}}",
+                &[],
+            ),
+            (
+                "function* f(){let x=2;x=7;try{try{yield (x=9);}catch(e){x=9;}}finally{let r=[x*3];r[0];}}",
+                &[("r[0]", "27")],
+            ),
+            (
+                "function* f(n){let x=2;x=7;try{try{while(n--){yield 1;}x=9;}catch(e){x=9;}}finally{let r=[x*3];r[0];}}",
+                &[],
+            ),
+            (
+                "function* f(){let x=2;x=7;try{try{yield* [1,2];x=9;}catch(e){x=9;}}finally{let r=[x*3];r[0];}}",
+                &[],
+            ),
+            (
+                "async function f(){let x=2;x=7;await unknown();let r=[x*3];return r[0];}",
+                &[("r[0]", "21")],
+            ),
+            (
+                "async function f(){let x=2;x=7;await (x=9);let r=[x*3];return r[0];}",
+                &[("r[0]", "27")],
+            ),
+        ])
     }
 
     #[test]
