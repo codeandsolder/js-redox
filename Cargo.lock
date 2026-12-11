@@ -919,16 +919,16 @@ dependencies = [
  "html-escape",
  "jsvm-safe-core",
  "mime_guess",
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_ast_visit 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
  "oxc_cfg",
  "oxc_codegen",
- "oxc_diagnostics 0.162.0",
- "oxc_parser 0.162.0",
+ "oxc_diagnostics",
+ "oxc_parser",
  "oxc_semantic",
- "oxc_span 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_span",
+ "oxc_syntax",
  "rayon",
  "regex",
  "rolldown_redox",
@@ -951,16 +951,16 @@ name = "jsvm-safe-core"
 version = "0.1.0"
 dependencies = [
  "base64",
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_ast_visit 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
  "oxc_compat",
- "oxc_ecmascript 0.162.0",
- "oxc_parser 0.162.0",
- "oxc_regular_expression 0.162.0",
+ "oxc_ecmascript",
+ "oxc_parser",
+ "oxc_regular_expression",
  "oxc_semantic",
- "oxc_span 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_span",
+ "oxc_syntax",
  "regex",
  "rolldown_redox",
  "serde_json",
@@ -974,13 +974,13 @@ name = "knitsail-ast-site-probe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_ast_visit 0.162.0",
- "oxc_parser 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
  "oxc_semantic",
- "oxc_span 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_span",
+ "oxc_syntax",
  "serde",
  "serde_json",
 ]
@@ -1191,41 +1191,13 @@ dependencies = [
 
 [[package]]
 name = "oxc_allocator"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "allocator-api2",
- "hashbrown",
- "oxc_data_structures 0.161.0",
- "rustc-hash",
-]
-
-[[package]]
-name = "oxc_allocator"
 version = "0.162.0"
 source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2dbf119b32bb36e8e23f74#9d60c3be9e9523585a2dbf119b32bb36e8e23f74"
 dependencies = [
  "allocator-api2",
  "hashbrown",
- "oxc_data_structures 0.162.0",
+ "oxc_data_structures",
  "rustc-hash",
-]
-
-[[package]]
-name = "oxc_ast"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "bitflags",
- "oxc_allocator 0.161.0",
- "oxc_ast_macros 0.161.0",
- "oxc_data_structures 0.161.0",
- "oxc_diagnostics 0.161.0",
- "oxc_estree 0.161.0",
- "oxc_regular_expression 0.161.0",
- "oxc_span 0.161.0",
- "oxc_str 0.161.0",
- "oxc_syntax 0.161.0",
 ]
 
 [[package]]
@@ -1234,26 +1206,15 @@ version = "0.162.0"
 source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2dbf119b32bb36e8e23f74#9d60c3be9e9523585a2dbf119b32bb36e8e23f74"
 dependencies = [
  "bitflags",
- "oxc_allocator 0.162.0",
- "oxc_ast_macros 0.162.0",
- "oxc_data_structures 0.162.0",
- "oxc_diagnostics 0.162.0",
- "oxc_estree 0.162.0",
- "oxc_regular_expression 0.162.0",
- "oxc_span 0.162.0",
- "oxc_str 0.162.0",
- "oxc_syntax 0.162.0",
-]
-
-[[package]]
-name = "oxc_ast_macros"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "phf",
- "proc-macro2",
- "quote",
- "syn",
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_estree",
+ "oxc_regular_expression",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
 ]
 
 [[package]]
@@ -1269,24 +1230,13 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_visit"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "oxc_allocator 0.161.0",
- "oxc_ast 0.161.0",
- "oxc_span 0.161.0",
- "oxc_syntax 0.161.0",
-]
-
-[[package]]
-name = "oxc_ast_visit"
 version = "0.162.0"
 source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2dbf119b32bb36e8e23f74#9d60c3be9e9523585a2dbf119b32bb36e8e23f74"
 dependencies = [
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_span 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_span",
+ "oxc_syntax",
 ]
 
 [[package]]
@@ -1297,7 +1247,7 @@ dependencies = [
  "bitflags",
  "itertools",
  "oxc_index",
- "oxc_syntax 0.162.0",
+ "oxc_syntax",
  "petgraph",
  "rustc-hash",
 ]
@@ -1309,16 +1259,16 @@ source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2db
 dependencies = [
  "bitflags",
  "cow-utils",
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_data_structures 0.162.0",
- "oxc_ecmascript 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_data_structures",
+ "oxc_ecmascript",
  "oxc_index",
  "oxc_semantic",
  "oxc_sourcemap",
- "oxc_span 0.162.0",
- "oxc_str 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
  "rustc-hash",
  "smallvec",
 ]
@@ -1330,37 +1280,15 @@ source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2db
 dependencies = [
  "cow-utils",
  "oxc-browserslist",
- "oxc_syntax 0.162.0",
+ "oxc_syntax",
  "rustc-hash",
  "serde",
 ]
 
 [[package]]
 name = "oxc_data_structures"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-
-[[package]]
-name = "oxc_data_structures"
 version = "0.162.0"
 source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2dbf119b32bb36e8e23f74#9d60c3be9e9523585a2dbf119b32bb36e8e23f74"
-
-[[package]]
-name = "oxc_diagnostics"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "bytecount",
- "cow-utils",
- "itoa",
- "memchr",
- "oxc_span 0.161.0",
- "percent-encoding",
- "smallvec",
- "textwrap",
- "unicode-segmentation",
- "unicode-width",
-]
 
 [[package]]
 name = "oxc_diagnostics"
@@ -1371,30 +1299,12 @@ dependencies = [
  "cow-utils",
  "itoa",
  "memchr",
- "oxc_span 0.162.0",
+ "oxc_span",
  "percent-encoding",
  "smallvec",
  "textwrap",
  "unicode-segmentation",
  "unicode-width",
-]
-
-[[package]]
-name = "oxc_ecmascript"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "itoa",
- "memchr",
- "num-bigint",
- "num-traits",
- "oxc_ast 0.161.0",
- "oxc_ast_visit 0.161.0",
- "oxc_data_structures 0.161.0",
- "oxc_span 0.161.0",
- "oxc_str 0.161.0",
- "oxc_syntax 0.161.0",
- "zmij_ecma",
 ]
 
 [[package]]
@@ -1406,22 +1316,17 @@ dependencies = [
  "memchr",
  "num-bigint",
  "num-traits",
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_ast_visit 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
  "oxc_compat",
- "oxc_data_structures 0.162.0",
- "oxc_regular_expression 0.162.0",
- "oxc_span 0.162.0",
- "oxc_str 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_data_structures",
+ "oxc_regular_expression",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
  "zmij_ecma",
 ]
-
-[[package]]
-name = "oxc_estree"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
 
 [[package]]
 name = "oxc_estree"
@@ -1440,30 +1345,6 @@ dependencies = [
 
 [[package]]
 name = "oxc_parser"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "bitflags",
- "cow-utils",
- "memchr",
- "num-bigint",
- "num-traits",
- "oxc_allocator 0.161.0",
- "oxc_ast 0.161.0",
- "oxc_data_structures 0.161.0",
- "oxc_diagnostics 0.161.0",
- "oxc_ecmascript 0.161.0",
- "oxc_regular_expression 0.161.0",
- "oxc_span 0.161.0",
- "oxc_str 0.161.0",
- "oxc_syntax 0.161.0",
- "rustc-hash",
- "seq-macro",
- "simdutf8",
-]
-
-[[package]]
-name = "oxc_parser"
 version = "0.162.0"
 source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2dbf119b32bb36e8e23f74#9d60c3be9e9523585a2dbf119b32bb36e8e23f74"
 dependencies = [
@@ -1472,35 +1353,18 @@ dependencies = [
  "memchr",
  "num-bigint",
  "num-traits",
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_data_structures 0.162.0",
- "oxc_diagnostics 0.162.0",
- "oxc_ecmascript 0.162.0",
- "oxc_regular_expression 0.162.0",
- "oxc_span 0.162.0",
- "oxc_str 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_ecmascript",
+ "oxc_regular_expression",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
  "rustc-hash",
  "seq-macro",
  "simdutf8",
-]
-
-[[package]]
-name = "oxc_regular_expression"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "bitflags",
- "oxc_allocator 0.161.0",
- "oxc_ast_macros 0.161.0",
- "oxc_data_structures 0.161.0",
- "oxc_diagnostics 0.161.0",
- "oxc_span 0.161.0",
- "oxc_str 0.161.0",
- "phf",
- "rustc-hash",
- "unicode-id-start",
 ]
 
 [[package]]
@@ -1509,12 +1373,12 @@ version = "0.162.0"
 source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2dbf119b32bb36e8e23f74#9d60c3be9e9523585a2dbf119b32bb36e8e23f74"
 dependencies = [
  "bitflags",
- "oxc_allocator 0.162.0",
- "oxc_ast_macros 0.162.0",
- "oxc_data_structures 0.162.0",
- "oxc_diagnostics 0.162.0",
- "oxc_span 0.162.0",
- "oxc_str 0.162.0",
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_span",
+ "oxc_str",
  "phf",
  "rustc-hash",
  "unicode-id-start",
@@ -1527,17 +1391,17 @@ source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2db
 dependencies = [
  "itertools",
  "memchr",
- "oxc_allocator 0.162.0",
- "oxc_ast 0.162.0",
- "oxc_ast_visit 0.162.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
  "oxc_cfg",
- "oxc_data_structures 0.162.0",
- "oxc_diagnostics 0.162.0",
- "oxc_ecmascript 0.162.0",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_ecmascript",
  "oxc_index",
- "oxc_span 0.162.0",
- "oxc_str 0.162.0",
- "oxc_syntax 0.162.0",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
  "rustc-hash",
  "self_cell",
  "smallvec",
@@ -1557,35 +1421,12 @@ dependencies = [
 
 [[package]]
 name = "oxc_span"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "oxc_allocator 0.161.0",
- "oxc_ast_macros 0.161.0",
- "oxc_estree 0.161.0",
-]
-
-[[package]]
-name = "oxc_span"
 version = "0.162.0"
 source = "git+https://github.com/codeandsolder/oxc.git?rev=9d60c3be9e9523585a2dbf119b32bb36e8e23f74#9d60c3be9e9523585a2dbf119b32bb36e8e23f74"
 dependencies = [
- "oxc_allocator 0.162.0",
- "oxc_ast_macros 0.162.0",
- "oxc_estree 0.162.0",
-]
-
-[[package]]
-name = "oxc_str"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "compact_str",
- "hashbrown",
- "memchr",
- "oxc_allocator 0.161.0",
- "oxc_estree 0.161.0",
- "oxc_span 0.161.0",
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_estree",
 ]
 
 [[package]]
@@ -1596,28 +1437,9 @@ dependencies = [
  "compact_str",
  "hashbrown",
  "memchr",
- "oxc_allocator 0.162.0",
- "oxc_estree 0.162.0",
- "oxc_span 0.162.0",
-]
-
-[[package]]
-name = "oxc_syntax"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-dependencies = [
- "bitflags",
- "cow-utils",
- "nonmax",
- "oxc_allocator 0.161.0",
- "oxc_ast_macros 0.161.0",
- "oxc_estree 0.161.0",
- "oxc_index",
- "oxc_span 0.161.0",
- "oxc_str 0.161.0",
- "phf",
- "unicode-id-start",
- "zmij_ecma",
+ "oxc_allocator",
+ "oxc_estree",
+ "oxc_span",
 ]
 
 [[package]]
@@ -1628,12 +1450,12 @@ dependencies = [
  "bitflags",
  "cow-utils",
  "nonmax",
- "oxc_allocator 0.162.0",
- "oxc_ast_macros 0.162.0",
- "oxc_estree 0.162.0",
+ "oxc_allocator",
+ "oxc_ast_macros",
+ "oxc_estree",
  "oxc_index",
- "oxc_span 0.162.0",
- "oxc_str 0.162.0",
+ "oxc_span",
+ "oxc_str",
  "phf",
  "unicode-id-start",
  "zmij_ecma",
@@ -1824,15 +1646,15 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rolldown_redox"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=75916cb3425dc179233cd984f8f59fef4a1f4c10#75916cb3425dc179233cd984f8f59fef4a1f4c10"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=5e4c2b4b221dc4a6605f1e4c767ca669ffa779aa#5e4c2b4b221dc4a6605f1e4c767ca669ffa779aa"
 dependencies = [
  "memchr",
- "oxc_allocator 0.161.0",
- "oxc_ast 0.161.0",
- "oxc_parser 0.161.0",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
  "oxc_sourcemap",
- "oxc_span 0.161.0",
- "oxc_syntax 0.161.0",
+ "oxc_span",
+ "oxc_syntax",
  "self_cell",
 ]
 
@@ -2050,7 +1872,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "string_wizard"
 version = "1.2.12-redox.1"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=75916cb3425dc179233cd984f8f59fef4a1f4c10#75916cb3425dc179233cd984f8f59fef4a1f4c10"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=5e4c2b4b221dc4a6605f1e4c767ca669ffa779aa#5e4c2b4b221dc4a6605f1e4c767ca669ffa779aa"
 dependencies = [
  "memchr",
  "regex",
@@ -2687,23 +2509,3 @@ name = "zmij_ecma"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "458b3e7a977f14499066b6bdb63d69da30ce337d6c160f077e6c575c82a44db9"
-
-[[patch.unused]]
-name = "oxc_cfg"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-
-[[patch.unused]]
-name = "oxc_codegen"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-
-[[patch.unused]]
-name = "oxc_compat"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
-
-[[patch.unused]]
-name = "oxc_semantic"
-version = "0.161.0"
-source = "git+https://github.com/codeandsolder/oxc.git?rev=aca494fb23097bfdb843a49a943e0f500fa33a99#aca494fb23097bfdb843a49a943e0f500fa33a99"
