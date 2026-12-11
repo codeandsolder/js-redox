@@ -6049,6 +6049,84 @@ fn decoder_rotation_requires_complete_structural_effect_proof() {
 }
 
 #[test]
+fn decoder_rotation_resolves_provider_only_invocations_and_literal_targets() {
+    let literal_loop = CHECKSUM_LOOP.replace("checksum===target", "22===checksum");
+    let single = format!("(function(provider){{{CHECKSUM_SETUP}{literal_loop}}})(p)");
+    let comparison = literal_loop.replace("22===checksum", "checksum==22");
+    let alternate = format!("(function(provider){{{CHECKSUM_SETUP}{comparison}}})((p))");
+    let extras = format!("(function(provider,unused){{{CHECKSUM_SETUP}{literal_loop}}})(p,99)");
+    let missing = format!("(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p)");
+    for (source, expected) in [
+        (format!("{CHECKSUM_PREFIX}{single};sink(d(0),d(1));"), 1),
+        (format!("{CHECKSUM_PREFIX}{alternate};sink(d(0),d(1));"), 1),
+        (format!("{CHECKSUM_PREFIX}{extras};sink(d(0),d(1));"), 1),
+        (
+            format!("{CHECKSUM_PREFIX}sink(d(0));{single};sink(d(0));"),
+            0,
+        ),
+        (format!("{CHECKSUM_PREFIX}if(flag){single};sink(d(0));"), 0),
+        (format!("{CHECKSUM_PREFIX}flag&&{single};sink(d(0));"), 0),
+        (format!("{CHECKSUM_PREFIX}{missing};sink(d(0));"), 0),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{};sink(d(0));",
+                single.replace("22===checksum", "23===checksum")
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{};sink(d(0));",
+                single.replace(
+                    "table.push(table.shift());",
+                    "table.push(table.shift());observe(table);"
+                )
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{};sink(d(0));",
+                extras.replace("(p,99)", "(p,sideEffect())")
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{CHECKSUM_PREFIX}{single};(function(provider){{observe(provider());}})(p);sink(d(0));"
+            ),
+            0,
+        ),
+    ] {
+        let result = recover_static_decoders(&source, 8)
+            .unwrap_or_else(|| unreachable!("valid rotation fixture: {source}"));
+        assert_eq!(
+            result
+                .transforms
+                .get("remove_decoder_rotation_iife")
+                .copied()
+                .unwrap_or_default(),
+            expected,
+            "{source}: {}",
+            result.source
+        );
+        if expected == 1 {
+            assert!(
+                result.source.contains("sink(\"22\",\"33\")"),
+                "{}",
+                result.source
+            );
+        } else {
+            assert!(
+                !result.transforms.contains_key("string_array_decode"),
+                "{source}: {}",
+                result.source
+            );
+        }
+    }
+}
+
+#[test]
 fn decoder_rotation_uses_exact_checksum_coercion_and_all_decoder_calls() {
     let prefix = CHECKSUM_PREFIX;
     let setup = CHECKSUM_SETUP;
