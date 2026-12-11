@@ -47,6 +47,7 @@ mod predicates;
 mod scope_instances;
 mod sequences;
 mod statements;
+mod switches;
 mod value_ops;
 use cells::CellId;
 use heap::{
@@ -3683,6 +3684,60 @@ mod tests {
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         Ok(())
+    }
+
+    #[test]
+    fn switch_search_and_fallthrough_preserve_reaching_values() -> Result<(), BudgetExceeded> {
+        assert_intrinsic_failures(&[
+            (
+                "function f(x){switch(x){case 7:let a=[x*3];return a[0];default:return 0;}}",
+                &[("a[0]", "21")],
+            ),
+            (
+                "function f(x){let y;switch(x){case 1:y=7;break;default:y=7;}let a=[y*3];return a[0];}",
+                &[("a[0]", "21")],
+            ),
+            (
+                "function f(x){let y=9;switch(x){case 1:y=7;break;}let a=[y*3];return a[0];}",
+                &[],
+            ),
+            (
+                "function f(x){let y=7;switch(x){case 1:y=9;case 2:let a=[y*3];return a[0];}}",
+                &[],
+            ),
+            (
+                "function f(x){let y=7;switch(x){default:y=9;case 2:let a=[y*3];return a[0];}}",
+                &[],
+            ),
+            (
+                "function f(x){let y=0;switch(x){default:let a=[y*3];return a[0];case (y=7,2):return 0;}}",
+                &[("a[0]", "21")],
+            ),
+            (
+                "function f(x){switch(x){case (x=9,7):let a=[x*3];return a[0];default:return 0;}}",
+                &[("a[0]", "27")],
+            ),
+            (
+                "function f(x){switch(7){case x:let a=[x*3];return a[0];default:return 0;}}",
+                &[("a[0]", "21")],
+            ),
+            (
+                "function f(x){let y=0;switch(!x){case true:y=7;break;case false:y=7;break;default:y=9;}let a=[y*3];return a[0];}",
+                &[("a[0]", "21")],
+            ),
+            (
+                "function f(x){let y=0;try{switch(x){case 1:y=7;break;case (y=9,null.x):break;}}catch(e){let a=[y*3];return a[0];}}",
+                &[("a[0]", "27")],
+            ),
+            (
+                "function f(x){let y=7;switch(x){case 1:break;case (y=9,2):break;}let a=[y*3];return a[0];}",
+                &[],
+            ),
+            (
+                "function f(x){let y=0;outer:switch(x){case 1:y=7;break outer;default:y=7;}let a=[y*3];return a[0];}",
+                &[("a[0]", "21")],
+            ),
+        ])
     }
 
     #[test]
