@@ -56,7 +56,7 @@ impl Analyzer<'_, '_> {
         self.heap_result(result)
     }
 
-    /// Generator resumption with ReturnCompletion bypasses catches but
+    /// Generator resumption with `ReturnCompletion` bypasses catches but
     /// executes finally and iterator cleanup. It is not a throw, and its
     /// payload is supplied by the caller rather than the yield operand.
     pub(super) fn possible_generator_return(&mut self, environment: &Environment) -> Option<()> {
