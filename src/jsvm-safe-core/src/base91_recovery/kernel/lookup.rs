@@ -4,7 +4,11 @@
 //! *candidate* aliases, not reaching-value proofs. Keep this distinction
 //! in the evidence published by the decoder model.
 
-use super::{BindingIdentity, Constants, StatePlace, lexical_symbol, method};
+use super::{
+    BindingIdentity, Constants, EvidenceStrength, ResolvedPlace, StatePlace,
+    input::{InputLoop, InputMatch, LookupInput},
+    lexical_symbol, method,
+};
 use crate::{base91::Base91Alphabet, base91_recovery::owning_function_scope, string_literal_value};
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, CallExpression, Expression, IdentifierReference,
@@ -258,6 +262,31 @@ impl ReceiverAliases {
             .collect()
     }
 
+    pub(super) fn target_may_supply(
+        &self,
+        constants: &Constants<'_>,
+        target: &AssignmentTarget<'_>,
+        place: &ResolvedPlace,
+    ) -> bool {
+        let (BindingIdentity::Dynamic(scope, name), None) = place else {
+            return false;
+        };
+        let object = match target {
+            AssignmentTarget::ComputedMemberExpression(member) => &member.object,
+            AssignmentTarget::StaticMemberExpression(member) => &member.object,
+            _ => return false,
+        };
+        let Some(reference_scope) = root_reference(object)
+            .and_then(|identifier| identifier.reference_id.get())
+            .map(|reference| constants.scoping.get_reference(reference).scope_id())
+        else {
+            return false;
+        };
+        self.target_paths(constants, target)
+            .iter()
+            .any(|path| self.may_supply(constants, *scope, name, path, reference_scope))
+    }
+
     fn may_supply(
         &self,
         constants: &Constants<'_>,
@@ -285,34 +314,11 @@ impl ReceiverAliases {
     }
 }
 
-/// A direct assignment witness or a conditional with-receiver candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LookupEvidence {
-    AssignedDigit,
-    ConditionalReceiverAlias,
-}
-
-impl LookupEvidence {
-    #[must_use = "Use the evidence name when reporting the lookup association"]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::AssignedDigit => "assigned_lookup_digit",
-            Self::ConditionalReceiverAlias => "conditional_lookup_receiver_alias",
-        }
-    }
-
-    pub(super) const fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::AssignedDigit, Self::AssignedDigit) => Self::AssignedDigit,
-            _ => Self::ConditionalReceiverAlias,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupMatch {
-    pub lookup: LookupEvidence,
+    pub lookup: EvidenceStrength,
     pub alphabet: String,
+    pub(super) input: InputMatch,
 }
 
 #[derive(Default)]
@@ -444,6 +450,7 @@ struct LookupAssignment {
     place: Option<StatePlace>,
     qualified: Option<(MemberPath, ScopeId)>,
     receiver: Option<ReceiverOrigin>,
+    input: Option<LookupInput>,
 }
 
 #[derive(Default)]
@@ -479,6 +486,9 @@ impl LookupAssignments {
                 }),
                 qualified: None,
                 receiver: receiver(constants, aliases, call),
+                input: call.arguments.first().and_then(|argument| {
+                    LookupInput::from_expression(constants, argument.as_expression()?)
+                }),
             });
         }
     }
@@ -496,6 +506,9 @@ impl LookupAssignments {
                 place: constants.target(&assignment.left),
                 qualified: target_path(constants, &assignment.left),
                 receiver: receiver(constants, aliases, call),
+                input: call.arguments.first().and_then(|argument| {
+                    LookupInput::from_expression(constants, argument.as_expression()?)
+                }),
             });
         }
     }
@@ -505,7 +518,8 @@ impl LookupAssignments {
         constants: &Constants<'_>,
         aliases: &ReceiverAliases,
         alphabets: &AlphabetAssignments,
-        digit: &(BindingIdentity, Option<String>),
+        digit: &ResolvedPlace,
+        input_loop: &InputLoop<'_, '_>,
     ) -> Option<LookupMatch> {
         let mut evidence: Option<LookupMatch> = None;
         for assignment in &self.assignments {
@@ -519,7 +533,7 @@ impl LookupAssignments {
                 .as_ref()
                 == Some(digit)
             {
-                LookupEvidence::AssignedDigit
+                EvidenceStrength::Direct
             } else if let (BindingIdentity::Dynamic(scope, name), None) = digit
                 && assignment
                     .qualified
@@ -528,18 +542,23 @@ impl LookupAssignments {
                         aliases.may_supply(constants, *scope, name, path, *reference_scope)
                     })
             {
-                LookupEvidence::ConditionalReceiverAlias
+                EvidenceStrength::Conditional
             } else {
                 continue;
             };
             let alphabet = alphabets.alphabet(assignment.receiver.as_ref()?)?;
+            let input = input_loop.evidence(constants, aliases, assignment.input.as_ref()?)?;
             if let Some(previous) = &mut evidence {
-                if previous.alphabet != alphabet {
+                if previous.alphabet != alphabet || previous.input != input {
                     return None;
                 }
                 previous.lookup = previous.lookup.combine(lookup);
             } else {
-                evidence = Some(LookupMatch { lookup, alphabet });
+                evidence = Some(LookupMatch {
+                    lookup,
+                    alphabet,
+                    input,
+                });
             }
         }
         evidence

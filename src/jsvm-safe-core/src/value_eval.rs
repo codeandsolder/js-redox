@@ -10,8 +10,9 @@
 mod literal_class;
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, BinaryExpression, Expression, IdentifierReference, LogicalExpression,
-    ObjectPropertyKind, PropertyKey, StringLiteral, TemplateElement, UnaryExpression,
+    ArrayExpressionElement, BinaryExpression, ChainElement, ChainExpression, Expression,
+    IdentifierReference, LogicalExpression, ObjectPropertyKind, PropertyKey, StringLiteral,
+    TemplateElement, UnaryExpression,
 };
 use oxc_ecmascript::{StringToNumber, ToInt32, ToUint32};
 use oxc_syntax::number::ToJsString;
@@ -230,6 +231,55 @@ pub fn render_value_array(values: &[Value]) -> Option<String> {
     Some(format!("[{}]", rendered.join(", ")))
 }
 
+/// The first optional member/call in evaluation order. Only ungrouped
+/// contiguous member/call links belong to this chain. A nested `ChainExpression`
+/// is an ordinary operand, not a short-circuit signal for its parent.
+pub fn first_optional_operand<'a, 'e>(
+    chain: &'e ChainExpression<'a>,
+) -> Option<&'e Expression<'a>> {
+    let (mut operand, optional) = match &chain.expression {
+        ChainElement::CallExpression(call) => (&call.callee, call.optional),
+        element => {
+            let member = element.as_member_expression()?;
+            (member.object(), member.optional())
+        }
+    };
+    let mut first = optional.then_some(operand);
+    loop {
+        let (base, optional) = if let Some(member) = operand.as_member_expression() {
+            (member.object(), member.optional())
+        } else if let Expression::CallExpression(call) = operand {
+            (&call.callee, call.optional)
+        } else {
+            return first;
+        };
+        if optional {
+            first = Some(base);
+        }
+        operand = base;
+    }
+}
+
+fn inert_chain_short_circuits<'a, F>(chain: &ChainExpression<'a>, resolve: &F) -> bool
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    first_optional_operand(chain)
+        .and_then(|operand| inert_facts_with_resolver(operand, resolve))
+        .is_some_and(|facts| facts.nullish() == Some(true))
+}
+
+fn chain_short_circuits_with_resolver<'a, F>(chain: &ChainExpression<'a>, resolve: &F) -> bool
+where
+    F: Fn(&Expression<'a>) -> Option<Value>,
+{
+    first_optional_operand(chain).is_some_and(|operand| {
+        eval_with_resolver(operand, resolve)
+            .is_some_and(|value| matches!(value, Value::Null | Value::Undefined))
+            || inert_literal_facts(operand).is_some_and(|facts| facts.nullish() == Some(true))
+    })
+}
+
 #[must_use = "Use the returned value only for supported constant expressions"]
 pub fn eval(expr: &Expression<'_>) -> Option<Value> {
     eval_with_resolver(expr, &|_| None)
@@ -264,6 +314,9 @@ where
         Expression::UnaryExpression(v) => eval_unary_with_resolver(v, resolve),
         Expression::BinaryExpression(v) => eval_binary_with_resolver(v, resolve),
         Expression::LogicalExpression(v) => eval_logical_with_resolver(v, resolve),
+        Expression::ChainExpression(chain) => {
+            chain_short_circuits_with_resolver(chain, resolve).then_some(Value::Undefined)
+        }
         Expression::ConditionalExpression(v) => {
             let test = known_bool_with_resolver(&v.test, resolve)?;
             eval_with_resolver(if test { &v.consequent } else { &v.alternate }, resolve)
@@ -297,7 +350,7 @@ pub fn inert_literal_value(expr: &Expression<'_>) -> bool {
 /// Possible types of an expression on normal completion. The constructor
 /// refinement is useful to the independent inert-literal proof; membership
 /// in this domain alone never implies a reference was freshly allocated.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResultTypes(u16);
 
 impl ResultTypes {
@@ -340,12 +393,16 @@ impl ResultTypes {
         self.0 & !other.0 == 0
     }
 
-    const fn includes(self, other: Self) -> bool {
+    pub const fn includes(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 
     const fn without(self, excluded: Self) -> Self {
         Self(self.0 & !excluded.0)
+    }
+
+    pub const fn ordinary_primitive(self) -> bool {
+        self.subset_of(Self::ORDINARY_PRIMITIVE)
     }
 
     pub const fn typeof_name(self) -> Option<&'static str> {
@@ -447,7 +504,7 @@ impl ResultTypes {
 /// Normal-result type set and independent truthiness refinement. The
 /// inert-literal evaluator returns these facts only with an effect proof;
 /// other consumers must retain evaluation separately.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResultFacts {
     pub types: ResultTypes,
     pub truthiness: Option<bool>,
@@ -510,17 +567,73 @@ impl ResultFacts {
 
     /// Restrict the LHS result to the branch where the RHS is skipped.
     pub fn short_circuit_left(self, op: &str) -> Option<Self> {
-        let (excluded, truthiness) = match op {
-            "&&" => (ResultTypes::TRUTHY_ONLY, Some(false)),
-            "||" => (ResultTypes::FALSY_ONLY, Some(true)),
-            "??" => (ResultTypes::NULLISH, self.truthiness),
+        self.logical_branch(op, false)
+    }
+
+    /// Restrict the input to the path which does (or does not) evaluate
+    /// the right operand. Keep nullishness separate from truthiness.
+    pub fn logical_branch(self, op: &str, evaluate_right: bool) -> Option<Self> {
+        if let Some(decision) = logical_evaluates_right(op, self.truthiness, self.nullish()) {
+            return (decision == evaluate_right).then_some(self);
+        }
+        let (types, truthiness) = match op {
+            "&&" | "||" => {
+                let truthy = evaluate_right == (op == "&&");
+                let excluded = if truthy {
+                    ResultTypes::FALSY_ONLY
+                } else {
+                    ResultTypes::TRUTHY_ONLY
+                };
+                (self.types.without(excluded), Some(truthy))
+            }
+            "??" if evaluate_right => (self.types.intersection(ResultTypes::NULLISH), Some(false)),
+            "??" => (self.types.without(ResultTypes::NULLISH), self.truthiness),
             _ => return None,
         };
-        let types = self.types.without(excluded);
         (types.0 != 0).then_some(Self {
             types,
             truthiness: truthiness.or_else(|| types.truthiness()),
         })
+    }
+
+    /// Narrow a normal-result domain by a type test, preserving common
+    /// truthiness and rejecting an empty intersection.
+    pub fn restrict_types(self, types: ResultTypes, include: bool) -> Option<Self> {
+        let types = if include {
+            self.types.intersection(types)
+        } else {
+            self.types.without(types)
+        };
+        let excluded = match self.truthiness {
+            Some(true) => ResultTypes::FALSY_ONLY,
+            Some(false) => ResultTypes::TRUTHY_ONLY,
+            None => ResultTypes(0),
+        };
+        let types = types.without(excluded);
+        (types.0 != 0).then_some(Self {
+            types,
+            truthiness: self.truthiness.or_else(|| types.truthiness()),
+        })
+    }
+
+    /// The ordinary primitive alternatives selected by a `typeof` string.
+    /// `HTMLDDA` and object references are intentionally not included: callers
+    /// must establish the primitive domain before excluding those alternatives.
+    pub fn primitive_typeof(name: &str) -> Option<ResultTypes> {
+        Some(match name {
+            "number" => ResultTypes::NUMBER,
+            "string" => ResultTypes::STRING,
+            "boolean" => ResultTypes::BOOLEAN,
+            "undefined" => ResultTypes::UNDEFINED,
+            "object" => ResultTypes::NULL,
+            _ => return None,
+        })
+    }
+
+    /// Remove the undefined alternative for a default initializer's
+    /// bypass path. A singleton may become an exact value.
+    pub fn without_undefined(self) -> Option<Self> {
+        self.restrict_types(ResultTypes::UNDEFINED, false)
     }
 
     pub const fn nullish(self) -> Option<bool> {
@@ -529,7 +642,9 @@ impl ResultFacts {
         }
         if self.types.subset_of(ResultTypes::NULLISH) {
             Some(true)
-        } else if !self.types.includes(ResultTypes::NULLISH) {
+        } else if matches!(self.truthiness, Some(true))
+            || !self.types.includes(ResultTypes::NULLISH)
+        {
             Some(false)
         } else {
             None
@@ -671,23 +786,12 @@ where
                 ResultTypes::OBJECT,
             ))),
         Expression::ParenthesizedExpression(paren) => inert_evaluation(&paren.expression, resolve),
-        Expression::UnaryExpression(unary) => {
-            let facts = inert_evaluation(&unary.argument, resolve)?.facts;
-            match unary.operator.as_str() {
-                "!" => Some(InertResult::literal(ResultFacts {
-                    types: ResultTypes::BOOLEAN,
-                    truthiness: facts.truthiness.map(|value| !value),
-                })),
-                "void" => of_type(ResultTypes::UNDEFINED),
-                "typeof" => with_truthiness(ResultTypes::STRING, true),
-                "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
-                    of_type(ResultTypes::NUMBER)
-                }
-                _ => None,
-            }
-        }
+        Expression::UnaryExpression(unary) => inert_unary_facts(unary, resolve),
         Expression::BinaryExpression(binary) => binary_inert_facts(binary, resolve),
         Expression::LogicalExpression(logical) => logical_inert_facts(logical, resolve),
+        Expression::ChainExpression(chain) if inert_chain_short_circuits(chain, resolve) => {
+            of_type(ResultTypes::UNDEFINED)
+        }
         Expression::ConditionalExpression(conditional) => {
             let test = inert_evaluation(&conditional.test, resolve)?.facts;
             match test.truthiness {
@@ -706,6 +810,36 @@ where
         }
         _ => None,
     }
+}
+
+fn inert_unary_facts<'a, F>(unary: &UnaryExpression<'a>, resolve: &F) -> Option<InertResult>
+where
+    F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
+{
+    let facts = inert_evaluation(&unary.argument, resolve)?.facts;
+    let result = match unary.operator.as_str() {
+        "!" => ResultFacts {
+            types: ResultTypes::BOOLEAN,
+            truthiness: facts.truthiness.map(|value| !value),
+        },
+        "void" => ResultFacts::of_type(ResultTypes::UNDEFINED),
+        "delete"
+            if crate::trivial_loops::inherently_value(&unary.argument)
+                || matches!(
+                    unary.argument.without_parentheses(),
+                    Expression::ChainExpression(_)
+                ) =>
+        {
+            // Inert chain evaluation is admitted only after a proven short circuit.
+            ResultFacts::with_truthiness(ResultTypes::BOOLEAN, true)
+        }
+        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
+        "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
+            ResultFacts::of_type(ResultTypes::NUMBER)
+        }
+        _ => return None,
+    };
+    Some(InertResult::literal(result))
 }
 
 /// Equality of independently evaluated inert operands. Type disjointness
@@ -748,6 +882,24 @@ fn inert_equality(op: &str, left: InertResult, right: InertResult) -> Option<boo
     Some(equal != negated)
 }
 
+/// Result type of an ordinary primitive binary operation. Both operands
+/// have already been evaluated; these operators cannot call user code.
+pub fn ordinary_binary_result(
+    op: &str,
+    left: ResultTypes,
+    right: ResultTypes,
+) -> Option<ResultTypes> {
+    if !left.union(right).ordinary_primitive() {
+        return None;
+    }
+    Some(match op {
+        "+" => left.addition(right),
+        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" => ResultTypes::NUMBER,
+        "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" => ResultTypes::BOOLEAN,
+        _ => return None,
+    })
+}
+
 fn binary_inert_facts<'a, F>(binary: &BinaryExpression<'a>, resolve: &F) -> Option<InertResult>
 where
     F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
@@ -762,13 +914,8 @@ where
     }
     let left = left_facts.facts.types;
     let right = right_facts.facts.types;
-    let ordinary = left.union(right).subset_of(ResultTypes::ORDINARY_PRIMITIVE);
     let types = match binary.operator.as_str() {
         "===" | "!==" => ResultTypes::BOOLEAN,
-        "+" if ordinary => left.addition(right),
-        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" if ordinary => {
-            ResultTypes::NUMBER
-        }
         // Abstract equality between two primitives or two references
         // does not invoke object conversion. Nullish comparisons likewise
         // never call user code, even when the other operand is HTMLDDA.
@@ -780,8 +927,7 @@ where
         {
             ResultTypes::BOOLEAN
         }
-        "<" | "<=" | ">" | ">=" if ordinary => ResultTypes::BOOLEAN,
-        _ => return None,
+        operator => ordinary_binary_result(operator, left, right)?,
     };
     Some(InertResult::literal(ResultFacts::of_type(types)))
 }
@@ -901,6 +1047,19 @@ where
     F: Fn(&Expression<'a>) -> Option<Value>,
 {
     let op = v.operator.as_str();
+    if op == "delete" {
+        // DeleteBinding and DeleteProperty consume References, not values.
+        // A non-Reference operand always yields true after normal evaluation.
+        if matches!(v.argument.without_parentheses(),
+            Expression::ChainExpression(chain) if chain_short_circuits_with_resolver(chain, resolve))
+        {
+            return Some(Value::Bool(true));
+        }
+        return (crate::trivial_loops::inherently_value(&v.argument)
+            && (inert_literal_value(&v.argument)
+                || eval_with_resolver(&v.argument, resolve).is_some()))
+        .then_some(Value::Bool(true));
+    }
     if op == "!" {
         return known_bool_with_resolver(&v.argument, resolve).map(|x| Value::Bool(!x));
     }
@@ -1310,6 +1469,26 @@ mod tests {
             ("typeof ([], 2 ** 1.5)", Some(r#""number""#)),
             ("void (2 ** 1.5)", Some("void 0")),
             ("void (1n)", Some("void 0")),
+            ("delete (2 ** 1.5)", Some("true")),
+            ("delete (true ? {} : effect())", Some("true")),
+            ("delete (0, /x/)", Some("true")),
+            ("typeof (delete ({}))", Some(r#""boolean""#)),
+            ("delete (1n / 0n)", None),
+            ("delete (0, missing)", None),
+            ("delete (obj.x)", None),
+            ("delete (obj?.x)", None),
+            ("delete missing", None),
+            ("null?.[effect()].foo(effect())", Some("void 0")),
+            ("(void 0)?.(effect()).foo", Some("void 0")),
+            ("(2 ** 1.5 ? null : void 0)?.foo", Some("void 0")),
+            ("(null?.x)?.[effect()]", Some("void 0")),
+            ("delete null?.[effect()].foo", Some("true")),
+            ("delete (void 0)?.(effect())", Some("true")),
+            ("(null?.x).foo", None),
+            ("(null?.x)(effect())", None),
+            ("false?.[effect()]", None),
+            ("choice?.x", None),
+            ("delete (choice?.x)", None),
             ("void `value=${1n}`", Some("void 0")),
             ("void [2 ** 1.5]", Some("void 0")),
             ("!(/x/)", Some("false")),

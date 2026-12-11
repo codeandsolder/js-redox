@@ -8,7 +8,8 @@ use super::{
 };
 use crate::numeric::{exact_u32, js_number_from_u64};
 use crate::value_eval::{
-    Value, canonical_array_index_key, identical_primitive_value, strict_primitive_equal,
+    ResultFacts, ResultTypes, Value, canonical_array_index_key, identical_primitive_value,
+    strict_primitive_equal,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -29,6 +30,9 @@ pub(super) type Locations = Rc<[AllocationId]>;
 #[derive(Clone)]
 pub(super) enum Fact {
     Primitive(Value),
+    // Only ordinary primitives: never discard allocation edges to
+    // represent an imprecise reference as a scalar.
+    PartialPrimitive(ResultFacts),
     Objects(Locations),
 }
 
@@ -44,6 +48,7 @@ impl Fact {
                 identical_primitive_value(left, right)
             }
             (Self::Objects(left), Self::Objects(right)) => Rc::ptr_eq(left, right) || left == right,
+            (Self::PartialPrimitive(left), Self::PartialPrimitive(right)) => left == right,
             _ => false,
         })
     }
@@ -65,14 +70,14 @@ impl Fact {
     pub(super) const fn clone_weight(&self) -> usize {
         match self {
             Self::Primitive(value) => value_weight(value),
-            Self::Objects(_) => 1,
+            Self::Objects(_) | Self::PartialPrimitive(_) => 1,
         }
     }
 
     fn merge_weight(&self) -> usize {
         match self {
             Self::Objects(locations) => locations.len().saturating_add(1),
-            Self::Primitive(_) => self.clone_weight(),
+            Self::Primitive(_) | Self::PartialPrimitive(_) => self.clone_weight(),
         }
     }
 
@@ -90,8 +95,8 @@ impl Fact {
 
     fn join_proven(&self, other: &Self) -> Option<Self> {
         match (self, other) {
-            (Self::Primitive(a), Self::Primitive(b)) => {
-                identical_primitive_value(a, b).then(|| self.clone())
+            (Self::Primitive(a), Self::Primitive(b)) if identical_primitive_value(a, b) => {
+                Some(self.clone())
             }
             (Self::Objects(a), Self::Objects(b)) => {
                 if Rc::ptr_eq(a, b) || a == b {
@@ -115,18 +120,51 @@ impl Fact {
                 ids.extend(right);
                 Some(Self::Objects(ids.into()))
             }
-            _ => None,
+            _ => Some(Self::from_primitive_facts(
+                self.primitive_facts()?.join(other.primitive_facts()?),
+            )),
         }
     }
 
-    pub(super) const fn is_nullish(&self) -> bool {
-        matches!(self, Self::Primitive(Value::Null | Value::Undefined))
+    pub(super) fn from_primitive_facts(facts: ResultFacts) -> Self {
+        debug_assert!(facts.types.ordinary_primitive());
+        facts
+            .unique_value()
+            .map_or(Self::PartialPrimitive(facts), Self::Primitive)
     }
 
-    pub(super) fn truthy(&self) -> bool {
+    pub(super) fn primitive_facts(&self) -> Option<ResultFacts> {
         match self {
-            Self::Primitive(value) => value.truthy(),
-            Self::Objects(_) => true,
+            Self::Primitive(value) => Some(ResultFacts::exact(value)),
+            Self::PartialPrimitive(facts) => Some(*facts),
+            Self::Objects(_) => None,
+        }
+    }
+
+    pub(super) const fn is_primitive(&self) -> bool {
+        matches!(self, Self::Primitive(_) | Self::PartialPrimitive(_))
+    }
+
+    pub(super) fn nullish(&self) -> Option<bool> {
+        match self {
+            Self::Objects(_) => Some(false),
+            _ => self.primitive_facts()?.nullish(),
+        }
+    }
+
+    pub(super) fn is_nullish(&self) -> bool {
+        self.nullish() == Some(true)
+    }
+
+    pub(super) fn may_be_undefined(&self) -> bool {
+        self.primitive_facts()
+            .is_some_and(|facts| facts.types.includes(ResultTypes::UNDEFINED))
+    }
+
+    pub(super) fn truthy(&self) -> Option<bool> {
+        match self {
+            Self::Objects(_) => Some(true),
+            _ => self.primitive_facts()?.truthiness,
         }
     }
 
@@ -160,14 +198,18 @@ impl Fact {
                 }
                 Some(false)
             }
-            _ => Some(false),
+            (Self::Objects(_), _) | (_, Self::Objects(_)) => Some(false),
+            _ => self
+                .primitive_facts()
+                .zip(other.primitive_facts())
+                .and_then(|(left, right)| left.disjoint(right).then_some(false)),
         })
     }
 
     pub(super) const fn primitive(&self) -> Option<&Value> {
         match self {
             Self::Primitive(value) => Some(value),
-            Self::Objects(_) => None,
+            Self::Objects(_) | Self::PartialPrimitive(_) => None,
         }
     }
 }
@@ -1106,7 +1148,8 @@ impl OwnData {
         match value {
             Some(Fact::Primitive(Value::Null)) => self.prototype = Prototype::Null,
             Some(Fact::Objects(locations)) => self.prototype = Prototype::Objects(locations),
-            None => self.prototype = Prototype::Unknown,
+            Some(Fact::PartialPrimitive(facts)) if !facts.types.includes(ResultTypes::NULL) => {}
+            None | Some(Fact::PartialPrimitive(_)) => self.prototype = Prototype::Unknown,
             // The special colon form ignores non-object, non-null values.
             Some(Fact::Primitive(_)) => {}
         }
@@ -1558,17 +1601,10 @@ impl LookupValues {
                         union.extend(right.iter().copied());
                         *self = Self::Union(union);
                     }
-                } else if let (Fact::Primitive(left), Fact::Primitive(right)) = (&*previous, value)
-                {
-                    charge(
-                        budget,
-                        value_weight(left).saturating_add(value_weight(right)),
-                    )?;
-                    if !identical_primitive_value(left, right) {
-                        *self = Self::Unknown;
-                    }
                 } else {
-                    *self = Self::Unknown;
+                    *self = previous
+                        .join(value, budget)?
+                        .map_or(Self::Unknown, Self::Single);
                 }
             }
             Self::Union(union) => {
@@ -1779,6 +1815,10 @@ impl MethodCandidateBuilder {
                 self.candidates.missing = true;
             }
             Some(Fact::Primitive(_)) => self.candidates.invalid = true,
+            Some(Fact::PartialPrimitive(facts)) => {
+                self.candidates.missing |= facts.nullish() != Some(false);
+                self.candidates.invalid |= facts.nullish() != Some(true);
+            }
             Some(Fact::Objects(ids)) => {
                 charge(budget, ids.len())?;
                 for &id in ids.iter() {
@@ -2037,10 +2077,72 @@ impl Environment {
         self.bindings.same_state(&other.bindings, budget)
     }
 
+    /// Repeated loop bodies can leave unreachable lexical instances and
+    /// allocations in otherwise identical heaps. Collection is deliberately
+    /// amortized (and can be suspended while a caller holds temporaries),
+    /// so raw map equality alone cannot detect an abstract stall.
+    ///
+    /// Compare the reachable graph without mutating either continuation.
+    /// Pre-loop identities include suspended caller references and pending
+    /// expression temporaries. Birth history itself does not represent a
+    /// live value; it remains untouched for subsequent actual path joins.
+    pub(super) fn same_live_loop_state(
+        &self,
+        other: &Self,
+        roots: &[InstanceId],
+        entry: AllocationId,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        // A changing induction or state cell is usually enough to decide
+        // inequality, without tracing an entire live object graph.
+        charge(budget, roots.len())?;
+        for &id in roots {
+            if !self.bindings.same_instance(&other.bindings, id, budget)? {
+                return Ok(false);
+            }
+        }
+        let floor = entry.max(self.collection_floor).max(other.collection_floor);
+        let left = self.trace_reachable(roots.iter().copied(), floor, None, budget)?;
+        let right = other.trace_reachable(roots.iter().copied(), floor, None, budget)?;
+        charge(
+            budget,
+            left.marked
+                .capacity()
+                .saturating_add(left.marked_instances.capacity()),
+        )?;
+        if left.marked != right.marked || left.marked_instances != right.marked_instances {
+            return Ok(false);
+        }
+        for id in left.marked {
+            match (self.allocations.get(&id), other.allocations.get(&id)) {
+                (Some(a), Some(b)) if Rc::ptr_eq(a, b) => {}
+                (None, None) => {}
+                _ => return Ok(false),
+            }
+        }
+        for id in left.marked_instances {
+            if !self.bindings.same_instance(&other.bindings, id, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn clear(&mut self) {
         self.bindings.clear();
         clear_shared(&mut self.allocations);
         self.collection_threshold = MIN_COLLECTION_SIZE;
+    }
+
+    pub(super) fn opaque_effect(
+        &mut self,
+        keep: impl FnMut(CellId) -> Result<bool, BudgetExceeded>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        self.bindings.retain_primitives(keep, budget)?;
+        clear_shared(&mut self.allocations);
+        self.collection_threshold = MIN_COLLECTION_SIZE;
+        Ok(())
     }
 
     /// An opaque exception can occur anywhere in the protected evaluation.
@@ -2094,7 +2196,7 @@ impl Environment {
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
         match fact {
-            Some(Fact::Primitive(_)) => Ok(true),
+            Some(Fact::Primitive(_) | Fact::PartialPrimitive(_)) => Ok(true),
             Some(Fact::Objects(locations)) => {
                 Ok(self.reference_type(locations, budget)? == Some("object"))
             }
@@ -2398,33 +2500,26 @@ impl Environment {
         let left_origins = self.origins.as_ref();
         let right_origins = other.origins.as_ref();
         let absent = |id, origins: Option<&IdentityOrigins>, trace: Option<&Reachability<'_>>| {
-            trace.is_some_and(|trace| {
+            if trace.is_some_and(|trace| {
                 projection.is_some_and(|projection| id >= projection.entry)
                     && !trace.marked.contains(&id)
                     && !trace.marked_instances.contains(&id)
-            }) || first_new.map_or_else(
-                || origins.is_some_and(|history| !history.may_exist(id)),
-                |floor| id >= floor,
-            )
+            }) {
+                return Ok(true);
+            }
+            if let Some(floor) = first_new {
+                return Ok(id >= floor);
+            }
+            if let Some(history) = origins {
+                return Ok(!history.may_exist(id, budget)?);
+            }
+            Ok(false)
         };
         let absent_left = |id| absent(id, left_origins, projection.map(|p| p.left));
         let absent_right = |id| absent(id, right_origins, projection.map(|p| p.right));
-        if first_new.is_none() {
-            charge(
-                budget,
-                self.allocations
-                    .len()
-                    .saturating_add(self.bindings.len())
-                    .saturating_mul(right_origins.map_or(1, IdentityOrigins::search_cost))
-                    .saturating_add(
-                        other
-                            .allocations
-                            .len()
-                            .saturating_add(other.bindings.len())
-                            .saturating_mul(left_origins.map_or(1, IdentityOrigins::search_cost)),
-                    ),
-            )?;
-        }
+        // Shared entries require no birth-history query. Check membership
+        // only for genuinely absent identities, charging each visited radix
+        // node instead of precharging all entries in both maps.
         self.bindings
             .join(&other.bindings, absent_left, absent_right, budget)?;
         if !Rc::ptr_eq(&self.allocations, &other.allocations) {
@@ -2442,7 +2537,13 @@ impl Environment {
                     return true;
                 }
                 let Some(right) = other.allocations.get(id) else {
-                    return absent_right(*id);
+                    return match absent_right(*id) {
+                        Ok(keep) => keep,
+                        Err(error) => {
+                            failure = Err(error);
+                            true
+                        }
+                    };
                 };
                 if !Rc::ptr_eq(data, right) {
                     failure = (|| {
@@ -2456,8 +2557,10 @@ impl Environment {
             });
             failure?;
             for (&id, data) in other.allocations.iter() {
-                if absent_left(id) {
-                    allocations.entry(id).or_insert_with(|| Rc::clone(data));
+                if let std::collections::hash_map::Entry::Vacant(entry) = allocations.entry(id)
+                    && absent_left(id)?
+                {
+                    entry.insert(Rc::clone(data));
                 }
             }
         }
@@ -2520,6 +2623,10 @@ impl Environment {
                 }
                 Ok(Some(properties))
             }
+            Fact::PartialPrimitive(facts) if !facts.types.includes(ResultTypes::STRING) => {
+                Ok(Some(Properties::default()))
+            }
+            Fact::PartialPrimitive(_) => Ok(None),
         }
     }
 
@@ -2758,7 +2865,7 @@ impl Environment {
             Fact::Primitive(Value::String(text)) => {
                 read_string_own(text, key, budget)?.try_map(|fact| Ok(ReadPlan::Value(fact)))
             }
-            Fact::Primitive(_) => Ok(Access::Opaque),
+            Fact::Primitive(_) | Fact::PartialPrimitive(_) => Ok(Access::Opaque),
         }
     }
 
@@ -3418,6 +3525,17 @@ mod tests {
         Ok(())
     }
 
+    fn assert_partial_normal(access: Access<Option<Fact>>, expected: ResultFacts) {
+        let Access::Normal(Some(fact)) = access else {
+            unreachable!("expected a proved ordinary data read");
+        };
+        assert!(
+            fact.primitive().is_none(),
+            "read incorrectly claims an exact value"
+        );
+        assert_eq!(fact.primitive_facts(), Some(expected));
+    }
+
     #[test]
     fn rejected_sloppy_writes_keep_unmodified_normal_heaps_and_mapped_cells()
     -> Result<(), BudgetExceeded> {
@@ -3464,11 +3582,11 @@ mod tests {
         assert!(mixed.may_skip);
         assert_eq!(&*mixed.locations, &[1]);
         assert!(heap.apply_write(&mixed, "callee", Some(&value), &budget)?);
-        assert!(heap.get(cell(0)).is_none());
-        assert!(matches!(
-            heap.read(&Rc::from([1]), "callee", &budget)?,
-            Access::Normal(None)
-        ));
+        let expected = ResultFacts::with_truthiness(ResultTypes::NUMBER, true);
+        let binding = heap.get(cell(0)).unwrap_or_else(|| unreachable!());
+        assert!(binding.primitive().is_none());
+        assert_eq!(binding.primitive_facts(), Some(expected));
+        assert_partial_normal(heap.read(&Rc::from([1]), "callee", &budget)?, expected);
         Ok(())
     }
 
@@ -3513,10 +3631,10 @@ mod tests {
         };
         assert_eq!(plan.result, None);
         assert!(sloppy.apply_delete(&plan, "length", &budget)?);
-        assert!(matches!(
+        assert_partial_normal(
             sloppy.read(&Rc::from([1]), "length", &budget)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::of_type(ResultTypes::NUMBER.union(ResultTypes::UNDEFINED)),
+        );
 
         let Access::NormalOrThrow(plan) =
             heap.plan_delete(&mixed, "length", Some(true), &budget)?
@@ -3703,10 +3821,10 @@ mod tests {
         right.insert(cell(0), local.clone(), &budget)?;
         let mut escaped = left.clone();
         escaped.join_activation_exits(&right, Some(&alternative), Some(&local), 1, &budget)?;
-        assert!(matches!(
+        assert_partial_normal(
             escaped.read(&Rc::from([1]), "x", &budget)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::of_type(ResultTypes::NUMBER),
+        );
 
         // A known reference may outlive its invalidated descriptor.
         // Projection must mark it even when no data entry remains.
@@ -3845,10 +3963,10 @@ mod tests {
             Some(&Fact::Primitive(Value::Number(9.0))),
             &bounded
         )?);
-        assert!(matches!(
+        assert_partial_normal(
             heap.read(&locations, "x", &unlimited)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::with_truthiness(ResultTypes::STRING.union(ResultTypes::NUMBER), true),
+        );
         // An opaque path must still reject a write, even when earlier
         // paths have already established unknown ordinary data.
         let mut opaque = OwnData::new(AllocationKind::Ordinary);
@@ -4072,10 +4190,10 @@ mod tests {
             Some(&Fact::Primitive(Value::Number(9.0))),
             &bounded
         )?);
-        assert!(matches!(
+        assert_partial_normal(
             heap.read(&locations, "key0", &unlimited)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::with_truthiness(ResultTypes::NUMBER, true),
+        );
         Ok(())
     }
 
@@ -4164,10 +4282,10 @@ mod tests {
             Access::Normal(Some(Fact::Primitive(Value::Number(7.0))))
         ));
         heap.join(&changed, 1, &budget)?;
-        assert!(matches!(
+        assert_partial_normal(
             heap.read(locations, "x", &budget)?,
-            Access::Normal(None)
-        ));
+            ResultFacts::with_truthiness(ResultTypes::NUMBER, true),
+        );
 
         let mut invalidated = heap.clone();
         invalidated.clear();
@@ -4178,6 +4296,39 @@ mod tests {
         heap.join(&invalidated, 1, &budget)?;
         assert!(heap.get(symbol).is_none());
         assert!(heap.allocations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn loop_progress_ignores_only_unreachable_new_identities() -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("loop-progress");
+        let mut checkpoint = Environment::new();
+        checkpoint.insert(cell(0), Fact::Primitive(Value::Number(7.0)), &budget)?;
+        let mut caller_data = OwnData::new(AllocationKind::Ordinary);
+        caller_data.define_data("x".into(), Some(Fact::Primitive(Value::Undefined)));
+        let caller_object = checkpoint.allocate(1, caller_data, &budget)?;
+        let mut next = checkpoint.clone();
+        let retired = CellId::symbol(2, SymbolId::new(1));
+        next.insert(retired, Fact::Primitive(Value::Number(9.0)), &budget)?;
+        let local = next.allocate(3, OwnData::new(AllocationKind::Ordinary), &budget)?;
+        assert!(checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
+
+        // A pre-loop allocation may be held by the suspended caller even
+        // without a lexical alias in this activation.
+        let Fact::Objects(locations) = caller_object else {
+            unreachable!();
+        };
+        assert!(next.write_normal(&locations, "x", Some(&local), &budget)?);
+        assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
+
+        // Changes to a root or a reachable allocation are real progress.
+        let mut next = checkpoint.clone();
+        next.insert(cell(0), Fact::Primitive(Value::Number(8.0)), &budget)?;
+        assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
+        let mut next = checkpoint.clone();
+        let local = next.allocate(3, OwnData::new(AllocationKind::Ordinary), &budget)?;
+        next.insert(cell(1), local, &budget)?;
+        assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
         Ok(())
     }
 

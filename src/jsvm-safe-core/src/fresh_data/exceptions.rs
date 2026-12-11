@@ -25,31 +25,72 @@ impl Analyzer<'_, '_> {
         if !environment.reachable() {
             flow.normal = None;
         }
-        self.heap_result(flow.merge_abrupt(exceptions, self.budget))?;
+        if self.protected_depth == 0 {
+            // Escaping terminal completions from an independent statement
+            // list have no caller or cleanup to consume their values or
+            // heaps. Their missing normal continuation still stops the
+            // statement sequence. Keep all local jump paths.
+            flow.abrupt
+                .retain(|kind, _| matches!(kind, Transfer::Break(_) | Transfer::Continue(_)));
+        } else {
+            self.heap_result(flow.merge_abrupt(exceptions, self.budget))?;
+        }
         Some(flow)
     }
 
     pub(super) fn record_expression_throws(&mut self, paths: Vec<Path>) -> Option<()> {
+        if self.protected_depth == 0 {
+            if !paths.is_empty() {
+                self.note_exception();
+            }
+            return Some(());
+        }
         let result = self
             .expression_exceptions
             .extend_abrupt(Transfer::Throw, paths, self.budget);
         self.heap_result(result)
     }
 
-    /// Intrinsic error allocation does not invoke user code. Preserve the
-    /// exact reaching heap and leave the newly created error value opaque.
-    pub(super) fn intrinsic_throw_path(&mut self, environment: &Environment) -> Option<()> {
-        if environment.reachable() {
-            self.record_expression_throws(vec![Path {
-                value: CompletionValue::value(None),
-                environment: environment.clone(),
-            }])?;
+    /// Record a possible throw at the actual evaluation prefix. Intrinsic
+    /// failures preserve the reaching heap; opaque effects have already
+    /// discarded externally mutable facts. In both cases the thrown value
+    /// may be unknown. Do not retain snapshots without an actual consumer:
+    /// protected regions include activation summaries, iterator closing,
+    /// exception handlers and finalizers.
+    pub(super) fn possible_throw(&mut self, environment: &Environment) -> Option<()> {
+        if !environment.reachable() {
+            return Some(());
         }
-        Some(())
+        if self.protected_depth == 0 {
+            self.note_exception();
+            return Some(());
+        }
+        self.record_expression_throws(vec![Path {
+            value: CompletionValue::value(None),
+            environment: environment.clone(),
+        }])
+    }
+
+    /// A terminal completion escaping independent analysis needs no heap
+    /// snapshot. Evaluation and all observations have already happened.
+    /// Keep disjoint terminal values and heaps whenever cleanup or a
+    /// modeled invocation may consume them.
+    pub(super) fn terminal_flow(
+        &self,
+        kind: Transfer,
+        value: CompletionValue,
+        environment: &Environment,
+    ) -> Flow {
+        debug_assert!(matches!(kind, Transfer::Return | Transfer::Throw));
+        if self.protected_depth == 0 {
+            Flow::no_paths()
+        } else {
+            Flow::abrupt(kind, value, environment)
+        }
     }
 
     pub(super) fn intrinsic_throw(&mut self, environment: &mut Environment) -> Option<()> {
-        self.intrinsic_throw_path(environment)?;
+        self.possible_throw(environment)?;
         environment.terminate();
         Some(())
     }
@@ -71,7 +112,7 @@ impl Analyzer<'_, '_> {
         match access {
             super::Access::Normal(value) => Some(value),
             super::Access::NormalOrThrow(value) => {
-                self.intrinsic_throw_path(environment)?;
+                self.possible_throw(environment)?;
                 Some(value)
             }
             super::Access::Throw => {
@@ -88,7 +129,9 @@ impl Analyzer<'_, '_> {
         evaluate: impl FnOnce(&mut Self, &mut Environment) -> Option<Flow>,
     ) -> Option<Flow> {
         let before = self.exception_generation;
+        self.protected_depth += 1;
         let flow = self.capture_expression_exceptions(environment, evaluate);
+        self.protected_depth -= 1;
         let uncertain = self.exception_generation != before;
         // Explicit exceptional paths now represent this region's failures.
         self.exception_generation = before;

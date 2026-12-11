@@ -34,6 +34,13 @@ impl CellId {
         }
     }
 
+    pub(super) const fn symbol_id(self) -> Option<SymbolId> {
+        match self.binding {
+            Binding::Symbol(symbol) => Some(symbol),
+            Binding::This | Binding::Arguments => None,
+        }
+    }
+
     pub(super) const fn instance(self) -> InstanceId {
         self.instance
     }
@@ -137,24 +144,38 @@ impl CellStore {
             return Ok(false);
         }
         charge(budget, self.instances.capacity())?;
-        for (id, cells) in self.instances.iter() {
-            let Some(previous) = other.instances.get(id) else {
+        for &id in self.instances.keys() {
+            if !other.instances.contains_key(&id) || !self.same_instance(other, id, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn same_instance(
+        &self,
+        other: &Self,
+        id: InstanceId,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        let (left, right) = match (self.instances.get(&id), other.instances.get(&id)) {
+            (Some(left), Some(right)) => (left, right),
+            (Some(cells), None) | (None, Some(cells)) => return Ok(cells.is_empty()),
+            (None, None) => return Ok(true),
+        };
+        if Rc::ptr_eq(left, right) {
+            return Ok(true);
+        }
+        if left.len() != right.len() {
+            return Ok(false);
+        }
+        charge(budget, left.capacity())?;
+        for (key, value) in left.iter() {
+            let Some(old) = right.get(key) else {
                 return Ok(false);
             };
-            if Rc::ptr_eq(cells, previous) {
-                continue;
-            }
-            if cells.len() != previous.len() {
+            if !value.same_fact(old, budget)? {
                 return Ok(false);
-            }
-            charge(budget, cells.capacity())?;
-            for (key, value) in cells.iter() {
-                let Some(old) = previous.get(key) else {
-                    return Ok(false);
-                };
-                if !value.same_fact(old, budget)? {
-                    return Ok(false);
-                }
             }
         }
         Ok(true)
@@ -162,6 +183,45 @@ impl CellStore {
 
     pub(super) fn clear(&mut self) {
         clear_shared(&mut self.instances);
+    }
+
+    /// Drop every object edge and every primitive cell that an opaque
+    /// operation can write. Reuse unchanged instance maps without cloning
+    /// their values; copy only the surviving values of changed maps.
+    pub(super) fn retain_primitives(
+        &mut self,
+        mut keep: impl FnMut(CellId) -> Result<bool, BudgetExceeded>,
+        budget: &WorkBudget,
+    ) -> Result<(), BudgetExceeded> {
+        charge(budget, self.instances.capacity())?;
+        let mut instances = HashMap::new();
+        let mut unchanged = true;
+        for (&instance, cells) in self.instances.iter() {
+            charge(budget, cells.capacity())?;
+            let mut retained = Vec::new();
+            for (&binding, fact) in cells.iter() {
+                if fact.is_primitive() && keep(CellId { instance, binding })? {
+                    retained.push((binding, fact));
+                }
+            }
+            if retained.len() == cells.len() {
+                instances.insert(instance, Rc::clone(cells));
+                continue;
+            }
+            unchanged = false;
+            if retained.is_empty() {
+                continue;
+            }
+            let mut filtered = HashMap::with_capacity(retained.len());
+            for (binding, fact) in retained {
+                filtered.insert(binding, fact.copy(budget)?);
+            }
+            instances.insert(instance, Rc::new(filtered));
+        }
+        if !unchanged {
+            self.instances = Rc::new(instances);
+        }
+        Ok(())
     }
 
     pub(super) fn len(&self) -> usize {
@@ -209,8 +269,8 @@ impl CellStore {
     pub(super) fn join(
         &mut self,
         other: &Self,
-        absent_left: impl Fn(InstanceId) -> bool,
-        absent_right: impl Fn(InstanceId) -> bool,
+        absent_left: impl Fn(InstanceId) -> Result<bool, BudgetExceeded>,
+        absent_right: impl Fn(InstanceId) -> Result<bool, BudgetExceeded>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         if Rc::ptr_eq(&self.instances, &other.instances) {
@@ -225,7 +285,13 @@ impl CellStore {
                 return true;
             }
             let Some(right) = other.instances.get(&id) else {
-                return absent_right(id);
+                return match absent_right(id) {
+                    Ok(keep) => keep,
+                    Err(error) => {
+                        failure = Err(error);
+                        true
+                    }
+                };
             };
             if Rc::ptr_eq(left, right) {
                 return true;
@@ -235,8 +301,10 @@ impl CellStore {
         });
         failure?;
         for (&id, cells) in other.instances.iter() {
-            if absent_left(id) {
-                instances.entry(id).or_insert_with(|| Rc::clone(cells));
+            if let std::collections::hash_map::Entry::Vacant(entry) = instances.entry(id)
+                && absent_left(id)?
+            {
+                entry.insert(Rc::clone(cells));
             }
         }
         Ok(())
