@@ -1,9 +1,7 @@
 //! Transfer functions for already evaluated values. Ordinary operators and
 //! their assignment counterparts use the same domain and conversion rules.
 use super::{Fact, Value, heap::charge};
-use crate::value_eval::{
-    ResultFacts, ResultTypes, eval_binary, nullish_primitive_equality, ordinary_binary_result,
-};
+use crate::value_eval::{ResultFacts, ResultTypes, eval_binary, ordinary_binary_result};
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub(super) fn binary(
@@ -37,16 +35,24 @@ pub(super) fn binary(
             truthiness: equal.map(|equal| equal == matches!(operator, "===" | "==")),
         })));
     }
+    if abstract_equality
+        && (left.is_some_and(|fact| fact.is_nullish())
+            || right.is_some_and(|fact| fact.is_nullish()))
+    {
+        let equal = left
+            .and_then(Fact::nullish)
+            .zip(right.and_then(Fact::nullish))
+            .map(|(left, right)| left && right);
+        return Ok(Some(Fact::from_primitive_facts(ResultFacts {
+            types: ResultTypes::BOOLEAN,
+            truthiness: equal.map(|equal| equal == (operator == "==")),
+        })));
+    }
     let Some((left, right)) =
         pair.and_then(|(left, right)| left.primitive_facts().zip(right.primitive_facts()))
     else {
         return Ok(None);
     };
-    if abstract_equality && let Some(equal) = nullish_primitive_equality(left, right) {
-        return Ok(Some(Fact::Primitive(Value::Bool(
-            equal == (operator == "=="),
-        ))));
-    }
     Ok(ordinary_binary_result(operator, left.types, right.types)
         .map(ResultFacts::of_type)
         .map(Fact::from_primitive_facts))

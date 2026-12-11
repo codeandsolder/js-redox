@@ -596,14 +596,44 @@ impl ResultFacts {
         })
     }
 
-    /// Remove the undefined alternative for a default initializer's
-    /// bypass path. A singleton may become an exact value.
-    pub fn without_undefined(self) -> Option<Self> {
-        let types = self.types.without(ResultTypes::UNDEFINED);
+    /// Narrow a normal-result domain by a type test, preserving common
+    /// truthiness and rejecting an empty intersection.
+    pub fn restrict_types(self, types: ResultTypes, include: bool) -> Option<Self> {
+        let types = if include {
+            self.types.intersection(types)
+        } else {
+            self.types.without(types)
+        };
+        let excluded = match self.truthiness {
+            Some(true) => ResultTypes::FALSY_ONLY,
+            Some(false) => ResultTypes::TRUTHY_ONLY,
+            None => ResultTypes(0),
+        };
+        let types = types.without(excluded);
         (types.0 != 0).then_some(Self {
             types,
             truthiness: self.truthiness.or_else(|| types.truthiness()),
         })
+    }
+
+    /// The ordinary primitive alternatives selected by a `typeof` string.
+    /// `HTMLDDA` and object references are intentionally not included: callers
+    /// must establish the primitive domain before excluding those alternatives.
+    pub fn primitive_typeof(name: &str) -> Option<ResultTypes> {
+        Some(match name {
+            "number" => ResultTypes::NUMBER,
+            "string" => ResultTypes::STRING,
+            "boolean" => ResultTypes::BOOLEAN,
+            "undefined" => ResultTypes::UNDEFINED,
+            "object" => ResultTypes::NULL,
+            _ => return None,
+        })
+    }
+
+    /// Remove the undefined alternative for a default initializer's
+    /// bypass path. A singleton may become an exact value.
+    pub fn without_undefined(self) -> Option<Self> {
+        self.restrict_types(ResultTypes::UNDEFINED, false)
     }
 
     pub const fn nullish(self) -> Option<bool> {
@@ -850,19 +880,6 @@ fn inert_equality(op: &str, left: InertResult, right: InertResult) -> Option<boo
             return None;
         };
     Some(equal != negated)
-}
-
-/// Abstract equality of ordinary primitive result domains when nullish
-/// membership alone establishes the result. Other primitive combinations
-/// may coerce to the same value despite disjoint types.
-pub const fn nullish_primitive_equality(left: ResultFacts, right: ResultFacts) -> Option<bool> {
-    if !left.types.union(right.types).ordinary_primitive() {
-        return None;
-    }
-    match (left.nullish(), right.nullish()) {
-        (Some(true), Some(other)) | (Some(other), Some(true)) => Some(other),
-        _ => None,
-    }
 }
 
 /// Result type of an ordinary primitive binary operation. Both operands

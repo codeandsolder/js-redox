@@ -111,8 +111,8 @@ impl Analyzer<'_, '_> {
             }
         } else {
             let first_new = self.next_identity;
-            let cell = self.direct_read_cell(&branch.test);
-            let (mut other, _) = self.split_logical(cell, test.fact.as_ref(), "&&", environment)?;
+            let (mut other, _) =
+                self.split_expression_logical(&branch.test, test.fact.as_ref(), "&&", environment)?;
             let previous_floor = environment.protect_before(first_new);
             other.protect_before(first_new);
             let left = self.statement(&branch.consequent, environment);
@@ -346,9 +346,12 @@ impl Analyzer<'_, '_> {
                     };
                     return self.expression_transfer(selected, kind, environment);
                 }
-                let cell = self.direct_read_cell(&branch.test);
-                let (mut other, _) =
-                    self.split_logical(cell, test.fact.as_ref(), "&&", environment)?;
+                let (mut other, _) = self.split_expression_logical(
+                    &branch.test,
+                    test.fact.as_ref(),
+                    "&&",
+                    environment,
+                )?;
                 let mut flow =
                     self.expression_transfer(&branch.consequent, kind.clone(), environment)?;
                 let alternate = self.expression_transfer(&branch.alternate, kind, &mut other)?;
@@ -382,9 +385,8 @@ impl Analyzer<'_, '_> {
                         environment,
                     )),
                     None => {
-                        let cell = self.direct_read_cell(&logical.left);
-                        let (skipped, bypass) = self.split_logical(
-                            cell,
+                        let (skipped, bypass) = self.split_expression_logical(
+                            &logical.left,
                             left.fact.as_ref(),
                             logical.operator.as_str(),
                             environment,
