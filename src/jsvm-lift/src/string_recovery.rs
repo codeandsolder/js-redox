@@ -83,6 +83,7 @@ impl ClassicRecovery {
             "replacements": self.replacements(),
             "transforms": self.transforms,
             "safe_static_only": true,
+            "assumptions": ["ordinary_array_and_string_intrinsics", "ordinary_prototype_reads", "recognized_classic_transform_semantics"],
             "analysis": self.analysis,
         })
     }

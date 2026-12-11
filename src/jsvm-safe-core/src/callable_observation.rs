@@ -87,28 +87,52 @@ impl<'c> CallableUses<'c> {
         installation: Option<ReferenceId>,
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
+        Ok(self
+            .invocation_sites(callable, installation, budget)?
+            .is_some())
+    }
+
+    /// The complete set of possible direct invocations of the original
+    /// value, including invocations through private copy aliases.
+    /// Overapproximate overwritten aliases; unknown exposures reject the
+    /// certificate rather than being silently omitted.
+    pub(crate) fn invocation_sites(
+        &self,
+        callable: SymbolId,
+        installation: Option<ReferenceId>,
+        budget: &WorkBudget,
+    ) -> Result<Option<Vec<ReferenceId>>, BudgetExceeded> {
         let (scoping, facts) = (self.scoping, self.facts);
         let mut pending = VecDeque::from([callable]);
         let mut seen = HashSet::new();
+        let mut calls = Vec::new();
         while let Some(symbol) = pending.pop_front() {
             budget.checkpoint()?;
             if !seen.insert(symbol) {
                 continue;
             }
-            if (installation.is_none() && !facts.is_private(scoping, symbol))
+            let flags = scoping.scope_flags(scoping.symbol_scope_id(symbol));
+            let possible_annex_b = scoping.symbol_flags(symbol).is_function()
+                && !flags.is_var()
+                && !flags.is_strict_mode()
+                && !scoping
+                    .symbol_flags(symbol)
+                    .contains(oxc_syntax::symbol::SymbolFlags::AsyncOrGeneratorFunction);
+            if possible_annex_b
+                || (installation.is_none() && !facts.is_private(scoping, symbol))
                 || facts.is_exported_binding(symbol)
                 || facts.is_eval_exposed(scoping, symbol)
                 || facts.is_mapped_arguments_exposed(scoping, symbol)
                 || !scoping.symbol_redeclarations(symbol).is_empty()
             {
-                return Ok(false);
+                return Ok(None);
             }
             let references = scoping.get_resolved_reference_ids(symbol);
             budget.consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
             for &reference in references {
                 let info = scoping.get_reference(reference);
                 if facts.resolved_symbol(scoping, reference) != Some(symbol) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if symbol == callable && Some(reference) == installation {
                     continue;
@@ -123,18 +147,19 @@ impl<'c> CallableUses<'c> {
                     continue;
                 }
                 if !info.is_read() || info.is_write() || info.flags().is_member_write_target() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if self.calls.contains(&reference) {
+                    calls.push(reference);
                     continue;
                 }
                 let Some(&destination) = self.copies.get(&reference) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 pending.push_back(destination);
             }
         }
-        Ok(true)
+        Ok(Some(calls))
     }
 
     /// The scope of a callable whose value is only invoked, never passed
