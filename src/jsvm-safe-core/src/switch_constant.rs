@@ -1,29 +1,23 @@
 //! Evaluate constant JavaScript switch dispatch with exact strict-equality
 //! selection, fallthrough and lexical/var-hoisting constraints.
 
-use crate::{effectful_constant, fragment, value_eval::eval};
+use crate::{effectful_constant, fragment, statement_hazards::DeclarationHazard, value_eval::eval};
 use oxc_ast::ast::{Statement, SwitchStatement};
-use oxc_ast_visit::{Visit, walk};
+use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
 
-/// A discarded switch arm can still declare bindings for the entire switch or
-/// enclosing function, regardless of whether its statements were executed.
-#[derive(Default)]
-struct DiscardedBindingHazard(bool);
-
-impl<'a> Visit<'a> for DiscardedBindingHazard {
-    fn visit_variable_declaration(&mut self, _: &oxc_ast::ast::VariableDeclaration<'a>) {
-        self.0 = true;
-    }
-
-    fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_syntax::scope::ScopeFlags) {
-        // Includes Annex B function declarations; do not discard bindings.
-        self.0 = true;
-    }
-
-    fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {
-        self.0 = true;
-    }
+/// A case's direct declarations belong to the shared switch environment.
+/// Nested lexical declarations instead belong to their own retained or
+/// discarded scopes; only enclosing var hoists and Annex B function
+/// declarations can escape those scopes. Function/class expressions do
+/// not declare a binding in the switch environment.
+fn shared_binding_hazard(statement: &Statement<'_>) -> bool {
+    matches!(
+        statement,
+        Statement::VariableDeclaration(_)
+            | Statement::FunctionDeclaration(_)
+            | Statement::ClassDeclaration(_)
+    ) || DeclarationHazard::Discard.present(&[statement])
 }
 
 /// An unlabeled break in retained switch code might target the switch itself.
@@ -96,9 +90,7 @@ pub fn select_constant_switch(
         for statement in &case.consequent {
             let active = selected.is_some_and(|selected| index >= selected) && !stopped;
             if !active {
-                let mut hazard = DiscardedBindingHazard::default();
-                hazard.visit_statement(statement);
-                if hazard.0 {
+                if shared_binding_hazard(statement) {
                     return None;
                 }
                 continue;
@@ -131,36 +123,6 @@ pub fn select_constant_switch(
     } else {
         Some(format!("{{\n{effects}\n{body}\n}}"))
     }
-}
-
-/// Switch cases share a lexical environment. A rewrite to separate if blocks
-/// may only happen when no case (including an unselected one) declares a
-/// binding in that environment or in the enclosing function. Nested function
-/// expressions are separate scopes and are not a hazard.
-#[derive(Default)]
-struct BooleanSwitchBindingHazard(bool);
-
-impl<'a> Visit<'a> for BooleanSwitchBindingHazard {
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if matches!(
-            statement,
-            Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_)
-        ) {
-            self.0 = true;
-        } else {
-            walk::walk_statement(self, statement);
-        }
-    }
-
-    fn visit_variable_declaration(&mut self, _: &oxc_ast::ast::VariableDeclaration<'a>) {
-        self.0 = true;
-    }
-
-    fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_syntax::scope::ScopeFlags) {
-    }
-
-    fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {}
-    fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {}
 }
 
 fn boolean_switch_branch(
@@ -299,9 +261,7 @@ pub fn structure_boolean_switch(
     }
     for case in &node.cases {
         for statement in &case.consequent {
-            let mut hazard = BooleanSwitchBindingHazard::default();
-            hazard.visit_statement(statement);
-            if hazard.0 {
+            if shared_binding_hazard(statement) {
                 return None;
             }
         }
@@ -356,6 +316,29 @@ mod tests {
         ] {
             let output = transformed(input)?;
             assert!(output.contains("switch"), "{input} -> {output}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switch_recovery_respects_nested_declaration_scopes() -> Result<(), BudgetExceeded> {
+        for source in [
+            "function f(){switch(1){case 0:{let q=sideEffect();class C{} use(q,C);}break;case 1:return 7;}}",
+            "function f(){switch(1){case 0:use(function(){var q=1;return q;});break;case 1:return 7;}}",
+            "function f(v){switch(!v){case true:{let q=make();use(q);}break;case false:{const q=other();use(q);}break;}}",
+            "function f(v){switch(!v){case true:for(let i=0;i<v;i++){use(i);}break;case false:return 7;}}",
+        ] {
+            let output = transformed(source)?;
+            assert!(!output.contains("switch"), "{source} -> {output}");
+        }
+        for source in [
+            "function f(){switch(1){case 0:{var q=make();}break;case 1:return typeof q;}}",
+            "function f(){switch(1){case 0:{function q(){}}break;case 1:return typeof q;}}",
+            "function f(){switch(1){case 0:class Q{}break;case 1:return typeof Q;}}",
+            "function f(v){switch(!v){case true:{var q=make();}break;case false:return typeof q;}}",
+        ] {
+            let output = transformed(source)?;
+            assert!(output.contains("switch"), "{source} -> {output}");
         }
         Ok(())
     }
