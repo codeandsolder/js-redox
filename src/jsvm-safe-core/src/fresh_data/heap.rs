@@ -4303,8 +4303,9 @@ mod tests {
         let budget = WorkBudget::unlimited("loop-progress");
         let mut checkpoint = Environment::new();
         checkpoint.insert(cell(0), Fact::Primitive(Value::Number(7.0)), &budget)?;
-        let caller_object =
-            checkpoint.allocate(1, OwnData::new(AllocationKind::Ordinary), &budget)?;
+        let mut caller_data = OwnData::new(AllocationKind::Ordinary);
+        caller_data.define_data("x".into(), Some(Fact::Primitive(Value::Undefined)));
+        let caller_object = checkpoint.allocate(1, caller_data, &budget)?;
         let mut next = checkpoint.clone();
         let retired = CellId::symbol(2, SymbolId::new(1));
         next.insert(retired, Fact::Primitive(Value::Number(9.0)), &budget)?;
@@ -4324,6 +4325,7 @@ mod tests {
         next.insert(cell(0), Fact::Primitive(Value::Number(8.0)), &budget)?;
         assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
         let mut next = checkpoint.clone();
+        let local = next.allocate(3, OwnData::new(AllocationKind::Ordinary), &budget)?;
         next.insert(cell(1), local, &budget)?;
         assert!(!checkpoint.same_live_loop_state(&next, &[ROOT], 2, &budget)?);
         Ok(())
