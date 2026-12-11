@@ -48,6 +48,7 @@ pub struct Base91DecoderProof {
     pub input_evidence: Base91InputEvidence,
     pub source_origin_evidence: Base91EvidenceStrength,
     pub transform_argument_evidence: Base91IndexEvidence,
+    pub kernel_order_evidence: Base91EvidenceStrength,
     pub initialization_evidence: Base91EvidenceStrength,
 }
 
@@ -443,6 +444,7 @@ struct DecoderCandidate {
     input_evidence: kernel::InputEvidence,
     source_origin_evidence: kernel::EvidenceStrength,
     transform_argument_evidence: kernel::IndexEvidence,
+    kernel_order_evidence: kernel::EvidenceStrength,
     initialization_evidence: kernel::EvidenceStrength,
 }
 
@@ -552,6 +554,7 @@ fn discover_decoder_candidate(
         input_evidence: evidence.input,
         source_origin_evidence: evidence.source_origin,
         transform_argument_evidence: evidence.transform_argument,
+        kernel_order_evidence: evidence.order,
         initialization_evidence: evidence.initialization,
     })
 }
@@ -784,6 +787,7 @@ impl Base91IterationPlan {
                     input_evidence: decoder.input_evidence,
                     source_origin_evidence: decoder.source_origin_evidence,
                     transform_argument_evidence: decoder.transform_argument_evidence,
+                    kernel_order_evidence: decoder.kernel_order_evidence,
                     initialization_evidence: decoder.initialization_evidence,
                 })
             })
@@ -2078,6 +2082,128 @@ mod tests {
                 .iter()
                 .all(|decoder| decoder.final_emission_evidence == Base91EvidenceStrength::Direct)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_final_emission_must_reach_the_returned_output() -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let emission = "if(v>-1) out.push((b|v<<n)&255);";
+        let returned = "return String.fromCharCode(...out);";
+        let tail = format!("{emission}\n                {returned}");
+        assert!(source.contains(&tail));
+        for replacement in [
+            format!("{emission} ; {returned}"),
+            format!("if(v>-1) {{out.push((b|v<<n)&255);}} {{ {returned} }}"),
+        ] {
+            let recovered = recover_fixture(&source.replace(&tail, &replacement))?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{}",
+                recovered.source
+            );
+        }
+        for replacement in [
+            format!("return ''; {emission} {returned}"),
+            format!("if(flag) {{ {emission} }} {returned}"),
+            format!("{emission} out.push(65); {returned}"),
+            format!("{emission} {emission} {returned}"),
+            format!("{emission} if(flag) {returned}"),
+            format!("{emission} return (effect(), String.fromCharCode(...out));"),
+            format!("{emission} out=[]; {returned}"),
+            format!("{returned} {emission}"),
+        ] {
+            let recovered = recover_fixture(&source.replace(&tail, &replacement))?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_kernel_requires_ordered_unconditional_branch_effects()
+    -> Result<(), BudgetExceeded> {
+        let source = decoder_fixture(
+            "function decode(i){if(typeof i==='number')return transform(a[i]);}",
+            "a=rotate([ENCODED],0);",
+            "sink(decode(0));",
+        );
+        let grouped = source
+            .replace(
+                "v+=c*91; b|=v<<n; n+=(v&8191)>88?13:14;",
+                "(v+=c*91, b|=v<<n, n+=(v&8191)>88?13:14);",
+            )
+            .replace(
+                "out.push(b&255); b>>=8; n-=8;",
+                "(out.push(b&255), b>>=8, n-=8);",
+            );
+        let sink_grouped = source
+            .replace(
+                "function transform(s)",
+                "function discard(){} function transform(s)",
+            )
+            .replace(
+                "v+=c*91; b|=v<<n; n+=(v&8191)>88?13:14;",
+                "discard(v+=c*91, b|=v<<n, n+=(v&8191)>88?13:14);",
+            )
+            .replace(
+                "out.push(b&255); b>>=8; n-=8;",
+                "discard(out.push(b&255), b>>=8, n-=8);",
+            );
+        let do_while = source.replace(
+            "while(n>7){out.push(b&255); b>>=8; n-=8;}",
+            "do {out.push(b&255); b>>=8; n-=8;} while(n>7);",
+        );
+        for valid in [&source, &grouped, &sink_grouped, &do_while] {
+            let recovered = recover_fixture(valid)?;
+            assert_eq!(
+                recovered.transforms.get("base91_decoder_call"),
+                Some(&1),
+                "{}",
+                recovered.source
+            );
+            assert!(
+                recovered
+                    .decoders
+                    .iter()
+                    .all(|decoder| decoder.kernel_order_evidence == Base91EvidenceStrength::Direct)
+            );
+        }
+        for invalid in [
+            source.replace("v+=c*91; b|=v<<n;", "b|=v<<n; v+=c*91;"),
+            source.replace("v+=c*91;", "if(flag) v+=c*91;"),
+            source.replace("v+=c*91;", "flag && (v+=c*91);"),
+            source.replace("v+=c*91;", "v+=c*91; v+=c*91;"),
+            source.replace("v+=c*91;", "v+=c*91; effect();"),
+            source.replace("v=-1;", "v=-1; break;"),
+            source.replace("out.push(b&255); b>>=8;", "b>>=8; out.push(b&255);"),
+            source.replace("out.push(b&255);", "if(false) out.push(b&255);"),
+            source.replace(
+                "while(n>7){out.push(b&255); b>>=8; n-=8;}",
+                "while(n>7) break; out.push(b&255); b>>=8; n-=8;",
+            ),
+            source.replace("if (c<0) continue;", "if(flag){if (c<0) continue;}"),
+            source.replace(
+                "const c=alphabet.indexOf(ch);",
+                "let c; if(flag)c=alphabet.indexOf(ch);",
+            ),
+            sink_grouped.replace("function discard(){}", "function discard(){effect();}"),
+        ] {
+            let recovered = recover_fixture(&invalid)?;
+            assert!(
+                !recovered.transforms.contains_key("base91_decoder_call"),
+                "{}",
+                recovered.source
+            );
+        }
         Ok(())
     }
 

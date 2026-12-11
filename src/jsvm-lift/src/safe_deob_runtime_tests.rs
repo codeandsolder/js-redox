@@ -3017,6 +3017,75 @@ fn depythonify_safe_deob_provider_only_rotation_runtime_equivalence() -> Result<
 
 #[test]
 #[ignore = "requires Node; semantic CI invokes explicitly"]
+fn depythonify_safe_deob_captured_reverse_rotation_runtime_equivalence() -> Result<()> {
+    let provider =
+        "function p(){var values=['11','22','x😀a'];p=function(){return values};return p()}";
+    let view = "function d(i,v){return i=i-0,v=table[i],Array.from(v).reverse().join('')}";
+    let rotation = "(function(q){for(var alias=d,values=q();;)try{if(parseInt(alias(0))===22)break;values.push(values.shift())}catch(e){values.push(values.shift())}})(p)";
+    let cases = [
+        (
+            format!("var table;table=p();{rotation};return [d(0),d(1)];"),
+            true,
+        ),
+        (
+            format!("const table=p();const alias=d;{rotation};return [d(0),alias(1)];"),
+            true,
+        ),
+        (
+            format!(
+                "var table;table=p();var copied=d;function wrapper(){{return copied(0)}}{rotation};return [wrapper(),d(1)];"
+            ),
+            true,
+        ),
+        (
+            format!("var table;table=p();events.push(d(0));{rotation};return d(0);"),
+            false,
+        ),
+        (
+            format!(
+                "var table;table=p();var alias=d;events.push(alias(0));{rotation};return d(0);"
+            ),
+            false,
+        ),
+        (
+            format!("var table;table=p();events.push(table);{rotation};return d(0);"),
+            false,
+        ),
+        (
+            format!("var table;table=p();table[0]='33';{rotation};return d(0);"),
+            false,
+        ),
+        (
+            "var table;table=p();Array.from=()=>['X'];return d(0);".to_owned(),
+            false,
+        ),
+        (
+            "var table;table=p();for(var table of [['X']]){}return d(0);".to_owned(),
+            false,
+        ),
+        ("var table;table=p();return [d(2),d(1)];".to_owned(), false),
+    ];
+    let sources = cases
+        .iter()
+        .map(|(body, _)| format!("(function(){{{provider}{view}{body}}})();"))
+        .collect::<Vec<_>>();
+    let sources = sources.iter().map(String::as_str).collect::<Vec<_>>();
+    script_eval_runtime_equivalence_checked(
+        &sources,
+        "captured-reverse-rotation",
+        |index, result| {
+            assert_eq!(
+                count(&result.report, "remove_decoder_rotation_iife") > 0,
+                cases[index].1,
+                "fixture {index}: {}",
+                result.source
+            );
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires Node; semantic CI invokes explicitly"]
 fn depythonify_safe_deob_fixed_rotation_runtime_equivalence() -> Result<()> {
     let prefix = "const table=['a','b','c'];";
     let rotation = "(function(a,n){const rotate=function(k){while(--k){a.push(a.shift());}};rotate(++n);})(table,4);";

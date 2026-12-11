@@ -523,9 +523,9 @@ impl BindingFacts {
         self.proves_through_callable_observations(
             scoping,
             reference_spans,
-            scoping.symbol_scope_id(symbol),
-            (scope, at),
+            (scoping.symbol_scope_id(symbol), (scope, at)),
             budget,
+            |_| Ok(None),
             |scope, at| self.proves_value_initialized(scoping, symbol, scope, at),
         )
     }
@@ -542,10 +542,34 @@ impl BindingFacts {
         self.proves_through_callable_observations(
             scoping,
             reference_spans,
-            owner,
-            site,
+            (owner, site),
             budget,
+            |_| Ok(None),
             |scope, at| self.execution_region_contains(scoping, owner, region, scope, at),
+        )
+    }
+
+    /// As above, but private invocation-only copy graphs need not be
+    /// observed when the function value is merely copied. If a graph
+    /// cannot be proved closed, retain the original earliest-read bound.
+    pub(crate) fn proves_execution_region_through_invocations(
+        &self,
+        scoping: &Scoping,
+        reference_spans: &HashMap<ReferenceId, Span>,
+        region: crate::execution_regions::CompletionRegion,
+        site: (ScopeId, Span),
+        budget: &work_budget::WorkBudget,
+        uses: &crate::callable_observation::CallableUses<'_>,
+    ) -> Result<bool, work_budget::BudgetExceeded> {
+        self.proves_through_callable_observations(
+            scoping,
+            reference_spans,
+            (region.owner, site),
+            budget,
+            |function| uses.invocation_sites(function, None, budget),
+            |scope, at| {
+                self.execution_region_contains(scoping, region.owner, region.after, scope, at)
+            },
         )
     }
 
@@ -556,9 +580,12 @@ impl BindingFacts {
         &self,
         scoping: &Scoping,
         reference_spans: &HashMap<ReferenceId, Span>,
-        owner: ScopeId,
-        site: (ScopeId, Span),
+        (owner, site): (ScopeId, (ScopeId, Span)),
         budget: &work_budget::WorkBudget,
+        invocation_sites: impl Fn(
+            SymbolId,
+        )
+            -> Result<Option<Vec<ReferenceId>>, work_budget::BudgetExceeded>,
         established: impl Fn(ScopeId, Span) -> bool,
     ) -> Result<bool, work_budget::BudgetExceeded> {
         let mut pending = vec![site];
@@ -616,7 +643,10 @@ impl BindingFacts {
             {
                 return Ok(false);
             }
-            let references = scoping.get_resolved_reference_ids(function);
+            let invocations = invocation_sites(function)?;
+            let references = invocations
+                .as_deref()
+                .unwrap_or_else(|| scoping.get_resolved_reference_ids(function));
             if references.is_empty() {
                 return Ok(false);
             }

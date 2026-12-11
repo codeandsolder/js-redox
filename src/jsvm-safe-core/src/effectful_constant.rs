@@ -852,6 +852,66 @@ mod tests {
             None,
         ),
         (
+            "arbitrary-while-invariant",
+            "function f(n){let x=2;x=7;while(n--){emit('loop',x*3);}}f(choice?2:0);",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-for-initializer-invariant",
+            "function f(n){for(let x=7;n--;){emit('loop',x*3);}}f(choice?2:0);",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-loop-test-refinement",
+            "function f(x){while(x===7){emit('loop',x*3);x=choice?9:0;}}f(choice?7:9);",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-for-update-reaching-write",
+            "function f(n){let x=0;for(;n--;emit('update',x*3)){x=7;}}f(choice?2:0);",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-for-update-mixed-continue",
+            "function f(n){let x=0;for(;n--;emit('update',x*3)){if(choice)continue;x=7;}}f(2);",
+            None,
+        ),
+        (
+            "arbitrary-for-labelled-continue",
+            "function f(n){let x=0;outer:for(;n--;emit('update',x*3)){x=7;if(choice)continue outer;}}f(2);",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-do-test-reaching-write",
+            "function f(n){let x=0;do{x=7;}while(emit('test',x*3)&&n--); }f(choice?1:0);",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-for-of-invariant",
+            "function f(xs){let x=2;x=7;for(let item of xs){emit('loop',x*3);}}f(choice?[1,2]:[]);",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-for-in-prefix-invariant",
+            "function f(o){let x=2;for(let k in (x=7,o)){emit('loop',x*3);}}f(choice?{a:1,b:2}:{});",
+            Some("x*3"),
+        ),
+        (
+            "arbitrary-loop-changing-cell",
+            "function f(n){let x=2;x=7;while(n--){emit('loop',x*3);x=9;}}f(choice?2:0);",
+            None,
+        ),
+        (
+            "arbitrary-loop-deferred-writer",
+            "function f(n){let x=2;x=7;while(n--){[0].forEach(()=>{x=9});emit('loop',x*3);}}f(choice?2:0);",
+            None,
+        ),
+        (
+            "arbitrary-loop-repeated-varying-context",
+            "function f(n){for(let i=0;i<2;i++){let x=i+7,m=n;while(m--){emit('loop',x*3);}}}f(choice?2:0);",
+            None,
+        ),
+        (
             "opaque-region-loop-private-cell",
             "function f(n){let x=2;x=7;while(n--){emit('loop',n);}return x*3;}emit('result',f(choice?2:0));",
             Some("x*3"),

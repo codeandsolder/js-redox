@@ -2,6 +2,7 @@ use crate::decoder_encoding::{
     decode_fixed_base64_utf16, decode_lower_alphabet_base64_rc4, decode_lower_alphabet_base64_uri,
     decode_standard_base64_latin1,
 };
+mod captured_table;
 mod fixed_base64_proof;
 mod rotation_proof;
 
@@ -1315,6 +1316,7 @@ fn fixed_direct_decoders(
 #[derive(Debug, Clone)]
 enum DecoderTransform {
     Plain,
+    ReverseCodePoints,
     LowerAlphabetBase64Uri,
     LowerAlphabetBase64Rc4,
     StandardBase64,
@@ -1334,6 +1336,9 @@ pub struct Decoder {
 impl DecoderTransform {
     fn transform_value(&self, value: Value, key: Option<&str>) -> Option<Value> {
         match (self, value) {
+            (Self::ReverseCodePoints, Value::String(encoded)) => {
+                Some(Value::String(encoded.chars().rev().collect()))
+            }
             (Self::LowerAlphabetBase64Uri, Value::String(encoded)) => {
                 decode_lower_alphabet_base64_uri(&encoded).map(Value::String)
             }
@@ -1351,7 +1356,10 @@ impl DecoderTransform {
                 Value::String(encoded),
             ) => decode_fixed_base64_utf16(&encoded, alphabet, *sanitized).map(Value::String),
             (
-                Self::LowerAlphabetBase64Uri | Self::LowerAlphabetBase64Rc4 | Self::StandardBase64,
+                Self::ReverseCodePoints
+                | Self::LowerAlphabetBase64Uri
+                | Self::LowerAlphabetBase64Rc4
+                | Self::StandardBase64,
                 _,
             ) => None,
             (Self::Plain | Self::FixedBase64 { .. }, value) => Some(value),
@@ -2698,6 +2706,7 @@ fn prove_rotation_order(
     rotations: &[RotationIife],
     decoders: &mut HashMap<SymbolId, Decoder>,
     context: &DecoderBindingContext<'_>,
+    uses: &CallableUses<'_>,
 ) -> Result<(), BudgetExceeded> {
     let DecoderBindingContext {
         scoping,
@@ -2743,7 +2752,10 @@ fn prove_rotation_order(
             continue;
         }
         'observations: for function in views {
-            let references = scoping.get_resolved_reference_ids(function.symbol);
+            let invocations = uses.invocation_sites(function.symbol, None, budget)?;
+            let references = invocations
+                .as_deref()
+                .unwrap_or_else(|| scoping.get_resolved_reference_ids(function.symbol));
             budget.consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
             for &reference in references {
                 let Some(&span) = reference_spans.get(&reference) else {
@@ -2758,13 +2770,13 @@ fn prove_rotation_order(
                     continue;
                 }
                 let scope = scoping.get_reference(reference).scope_id();
-                if !facts.proves_execution_region_through_observations(
+                if !facts.proves_execution_region_through_invocations(
                     scoping,
                     reference_spans,
-                    last.owner,
-                    last.after,
+                    last,
                     (scope, span),
                     budget,
+                    uses,
                 )? {
                     invalid.insert(provider);
                     break 'observations;
@@ -2778,7 +2790,7 @@ fn prove_rotation_order(
 
 fn retain_unobservable_installations(
     functions: &[FnInfo],
-    program: &oxc_ast::ast::Program<'_>,
+    uses: &CallableUses<'_>,
     decoders: &mut HashMap<SymbolId, Decoder>,
     context: &DecoderBindingContext<'_>,
 ) -> Result<(), BudgetExceeded> {
@@ -2795,7 +2807,6 @@ fn retain_unobservable_installations(
         })
         .collect::<Vec<_>>();
     if !installations.is_empty() {
-        let uses = CallableUses::collect(program, context.scoping, context.facts);
         for (symbol, installation) in installations {
             if !uses.installation_unobservable(symbol, installation, context.budget)? {
                 decoders.remove(&symbol);
@@ -2811,6 +2822,7 @@ fn retain_confined_providers(
     rotations: &[RotationIife],
     decoders: &mut HashMap<SymbolId, Decoder>,
     context: &DecoderBindingContext<'_>,
+    captured_provider_references: &HashSet<ReferenceId>,
 ) {
     let DecoderBindingContext {
         scoping,
@@ -2847,6 +2859,7 @@ fn retain_confined_providers(
                 .iter()
                 .any(|reference| {
                     !rotation_references.contains(reference)
+                        && !captured_provider_references.contains(reference)
                         && !reference_spans.get(reference).is_some_and(|span| {
                             spans.iter().any(|region| span_contains(*region, *span))
                         })
@@ -2875,6 +2888,9 @@ fn detect_decoders(
     };
     let name_counts = function_name_counts(functions);
     let providers = decoder_providers(functions);
+    if providers.by_symbol.is_empty() {
+        return Ok((HashMap::new(), Vec::new(), Vec::new()));
+    }
     let mut decoders = functions
         .iter()
         .filter_map(|function| {
@@ -2921,9 +2937,11 @@ fn detect_decoders(
         })
         .collect::<HashMap<_, _>>();
 
-    retain_unobservable_installations(functions, program, &mut decoders, context)?;
-    retain_confined_providers(functions, rotations, &mut decoders, context);
-    prove_rotation_order(functions, rotations, &mut decoders, context)?;
+    let uses = CallableUses::collect(program, scoping, facts);
+    retain_unobservable_installations(functions, &uses, &mut decoders, context)?;
+    let captures = captured_table::recover(program, &providers, context, &uses, &mut decoders)?;
+    retain_confined_providers(functions, rotations, &mut decoders, context, &captures);
+    prove_rotation_order(functions, rotations, &mut decoders, context, &uses)?;
     let RotationApplication {
         protected_spans,
         replacements: rotation_replacements,
