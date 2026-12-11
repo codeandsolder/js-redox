@@ -52,7 +52,7 @@ pub(super) fn binary(
         .map(Fact::from_primitive_facts))
 }
 
-/// Both postfix and prefix updates perform ToNumeric, not string addition.
+/// Both postfix and prefix updates perform `ToNumeric`, not string addition.
 /// Retain the coerced old value separately from the value written back.
 pub(super) fn update(
     previous: &Fact,
