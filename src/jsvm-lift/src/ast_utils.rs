@@ -154,7 +154,9 @@ mod tests {
             SourceType::cjs(),
         );
         assert!(parsed.is_clean());
-        let built = SemanticBuilder::new().build(&parsed.program);
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&parsed.program);
         assert!(built.diagnostics.is_empty());
         let scoping = built.semantic.scoping();
         let expressions: Vec<_> = parsed
@@ -196,7 +198,9 @@ mod tests {
             SourceType::cjs(),
         );
         assert!(parsed.is_clean());
-        let built = SemanticBuilder::new().build(&parsed.program);
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&parsed.program);
         assert!(built.diagnostics.is_empty());
         let mut count = 0;
         for node in built.semantic.nodes().iter() {

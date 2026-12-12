@@ -14,7 +14,7 @@ use oxc_ast::{
     ast::{Argument, AssignmentExpression, AssignmentTarget, Expression, Statement, SwitchCase},
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_span::{GetSpan, SourceType};
 use rolldown_redox::ecmascript::parse_program;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;

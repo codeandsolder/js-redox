@@ -2,7 +2,7 @@ use crate::effect_shape::{PropertyMode, analyze_program, hash_shape_text};
 use crate::source_text::owned_source_text;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, AssignmentTarget, Expression, Statement};
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_span::{GetSpan, SourceType};
 use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
 

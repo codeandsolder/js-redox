@@ -1,7 +1,7 @@
 use crate::ast_utils::assignment_target_symbol;
 use crate::ast_utils::direct_expression_symbol;
 use crate::numeric::{eval_js_bitwise_i64, exact_i64, js_int32_from_i64};
-use oxc_ast::ast::{AssignmentTarget, Expression};
+use oxc_ast::ast::Expression;
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
 use oxc_syntax::symbol::SymbolId;
