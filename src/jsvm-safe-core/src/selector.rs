@@ -374,8 +374,12 @@ impl DispatcherCollector<'_> {
                     .into_iter()
                     .filter_map(|value| {
                         let expression = body.selected(&proof, value)?;
-                        let projection =
-                            PureFunction::return_projection(function, expression, self.scoping)?;
+                        let projection = PureFunction::return_projection(
+                            function,
+                            expression,
+                            self.scoping,
+                            self.facts,
+                        )?;
                         Some((value, projection))
                     })
                     .collect::<HashMap<_, _>>();

@@ -22,6 +22,8 @@ pub struct CallableUses<'c> {
     facts: &'c BindingFacts,
     discarded_roots: HashSet<Span>,
     calls: HashSet<ReferenceId>,
+    primitive_calls: HashSet<ReferenceId>,
+    track_primitive_calls: bool,
     copies: HashMap<ReferenceId, Vec<SymbolId>>,
     identity_free: HashSet<ReferenceId>,
     candidates: HashMap<ScopeId, Vec<SymbolId>>,
@@ -32,12 +34,15 @@ impl<'c> CallableUses<'c> {
         program: &oxc_ast::ast::Program<'_>,
         scoping: &'c Scoping,
         facts: &'c BindingFacts,
+        track_primitive_calls: bool,
     ) -> Self {
         let mut uses = Self {
             scoping,
             facts,
             discarded_roots: discarded_value_roots(program),
             calls: HashSet::new(),
+            primitive_calls: HashSet::new(),
+            track_primitive_calls,
             copies: HashMap::new(),
             identity_free: HashSet::new(),
             candidates: HashMap::new(),
@@ -53,16 +58,19 @@ impl<'c> CallableUses<'c> {
     fn forwarded(
         &mut self,
         expression: &Expression<'_>,
-        invoked: bool,
+        invoked: Option<bool>,
         destinations: &mut Vec<SymbolId>,
     ) {
         match expression.without_parentheses() {
             Expression::Identifier(identifier) => {
                 if let Some(reference) = identifier.reference_id.get() {
-                    if invoked {
+                    if let Some(primitive) = invoked {
                         self.calls.insert(reference);
+                        if primitive {
+                            self.primitive_calls.insert(reference);
+                        }
                     }
-                    if destinations.is_empty() && !invoked {
+                    if destinations.is_empty() && invoked.is_none() {
                         self.identity_free.insert(reference);
                     } else if !destinations.is_empty() {
                         let copies = self.copies.entry(reference).or_default();
@@ -113,7 +121,7 @@ impl<'c> CallableUses<'c> {
     }
 
     fn discarded(&mut self, expression: &Expression<'_>) {
-        self.forwarded(expression, false, &mut Vec::new());
+        self.forwarded(expression, None, &mut Vec::new());
     }
 
     pub(super) fn installation_unobservable(
@@ -146,6 +154,34 @@ impl<'c> CallableUses<'c> {
         installation: Option<ReferenceId>,
         budget: &WorkBudget,
     ) -> Result<Option<Vec<ReferenceId>>, BudgetExceeded> {
+        self.invocation_sites_with_internal(callable, installation.as_slice(), false, budget)
+    }
+
+    /// The caller has proved a complete internal implementation, including
+    /// its own writes and property observations. Only the exact references
+    /// from that certificate are exempted from the external exposure graph.
+    pub(crate) fn primitive_invocation_sites(
+        &self,
+        callable: SymbolId,
+        internal: &[ReferenceId],
+        budget: &WorkBudget,
+    ) -> Result<Option<Vec<ReferenceId>>, BudgetExceeded> {
+        Ok(self
+            .invocation_sites_with_internal(callable, internal, true, budget)?
+            .filter(|calls| {
+                calls
+                    .iter()
+                    .all(|reference| self.primitive_calls.contains(reference))
+            }))
+    }
+
+    fn invocation_sites_with_internal(
+        &self,
+        callable: SymbolId,
+        internal: &[ReferenceId],
+        require_private: bool,
+        budget: &WorkBudget,
+    ) -> Result<Option<Vec<ReferenceId>>, BudgetExceeded> {
         let (scoping, facts) = (self.scoping, self.facts);
         let mut pending = VecDeque::from([callable]);
         let mut seen = HashSet::new();
@@ -163,7 +199,7 @@ impl<'c> CallableUses<'c> {
                     .symbol_flags(symbol)
                     .contains(oxc_syntax::symbol::SymbolFlags::AsyncOrGeneratorFunction);
             if possible_annex_b
-                || (installation.is_none() && !facts.is_private(scoping, symbol))
+                || ((require_private || internal.is_empty()) && !facts.is_private(scoping, symbol))
                 || facts.is_exported_binding(symbol)
                 || facts.is_eval_exposed(scoping, symbol)
                 || facts.is_mapped_arguments_exposed(scoping, symbol)
@@ -178,12 +214,12 @@ impl<'c> CallableUses<'c> {
                 if facts.resolved_symbol(scoping, reference) != Some(symbol) {
                     return Ok(None);
                 }
-                if symbol == callable && Some(reference) == installation {
+                if symbol == callable && internal.contains(&reference) {
                     continue;
                 }
                 // Overwriting a local copy without reading its previous
                 // value does not observe the prior function object.
-                if (symbol != callable || installation.is_none())
+                if (symbol != callable || internal.is_empty())
                     && info.is_write()
                     && !info.is_read()
                     && !info.flags().is_member_write_target()
@@ -252,6 +288,32 @@ impl<'c> CallableUses<'c> {
     }
 }
 
+/// Number conversion of these results cannot reenter user code. The
+/// conditional test and sequence prefixes may be effectful, but execute
+/// before the invocation, not inside the decoder's index adjustment.
+fn primitive_on_completion(expression: &Expression<'_>) -> bool {
+    if crate::value_eval::eval(expression).is_some() {
+        return true;
+    }
+    match expression.without_parentheses() {
+        Expression::ConditionalExpression(branch) => {
+            primitive_on_completion(&branch.consequent)
+                && primitive_on_completion(&branch.alternate)
+        }
+        Expression::SequenceExpression(sequence) => sequence
+            .expressions
+            .last()
+            .is_some_and(primitive_on_completion),
+        Expression::LogicalExpression(logical) => {
+            primitive_on_completion(&logical.left) && primitive_on_completion(&logical.right)
+        }
+        Expression::UnaryExpression(unary) => {
+            matches!(unary.operator.as_str(), "!" | "typeof" | "void" | "+")
+        }
+        _ => false,
+    }
+}
+
 impl<'a> Visit<'a> for CallableUses<'_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         if function.r#type == FunctionType::FunctionDeclaration
@@ -268,7 +330,14 @@ impl<'a> Visit<'a> for CallableUses<'_> {
         walk::walk_function(self, function, flags);
     }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        self.forwarded(&call.callee, true, &mut Vec::new());
+        let primitive = self.track_primitive_calls
+            && !call.arguments.iter().any(oxc_ast::ast::Argument::is_spread)
+            && call.arguments.first().is_none_or(|argument| {
+                argument
+                    .as_expression()
+                    .is_some_and(primitive_on_completion)
+            });
+        self.forwarded(&call.callee, Some(primitive), &mut Vec::new());
         walk::walk_call_expression(self, call);
     }
 
@@ -294,7 +363,7 @@ impl<'a> Visit<'a> for CallableUses<'_> {
                         identifier.symbol_id.get()
                     };
                     if let Some(symbol) = symbol {
-                        self.forwarded(initializer, false, &mut vec![symbol]);
+                        self.forwarded(initializer, None, &mut vec![symbol]);
                     }
                 }
             }
