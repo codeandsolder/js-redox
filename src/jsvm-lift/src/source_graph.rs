@@ -190,6 +190,7 @@ mod tests {
         analysis_artifacts::{JS_REFERENCES, SOURCE_GRAPH, load_artifact, write_artifact},
         capture_project::{CaptureManifest, CaptureSource, MANIFEST_NAME, write_manifest},
     };
+    use serde_json::Map;
     use std::collections::{BTreeMap, BTreeSet};
 
     fn seeded_capture_fixture() -> CaptureManifest {

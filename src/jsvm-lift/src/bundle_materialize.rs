@@ -50,19 +50,7 @@ struct ModuleTask {
 }
 
 fn safe_component(value: &str, cap: usize) -> String {
-    let mut cleaned = String::new();
-    let mut pending_underscore = false;
-    for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            if pending_underscore && !cleaned.is_empty() {
-                cleaned.push('_');
-            }
-            pending_underscore = false;
-            cleaned.push(ch);
-        } else {
-            pending_underscore = true;
-        }
-    }
+    let cleaned: String = crate::path_component::component_chars(value, false).collect();
     let cleaned = cleaned.trim_matches(|ch| matches!(ch, '.' | '_'));
     let cleaned = if cleaned.is_empty() {
         "module"

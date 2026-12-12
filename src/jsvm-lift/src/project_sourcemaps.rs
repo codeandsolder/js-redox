@@ -50,20 +50,9 @@ fn value_text(value: &Value) -> String {
 }
 
 fn safe_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len().min(120));
-    let mut last_was_underscore = false;
-    for character in value.chars() {
-        if out.len() >= 120 {
-            break;
-        }
-        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-            out.push(character);
-            last_was_underscore = false;
-        } else if !last_was_underscore {
-            out.push('_');
-            last_was_underscore = true;
-        }
-    }
+    let out: String = crate::path_component::component_chars(value, false)
+        .take(120)
+        .collect();
     let trimmed = out.trim_matches(['.', '_']);
     if trimmed.is_empty() {
         "_".into()

@@ -54,6 +54,7 @@ pub mod effect_shape;
 pub mod numeric;
 pub mod observed_runtime;
 pub mod parse_int;
+mod path_component;
 pub mod project_api_surface;
 pub mod project_deob;
 mod project_entrypoints;

@@ -1902,8 +1902,8 @@ impl BoundaryCorrelation<'_> {
                 project.join(string_field(module, "deep_path").context("missing deep path")?);
             let report_path =
                 project.join(string_field(module, "report_path").context("missing report path")?);
-            let deep = crate::report_file::read_json(&deep_path, "WASM deep report")?;
-            let report = crate::report_file::read_json(&report_path, "WASM report")?;
+            let deep: Value = crate::report_file::read_json(&deep_path, "WASM deep report")?;
+            let report: Value = crate::report_file::read_json(&report_path, "WASM report")?;
             let function_imports = array_field(&report, "imports")
                 .iter()
                 .filter(|imported| string_field(imported, "kind") == Some("function"))

@@ -484,7 +484,7 @@ fn dictionary_document(clusters: BTreeMap<&str, Vec<DictionaryMember<'_>>>) -> R
 }
 
 fn semantic_dictionary(batch_json: &Path, output: Option<&Path>) -> Result<()> {
-    let rows = jsvm_lift::report_file::read_json(batch_json, "debug batch")?;
+    let rows: Value = jsvm_lift::report_file::read_input_json(batch_json, "debug batch")?;
     let rows = rows
         .as_array()
         .context("batch JSON root must be an array")?;
