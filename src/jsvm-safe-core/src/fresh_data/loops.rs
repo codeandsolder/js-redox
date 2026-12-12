@@ -1,6 +1,6 @@
 //! Shared bounded loop execution and target-aware completion accumulation.
 use super::{
-    Analyzer, Environment, Fact, FreshDataReads, Observation, Value,
+    Analyzer, Environment, Fact, Observation, Value,
     flow::{CompletionValue, Flow, Path, Transfer},
     heap::EnumerationPlan,
     iterators::{IteratorPath, IteratorRecord},
@@ -592,8 +592,7 @@ impl Analyzer<'_, '_> {
             // Trace emission is stricter than heap interpretation: a
             // switch with effectful case tests, for example, can still
             // establish reaching facts without removing any tests.
-            self.reads = FreshDataReads::default();
-            self.visited_lists.clear();
+            self.reset_observations();
             self.loop_failed = false;
             candidate = environment.clone();
             flow = self.execute_loop_attempt(node, &labels, false, &mut candidate);
