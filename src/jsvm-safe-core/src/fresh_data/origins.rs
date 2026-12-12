@@ -9,20 +9,54 @@ use super::heap::charge;
 use std::rc::Rc;
 use work_budget::{BudgetExceeded, WorkBudget};
 
-type Tree = Option<Rc<Node>>;
+type Tree = Option<Node>;
 
 /// A radix prefix covers the aligned interval with `bits` unconstrained
 /// low bits. Split nodes may skip levels, but their children occupy the
 /// two distinct halves. Full nodes represent every identity in the prefix.
-struct Node {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Prefix {
     base: usize,
     bits: u32,
-    kind: Kind,
 }
 
-enum Kind {
-    Full,
-    Split { left: Rc<Node>, right: Rc<Node> },
+impl Prefix {
+    const fn new(id: usize, bits: u32) -> Self {
+        Self {
+            base: prefix(id, bits),
+            bits,
+        }
+    }
+
+    const fn contains(self, id: usize) -> bool {
+        prefix(id, self.bits) == self.base
+    }
+
+    const fn covers(self, other: Self) -> bool {
+        self.bits >= other.bits && self.contains(other.base)
+    }
+
+    const fn right_half(self, id: usize) -> bool {
+        id & (1usize << (self.bits - 1)) != 0
+    }
+
+    const fn spanning(self, other: Self) -> Self {
+        Self::new(self.base, (self.base ^ other.base).bit_width())
+    }
+}
+
+/// Complete aligned ranges need no allocation or reference counting.
+/// Only a genuinely branching prefix owns shared storage.
+#[derive(Clone)]
+enum Node {
+    Full(Prefix),
+    Split(Rc<Branch>),
+}
+
+struct Branch {
+    prefix: Prefix,
+    left: Node,
+    right: Node,
 }
 
 const fn prefix(id: usize, bits: u32) -> usize {
@@ -34,56 +68,58 @@ const fn prefix(id: usize, bits: u32) -> usize {
 }
 
 impl Node {
-    fn full(base: usize, bits: u32) -> Rc<Self> {
-        Rc::new(Self {
-            base,
-            bits,
-            kind: Kind::Full,
-        })
-    }
-
-    fn split(base: usize, bits: u32, left: Rc<Self>, right: Rc<Self>) -> Rc<Self> {
-        debug_assert!(bits > 0);
-        debug_assert_eq!(prefix(left.base, bits), base);
-        debug_assert_eq!(prefix(right.base, bits), base);
-        debug_assert!(!Self::right_half(left.base, bits));
-        debug_assert!(Self::right_half(right.base, bits));
-        if left.bits == bits - 1
-            && right.bits == bits - 1
-            && matches!(left.kind, Kind::Full)
-            && matches!(right.kind, Kind::Full)
-        {
-            return Self::full(base, bits);
+    fn prefix(&self) -> Prefix {
+        match self {
+            Self::Full(prefix) => *prefix,
+            Self::Split(branch) => branch.prefix,
         }
-        Rc::new(Self {
-            base,
-            bits,
-            kind: Kind::Split { left, right },
-        })
     }
 
-    const fn right_half(id: usize, bits: u32) -> bool {
-        id & (1usize << (bits - 1)) != 0
+    fn same_node(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Full(left), Self::Full(right)) => left == right,
+            (Self::Split(left), Self::Split(right)) => Rc::ptr_eq(left, right),
+            _ => false,
+        }
     }
 
-    const fn covers(&self, other: &Self) -> bool {
-        self.bits >= other.bits && prefix(other.base, self.bits) == self.base
+    const fn siblings_fill(parent: Prefix, left: &Self, right: &Self) -> bool {
+        matches!((left, right), (Self::Full(l), Self::Full(r))
+            if l.bits == parent.bits - 1 && r.bits == parent.bits - 1)
+    }
+
+    fn split(parent: Prefix, left: Self, right: Self) -> Self {
+        debug_assert!(parent.bits > 0);
+        debug_assert!(parent.contains(left.prefix().base));
+        debug_assert!(parent.contains(right.prefix().base));
+        debug_assert!(!parent.right_half(left.prefix().base));
+        debug_assert!(parent.right_half(right.prefix().base));
+        if Self::siblings_fill(parent, &left, &right) {
+            Self::Full(parent)
+        } else {
+            Self::Split(Rc::new(Branch {
+                prefix: parent,
+                left,
+                right,
+            }))
+        }
     }
 
     fn contains(&self, id: usize, budget: &WorkBudget) -> Result<bool, BudgetExceeded> {
         let mut node = self;
         loop {
             charge(budget, 1)?;
-            if prefix(id, node.bits) != node.base {
+            let prefix = node.prefix();
+            if !prefix.contains(id) {
                 return Ok(false);
             }
-            match &node.kind {
-                Kind::Full => return Ok(true),
-                Kind::Split { left, right } => {
-                    node = if Self::right_half(id, node.bits) {
-                        right
+            match node {
+                Self::Full(_) => return Ok(true),
+                Self::Split(branch) => {
+                    node = if prefix.right_half(id) {
+                        &branch.right
                     } else {
-                        left
+                        &branch.left
                     };
                 }
             }
@@ -93,100 +129,130 @@ impl Node {
     /// Aligned radix prefixes are either disjoint or nested. Reuse shared
     /// subtrees and traverse only the differing branches of overlapping
     /// prefixes, even when either side is a compressed full range.
-    fn union(a: &Rc<Self>, b: &Rc<Self>, budget: &WorkBudget) -> Result<Rc<Self>, BudgetExceeded> {
-        if Rc::ptr_eq(a, b) {
-            return Ok(Rc::clone(a));
+    fn union(a: &Self, b: &Self, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        if a.same_node(b) {
+            return Ok(a.clone());
         }
         charge(budget, 1)?;
-        if a.base == b.base && a.bits == b.bits {
-            return match (&a.kind, &b.kind) {
-                (Kind::Full, _) => Ok(Rc::clone(a)),
-                (_, Kind::Full) => Ok(Rc::clone(b)),
-                (
-                    Kind::Split {
-                        left: al,
-                        right: ar,
-                    },
-                    Kind::Split {
-                        left: bl,
-                        right: br,
-                    },
-                ) => {
-                    let left = Self::union(al, bl, budget)?;
-                    let right = Self::union(ar, br, budget)?;
-                    if Rc::ptr_eq(bl, &left) && Rc::ptr_eq(br, &right) {
-                        Ok(Rc::clone(b))
+        let (ap, bp) = (a.prefix(), b.prefix());
+        if ap == bp {
+            return match (a, b) {
+                (Self::Full(_), _) => Ok(a.clone()),
+                (_, Self::Full(_)) => Ok(b.clone()),
+                (Self::Split(al), Self::Split(bl)) => {
+                    let left = Self::union(&al.left, &bl.left, budget)?;
+                    let right = Self::union(&al.right, &bl.right, budget)?;
+                    if bl.left.same_node(&left) && bl.right.same_node(&right) {
+                        Ok(b.clone())
                     } else {
-                        Ok(Self::replace_children(a, al, ar, left, right))
+                        Ok(Self::replace_children(al, left, right))
                     }
                 }
             };
         }
-        if a.covers(b) {
+        if ap.covers(bp) {
             return Self::union_nested(a, b, budget);
         }
-        if b.covers(a) {
+        if bp.covers(ap) {
             return Self::union_nested(b, a, budget);
         }
-        let bits = (a.base ^ b.base).bit_width();
-        let base = prefix(a.base, bits);
-        let (left, right) = if a.base < b.base { (a, b) } else { (b, a) };
-        Ok(Self::split(base, bits, Rc::clone(left), Rc::clone(right)))
+        let parent = ap.spanning(bp);
+        let (left, right) = if ap.base < bp.base { (a, b) } else { (b, a) };
+        Ok(Self::split(parent, left.clone(), right.clone()))
     }
 
     fn union_nested(
-        outer: &Rc<Self>,
-        inner: &Rc<Self>,
+        outer: &Self,
+        inner: &Self,
         budget: &WorkBudget,
-    ) -> Result<Rc<Self>, BudgetExceeded> {
-        let Kind::Split { left, right } = &outer.kind else {
-            return Ok(Rc::clone(outer));
+    ) -> Result<Self, BudgetExceeded> {
+        let Self::Split(branch) = outer else {
+            return Ok(outer.clone());
         };
-        let (new_left, new_right) = if Self::right_half(inner.base, outer.bits) {
-            (Rc::clone(left), Self::union(right, inner, budget)?)
+        let (left, right) = if branch.prefix.right_half(inner.prefix().base) {
+            (
+                branch.left.clone(),
+                Self::union(&branch.right, inner, budget)?,
+            )
         } else {
-            (Self::union(left, inner, budget)?, Rc::clone(right))
+            (
+                Self::union(&branch.left, inner, budget)?,
+                branch.right.clone(),
+            )
         };
-        Ok(Self::replace_children(
-            outer, left, right, new_left, new_right,
-        ))
+        Ok(Self::replace_children(branch, left, right))
     }
 
-    fn replace_children(
-        original: &Rc<Self>,
-        left: &Rc<Self>,
-        right: &Rc<Self>,
-        new_left: Rc<Self>,
-        new_right: Rc<Self>,
-    ) -> Rc<Self> {
-        if Rc::ptr_eq(left, &new_left) && Rc::ptr_eq(right, &new_right) {
-            Rc::clone(original)
+    fn replace_children(original: &Rc<Branch>, left: Self, right: Self) -> Self {
+        if original.left.same_node(&left) && original.right.same_node(&right) {
+            Self::Split(Rc::clone(original))
         } else {
-            Self::split(original.base, original.bits, new_left, new_right)
+            Self::split(original.prefix, left, right)
         }
+    }
+
+    /// A singleton birth changes only one radix branch. Mutate exclusively
+    /// owned ancestors in place and preserve shared histories. Every charge
+    /// on that path succeeds before the first semantic mutation, so a failed
+    /// insertion leaves even an unshared history unchanged.
+    fn insert(&mut self, id: usize, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+        charge(budget, 1)?;
+        let current = self.prefix();
+        if !current.contains(id) {
+            let leaf = Self::Full(Prefix::new(id, 0));
+            let parent = current.spanning(leaf.prefix());
+            let (left, right) = if current.base < id {
+                (self.clone(), leaf)
+            } else {
+                (leaf, self.clone())
+            };
+            *self = Self::split(parent, left, right);
+            return Ok(());
+        }
+        let Self::Split(branch) = self else {
+            return Ok(());
+        };
+        let right_half = current.right_half(id);
+        if let Some(unique) = Rc::get_mut(branch) {
+            let child = if right_half {
+                &mut unique.right
+            } else {
+                &mut unique.left
+            };
+            child.insert(id, budget)?;
+            if Self::siblings_fill(current, &unique.left, &unique.right) {
+                *self = Self::Full(current);
+            }
+        } else {
+            let mut left = branch.left.clone();
+            let mut right = branch.right.clone();
+            let child = if right_half { &mut right } else { &mut left };
+            child.insert(id, budget)?;
+            *self = Self::replace_children(branch, left, right);
+        }
+        Ok(())
     }
 
     /// Identities below the conservative floor already may exist. Drop
     /// wholly subsumed subtrees when the floor advances. Keeping a full
     /// range which straddles the floor needs no expansion or extra memory.
-    fn trim(node: &Rc<Self>, floor: usize, budget: &WorkBudget) -> Result<Tree, BudgetExceeded> {
+    fn trim(&self, floor: usize, budget: &WorkBudget) -> Result<Tree, BudgetExceeded> {
         charge(budget, 1)?;
-        if floor <= node.base {
-            return Ok(Some(Rc::clone(node)));
+        let current = self.prefix();
+        if floor <= current.base {
+            return Ok(Some(self.clone()));
         }
-        if prefix(floor, node.bits) != node.base {
+        if !current.contains(floor) {
             return Ok(None);
         }
-        let Kind::Split { left, right } = &node.kind else {
-            return Ok(Some(Rc::clone(node)));
+        let Self::Split(branch) = self else {
+            return Ok(Some(self.clone()));
         };
         match (
-            Self::trim(left, floor, budget)?,
-            Self::trim(right, floor, budget)?,
+            branch.left.trim(floor, budget)?,
+            branch.right.trim(floor, budget)?,
         ) {
-            (Some(new_left), Some(new_right)) => Ok(Some(Self::replace_children(
-                node, left, right, new_left, new_right,
-            ))),
+            (Some(left), Some(right)) => Ok(Some(Self::replace_children(branch, left, right))),
             (left, right) => Ok(left.or(right)),
         }
     }
@@ -222,12 +288,11 @@ impl IdentityOrigins {
         if id < self.floor {
             return Ok(());
         }
-        let node = Node::full(id, 0);
-        let next = match &self.births {
-            Some(previous) => Node::union(previous, &node, budget)?,
-            None => node,
-        };
-        self.births = Some(next);
+        if let Some(previous) = &mut self.births {
+            previous.insert(id, budget)?;
+        } else {
+            self.births = Some(Node::Full(Prefix::new(id, 0)));
+        }
         Ok(())
     }
 
@@ -236,14 +301,14 @@ impl IdentityOrigins {
         let left = if self.floor == floor {
             self.births.clone()
         } else if let Some(node) = &self.births {
-            Node::trim(node, floor, budget)?
+            node.trim(floor, budget)?
         } else {
             None
         };
         let right = if other.floor == floor {
             other.births.clone()
         } else if let Some(node) = &other.births {
-            Node::trim(node, floor, budget)?
+            node.trim(floor, budget)?
         } else {
             None
         };
@@ -307,6 +372,43 @@ mod tests {
         assert!(other.record(1024, &bounded).is_err());
         assert!(!other.may_exist(1024, &budget)?);
         assert!(!origins.may_exist(1024, &budget)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_deep_insertions_preserve_shared_and_exclusive_histories() -> Result<(), BudgetExceeded>
+    {
+        let verification = WorkBudget::unlimited("origin-membership");
+        // Exercise both halves of deep compressed histories, including
+        // insertions that coalesce neighboring ranges and distant leaves.
+        let initial = [0, 1, 4, 8, 12, 14, 16, 20, 24, 28, 30, 63, 64];
+        for id in [5, 13, 15, 17, 25, 29, 31, 65, usize::MAX] {
+            for allowance in 0..12 {
+                for shared in [false, true] {
+                    let mut history = IdentityOrigins::new(0);
+                    for initial_id in initial {
+                        history.record(initial_id, &verification)?;
+                    }
+                    let snapshot = shared.then(|| history.clone());
+                    let bounded =
+                        WorkBudget::new("origin-insertion", BudgetLimits::work(allowance));
+                    let inserted = history.record(id, &bounded).is_ok();
+                    for candidate in (0..=65).chain([usize::MAX]) {
+                        assert_eq!(
+                            history.may_exist(candidate, &verification)?,
+                            initial.contains(&candidate) || (inserted && candidate == id),
+                            "identity {candidate}, insertion {id}, allowance {allowance}"
+                        );
+                        if let Some(snapshot) = &snapshot {
+                            assert_eq!(
+                                snapshot.may_exist(candidate, &verification)?,
+                                initial.contains(&candidate)
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
