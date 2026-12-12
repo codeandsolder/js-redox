@@ -6,11 +6,7 @@
 //! derives a complete per-bit truth table for every 32-bit input, rather
 //! than searching a fixed catalog of candidate output expressions. The
 //! original arithmetic must be exact and identifier reads effect-free.
-use crate::{
-    BindingFacts,
-    bitwise_ast::{integer_literal, unparen},
-    fragment,
-};
+use crate::{BindingFacts, bitwise_ast::integer_literal, fragment};
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, Expression, Statement,
     VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
@@ -154,7 +150,7 @@ struct OperandFacts<'s> {
 
 impl OperandFacts<'_> {
     fn symbol(&self, expr: &Expression<'_>) -> Option<SymbolId> {
-        let Expression::Identifier(id) = unparen(expr) else {
+        let Expression::Identifier(id) = expr.without_parentheses() else {
             return None;
         };
         self.bindings
@@ -180,7 +176,7 @@ fn bits(
     used: &mut BTreeSet<SymbolId>,
     coerced: bool,
 ) -> Option<Bits> {
-    let expr = unparen(expr);
+    let expr = expr.without_parentheses();
     if let Some(symbol) = facts.symbol(expr) {
         let kind = facts.kind(symbol);
         if kind != NumericKind::Int32 && !(coerced && kind.is_number()) {
@@ -212,7 +208,7 @@ fn bits(
 }
 
 fn form(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> Option<Form> {
-    let expr = unparen(expr);
+    let expr = expr.without_parentheses();
     if let Expression::BinaryExpression(binary) = expr {
         match binary.operator.as_str() {
             "+" => return form(&binary.left, facts)?.combined(form(&binary.right, facts)?, 1),
@@ -251,7 +247,7 @@ fn form(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> Option<Form> {
 /// it by a bitwise candidate. In particular, `-0`, `-x`, and `-2 * x` cannot
 /// be discarded merely because integer algebra says they are zero.
 fn cannot_be_negative_zero(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> bool {
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::Identifier(_) => facts
             .symbol(expr)
             .is_some_and(|symbol| facts.kind(symbol) == NumericKind::Int32),
@@ -300,7 +296,7 @@ fn root_assignment<'e, 'a>(
     scoping: &Scoping,
     bindings: &BindingFacts,
 ) -> Option<(SymbolId, &'e AssignmentExpression<'a>)> {
-    let Expression::AssignmentExpression(assign) = unparen(expr) else {
+    let Expression::AssignmentExpression(assign) = expr.without_parentheses() else {
         return None;
     };
     let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left else {
@@ -335,7 +331,7 @@ fn binary_kind(
 
 fn infer_kind(expr: &Expression<'_>, facts: &OperandFacts<'_>) -> NumericKind {
     use NumericKind::{Int32, Number, Unknown};
-    let expr = unparen(expr);
+    let expr = expr.without_parentheses();
     if let Some(value) = integer_literal(expr) {
         return if i32::try_from(value).is_ok() && cannot_be_negative_zero(expr, facts) {
             Int32

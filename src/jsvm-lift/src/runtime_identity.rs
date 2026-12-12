@@ -1,5 +1,6 @@
 //! Shared normalization of CDP session-local script identities.
 
+use crate::report_json::nonempty_text;
 pub fn script_id_text(value: &serde_json::Value) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     match value {
@@ -199,12 +200,6 @@ fn rows<'a>(value: &'a Value, field: &str) -> &'a [Value] {
         .get(field)
         .and_then(Value::as_array)
         .map_or_default(Vec::as_slice)
-}
-
-fn nonempty_text(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]

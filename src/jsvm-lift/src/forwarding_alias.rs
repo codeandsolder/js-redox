@@ -1,3 +1,4 @@
+use crate::ast_utils::direct_expression_symbol;
 use crate::forwarding_semantics::{
     only_unconditional_statements_budgeted, structurally_proven_forwarding_installers,
 };
@@ -129,13 +130,6 @@ impl<'a> Visit<'a> for ReturnLocationCollector {
     }
 }
 
-fn reference_symbol(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(id) = expression else {
-        return None;
-    };
-    scoping.get_reference(id.reference_id.get()?).symbol_id()
-}
-
 fn is_zero_index(expression: &Expression<'_>) -> bool {
     matches!(expression, Expression::NumericLiteral(number) if number.value == 0.0)
 }
@@ -146,7 +140,7 @@ fn is_first_argument(
     parameter: SymbolId,
     argument_boxes: &HashSet<SymbolId>,
 ) -> bool {
-    if reference_symbol(scoping, expression) == Some(parameter) {
+    if direct_expression_symbol(scoping, expression) == Some(parameter) {
         return true;
     }
 
@@ -163,7 +157,8 @@ fn is_first_argument(
     if inner.optional || !is_zero_index(&inner.expression) {
         return false;
     }
-    reference_symbol(scoping, &inner.object).is_some_and(|symbol| argument_boxes.contains(&symbol))
+    direct_expression_symbol(scoping, &inner.object)
+        .is_some_and(|symbol| argument_boxes.contains(&symbol))
 }
 
 fn resolver_member(

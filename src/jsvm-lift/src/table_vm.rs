@@ -14,6 +14,7 @@ use crate::registry_identity::{
     ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin,
     proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
 };
+use crate::source_text::collapsed_source_text;
 use jsvm_safe_core::string_literal_value;
 use oxc_ast::{
     AstKind,
@@ -347,17 +348,6 @@ fn collect_lazy_registry_indirect_calls(
     Ok(candidates)
 }
 
-fn fragment(source: &str, span: Span) -> String {
-    let start = span.start as usize;
-    let end = (span.end as usize).min(source.len());
-    source
-        .get(start..end)
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn root_ident(expr: &Expression<'_>) -> Option<String> {
     match expr {
         Expression::Identifier(id) => Some(id.name.to_string()),
@@ -414,14 +404,14 @@ fn nested_transition(
         outer.span.start,
         outer.span.end,
         transition_table,
-        fragment(source, state_lookup.expression.span()),
+        collapsed_source_text(source, state_lookup.expression.span()),
         byte_stream,
-        fragment(source, byte_lookup.expression.span()),
+        collapsed_source_text(source, byte_lookup.expression.span()),
     ))
 }
 
 fn target_source(source: &str, target: &AssignmentTarget<'_>) -> String {
-    fragment(source, target.span())
+    collapsed_source_text(source, target.span())
 }
 
 fn static_method(call: &CallExpression<'_>) -> Option<String> {
@@ -610,7 +600,7 @@ impl<'s> Analyzer<'s> {
         origin: Option<&ProvenRegistryObjectOrigin>,
     ) -> String {
         let binding = origin.map_or_else(
-            || fragment(self.source, Span::new(receiver_start, receiver_end)),
+            || collapsed_source_text(self.source, Span::new(receiver_start, receiver_end)),
             origin_prefix,
         );
         append_registry_path(binding, registry_path)
@@ -633,7 +623,7 @@ impl<'s> Analyzer<'s> {
             &proof.registry_path,
             origin,
         );
-        let key = fragment(self.source, Span::new(proof.key_start, proof.key_end));
+        let key = collapsed_source_text(self.source, Span::new(proof.key_start, proof.key_end));
         let scope_key = self.registry_scope_key(binding);
         self.forwarded_registry_handlers
             .entry(scope_key.clone())
@@ -671,7 +661,7 @@ impl<'s> Analyzer<'s> {
             &proof.registry_path,
             origin,
         );
-        let index = fragment(self.source, Span::new(proof.key_start, proof.key_end));
+        let index = collapsed_source_text(self.source, Span::new(proof.key_start, proof.key_end));
         if let Some(current) = self.current_mut() {
             current
                 .registry_reads
@@ -782,8 +772,8 @@ impl<'s> Analyzer<'s> {
         let AssignmentTarget::ComputedMemberExpression(dst) = &assign.left else {
             return;
         };
-        let receiver = fragment(self.source, dst.object.span());
-        let key = fragment(self.source, dst.expression.span());
+        let receiver = collapsed_source_text(self.source, dst.object.span());
+        let key = collapsed_source_text(self.source, dst.expression.span());
         let scope_key = self.registry_scope_key(receiver);
 
         if let Some((start, end, params, r#async)) = function_expr_meta(&assign.right) {
@@ -828,7 +818,7 @@ impl<'s> Analyzer<'s> {
         let Expression::ComputedMemberExpression(src) = unwrap_parens(bind_object) else {
             return;
         };
-        let source_table = fragment(self.source, src.object.span());
+        let source_table = collapsed_source_text(self.source, src.object.span());
         self.registry_sources
             .insert(scope_key.clone(), source_table);
         self.registry_spans
@@ -873,8 +863,8 @@ impl<'s> Analyzer<'s> {
                 }
             };
         let alias = HandlerCall {
-            table: fragment(self.source, member.object.span()),
-            index: fragment(self.source, member.expression.span()),
+            table: collapsed_source_text(self.source, member.object.span()),
+            index: collapsed_source_text(self.source, member.expression.span()),
             start: member.span.start,
             end: member.span.end,
             schedule_backed,
@@ -991,11 +981,11 @@ impl<'s> Analyzer<'s> {
         self.record_registry_read_call(call);
         match unwrap_parens(&call.callee) {
             Expression::ComputedMemberExpression(member) => {
-                let table = fragment(self.source, member.object.span());
+                let table = collapsed_source_text(self.source, member.object.span());
                 if table.is_empty() {
                     return;
                 }
-                let index = fragment(self.source, member.expression.span());
+                let index = collapsed_source_text(self.source, member.expression.span());
                 let empty_schedules = HashSet::new();
                 let schedules = self
                     .function_stack
@@ -1075,7 +1065,7 @@ impl<'s> Analyzer<'s> {
                 state_target,
                 state_result_index,
                 opcode_result_index,
-                preview: fragment(self.source, Span::new(state.start, state.end))
+                preview: collapsed_source_text(self.source, Span::new(state.start, state.end))
                     .chars()
                     .take(240)
                     .collect(),

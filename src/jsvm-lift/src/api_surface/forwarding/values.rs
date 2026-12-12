@@ -3,7 +3,7 @@ use super::super::{
     Expression, GetSpan, ObjectPropertyKind, ProvenConstantEnvironment, Result, Scoping, Span,
     StaticPrimitiveValue, SymbolId, WorkBudget,
     callables::{ForwardedValue, PositionalArguments},
-    expression_symbol, literal_data_key, unparenthesized,
+    literal_data_key, parenthesized_expression_symbol,
 };
 use jsvm_safe_core::eval_static_primitive_with_resolver;
 use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement};
@@ -93,8 +93,8 @@ impl<'s, 'a> ValueBuilder<'s, 'a> {
     ) -> Result<ForwardedValue<'a, 'a>> {
         self.budget.consume(1)?;
         if let Some(frame) = &self.frame
-            && let Some(value) =
-                expression_symbol(self.scoping, expr).and_then(|symbol| frame.get(&symbol))
+            && let Some(value) = parenthesized_expression_symbol(self.scoping, expr)
+                .and_then(|symbol| frame.get(&symbol))
         {
             return Ok(value.clone());
         }
@@ -108,14 +108,14 @@ impl<'s, 'a> ValueBuilder<'s, 'a> {
             });
         }
         if self.frame.is_some() {
-            if let Expression::ArrayExpression(array) = unparenthesized(expr) {
+            if let Expression::ArrayExpression(array) = expr.without_parentheses() {
                 let positions = self.array(array)?;
                 return Ok(ForwardedValue::Array {
                     span: expr.span(),
                     positions: Rc::new(positions),
                 });
             }
-            if let Expression::ObjectExpression(object) = unparenthesized(expr) {
+            if let Expression::ObjectExpression(object) = expr.without_parentheses() {
                 let mut fields = BTreeMap::new();
                 for item in &object.properties {
                     let ObjectPropertyKind::ObjectProperty(property) = item else {
@@ -172,7 +172,7 @@ impl<'s, 'a> ValueBuilder<'s, 'a> {
                 self.extend(result, &positions, 0, span)?;
             }
             ForwardedValue::Expression(expr) => {
-                if let Expression::ArrayExpression(array) = unparenthesized(expr) {
+                if let Expression::ArrayExpression(array) = expr.without_parentheses() {
                     // An expression captured in a preceding caller is not
                     // evaluated in the current wrapper's lexical frame.
                     let mut captured =
@@ -247,7 +247,7 @@ pub(super) fn known_array(value: &ForwardedValue<'_, '_>) -> bool {
     match value {
         ForwardedValue::Array { .. } => true,
         ForwardedValue::Expression(expr) => {
-            matches!(unparenthesized(expr), Expression::ArrayExpression(_))
+            matches!(expr.without_parentheses(), Expression::ArrayExpression(_))
         }
         _ => false,
     }

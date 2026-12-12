@@ -31,12 +31,6 @@ type ParameterOriginSources = BTreeSet<Option<usize>>;
 const fn key(span: Span) -> FunctionKey {
     (span.start, span.end)
 }
-fn unparen<'e, 'a>(mut expr: &'e Expression<'a>) -> &'e Expression<'a> {
-    while let Expression::ParenthesizedExpression(paren) = expr {
-        expr = &paren.expression;
-    }
-    expr
-}
 fn fragment(src: &str, span: Span) -> &str {
     src.get(span.start as usize..span.end as usize)
         .unwrap_or("")
@@ -82,7 +76,7 @@ fn defined_callable(
     symbol: Option<SymbolId>,
     member: bool,
 ) -> Option<(FunctionKey, Definition)> {
-    match unparen(expression) {
+    match expression.without_parentheses() {
         Expression::FunctionExpression(function) => Some((
             key(function.span),
             definition(&function.params, label, symbol, member),
@@ -282,7 +276,8 @@ impl<'a> Visit<'a> for DynamicScope {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if matches!(unparen(&call.callee), Expression::Identifier(id) if id.name == "eval") {
+        if matches!(call.callee.without_parentheses(), Expression::Identifier(id) if id.name == "eval")
+        {
             self.mark_enclosing();
         }
         walk::walk_call_expression(self, call);
@@ -318,7 +313,7 @@ impl<'a> Visit<'a> for AliasCollector<'_> {
                 else {
                     continue;
                 };
-                let Expression::Identifier(source) = unparen(init) else {
+                let Expression::Identifier(source) = init.without_parentheses() else {
                     continue;
                 };
                 let target = source
@@ -353,7 +348,7 @@ impl CallPropertyWrites<'_> {
     fn mark_member(&mut self, member: &oxc_ast::ast::StaticMemberExpression<'_>) {
         if !member.optional
             && member.property.name == "call"
-            && let Expression::Identifier(id) = unparen(&member.object)
+            && let Expression::Identifier(id) = member.object.without_parentheses()
             && let Some(symbol) = id
                 .reference_id
                 .get()
@@ -374,7 +369,8 @@ impl<'a> Visit<'a> for CallPropertyWrites<'_> {
 
     fn visit_unary_expression(&mut self, expression: &oxc_ast::ast::UnaryExpression<'a>) {
         if expression.operator.as_str() == "delete"
-            && let Expression::StaticMemberExpression(member) = unparen(&expression.argument)
+            && let Expression::StaticMemberExpression(member) =
+                expression.argument.without_parentheses()
         {
             self.mark_member(member);
         }
@@ -437,12 +433,12 @@ impl Calls<'_> {
         let Some(&origin_function_key) = self.stack.last() else {
             return;
         };
-        let (id, skip_receiver, kind) = match unparen(callee_expression) {
+        let (id, skip_receiver, kind) = match callee_expression.without_parentheses() {
             Expression::Identifier(id) => (id, false, kind),
             Expression::StaticMemberExpression(member)
                 if kind == "call" && !member.optional && member.property.name == "call" =>
             {
-                let Expression::Identifier(id) = unparen(&member.object) else {
+                let Expression::Identifier(id) = member.object.without_parentheses() else {
                     return;
                 };
                 (id, true, "function.call")
@@ -486,7 +482,7 @@ impl Calls<'_> {
                 let forward = if let Some(Expression::Identifier(value)) = positional
                     .then(|| arg.as_expression())
                     .flatten()
-                    .map(unparen)
+                    .map(Expression::without_parentheses)
                     && let Some(symbol) = value
                         .reference_id
                         .get()
@@ -508,7 +504,7 @@ impl Calls<'_> {
                     caller_param_index: forward,
                     is_direct_this: positional
                         && matches!(
-                            arg.as_expression().map(unparen),
+                            arg.as_expression().map(Expression::without_parentheses),
                             Some(Expression::ThisExpression(_))
                         ),
                 }

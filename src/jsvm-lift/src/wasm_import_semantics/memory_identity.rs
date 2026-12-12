@@ -2,7 +2,7 @@ use super::bulk_import::proof_primitive_expression;
 use super::import_object::WasmInstantiationSite;
 use super::{
     assignment_import_object, collect_global_aliases, global_constructor, parameter_symbols,
-    symbol_binding_is_stable, symbol_of, unparenthesized,
+    parenthesized_expression_symbol, symbol_has_no_reference_writes,
 };
 use crate::global_builtin::GlobalAliases;
 use oxc_allocator::Allocator;
@@ -86,7 +86,7 @@ impl<'a> Visit<'a> for FunctionCollector<'_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         if let Some(identifier) = &function.id
             && let Some(symbol) = identifier.symbol_id.get()
-            && symbol_binding_is_stable(self.scoping, symbol)
+            && symbol_has_no_reference_writes(self.scoping, symbol)
             && let Some(params) = parameter_symbols(function)
         {
             self.functions.insert(
@@ -119,12 +119,12 @@ impl ExportsWriteCollector<'_, '_> {
         let helper = self.function_stack.last().copied().flatten()?;
         let info = self.functions.get(&helper)?;
         let object = member_object_named(expression, "exports")?;
-        let parameter_symbol = symbol_of(self.scoping, object)?;
+        let parameter_symbol = parenthesized_expression_symbol(self.scoping, object)?;
         let parameter = info
             .params
             .iter()
             .position(|symbol| *symbol == parameter_symbol)?;
-        symbol_binding_is_stable(self.scoping, parameter_symbol)
+        symbol_has_no_reference_writes(self.scoping, parameter_symbol)
             .then_some(ExportsWrite { helper, parameter })
     }
 }
@@ -174,14 +174,15 @@ fn member_object_named<'a>(
     expression: &'a Expression<'a>,
     expected: &str,
 ) -> Option<&'a Expression<'a>> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member)
             if !member.optional && member.property.name.as_str() == expected =>
         {
             Some(&member.object)
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
-            let Expression::StringLiteral(property) = unparenthesized(&member.expression) else {
+            let Expression::StringLiteral(property) = member.expression.without_parentheses()
+            else {
                 return None;
             };
             (property.value.as_str() == Some(expected)).then_some(&member.object)
@@ -193,12 +194,13 @@ fn member_object_named<'a>(
 fn member_name_and_object<'a>(
     expression: &'a Expression<'a>,
 ) -> Option<(&'a str, &'a Expression<'a>)> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => {
             Some((member.property.name.as_str(), &member.object))
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
-            let Expression::StringLiteral(property) = unparenthesized(&member.expression) else {
+            let Expression::StringLiteral(property) = member.expression.without_parentheses()
+            else {
                 return None;
             };
             Some((property.value.as_str()?, &member.object))
@@ -219,7 +221,7 @@ fn single_memory_getter_binding(
         return None;
     };
     let object = member_object_named(statement.argument.as_ref()?, "memory")?;
-    let symbol = symbol_of(scoping, object)?;
+    let symbol = parenthesized_expression_symbol(scoping, object)?;
     Some((symbol, scoping.symbol_name(symbol).to_string()))
 }
 
@@ -242,10 +244,10 @@ struct MemoryGetterCollector<'c> {
 impl<'a> Visit<'a> for MemoryGetterCollector<'_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
         if assignment.operator.as_str() == "="
-            && let Expression::FunctionExpression(function) = unparenthesized(&assignment.right)
+            && let Expression::FunctionExpression(function) = assignment.right.without_parentheses()
             && let Some((symbol, import_object, import_module, import_name)) =
                 assignment_import_object(self.scoping, &assignment.left)
-            && symbol_binding_is_stable(self.scoping, symbol)
+            && symbol_has_no_reference_writes(self.scoping, symbol)
             && let Some((exports_symbol, exports_binding)) =
                 single_memory_getter_binding(function, self.scoping)
         {
@@ -270,13 +272,14 @@ enum InstanceKey {
 }
 
 fn instance_key(scoping: &Scoping, expression: &Expression<'_>) -> Option<InstanceKey> {
-    let expression = unparenthesized(expression);
-    if let Some(symbol) = symbol_of(scoping, expression) {
-        return symbol_binding_is_stable(scoping, symbol).then_some(InstanceKey::Binding(symbol));
+    let expression = expression.without_parentheses();
+    if let Some(symbol) = parenthesized_expression_symbol(scoping, expression) {
+        return symbol_has_no_reference_writes(scoping, symbol)
+            .then_some(InstanceKey::Binding(symbol));
     }
     let owner = member_object_named(expression, "instance")?;
-    let symbol = symbol_of(scoping, owner)?;
-    symbol_binding_is_stable(scoping, symbol).then_some(InstanceKey::PromiseResult(symbol))
+    let symbol = parenthesized_expression_symbol(scoping, owner)?;
+    symbol_has_no_reference_writes(scoping, symbol).then_some(InstanceKey::PromiseResult(symbol))
 }
 
 fn instance_display(scoping: &Scoping, key: InstanceKey) -> String {
@@ -314,13 +317,13 @@ impl<'a> Visit<'a> for InstanceBindingCollector<'_> {
             let Some(symbol) = identifier.symbol_id.get() else {
                 continue;
             };
-            if !symbol_binding_is_stable(self.scoping, symbol) {
+            if !symbol_has_no_reference_writes(self.scoping, symbol) {
                 continue;
             }
             let Some(Expression::NewExpression(expression)) = declarator
                 .init
                 .as_ref()
-                .map(|expression| unparenthesized(expression))
+                .map(Expression::without_parentheses)
             else {
                 continue;
             };
@@ -343,15 +346,15 @@ impl<'a> Visit<'a> for PromiseInstanceCollector<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if !call.optional
             && let Some(("then", promise)) = member_name_and_object(&call.callee)
-            && let Expression::CallExpression(instantiation) = unparenthesized(promise)
+            && let Expression::CallExpression(instantiation) = promise.without_parentheses()
             && !instantiation.optional
             && !instantiation.arguments.iter().any(Argument::is_spread)
             && let Some(callback) = call.arguments.first().and_then(Argument::as_expression)
-            && let Expression::FunctionExpression(function) = unparenthesized(callback)
+            && let Expression::FunctionExpression(function) = callback.without_parentheses()
             && let Some(parameter) = function.params.items.first()
             && let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern
             && let Some(symbol) = identifier.symbol_id.get()
-            && symbol_binding_is_stable(self.scoping, symbol)
+            && symbol_has_no_reference_writes(self.scoping, symbol)
         {
             self.paths.push(ExactInstancePath {
                 key: InstanceKey::PromiseResult(symbol),
@@ -375,12 +378,12 @@ fn direct_helper_call(
     parameter: usize,
     expression: &Expression<'_>,
 ) -> Option<HelperCall> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     if call.optional
         || call.arguments.iter().any(Argument::is_spread)
-        || symbol_of(scoping, &call.callee) != Some(helper)
+        || parenthesized_expression_symbol(scoping, &call.callee) != Some(helper)
     {
         return None;
     }
@@ -404,7 +407,7 @@ struct HelperReferenceCollector<'c> {
 
 impl<'a> Visit<'a> for HelperReferenceCollector<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if symbol_of(self.scoping, &call.callee) == Some(self.helper) {
+        if parenthesized_expression_symbol(self.scoping, &call.callee) == Some(self.helper) {
             let call = if call.optional || call.arguments.iter().any(Argument::is_spread) {
                 None
             } else {
@@ -436,7 +439,7 @@ impl<'a> Visit<'a> for PromiseModuleReferenceCollector<'_> {
     ) {
         if !member.optional
             && member.property.name.as_str() == "module"
-            && symbol_of(self.scoping, &member.object) == Some(self.symbol)
+            && parenthesized_expression_symbol(self.scoping, &member.object) == Some(self.symbol)
         {
             self.count += 1;
         }
@@ -448,9 +451,9 @@ impl<'a> Visit<'a> for PromiseModuleReferenceCollector<'_> {
         member: &oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
         if !member.optional
-            && let Expression::StringLiteral(property) = unparenthesized(&member.expression)
+            && let Expression::StringLiteral(property) = member.expression.without_parentheses()
             && property.value.as_str() == Some("module")
-            && symbol_of(self.scoping, &member.object) == Some(self.symbol)
+            && parenthesized_expression_symbol(self.scoping, &member.object) == Some(self.symbol)
         {
             self.count += 1;
         }
@@ -474,7 +477,7 @@ impl<'a> Visit<'a> for StatementHelperCallCollector<'_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if symbol_of(self.scoping, &call.callee) == Some(self.helper) {
+        if parenthesized_expression_symbol(self.scoping, &call.callee) == Some(self.helper) {
             self.count += 1;
         }
         walk::walk_call_expression(self, call);
@@ -489,7 +492,7 @@ struct RegionExportCall {
 }
 
 fn fixed_array_literal_length(expression: &Expression<'_>) -> Option<usize> {
-    let Expression::ArrayExpression(array) = unparenthesized(expression) else {
+    let Expression::ArrayExpression(array) = expression.without_parentheses() else {
         return None;
     };
     (!array
@@ -504,7 +507,7 @@ fn direct_uint32_array_length(
     global_aliases: &GlobalAliases,
     expression: &Expression<'_>,
 ) -> Option<usize> {
-    let Expression::NewExpression(new_expression) = unparenthesized(expression) else {
+    let Expression::NewExpression(new_expression) = expression.without_parentheses() else {
         return None;
     };
     global_constructor(
@@ -534,7 +537,7 @@ impl<'a> Visit<'a> for StableUint32ArrayLengthCollector<'_, '_> {
             let Some(symbol) = identifier.symbol_id.get() else {
                 continue;
             };
-            if !symbol_binding_is_stable(self.scoping, symbol) {
+            if !symbol_has_no_reference_writes(self.scoping, symbol) {
                 continue;
             }
             let Some(initializer) = declarator.init.as_ref() else {
@@ -557,7 +560,7 @@ fn static_uint32_array_length(
     expression: &Expression<'_>,
 ) -> Option<usize> {
     direct_uint32_array_length(scoping, global_aliases, expression).or_else(|| {
-        let symbol = symbol_of(scoping, expression)?;
+        let symbol = parenthesized_expression_symbol(scoping, expression)?;
         // A stable binding fixes object identity, but its ArrayBuffer could still
         // be detached if the object escaped before this call. Restrict the
         // length proof to a fresh local whose only resolved use is this export
@@ -869,15 +872,11 @@ impl ExitFlow {
     }
 }
 
-const fn span_contains(outer: Span, inner: Span) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
-}
-
 fn expression_has_unconditional_write(expression: &Expression<'_>, write_span: Span) -> bool {
-    if !span_contains(expression.span(), write_span) {
+    if !Span::contains_inclusive(expression.span(), write_span) {
         return false;
     }
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::AssignmentExpression(assignment) => assignment.span == write_span,
         Expression::SequenceExpression(sequence) => sequence
             .expressions
@@ -891,7 +890,7 @@ fn statement_flow(statement: &Statement<'_>, assigned: bool, write_span: Span) -
     match statement {
         Statement::BlockStatement(block) => statements_flow(&block.body, assigned, write_span),
         Statement::ExpressionStatement(expression) => {
-            let contains = span_contains(expression.expression.span(), write_span);
+            let contains = Span::contains_inclusive(expression.expression.span(), write_span);
             if contains && !expression_has_unconditional_write(&expression.expression, write_span) {
                 return None;
             }
@@ -903,7 +902,7 @@ fn statement_flow(statement: &Statement<'_>, assigned: bool, write_span: Span) -
                 let Some(initializer) = &declarator.init else {
                     continue;
                 };
-                if span_contains(initializer.span(), write_span) {
+                if Span::contains_inclusive(initializer.span(), write_span) {
                     if contains || !expression_has_unconditional_write(initializer, write_span) {
                         return None;
                     }
@@ -913,7 +912,7 @@ fn statement_flow(statement: &Statement<'_>, assigned: bool, write_span: Span) -
             Some(ExitFlow::normal(assigned || contains))
         }
         Statement::IfStatement(statement) => {
-            if span_contains(statement.test.span(), write_span) {
+            if Span::contains_inclusive(statement.test.span(), write_span) {
                 return None;
             }
             let mut flow = statement_flow(&statement.consequent, assigned, write_span)?;
@@ -928,7 +927,7 @@ fn statement_flow(statement: &Statement<'_>, assigned: bool, write_span: Span) -
             let contains = statement
                 .argument
                 .as_ref()
-                .is_some_and(|argument| span_contains(argument.span(), write_span));
+                .is_some_and(|argument| Span::contains_inclusive(argument.span(), write_span));
             if contains
                 && !statement.argument.as_ref().is_some_and(|argument| {
                     expression_has_unconditional_write(argument, write_span)
@@ -944,7 +943,8 @@ fn statement_flow(statement: &Statement<'_>, assigned: bool, write_span: Span) -
         | Statement::DebuggerStatement(_)
         | Statement::FunctionDeclaration(_)
         | Statement::ClassDeclaration(_) => {
-            (!span_contains(statement.span(), write_span)).then_some(ExitFlow::normal(assigned))
+            (!Span::contains_inclusive(statement.span(), write_span))
+                .then_some(ExitFlow::normal(assigned))
         }
         Statement::BreakStatement(_)
         | Statement::ContinueStatement(_)
@@ -957,7 +957,8 @@ fn statement_flow(statement: &Statement<'_>, assigned: bool, write_span: Span) -
         | Statement::TryStatement(_)
         | Statement::WhileStatement(_)
         | Statement::WithStatement(_) => None,
-        _ => (!span_contains(statement.span(), write_span)).then_some(ExitFlow::normal(assigned)),
+        _ => (!Span::contains_inclusive(statement.span(), write_span))
+            .then_some(ExitFlow::normal(assigned)),
     }
 }
 
@@ -1011,7 +1012,7 @@ impl<'a> Visit<'a> for NormalizedWriteCollector<'_> {
                 .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
             && self.scoping.symbol_name(symbol) == self.target_name
             && member_object_named(&assignment.right, "exports")
-                .and_then(|object| symbol_of(self.scoping, object))
+                .and_then(|object| parenthesized_expression_symbol(self.scoping, object))
                 == Some(self.parameter_symbol)
         {
             self.candidates.push((symbol, assignment.span));
@@ -1082,7 +1083,8 @@ impl NormalizedInitializerVerifier<'_, '_> {
             }
             Statement::ReturnStatement(statement) => {
                 statement.argument.as_ref().is_none_or(|argument| {
-                    symbol_of(self.scoping, argument) == Some(self.target_symbol)
+                    parenthesized_expression_symbol(self.scoping, argument)
+                        == Some(self.target_symbol)
                 })
             }
             _ => false,
@@ -1116,7 +1118,7 @@ impl NormalizedInitializerVerifier<'_, '_> {
     }
 
     fn verify_expression(&mut self, expression: &Expression<'_>) -> bool {
-        match unparenthesized(expression) {
+        match expression.without_parentheses() {
             Expression::AssignmentExpression(assignment) => self.verify_assignment(assignment),
             Expression::CallExpression(call) => self.verify_start_call(call),
             _ => false,
@@ -1142,7 +1144,7 @@ impl NormalizedInitializerVerifier<'_, '_> {
         if target == self.target_symbol {
             if self.exports_assigned
                 || member_object_named(&assignment.right, "exports")
-                    .and_then(|object| symbol_of(self.scoping, object))
+                    .and_then(|object| parenthesized_expression_symbol(self.scoping, object))
                     != Some(self.parameter_symbol)
             {
                 return false;
@@ -1168,7 +1170,7 @@ impl NormalizedInitializerVerifier<'_, '_> {
             || call.optional
             || !call.arguments.is_empty()
             || member_object_named(&call.callee, "__wbindgen_start")
-                .and_then(|object| symbol_of(self.scoping, object))
+                .and_then(|object| parenthesized_expression_symbol(self.scoping, object))
                 != Some(self.target_symbol)
         {
             return false;

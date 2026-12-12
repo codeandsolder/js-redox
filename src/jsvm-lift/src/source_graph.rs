@@ -1,3 +1,5 @@
+use crate::report_json::object_field;
+use crate::report_json::{array_field, bool_field_or_false, string_field, u64_field};
 mod builder;
 mod bundle_evidence;
 mod capture_evidence;
@@ -24,7 +26,7 @@ use anyhow::{Context, Result};
 use builder::GraphBuilder;
 use capture_evidence::InlineSourceIndex;
 use runtime_evidence::seed_runtime_script_evidence;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,35 +41,12 @@ fn field(value: &Value, key: &str) -> Value {
     value.get(key).cloned().unwrap_or(Value::Null)
 }
 
-fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map_or_default(Vec::as_slice)
-}
-
-fn object_field<'a>(value: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {
-    value.get(key).and_then(Value::as_object)
-}
-
-fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
-}
-
 fn nonempty_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     string_field(value, key).filter(|value| !value.is_empty())
 }
 
-fn u64_field(value: &Value, key: &str) -> Option<u64> {
-    value.get(key).and_then(Value::as_u64)
-}
-
 fn required_u64(value: &Value, key: &str, label: &str) -> Result<u64> {
     u64_field(value, key).with_context(|| format!("{label}.{key} must be a non-negative integer"))
-}
-
-fn bool_field(value: &Value, key: &str) -> bool {
-    value.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn compact_key(parts: impl serde::Serialize) -> Result<String> {

@@ -1,4 +1,8 @@
+use crate::ast_utils::direct_expression_symbol;
+use crate::ast_utils::fixed_parameter_symbols;
+use crate::ast_utils::symbol_has_no_reference_writes;
 use crate::symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial};
+use jsvm_safe_core::ast_utils::last_sequence_expression;
 use jsvm_safe_core::{exact_u32, string_literal_value};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
@@ -103,22 +107,6 @@ struct RegistryForwarderProof {
     registry_key_confined: bool,
 }
 
-fn reference_symbol(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
-fn symbol_binding_is_stable(scoping: &Scoping, symbol: SymbolId) -> bool {
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|reference_id| !scoping.get_reference(*reference_id).is_write())
-}
-
 fn expr_key(scoping: &Scoping, expression: &Expression<'_>) -> Option<ExprKey> {
     match expression {
         Expression::Identifier(identifier) => scoping
@@ -161,21 +149,6 @@ fn assignment_target_key(scoping: &Scoping, target: &AssignmentTarget<'_>) -> Op
         }
         _ => None,
     }
-}
-
-fn parameter_symbols(function: &Function<'_>) -> Option<Vec<SymbolId>> {
-    if function.params.rest.is_some() {
-        return None;
-    }
-    function
-        .params
-        .items
-        .iter()
-        .map(|parameter| match &parameter.pattern {
-            BindingPattern::BindingIdentifier(identifier) => identifier.symbol_id.get(),
-            _ => None,
-        })
-        .collect()
 }
 
 #[derive(Default)]
@@ -498,7 +471,7 @@ fn argument_index_expr(
     parameters: &[SymbolId],
     boxes: &HashSet<SymbolId>,
 ) -> Option<u32> {
-    if let Some(symbol) = reference_symbol(scoping, expression) {
+    if let Some(symbol) = direct_expression_symbol(scoping, expression) {
         return parameters
             .iter()
             .position(|parameter| *parameter == symbol)
@@ -527,7 +500,7 @@ fn argument_index_expr(
     if exact_u32(inner_index.value)? != 0 {
         return None;
     }
-    let box_symbol = reference_symbol(scoping, &inner.object)?;
+    let box_symbol = direct_expression_symbol(scoping, &inner.object)?;
     boxes.contains(&box_symbol).then_some(outer_index)
 }
 
@@ -538,20 +511,6 @@ fn argument_index_arg(
     boxes: &HashSet<SymbolId>,
 ) -> Option<u32> {
     argument_index_expr(scoping, argument.as_expression()?, parameters, boxes)
-}
-
-fn last_sequence_expression<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    if let Expression::ParenthesizedExpression(parenthesized) = expression {
-        return last_sequence_expression(&parenthesized.expression);
-    }
-    if let Expression::SequenceExpression(sequence) = expression {
-        sequence
-            .expressions
-            .last()
-            .map_or(expression, last_sequence_expression)
-    } else {
-        expression
-    }
 }
 
 fn stable_receiver_expression<'a>(
@@ -565,8 +524,8 @@ fn stable_receiver_expression<'a>(
         Expression::SequenceExpression(sequence) => {
             let receiver = stable_receiver_expression(scoping, sequence.expressions.last()?)?;
             match receiver {
-                Expression::Identifier(_) => reference_symbol(scoping, receiver)
-                    .filter(|symbol| symbol_binding_is_stable(scoping, *symbol))
+                Expression::Identifier(_) => direct_expression_symbol(scoping, receiver)
+                    .filter(|symbol| symbol_has_no_reference_writes(scoping, *symbol))
                     .map(|_| receiver),
                 Expression::ThisExpression(_) => Some(receiver),
                 _ => None,
@@ -803,7 +762,7 @@ fn setter_forwards(
     if function.r#async || function.generator {
         return Ok(false);
     }
-    let Some(parameters) = parameter_symbols(function) else {
+    let Some(parameters) = fixed_parameter_symbols(function) else {
         return Ok(false);
     };
     if parameters.len() != 1 {
@@ -1269,8 +1228,11 @@ impl<'a> Visit<'a> for HelperCollector<'_> {
         }
         if !function.r#async
             && !function.generator
-            && let (Some(identifier), Some(body), Some(parameters)) =
-                (&function.id, &function.body, parameter_symbols(function))
+            && let (Some(identifier), Some(body), Some(parameters)) = (
+                &function.id,
+                &function.body,
+                fixed_parameter_symbols(function),
+            )
             && parameters.len() == 5
             && let Some(symbol) = identifier.symbol_id.get()
         {
@@ -1381,7 +1343,7 @@ impl<'a> Visit<'a> for DelegateProbe<'_, '_> {
             .reference_id
             .get()
             .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-            .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+            .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
         else {
             walk::walk_call_expression(self, call);
             return;
@@ -1425,7 +1387,8 @@ impl InstallerCollector<'_, '_> {
         if self.budget_error.is_some() || function.r#async || function.generator {
             return;
         }
-        let (Some(body), Some(parameters)) = (&function.body, parameter_symbols(function)) else {
+        let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function))
+        else {
             return;
         };
         if parameters.len() != 4 {
@@ -1833,7 +1796,7 @@ fn registry_forwarder_proof(
     if function.r#async || function.generator {
         return Ok(None);
     }
-    let (Some(body), Some(parameters)) = (&function.body, parameter_symbols(function)) else {
+    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
         return Ok(None);
     };
     if parameters.len() < 3 {
@@ -2133,7 +2096,7 @@ impl<'a> Visit<'a> for RegistryDelegateProbe<'_, '_, '_> {
                 .reference_id
                 .get()
                 .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+                .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
             && let Some(delegate) = self.known.get(&symbol)
         {
             let mapped = [
@@ -2188,7 +2151,7 @@ fn registry_delegate_proof(
     if function.r#async || function.generator {
         return Ok(None);
     }
-    let (Some(body), Some(parameters)) = (&function.body, parameter_symbols(function)) else {
+    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
         return Ok(None);
     };
     if parameters.len() < 3 {
@@ -2320,7 +2283,7 @@ fn registry_accessor_proof(
     if function.r#async || function.generator {
         return Ok(None);
     }
-    let (Some(body), Some(parameters)) = (&function.body, parameter_symbols(function)) else {
+    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
         return Ok(None);
     };
     if parameters.len() < 2 {
@@ -2436,7 +2399,8 @@ fn static_member_on_symbol(
         return None;
     };
     if member.optional
-        || reference_symbol(scoping, last_sequence_expression(&member.object)) != Some(symbol)
+        || direct_expression_symbol(scoping, last_sequence_expression(&member.object))
+            != Some(symbol)
     {
         return None;
     }
@@ -2458,7 +2422,8 @@ fn static_method_call_on_symbol<'a>(
         return None;
     };
     if member.optional
-        || reference_symbol(scoping, last_sequence_expression(&member.object)) != Some(symbol)
+        || direct_expression_symbol(scoping, last_sequence_expression(&member.object))
+            != Some(symbol)
     {
         return None;
     }
@@ -2557,7 +2522,7 @@ fn one_effect_then_symbol<'a>(
     let [effect, value] = sequence.expressions.as_slice() else {
         return None;
     };
-    if reference_symbol(scoping, last_sequence_expression(value)) != Some(symbol) {
+    if direct_expression_symbol(scoping, last_sequence_expression(value)) != Some(symbol) {
         return None;
     }
     Some(effect)
@@ -2771,7 +2736,7 @@ fn lazy_registry_accessor_proof(
     let Some(accessor) = registry_accessor_proof(scoping, function, budget)? else {
         return Ok(None);
     };
-    let (Some(body), Some(parameters)) = (&function.body, parameter_symbols(function)) else {
+    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
         return Ok(None);
     };
     if function_body_has_dynamic_scope(body, budget)? {
@@ -2875,7 +2840,7 @@ impl<'a> Visit<'a> for RegistryReadCallCollector<'_, '_> {
                 .reference_id
                 .get()
                 .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+                .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
             && let Some(proof) = self.proofs.get(&symbol)
         {
             let receiver = usize::try_from(proof.receiver_argument)
@@ -2951,7 +2916,7 @@ impl<'a> Visit<'a> for LazyRegistryReadCallCollector<'_, '_> {
                 .reference_id
                 .get()
                 .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+                .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
             && let Some(proof) = self.proofs.get(&symbol)
         {
             let receiver = usize::try_from(proof.accessor.receiver_argument)
@@ -3181,7 +3146,7 @@ impl<'a, M: ForwardingCallProof> Visit<'a> for RegistryForwardingCallCollector<'
                 .reference_id
                 .get()
                 .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+                .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
             && let Some(proof) = self.proofs.get(&symbol)
         {
             let receiver = usize::try_from(proof.receiver_argument)

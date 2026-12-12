@@ -1,3 +1,5 @@
+pub mod ast_utils;
+use ast_utils::clipped_source_text as fragment;
 mod base91;
 mod base91_recovery;
 mod binary_rhs_reflow;
@@ -117,12 +119,6 @@ pub struct ArithmeticStateProof {
     pub branch_test: Option<String>,
     pub branch_paths: Vec<Vec<String>>,
     pub branch_terminations: Vec<String>,
-}
-
-fn fragment(source: &str, span: Span) -> &str {
-    source
-        .get(span.start as usize..(span.end as usize).min(source.len()))
-        .unwrap_or_default()
 }
 
 fn valid_property(name: &str) -> bool {
@@ -1812,11 +1808,7 @@ pub fn is_potential_direct_eval(call: &CallExpression<'_>) -> bool {
     if call.optional {
         return false;
     }
-    let mut expression = &call.callee;
-    while let Expression::ParenthesizedExpression(parenthesized) = expression {
-        expression = &parenthesized.expression;
-    }
-    matches!(expression, Expression::Identifier(identifier) if identifier.name == "eval")
+    matches!(call.callee.without_parentheses(), Expression::Identifier(identifier) if identifier.name == "eval")
 }
 
 #[derive(Default)]

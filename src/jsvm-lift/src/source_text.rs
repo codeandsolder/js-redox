@@ -1,8 +1,15 @@
+use jsvm_safe_core::ast_utils::clipped_source_text;
+use oxc_span::Span;
+
+/// Produce an owned source preview with internal whitespace normalized.
+#[must_use]
+pub fn collapsed_source_text(source: &str, span: Span) -> String {
+    collapsed_whitespace(clipped_source_text(source, span)).collect()
+}
+
 #[must_use = "Use the returned source preview; the input is unchanged"]
 pub fn preview(source: &str, start: u32, end: u32, cap: usize) -> String {
-    let start = start as usize;
-    let end = (end as usize).min(source.len());
-    let raw = source.get(start..end).unwrap_or_default();
+    let raw = clipped_source_text(source, Span::new(start, end));
     collect_byte_prefix(
         raw.chars()
             .map(|ch| if ch.is_whitespace() { ' ' } else { ch }),
@@ -160,6 +167,11 @@ pub(crate) fn utf16_byte_offset(text: &str, offset: usize) -> anyhow::Result<usi
     }
     anyhow::ensure!(remaining == 0, "UTF-16 offset exceeds source length");
     Ok(text.len())
+}
+
+#[must_use]
+pub fn owned_source_text(source: &str, span: Span) -> String {
+    clipped_source_text(source, span).to_owned()
 }
 
 #[cfg(test)]

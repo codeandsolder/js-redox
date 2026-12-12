@@ -1,3 +1,6 @@
+use crate::ast_utils::identifier_symbol;
+use crate::ast_utils::parenthesized_expression_symbol;
+use jsvm_safe_core::ast_utils::clipped_source_text;
 use jsvm_safe_core::{
     StaticPrimitiveValue, eval_static_primitive, exact_computed_property_key, exact_property_key,
     exact_u32, is_prototype_setter, string_literal_value,
@@ -7,7 +10,7 @@ use oxc_ast::{
     AstKind,
     ast::{
         Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, Expression,
-        IdentifierReference, ObjectPropertyKind, Statement,
+        ObjectPropertyKind, Statement,
     },
 };
 use oxc_ast_visit::{Visit, walk};
@@ -55,31 +58,11 @@ pub struct BundleInventoryReport {
     pub bundles: Vec<BundleRecord>,
 }
 
-fn reference_symbol(scoping: &Scoping, id: &IdentifierReference<'_>) -> Option<SymbolId> {
-    let reference_id = id.reference_id.get()?;
-    scoping.get_reference(reference_id).symbol_id()
-}
-
 fn binding_symbol(pattern: &BindingPattern<'_>) -> Option<SymbolId> {
     let BindingPattern::BindingIdentifier(id) = pattern else {
         return None;
     };
     id.symbol_id.get()
-}
-
-fn expression_symbol(scoping: &Scoping, expr: &Expression<'_>) -> Option<SymbolId> {
-    match expr {
-        Expression::Identifier(id) => reference_symbol(scoping, id),
-        Expression::ParenthesizedExpression(paren) => expression_symbol(scoping, &paren.expression),
-        _ => None,
-    }
-}
-
-fn unwrap_parenthesized<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(paren) = expr {
-        expr = &paren.expression;
-    }
-    expr
 }
 
 fn arrow_block_body<'a>(
@@ -120,7 +103,7 @@ impl<'a> Visit<'a> for DependencyCollector<'_> {
         let Expression::Identifier(callee) = &call.callee else {
             return;
         };
-        if reference_symbol(self.scoping, callee) != Some(self.require_symbol) {
+        if identifier_symbol(self.scoping, callee) != Some(self.require_symbol) {
             return;
         }
         let Some(first) = call.arguments.first() else {
@@ -145,7 +128,7 @@ struct ExportCollector<'s> {
 impl ExportCollector<'_> {
     fn is_exports_expr(&self, expr: &Expression<'_>) -> bool {
         self.exports_symbol.is_some()
-            && expression_symbol(self.scoping, expr) == self.exports_symbol
+            && parenthesized_expression_symbol(self.scoping, expr) == self.exports_symbol
     }
 
     fn is_module_exports_expr(&self, expr: &Expression<'_>) -> bool {
@@ -155,11 +138,13 @@ impl ExportCollector<'_> {
         match expr {
             Expression::StaticMemberExpression(member) => {
                 member.property.name.as_str() == "exports"
-                    && expression_symbol(self.scoping, &member.object) == Some(module_symbol)
+                    && parenthesized_expression_symbol(self.scoping, &member.object)
+                        == Some(module_symbol)
             }
             Expression::ComputedMemberExpression(member) => {
                 computed_key(&member.expression).as_deref() == Some("exports")
-                    && expression_symbol(self.scoping, &member.object) == Some(module_symbol)
+                    && parenthesized_expression_symbol(self.scoping, &member.object)
+                        == Some(module_symbol)
             }
             Expression::ParenthesizedExpression(paren) => {
                 self.is_module_exports_expr(&paren.expression)
@@ -184,7 +169,8 @@ impl ExportCollector<'_> {
                     self.add_name(name);
                 } else if name == "exports"
                     && self.module_symbol.is_some()
-                    && expression_symbol(self.scoping, &member.object) == self.module_symbol
+                    && parenthesized_expression_symbol(self.scoping, &member.object)
+                        == self.module_symbol
                 {
                     self.commonjs_export = true;
                 }
@@ -199,7 +185,8 @@ impl ExportCollector<'_> {
                     self.add_name(name);
                 } else if name == "exports"
                     && self.module_symbol.is_some()
-                    && expression_symbol(self.scoping, &member.object) == self.module_symbol
+                    && parenthesized_expression_symbol(self.scoping, &member.object)
+                        == self.module_symbol
                 {
                     self.commonjs_export = true;
                 }
@@ -222,7 +209,7 @@ impl ExportCollector<'_> {
             _ => return,
         };
         if method.as_deref() != Some("d")
-            || expression_symbol(self.scoping, object) != Some(require_symbol)
+            || parenthesized_expression_symbol(self.scoping, object) != Some(require_symbol)
         {
             return;
         }
@@ -230,7 +217,7 @@ impl ExportCollector<'_> {
             return;
         };
         if self.exports_symbol.is_none()
-            || reference_symbol(self.scoping, exports) != self.exports_symbol
+            || identifier_symbol(self.scoping, exports) != self.exports_symbol
         {
             return;
         }
@@ -346,8 +333,8 @@ impl<'a> Visit<'a> for BootstrapProbe<'_> {
                     _ => None,
                 };
                 if let Some(object) = object {
-                    let loader = expression_symbol(self.scoping, object);
-                    let rhs = expression_symbol(self.scoping, &assign.right);
+                    let loader = parenthesized_expression_symbol(self.scoping, object);
+                    let rhs = parenthesized_expression_symbol(self.scoping, &assign.right);
                     if rhs == Some(self.modules_symbol)
                         && loader.is_some_and(|symbol| self.local_functions.contains(&symbol))
                     {
@@ -392,12 +379,6 @@ struct Collector<'s, 'c> {
 }
 
 impl Collector<'_, '_> {
-    fn fragment(&self, span: oxc_span::Span) -> &str {
-        self.source
-            .get(span.start as usize..(span.end as usize).min(self.source.len()))
-            .unwrap_or_default()
-    }
-
     fn array_literal_ids(arr: &oxc_ast::ast::ArrayExpression<'_>) -> Option<Vec<String>> {
         arr.elements
             .iter()
@@ -514,7 +495,7 @@ impl Collector<'_, '_> {
 
     fn unresolved_global_path(&self, expr: &Expression<'_>) -> Option<String> {
         match expr {
-            Expression::Identifier(id) if reference_symbol(self.scoping, id).is_none() => {
+            Expression::Identifier(id) if identifier_symbol(self.scoping, id).is_none() => {
                 Some(id.name.to_string())
             }
             Expression::StaticMemberExpression(member) => {
@@ -547,13 +528,18 @@ impl Collector<'_, '_> {
             }
             _ => return None,
         };
-        let receiver = expression_symbol(self.scoping, object)
+        let receiver = parenthesized_expression_symbol(self.scoping, object)
             .map(MemberReceiverKey::Local)
             .or_else(|| {
                 self.unresolved_global_path(object)
                     .map(MemberReceiverKey::Global)
             })?;
-        Some((receiver, self.fragment(callee.span()).trim().to_string()))
+        Some((
+            receiver,
+            clipped_source_text(self.source, callee.span())
+                .trim()
+                .to_string(),
+        ))
     }
 
     fn record_amd_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>) -> bool {
@@ -562,7 +548,7 @@ impl Collector<'_, '_> {
         };
         match &call.callee {
             Expression::Identifier(callee) if callee.name.as_str() == "define" => {
-                let define_is_resolved = reference_symbol(self.scoping, callee).is_some();
+                let define_is_resolved = identifier_symbol(self.scoping, callee).is_some();
                 if define_is_resolved
                     && !matches!(
                         call.arguments.get(1),
@@ -624,7 +610,7 @@ impl Collector<'_, '_> {
         let Some(property) = property else {
             return;
         };
-        let Some(symbol) = expression_symbol(self.scoping, object) else {
+        let Some(symbol) = parenthesized_expression_symbol(self.scoping, object) else {
             return;
         };
         let evidence = self.amd_loader_evidence.entry(symbol).or_default();
@@ -700,7 +686,7 @@ impl Collector<'_, '_> {
                     if is_prototype_setter(prop, &id) {
                         return None;
                     }
-                    match unwrap_parenthesized(&prop.value) {
+                    match prop.value.without_parentheses() {
                         Expression::FunctionExpression(f) => {
                             (&f.params, f.body.as_deref(), f.span, "function", false)
                         }
@@ -753,9 +739,9 @@ impl Collector<'_, '_> {
             if is_prototype_setter(prop, &name) {
                 return None;
             }
-            let target = if matches!(unwrap_parenthesized(&prop.value),
+            let target = if matches!(prop.value.without_parentheses(),
                 Expression::Identifier(value) if value.name.as_str() == "undefined"
-                    && reference_symbol(self.scoping, value).is_none())
+                    && identifier_symbol(self.scoping, value).is_none())
             {
                 name.clone()
             } else {
@@ -803,7 +789,7 @@ impl Collector<'_, '_> {
             if is_prototype_setter(prop, &id) || !seen_ids.insert(id.clone()) {
                 return None;
             }
-            let Expression::ArrayExpression(pair) = unwrap_parenthesized(&prop.value) else {
+            let Expression::ArrayExpression(pair) = prop.value.without_parentheses() else {
                 return None;
             };
             if pair.elements.len() != 2 {
@@ -859,7 +845,7 @@ impl Collector<'_, '_> {
         if call.optional || !call.arguments.is_empty() {
             return None;
         }
-        let Expression::FunctionExpression(factory) = unwrap_parenthesized(&call.callee) else {
+        let Expression::FunctionExpression(factory) = call.callee.without_parentheses() else {
             return None;
         };
         if factory.r#async
@@ -885,12 +871,12 @@ impl Collector<'_, '_> {
         }
         let bootstrap_symbol = bootstrap.id.as_ref()?.symbol_id.get()?;
         let returned = ret.argument.as_ref()?;
-        (expression_symbol(self.scoping, returned) == Some(bootstrap_symbol))
+        (parenthesized_expression_symbol(self.scoping, returned) == Some(bootstrap_symbol))
             .then_some(bootstrap.params.items.len())
     }
 
     fn browserify_bootstrap_arity(&self, callee: &Expression<'_>) -> Option<(usize, bool)> {
-        match unwrap_parenthesized(callee) {
+        match callee.without_parentheses() {
             Expression::FunctionExpression(function) => Some((function.params.items.len(), false)),
             Expression::ArrowFunctionExpression(function) => {
                 Some((function.params.items.len(), false))
@@ -970,12 +956,13 @@ impl Collector<'_, '_> {
         let mut conventional_arity = 0usize;
         for item in &module_table.properties {
             let arity = match item {
-                ObjectPropertyKind::ObjectProperty(prop) => match unwrap_parenthesized(&prop.value)
-                {
-                    Expression::FunctionExpression(f) => f.params.items.len(),
-                    Expression::ArrowFunctionExpression(f) => f.params.items.len(),
-                    _ => return false,
-                },
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    match prop.value.without_parentheses() {
+                        Expression::FunctionExpression(f) => f.params.items.len(),
+                        Expression::ArrowFunctionExpression(f) => f.params.items.len(),
+                        _ => return false,
+                    }
+                }
                 ObjectPropertyKind::MethodProperty(method) if !method.kind.is_accessor() => {
                     method.value.params.items.len()
                 }
@@ -1002,7 +989,7 @@ impl Collector<'_, '_> {
         let Some(initializer) = declarator.init.as_ref() else {
             return;
         };
-        let (table_span, modules) = match unwrap_parenthesized(initializer) {
+        let (table_span, modules) = match initializer.without_parentheses() {
             Expression::ObjectExpression(module_table) => {
                 let Some(modules) = self.module_records(module_table) else {
                     return;
@@ -1070,13 +1057,14 @@ impl Collector<'_, '_> {
             }
             _ => return,
         };
-        let Some(loader_symbol) = expression_symbol(self.scoping, object) else {
+        let Some(loader_symbol) = parenthesized_expression_symbol(self.scoping, object) else {
             return;
         };
         if !self.local_function_symbols.contains(&loader_symbol) {
             return;
         }
-        let Some(table_symbol) = expression_symbol(self.scoping, &assign.right) else {
+        let Some(table_symbol) = parenthesized_expression_symbol(self.scoping, &assign.right)
+        else {
             return;
         };
         let Some((table_span, modules)) = self.webpack_table_candidates.get(&table_symbol).cloned()
@@ -1105,7 +1093,9 @@ impl Collector<'_, '_> {
             kind: "webpack_runtime_module_table".into(),
             start: assign.span.start,
             end: assign.span.end,
-            callee: self.fragment(assign.left.span()).trim().to_string(),
+            callee: clipped_source_text(self.source, assign.left.span())
+                .trim()
+                .to_string(),
             chunk_ids: Vec::new(),
             module_table_start: table_span.start,
             module_table_end: table_span.end,
@@ -1135,7 +1125,7 @@ impl Collector<'_, '_> {
                     "arrow",
                 ),
                 ArrayExpressionElement::ParenthesizedExpression(paren) => {
-                    match unwrap_parenthesized(&paren.expression) {
+                    match paren.expression.without_parentheses() {
                         Expression::FunctionExpression(function) => {
                             let body = function.body.as_ref()?;
                             (&function.params, body.as_ref(), function.span, "function")
@@ -1214,24 +1204,23 @@ impl Collector<'_, '_> {
         if concat.optional {
             return None;
         }
-        let Expression::StaticMemberExpression(member) = unwrap_parenthesized(&concat.callee)
-        else {
+        let Expression::StaticMemberExpression(member) = concat.callee.without_parentheses() else {
             return None;
         };
         if member.property.name.as_str() != "concat" {
             return None;
         }
-        let Expression::CallExpression(array_ctor) = unwrap_parenthesized(&member.object) else {
+        let Expression::CallExpression(array_ctor) = member.object.without_parentheses() else {
             return None;
         };
         if array_ctor.optional || array_ctor.arguments.len() != 1 {
             return None;
         }
-        let Expression::Identifier(array_name) = unwrap_parenthesized(&array_ctor.callee) else {
+        let Expression::Identifier(array_name) = array_ctor.callee.without_parentheses() else {
             return None;
         };
         if array_name.name.as_str() != "Array"
-            || reference_symbol(self.scoping, array_name).is_some()
+            || identifier_symbol(self.scoping, array_name).is_some()
         {
             return None;
         }
@@ -1265,11 +1254,11 @@ impl Collector<'_, '_> {
         if call.optional || call.arguments.len() < 2 {
             return false;
         }
-        let Expression::Identifier(callee) = unwrap_parenthesized(&call.callee) else {
+        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
             return false;
         };
         if !callee.name.as_str().starts_with("webpackJsonp")
-            || reference_symbol(self.scoping, callee).is_some()
+            || identifier_symbol(self.scoping, callee).is_some()
         {
             return false;
         }
@@ -1316,7 +1305,7 @@ impl Collector<'_, '_> {
         if call.optional || call.arguments.len() != 1 {
             return false;
         }
-        let (params, body) = match unwrap_parenthesized(&call.callee) {
+        let (params, body) = match call.callee.without_parentheses() {
             Expression::FunctionExpression(bootstrap) => {
                 if bootstrap.r#async || bootstrap.generator {
                     return false;
@@ -1418,7 +1407,9 @@ impl Collector<'_, '_> {
         if self.record_amd_call(call) {
             return;
         }
-        let callee = self.fragment(call.callee.span()).trim().to_string();
+        let callee = clipped_source_text(self.source, call.callee.span())
+            .trim()
+            .to_string();
         if !(callee
             .rsplit_once('.')
             .is_some_and(|(_, method)| method == "push")

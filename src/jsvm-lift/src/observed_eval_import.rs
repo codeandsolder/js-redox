@@ -607,7 +607,8 @@ impl DirectBundle {
             "unrecognized direct-eval export bundle"
         );
         anyhow::ensure!(
-            is_sha256(&self.executable_sha256) && is_sha256(&self.capture_sha256),
+            crate::content_dedup::is_canonical_sha256(&self.executable_sha256)
+                && crate::content_dedup::is_canonical_sha256(&self.capture_sha256),
             "invalid bundle original-source or capture SHA-256"
         );
         anyhow::ensure!(
@@ -778,13 +779,6 @@ struct PreparedCapture {
     parse_failures: Vec<String>,
 }
 
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let file_type = fs::symlink_metadata(path)
         .with_context(|| format!("checking {}", path.display()))?
@@ -940,7 +934,10 @@ impl CaptureProvenance {
         }
         .context("missing capture identity SHA-256")?
         .clone();
-        anyhow::ensure!(is_sha256(&capture_id), "invalid capture identity SHA-256");
+        anyhow::ensure!(
+            crate::content_dedup::is_canonical_sha256(&capture_id),
+            "invalid capture identity SHA-256"
+        );
         anyhow::ensure!(
             manifest.entries.len() == manifest.unique_source_count,
             "unique observed-source count mismatch"
@@ -985,11 +982,14 @@ impl CaptureProvenance {
 
 fn verify_original_site(provenance: &CaptureProvenance, input: &ObservedEvalInput) -> Result<Site> {
     anyhow::ensure!(
-        is_sha256(&provenance.executable_sha256),
+        crate::content_dedup::is_canonical_sha256(&provenance.executable_sha256),
         "invalid executable SHA-256"
     );
     if let Some(outer) = &provenance.outer_loader {
-        anyhow::ensure!(is_sha256(&outer.sha256), "invalid outer-loader SHA-256");
+        anyhow::ensure!(
+            crate::content_dedup::is_canonical_sha256(&outer.sha256),
+            "invalid outer-loader SHA-256"
+        );
         let outer_bytes = read_regular(&input.source_files[0])?;
         anyhow::ensure!(
             sha256_hex(&outer_bytes) == outer.sha256,
@@ -1035,7 +1035,10 @@ fn load_source_entries(manifest: &mut Manifest, observed_tree: &Path) -> Result<
     let mut counted = 0usize;
     let mut entries = Vec::new();
     for entry in std::mem::take(&mut manifest.entries) {
-        anyhow::ensure!(is_sha256(&entry.sha256), "invalid generated-source SHA-256");
+        anyhow::ensure!(
+            crate::content_dedup::is_canonical_sha256(&entry.sha256),
+            "invalid generated-source SHA-256"
+        );
         anyhow::ensure!(
             seen.insert(entry.sha256.clone()),
             "duplicate observed source"

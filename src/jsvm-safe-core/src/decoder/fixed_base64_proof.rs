@@ -1,6 +1,6 @@
 use super::{
     assignment_identifier, eval_from_char_code_concat, function_parameters_have_no_runtime_effects,
-    indexed_table_symbol, is_base64_alphabet, rotation_iife_function, unparenthesized,
+    indexed_table_symbol, is_base64_alphabet, rotation_iife_function,
 };
 use crate::{
     BindingFacts, expression_integer, statically_resolved_symbol,
@@ -83,7 +83,7 @@ fn statically_resolved_identifier_symbol(
     expression: &Expression<'_>,
     scoping: &Scoping,
 ) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
         return None;
     };
     statically_resolved_symbol(scoping, identifier.reference_id.get()?)
@@ -144,7 +144,7 @@ impl LocalBindings<'_> {
     }
 
     fn initialized_read(self, expression: &Expression<'_>) -> Option<SymbolId> {
-        let Expression::Identifier(identifier) = unparenthesized(expression) else {
+        let Expression::Identifier(identifier) = expression.without_parentheses() else {
             return None;
         };
         let reference = identifier.reference_id.get()?;
@@ -178,7 +178,7 @@ fn string_guard<'a>(
     scoping: &Scoping,
     aliases: &HashMap<SymbolId, u32>,
 ) -> Option<(&'a Expression<'a>, bool)> {
-    let Expression::BinaryExpression(test) = unparenthesized(expression) else {
+    let Expression::BinaryExpression(test) = expression.without_parentheses() else {
         return None;
     };
     let equal = match test.operator.as_str() {
@@ -190,7 +190,7 @@ fn string_guard<'a>(
         if eval_from_char_code_concat(string, scoping, aliases).as_deref() != Some("string") {
             continue;
         }
-        let Expression::UnaryExpression(unary) = unparenthesized(other) else {
+        let Expression::UnaryExpression(unary) = other.without_parentheses() else {
             continue;
         };
         if unary.operator.as_str() == "typeof" {
@@ -276,7 +276,8 @@ fn iife_target<'a>(
     let Statement::ReturnStatement(ret) = last else {
         return None;
     };
-    let Expression::ConditionalExpression(conditional) = unparenthesized(ret.argument.as_ref()?)
+    let Expression::ConditionalExpression(conditional) =
+        Expression::without_parentheses(ret.argument.as_ref()?)
     else {
         return None;
     };
@@ -307,7 +308,7 @@ fn iife_target<'a>(
     if statically_resolved_identifier_symbol(pass, bindings.scoping) != Some(alias) {
         return None;
     }
-    let Expression::CallExpression(call) = unparenthesized(decode) else {
+    let Expression::CallExpression(call) = decode.without_parentheses() else {
         return None;
     };
     if call.optional
@@ -337,13 +338,13 @@ fn unary_member_argument<'a>(
     property: &str,
     scoping: &Scoping,
 ) -> Option<(SymbolId, &'a Expression<'a>)> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     let [argument] = call.arguments.as_slice() else {
         return None;
     };
-    let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) else {
+    let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
         return None;
     };
     if call.optional || member.optional || member.property.name.as_str() != property {
@@ -381,7 +382,7 @@ impl FixedBase64Eval<'_> {
             unary_member_argument(expression, "indexOf", self.bindings.scoping)?;
         let (input, cursor_update) =
             unary_member_argument(char_call, "charAt", self.bindings.scoping)?;
-        let Expression::UpdateExpression(update) = unparenthesized(cursor_update) else {
+        let Expression::UpdateExpression(update) = cursor_update.without_parentheses() else {
             return None;
         };
         if update.prefix || update.operator.as_str() != "++" {
@@ -408,7 +409,7 @@ impl FixedBase64Eval<'_> {
     }
 
     fn value(&mut self, expression: &Expression<'_>, writes: bool) -> Option<ValueId> {
-        let expression = unparenthesized(expression);
+        let expression = expression.without_parentheses();
         if writes && let Some(value) = self.sextet(expression) {
             return Some(value);
         }
@@ -462,19 +463,19 @@ fn fixed_base64_from_char_code(
     evaluator: &mut FixedBase64Eval<'_>,
     writes: bool,
 ) -> Option<ValueId> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     if call.optional || call.arguments.len() != 1 || call.arguments[0].is_spread() {
         return None;
     }
-    let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) else {
+    let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
         return None;
     };
     if member.optional || member.property.name.as_str() != "fromCharCode" {
         return None;
     }
-    let Expression::Identifier(string) = unparenthesized(&member.object) else {
+    let Expression::Identifier(string) = member.object.without_parentheses() else {
         return None;
     };
     if string.name.as_str() != "String"
@@ -493,7 +494,7 @@ fn fixed_base64_append(
     evaluator: &mut FixedBase64Eval<'_>,
     writes: bool,
 ) -> Option<(SymbolId, ValueId)> {
-    let Expression::AssignmentExpression(assignment) = unparenthesized(expression) else {
+    let Expression::AssignmentExpression(assignment) = expression.without_parentheses() else {
         return None;
     };
     if assignment.operator.as_str() != "+=" {
@@ -574,7 +575,7 @@ struct SetupState<'c> {
 
 impl SetupState<'_> {
     fn value(&mut self, expression: &Expression<'_>) -> Option<SetupValue> {
-        let expression = unparenthesized(expression);
+        let expression = expression.without_parentheses();
         match expression {
             Expression::Identifier(_) => {
                 let symbol = self.bindings.initialized_read(expression)?;
@@ -600,7 +601,8 @@ impl SetupState<'_> {
                 return Some(value);
             }
             Expression::CallExpression(call) => {
-                if let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee)
+                if let Expression::StaticMemberExpression(member) =
+                    call.callee.without_parentheses()
                     && !call.optional
                     && !member.optional
                     && member.property.name.as_str() == "replace"
@@ -641,7 +643,8 @@ impl SetupState<'_> {
         ) {
             return None;
         }
-        let Expression::RegExpLiteral(filter) = unparenthesized(call.arguments[0].as_expression()?)
+        let Expression::RegExpLiteral(filter) =
+            Expression::without_parentheses(call.arguments[0].as_expression()?)
         else {
             return None;
         };
@@ -726,7 +729,7 @@ impl FixedBase64Payload<'_> {
             2 => 3,
             _ => return None,
         };
-        let Expression::BinaryExpression(test) = unparenthesized(test) else {
+        let Expression::BinaryExpression(test) = test.without_parentheses() else {
             return None;
         };
         let operator_ok = if non_padding {
@@ -753,7 +756,7 @@ impl FixedBase64Payload<'_> {
     }
 
     fn expression(&mut self, expression: &Expression<'_>) -> Option<()> {
-        match unparenthesized(expression) {
+        match expression.without_parentheses() {
             Expression::SequenceExpression(sequence) => {
                 for expression in &sequence.expressions {
                     self.expression(expression)?;
@@ -856,21 +859,21 @@ fn fixed_base64_loop_guard(
     cursor: SymbolId,
     scoping: &Scoping,
 ) -> bool {
-    let Expression::BinaryExpression(test) = unparenthesized(expression) else {
+    let Expression::BinaryExpression(test) = expression.without_parentheses() else {
         return false;
     };
 
     match test.operator.as_str() {
         "<" => {
             statically_resolved_identifier_symbol(&test.left, scoping) == Some(cursor)
-                && matches!(unparenthesized(&test.right), Expression::StaticMemberExpression(member)
+                && matches!(test.right.without_parentheses(), Expression::StaticMemberExpression(member)
                     if !member.optional
                         && member.property.name.as_str() == "length"
                         && statically_resolved_identifier_symbol(&member.object, scoping) == Some(input))
         }
         ">" => {
             statically_resolved_identifier_symbol(&test.right, scoping) == Some(cursor)
-                && matches!(unparenthesized(&test.left), Expression::StaticMemberExpression(member)
+                && matches!(test.left.without_parentheses(), Expression::StaticMemberExpression(member)
                     if !member.optional
                         && member.property.name.as_str() == "length"
                         && statically_resolved_identifier_symbol(&member.object, scoping) == Some(input))

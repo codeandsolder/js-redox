@@ -1,3 +1,4 @@
+use crate::report_json::usize_field_or_zero;
 use crate::{
     analysis_artifacts::{
         BUNDLES, DEOBFUSCATION, GENERATED_RECOVERY, JSVM_INDEX, SOURCE_INDEX, load_artifact,
@@ -54,14 +55,6 @@ fn value_string(value: &Value, field: &str) -> Option<String> {
         .get(field)
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-}
-
-fn value_usize(value: &Value, field: &str) -> usize {
-    value
-        .get(field)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(0)
 }
 
 fn generated_output_path(root: &str, scan_id: usize, ordinal: usize) -> PathBuf {
@@ -287,7 +280,7 @@ impl<'a> GeneratedRecovery<'a> {
                 self.row["string_recovery"] = json!({
                     "exit": 0,
                     "changed": string_changed,
-                    "replacements": value_usize(&string_outcome.report, "replacements"),
+                    "replacements": usize_field_or_zero(&string_outcome.report, "replacements"),
                     "output_sha256": output_sha,
                 });
                 Ok(StringSelection {
@@ -549,7 +542,7 @@ fn load_scan_queue(project: &Path, limit: usize) -> Result<ScanQueue> {
         .flatten()
         .filter_map(|unit| {
             let raw = value_string(unit, "raw_path")?;
-            if value_usize(unit, "exit") != 0
+            if usize_field_or_zero(unit, "exit") != 0
                 || unit.get("output_path").and_then(Value::as_str).is_none()
             {
                 return None;
@@ -689,11 +682,11 @@ fn classify_vm_signal(row: &mut Value) {
         "byte_transducers",
     ]
     .iter()
-    .any(|field| value_usize(row, field) > 0);
-    let large_handler_table_candidate =
-        !confirmed_vm_signal && value_usize(row, "largest_looped_dynamic_handler_table") >= 32;
+    .any(|field| usize_field_or_zero(row, field) > 0);
+    let large_handler_table_candidate = !confirmed_vm_signal
+        && usize_field_or_zero(row, "largest_looped_dynamic_handler_table") >= 32;
     let vm_signal = confirmed_vm_signal
-        || value_usize(row, "weak_direct_switch_maps") > 0
+        || usize_field_or_zero(row, "weak_direct_switch_maps") > 0
         || large_handler_table_candidate;
     row["confirmed_vm_signal"] = confirmed_vm_signal.into();
     row["large_handler_table_candidate"] = large_handler_table_candidate.into();
@@ -808,7 +801,7 @@ impl ProjectScanner<'_> {
         unit: &Value,
         report: &ScanReport,
     ) -> Result<Vec<Value>> {
-        let parent_depth = value_usize(unit, "generated_depth");
+        let parent_depth = usize_field_or_zero(unit, "generated_depth");
         let mut embedded_units = Vec::<Value>::new();
         for (offset, node) in report.embedded.iter().enumerate() {
             let ordinal = offset + 1;
@@ -886,10 +879,10 @@ impl ProjectScanner<'_> {
         report_path: &Path,
         row: &mut Value,
     ) -> Result<()> {
-        if value_usize(row, "confirmed_direct_switch_maps") > 0 {
+        if usize_field_or_zero(row, "confirmed_direct_switch_maps") > 0 {
             self.write_ir(scan_id, source, report_path, row, IrKind::Switch)?;
         }
-        if value_usize(row, "table_vms") > 0 {
+        if usize_field_or_zero(row, "table_vms") > 0 {
             self.write_ir(scan_id, source, report_path, row, IrKind::Table)?;
         }
         Ok(())
@@ -1023,10 +1016,10 @@ impl ProjectScanner<'_> {
         let failures = rows
             .iter()
             .filter(|row| {
-                value_usize(row, "scanner_exit") != 0
+                usize_field_or_zero(row, "scanner_exit") != 0
                     || row.get("error").is_some()
-                    || value_usize(row, "switch_ir_exit") != 0
-                    || value_usize(row, "table_ir_exit") != 0
+                    || usize_field_or_zero(row, "switch_ir_exit") != 0
+                    || usize_field_or_zero(row, "table_ir_exit") != 0
             })
             .count();
         Ok(ProjectScanSummary {

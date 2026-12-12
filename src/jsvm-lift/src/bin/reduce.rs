@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, anyhow};
 use clap::Parser as ClapParser;
+use jsvm_lift::bytecode::PushBuilderCandidate;
+use jsvm_lift::decoder::DecoderCandidate;
+use jsvm_lift::source_text::collapsed_source_text;
 use jsvm_lift::{
     numeric::{eval_js_bitwise_i64, exact_i64, js_int32_from_i64},
     pipeline::read_json_records,
@@ -36,7 +39,7 @@ struct ScanReport {
     functions: Vec<FunctionMetric>,
     state_machines: Vec<StateMachine>,
     decoder_candidates: Vec<DecoderCandidate>,
-    push_builders: Vec<PushBuilder>,
+    push_builders: Vec<PushBuilderCandidate>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,24 +61,6 @@ struct StateMachine {
     selector_var: Option<String>,
     switch_cases: usize,
     preview: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct DecoderCandidate {
-    function_id: String,
-    object: String,
-    builder_var: Option<String>,
-    builder_start: Option<u32>,
-    base: Option<String>,
-    ip: String,
-    width: u64,
-    selector_var: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PushBuilder {
-    start: u32,
-    values: Vec<Option<u64>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -167,17 +152,6 @@ struct ReducedPath {
     states: Vec<u64>,
     effects: Vec<String>,
     terminal: Option<String>,
-}
-
-fn source_fragment(source: &str, span: Span) -> String {
-    let start = span.start as usize;
-    let end = (span.end as usize).min(source.len());
-    source
-        .get(start..end)
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn expr_ident(expr: &Expression<'_>) -> Option<String> {
@@ -375,7 +349,7 @@ fn eval_assignment(
     ctx: &EvalCtx<'_>,
 ) -> Val {
     let Some(name) = target_ident(&assign.left) else {
-        effects.push(source_fragment(ctx.source, assign.span));
+        effects.push(collapsed_source_text(ctx.source, assign.span));
         return Val::Unknown;
     };
 
@@ -392,7 +366,7 @@ fn eval_assignment(
             let yes = eval_expr(&cond.consequent, &mut yes_env, &mut sink, ctx);
             let no = eval_expr(&cond.alternate, &mut no_env, &mut sink, ctx);
             if let (Some(y), Some(n)) = (yes.as_num(), no.as_num()) {
-                let guard = source_fragment(ctx.source, cond.test.span());
+                let guard = collapsed_source_text(ctx.source, cond.test.span());
                 return Val::Fork(vec![
                     ForkChoice {
                         guard: guard.clone(),
@@ -415,7 +389,7 @@ fn eval_assignment(
         "=" if rhs != Val::Unknown => {
             env.insert(name.clone(), rhs.clone());
             if !ctx.structural.contains(&name) {
-                effects.push(source_fragment(ctx.source, assign.span));
+                effects.push(collapsed_source_text(ctx.source, assign.span));
             }
             rhs
         }
@@ -431,16 +405,16 @@ fn eval_assignment(
                 let out = Val::Num(next);
                 env.insert(name.clone(), out.clone());
                 if !ctx.structural.contains(&name) {
-                    effects.push(source_fragment(ctx.source, assign.span));
+                    effects.push(collapsed_source_text(ctx.source, assign.span));
                 }
                 out
             } else {
-                effects.push(source_fragment(ctx.source, assign.span));
+                effects.push(collapsed_source_text(ctx.source, assign.span));
                 Val::Unknown
             }
         }
         _ => {
-            effects.push(source_fragment(ctx.source, assign.span));
+            effects.push(collapsed_source_text(ctx.source, assign.span));
             Val::Unknown
         }
     }
@@ -493,7 +467,7 @@ fn eval_expr(
         }
         Expression::AssignmentExpression(assign) => eval_assignment(assign, env, effects, ctx),
         _ => {
-            effects.push(source_fragment(ctx.source, expr.span()));
+            effects.push(collapsed_source_text(ctx.source, expr.span()));
             Val::Unknown
         }
     }
@@ -645,7 +619,7 @@ fn exec_stmt(
         Statement::IfStatement(if_stmt) => {
             let test = eval_expr(&if_stmt.test, env, effects, ctx);
             let Some(truth) = test.truthy() else {
-                effects.push(source_fragment(ctx.source, if_stmt.span));
+                effects.push(collapsed_source_text(ctx.source, if_stmt.span));
                 return Exec::Stop("unknown-if");
             };
             if truth {
@@ -659,7 +633,7 @@ fn exec_stmt(
         Statement::ThrowStatement(thr) => {
             effects.push(format!(
                 "throw {}",
-                source_fragment(ctx.source, thr.argument.span())
+                collapsed_source_text(ctx.source, thr.argument.span())
             ));
             Exec::Stop("throw")
         }
@@ -667,18 +641,18 @@ fn exec_stmt(
             let suffix = ret
                 .argument
                 .as_ref()
-                .map_or_default(|arg| source_fragment(ctx.source, arg.span()));
+                .map_or_default(|arg| collapsed_source_text(ctx.source, arg.span()));
             effects.push(format!("return {suffix}"));
             Exec::Stop("return")
         }
         Statement::TryStatement(tr) => {
-            effects.push(source_fragment(ctx.source, tr.span));
+            effects.push(collapsed_source_text(ctx.source, tr.span));
             Exec::Continue
         }
         Statement::VariableDeclaration(decl) => {
             for d in &decl.declarations {
                 let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &d.id else {
-                    effects.push(source_fragment(ctx.source, d.span));
+                    effects.push(collapsed_source_text(ctx.source, d.span));
                     continue;
                 };
                 if let Some(init) = d.init.as_ref() {
@@ -686,19 +660,19 @@ fn exec_stmt(
                     if value != Val::Unknown && !matches!(value, Val::Fork(_)) {
                         env.insert(id.name.to_string(), value);
                     } else {
-                        effects.push(source_fragment(ctx.source, d.span));
+                        effects.push(collapsed_source_text(ctx.source, d.span));
                     }
                 }
             }
             Exec::Continue
         }
         Statement::FunctionDeclaration(fun) => {
-            effects.push(source_fragment(ctx.source, fun.span));
+            effects.push(collapsed_source_text(ctx.source, fun.span));
             Exec::Continue
         }
         Statement::BreakStatement(_) => Exec::Stop("break"),
         _ => {
-            effects.push(source_fragment(ctx.source, stmt.span()));
+            effects.push(collapsed_source_text(ctx.source, stmt.span()));
             Exec::Continue
         }
     }
@@ -896,31 +870,6 @@ fn choose_machine<'a>(
     Ok(None)
 }
 
-fn observed_opcodes(report: &ScanReport, dec: &DecoderCandidate) -> Vec<u64> {
-    let Some(start) = dec.builder_start else {
-        return Vec::new();
-    };
-    let Some(builder) = report.push_builders.iter().find(|b| b.start == start) else {
-        return Vec::new();
-    };
-    let Ok(width) = usize::try_from(dec.width) else {
-        return Vec::new();
-    };
-    if width == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in (0..builder.values.len()).step_by(width) {
-        if let Some(Some(v)) = builder.values.get(i)
-            && !out.contains(v)
-        {
-            out.push(*v);
-        }
-    }
-    out.sort_unstable();
-    out
-}
-
 fn derived_env_json(env: &Env) -> BTreeMap<String, JsonValue> {
     let mut out = BTreeMap::new();
     for (k, v) in env {
@@ -964,7 +913,7 @@ fn reduce_report(
         let sm_source = &source[sm.start as usize..sm.end as usize];
 
         let mut rows = Vec::new();
-        for opcode in observed_opcodes(report, dec) {
+        for opcode in jsvm_lift::decoder::observed_opcodes(dec, &report.push_builders) {
             let Ok(opcode_i64) = i64::try_from(opcode) else {
                 continue;
             };

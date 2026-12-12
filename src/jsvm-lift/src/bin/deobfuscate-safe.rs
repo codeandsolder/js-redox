@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use jsvm_lift::{
     analysis_artifacts::{DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX, load_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
@@ -78,7 +78,7 @@ struct SourceArgs {
     max_iterations: usize,
     /// Override JavaScript source mode instead of inferring it from the input suffix.
     #[arg(long, value_enum)]
-    source_mode: Option<SourceModeArg>,
+    source_mode: Option<SourceMode>,
     /// Pretty-print the final analyst view. This is intentionally opt-in:
     /// Function#toString and related self-defending code can observe formatting.
     #[arg(long)]
@@ -125,26 +125,9 @@ struct ProjectNamesArgs {
     project: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum SourceModeArg {
-    Auto,
-    Module,
-    Commonjs,
-}
-
-impl From<SourceModeArg> for SourceMode {
-    fn from(value: SourceModeArg) -> Self {
-        match value {
-            SourceModeArg::Auto => Self::Auto,
-            SourceModeArg::Module => Self::Module,
-            SourceModeArg::Commonjs => Self::CommonJs,
-        }
-    }
-}
-
 fn source_mode(args: &SourceArgs) -> SourceMode {
     args.source_mode
-        .map_or_else(|| SourceMode::for_path(&args.input), SourceMode::from)
+        .unwrap_or_else(|| SourceMode::for_path(&args.input))
 }
 
 #[derive(ClapArgs, Debug)]

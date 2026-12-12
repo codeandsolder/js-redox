@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
+use jsvm_lift::decoder::DecoderCandidate;
 use jsvm_lift::effect_shape::{EffectShape, analyze_effect, family_name};
 use jsvm_lift::pipeline::{RoleAssignment, VmRoles, read_json_records};
 use serde::Deserialize;
@@ -43,15 +44,6 @@ struct ScanReport {
 }
 
 #[derive(Debug, Deserialize)]
-struct DecoderCandidate {
-    function_id: String,
-    builder_var: Option<String>,
-    ip: String,
-    operand_vars: BTreeMap<String, String>,
-    selector_var: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct GroundTruth {
     decoder_function_id: String,
     register_roles: BTreeMap<String, String>,
@@ -86,11 +78,7 @@ fn hard_anchors(scans: &[ScanReport]) -> HashMap<String, BTreeMap<String, String
             let mut a = BTreeMap::new();
             a.insert("instruction pointer".into(), d.ip.clone());
 
-            let vars: HashMap<u64, String> = d
-                .operand_vars
-                .iter()
-                .filter_map(|(k, v)| k.parse::<u64>().ok().map(|n| (n, v.clone())))
-                .collect();
+            let vars = &d.operand_vars;
             if let Some(v) = vars.get(&0) {
                 a.insert("opcode".into(), v.clone());
             } else if let Some(v) = d.selector_var.as_ref() {

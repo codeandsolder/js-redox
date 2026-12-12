@@ -3,7 +3,7 @@
 //! names recovered by a regular expression.
 use super::{
     Decoder, assignment_identifier, exact_identifier, js_number_from_i64, js_parse_int,
-    numeric_object_values, unparenthesized,
+    numeric_object_values,
 };
 use crate::{
     binding_facts::BindingFacts,
@@ -161,9 +161,9 @@ impl Setup<'_> {
         if !self.local(symbol) || !self.initialized.insert(symbol) {
             return None;
         }
-        match unparenthesized(value) {
+        match value.without_parentheses() {
             Expression::CallExpression(call) if !call.optional && call.arguments.is_empty() => {
-                let Expression::Identifier(callee) = unparenthesized(&call.callee) else {
+                let Expression::Identifier(callee) = call.callee.without_parentheses() else {
                     return None;
                 };
                 let reference = callee.reference_id.get()?;
@@ -214,7 +214,7 @@ impl Setup<'_> {
     }
 
     fn initialization_expression(&mut self, expression: &Expression<'_>) -> Option<()> {
-        if let Expression::SequenceExpression(sequence) = unparenthesized(expression) {
+        if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
             for expression in &sequence.expressions {
                 self.initialization_expression(expression)?;
             }
@@ -244,7 +244,7 @@ impl Setup<'_> {
     }
 
     fn checksum(&self, expression: &Expression<'_>) -> Option<ChecksumExpression> {
-        match unparenthesized(expression) {
+        match expression.without_parentheses() {
             Expression::NumericLiteral(number) => Some(ChecksumExpression::Number(number.value)),
             Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
                 Some(ChecksumExpression::Number(js_number_from_i64(
@@ -283,7 +283,7 @@ impl Setup<'_> {
         if call.optional || !(1..=2).contains(&call.arguments.len()) {
             return None;
         }
-        let Expression::Identifier(callee) = unparenthesized(&call.callee) else {
+        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
             return None;
         };
         if callee.name != "parseInt"
@@ -294,7 +294,7 @@ impl Setup<'_> {
             return None;
         }
         let Expression::CallExpression(decode_call) =
-            unparenthesized(call.arguments.first()?.as_expression()?)
+            Expression::without_parentheses(call.arguments.first()?.as_expression()?)
         else {
             return None;
         };
@@ -309,7 +309,8 @@ impl Setup<'_> {
         let raw = self.integer(decode_call.arguments.first()?.as_expression()?)?;
         let key = match decode_call.arguments.get(1) {
             Some(argument) => {
-                let Expression::StringLiteral(literal) = unparenthesized(argument.as_expression()?)
+                let Expression::StringLiteral(literal) =
+                    Expression::without_parentheses(argument.as_expression()?)
                 else {
                     return None;
                 };
@@ -335,7 +336,7 @@ impl Setup<'_> {
         prepared: Option<(SymbolId, &'a Expression<'a>)>,
     ) -> Option<(i64, &'a Expression<'a>)> {
         let (comparison, prepared) =
-            if let Expression::SequenceExpression(sequence) = unparenthesized(expression) {
+            if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
                 if prepared.is_some() {
                     return None;
                 }
@@ -346,7 +347,7 @@ impl Setup<'_> {
             } else {
                 (expression, prepared)
             };
-        let Expression::BinaryExpression(binary) = unparenthesized(comparison) else {
+        let Expression::BinaryExpression(binary) = comparison.without_parentheses() else {
             return None;
         };
         if !matches!(binary.operator.as_str(), "==" | "===") {
@@ -462,13 +463,15 @@ fn rotation_step(
     let Statement::ExpressionStatement(statement) = single_statement(statement)? else {
         return None;
     };
-    let Expression::CallExpression(push) = unparenthesized(&statement.expression) else {
+    let Expression::CallExpression(push) = statement.expression.without_parentheses() else {
         return None;
     };
     let [argument] = push.arguments.as_slice() else {
         return None;
     };
-    let Expression::CallExpression(shift) = unparenthesized(argument.as_expression()?) else {
+    let Expression::CallExpression(shift) =
+        Expression::without_parentheses(argument.as_expression()?)
+    else {
         return None;
     };
     let (push_table, push_name) = member(&push.callee, scoping, facts)?;
@@ -601,7 +604,7 @@ fn prefix_update(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> bool {
-    let Expression::UpdateExpression(update) = unparenthesized(expression) else {
+    let Expression::UpdateExpression(update) = expression.without_parentheses() else {
         return false;
     };
     let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) =
@@ -663,7 +666,8 @@ pub fn prove_returning_rotation(
     if cursor == *table || cursor == *count {
         return None;
     }
-    let Expression::BinaryExpression(test) = unparenthesized(loop_.test.as_ref()?) else {
+    let Expression::BinaryExpression(test) = Expression::without_parentheses(loop_.test.as_ref()?)
+    else {
         return None;
     };
     let left = exact_identifier(&test.left, scoping, facts)?;
@@ -678,7 +682,9 @@ pub fn prove_returning_rotation(
     ) {
         return None;
     }
-    let Expression::UpdateExpression(update) = unparenthesized(loop_.update.as_ref()?) else {
+    let Expression::UpdateExpression(update) =
+        Expression::without_parentheses(loop_.update.as_ref()?)
+    else {
         return None;
     };
     let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) =
@@ -771,7 +777,9 @@ pub(super) fn prove_fixed_rotation(
     {
         return None;
     }
-    let Expression::FunctionExpression(helper) = unparenthesized(declarator.init.as_ref()?) else {
+    let Expression::FunctionExpression(helper) =
+        Expression::without_parentheses(declarator.init.as_ref()?)
+    else {
         return None;
     };
     let helper_parameters = simple_parameters(helper)?;
@@ -785,7 +793,7 @@ pub(super) fn prove_fixed_rotation(
         return None;
     }
     rotation_step(&countdown.body, *table, scoping, facts)?;
-    let Expression::CallExpression(call) = unparenthesized(&invocation.expression) else {
+    let Expression::CallExpression(call) = invocation.expression.without_parentheses() else {
         return None;
     };
     let [argument] = call.arguments.as_slice() else {

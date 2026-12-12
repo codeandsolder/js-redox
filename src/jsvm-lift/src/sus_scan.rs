@@ -1,3 +1,4 @@
+use crate::numeric::capped_u32;
 use crate::{
     browser_decode::{ScriptDecodeContext, decode_script},
     numeric::exact_u64,
@@ -5,6 +6,7 @@ use crate::{
     source_text::{SourceLineIndex, clip_chars},
 };
 use anyhow::{Context, Result, ensure};
+use jsvm_safe_core::ast_utils::clipped_source_text;
 use jsvm_safe_core::{eval_static_primitive, recover_browser_legacy_call_assignments};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -171,14 +173,6 @@ struct RawSignal {
     detail: String,
 }
 
-fn saturating_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-fn capped_u32(value: usize, cap: u32) -> u32 {
-    saturating_u32(value).min(cap)
-}
-
 struct Collector<'s> {
     source: &'s str,
     blob_min_len: usize,
@@ -206,12 +200,6 @@ impl Collector<'_> {
             subject,
             detail: detail.into(),
         });
-    }
-
-    fn fragment(&self, span: Span) -> &str {
-        self.source
-            .get(span.start as usize..(span.end as usize).min(self.source.len()))
-            .unwrap_or_default()
     }
 
     fn argument_string<'a>(arg: &'a Argument<'_>) -> Option<&'a str> {
@@ -525,7 +513,7 @@ impl Collector<'_> {
             && let Some(first) = it.arguments.first()
             && matches!(first, Argument::NumericLiteral(_))
         {
-            let raw = self.fragment(first.span()).trim();
+            let raw = clipped_source_text(self.source, first.span()).trim();
             let hex = raw.starts_with("0x") || raw.starts_with("0X");
             self.push(
                 "numeric_decoder_call_candidate",
@@ -717,7 +705,9 @@ impl Collector<'_> {
 
     fn record_call(&mut self, it: &CallExpression<'_>) {
         self.record_structural_call(it);
-        let callee = self.fragment(it.callee.span()).trim().to_string();
+        let callee = clipped_source_text(self.source, it.callee.span())
+            .trim()
+            .to_string();
         let lower = callee.to_ascii_lowercase();
         self.record_decoder_calls(it, &callee, &lower);
         self.record_string_assembly_calls(it, &callee);
@@ -725,7 +715,9 @@ impl Collector<'_> {
     }
 
     fn record_new(&mut self, it: &NewExpression<'_>) {
-        let callee = self.fragment(it.callee.span()).trim().to_string();
+        let callee = clipped_source_text(self.source, it.callee.span())
+            .trim()
+            .to_string();
         if callee == "Function" || callee.ends_with(".Function") {
             let static_source = it
                 .arguments

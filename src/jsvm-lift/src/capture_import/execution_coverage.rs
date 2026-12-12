@@ -1,6 +1,7 @@
 //! Join V8 best-effort or precise coverage by (CDP target session, script ID).
 //! A positive range is a witness that code ran in the recorded interval.
 //! Zero/absent coverage is deliberately not evidence of non-execution.
+use crate::report_json::nonempty_text;
 use crate::{
     analysis_artifacts::{EXECUTION_COVERAGE, write_artifact},
     runtime_identity::{IdentityState, ScriptIdentityIndex, script_id_text, session_name},
@@ -15,12 +16,6 @@ pub(super) struct CoverageIndex {
     urls: ScriptIdentityIndex<Option<String>>,
     available_sessions: HashSet<String>,
     mode: String,
-}
-
-fn nonempty_text(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
 }
 
 struct CoverageCounters {

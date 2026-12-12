@@ -1,4 +1,5 @@
 use crate::effect_shape::{PropertyMode, analyze_program, hash_shape_text};
+use crate::source_text::owned_source_text;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, AssignmentTarget, Expression, Statement};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -83,13 +84,6 @@ fn coarse_shape_hash(source: &str) -> String {
     )
 }
 
-fn fragment(source: &str, span: Span) -> String {
-    source
-        .get(span.start as usize..(span.end as usize).min(source.len()))
-        .unwrap_or_default()
-        .to_string()
-}
-
 fn expr_root_name(expr: &Expression<'_>) -> Option<String> {
     match expr {
         Expression::Identifier(id) => Some(id.name.to_string()),
@@ -101,7 +95,7 @@ fn expr_root_name(expr: &Expression<'_>) -> Option<String> {
 }
 
 fn argument_source(source: &str, arg: &Argument<'_>) -> String {
-    fragment(source, arg.span())
+    owned_source_text(source, arg.span())
 }
 
 fn new_op(kind: impl Into<String>, source: &str, shape_hash: &str, confidence: f64) -> IrOp {
@@ -124,7 +118,7 @@ fn classify_assignment(
     a: &oxc_ast::ast::AssignmentExpression<'_>,
     hash: &str,
 ) -> IrOp {
-    let rhs = fragment(source, a.right.span());
+    let rhs = owned_source_text(source, a.right.span());
     let op = a.operator.as_str();
 
     if let Some(name) = a.left.get_identifier_name() {
@@ -172,7 +166,7 @@ fn classify_assignment(
     match &a.left {
         AssignmentTarget::ComputedMemberExpression(cm) => {
             let container = expr_root_name(&cm.object);
-            let index = fragment(source, cm.expression.span());
+            let index = owned_source_text(source, cm.expression.span());
             let kind = match container.as_deref() {
                 Some("env") => "env_store",
                 Some("tmp") => "tmp_store",
@@ -308,11 +302,11 @@ pub fn classify_effect(source: &str) -> IrOp {
             Expression::ComputedMemberExpression(member) => {
                 let mut out = new_op("computed_read", source, &hash, 0.85);
                 out.target = expr_root_name(&member.object);
-                out.index = Some(fragment(source, member.expression.span()));
+                out.index = Some(owned_source_text(source, member.expression.span()));
                 out
             }
             Expression::UpdateExpression(update) => {
-                let target = fragment(source, update.argument.span());
+                let target = owned_source_text(source, update.argument.span());
                 let kind = if target == "ip" && update.operator.as_str() == "++" {
                     "ip_advance"
                 } else if target == "sp" {

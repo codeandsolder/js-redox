@@ -1,3 +1,5 @@
+use crate::ast_utils::assignment_target_symbol;
+use crate::ast_utils::direct_expression_symbol;
 use crate::numeric::{eval_js_bitwise_i64, exact_i64, js_int32_from_i64};
 use oxc_ast::ast::{AssignmentTarget, Expression};
 use oxc_semantic::Scoping;
@@ -119,24 +121,6 @@ impl IntegerPolynomial {
     }
 }
 
-fn reference_symbol(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
-fn assignment_symbol(scoping: &Scoping, target: &AssignmentTarget<'_>) -> Option<SymbolId> {
-    let AssignmentTarget::AssignmentTargetIdentifier(identifier) = target else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
 struct Normalizer<'s, 'c, 'a, C, A> {
     scoping: &'s Scoping,
     bindings: HashMap<SymbolId, IntegerPolynomial>,
@@ -155,7 +139,7 @@ impl<C: std::hash::BuildHasher, A: std::hash::BuildHasher> Normalizer<'_, '_, '_
                 exact_i64(number.value)?,
             ))),
             Expression::Identifier(_) => {
-                let symbol = reference_symbol(self.scoping, expression)?;
+                let symbol = direct_expression_symbol(self.scoping, expression)?;
                 Some(
                     self.bindings
                         .get(&symbol)
@@ -210,7 +194,7 @@ impl<C: std::hash::BuildHasher, A: std::hash::BuildHasher> Normalizer<'_, '_, '_
                 last
             }
             Expression::AssignmentExpression(assignment) if assignment.operator.is_assign() => {
-                let symbol = assignment_symbol(self.scoping, &assignment.left)?;
+                let symbol = assignment_target_symbol(self.scoping, &assignment.left)?;
                 let value = match self.normalize(&assignment.right) {
                     Some(value) => value,
                     None if self.arbitrary_assignments.contains(&symbol) => {

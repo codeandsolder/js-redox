@@ -1,3 +1,4 @@
+use crate::ast_utils::enclosing_function_node;
 use oxc_ast::{
     AstKind,
     ast::{Expression, FunctionType},
@@ -19,19 +20,6 @@ fn deepest_exact_span_node(semantic: &Semantic<'_>, span: Span) -> Option<NodeId
         .filter(|(_, node)| node.kind().span() == span)
         .max_by_key(|(node_id, _)| nodes.ancestor_ids(*node_id).count())
         .map(|(node_id, _)| node_id)
-}
-
-fn enclosing_function(semantic: &Semantic<'_>, node_id: NodeId) -> Option<NodeId> {
-    semantic
-        .nodes()
-        .ancestors_enumerated(node_id)
-        .find_map(|(ancestor_id, node)| {
-            matches!(
-                node.kind(),
-                AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
-            )
-            .then_some(ancestor_id)
-        })
 }
 
 fn enclosing_execution_context(semantic: &Semantic<'_>, node_id: NodeId) -> Option<NodeId> {
@@ -120,7 +108,7 @@ pub fn prove_event_before_barriers(
     let Some(event_node) = deepest_exact_span_node(semantic, event) else {
         return false;
     };
-    let Some(function_node) = enclosing_function(semantic, event_node) else {
+    let Some(function_node) = enclosing_function_node(semantic.nodes(), event_node) else {
         return false;
     };
     let function_entry = nodes.cfg_id(function_node);
@@ -134,7 +122,7 @@ pub fn prove_event_before_barriers(
         let Some(barrier_node) = deepest_exact_span_node(semantic, *barrier) else {
             return false;
         };
-        if enclosing_function(semantic, barrier_node) != Some(function_node) {
+        if enclosing_function_node(semantic.nodes(), barrier_node) != Some(function_node) {
             return false;
         }
         if sequence_event_completion_precedes_barrier(semantic, event_node, event, *barrier) {

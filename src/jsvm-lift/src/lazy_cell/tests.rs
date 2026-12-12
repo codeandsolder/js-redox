@@ -1004,10 +1004,9 @@ fn forwarding_order_allows_flattened_use_after_forward() -> TestResult {
         .iter()
         .find(|call| call.call_start == call_start)
         .test_value("exact forwarding call")?;
-    let parameters = super::function_parameter_symbols_at(
+    let parameters = super::parameter_symbols_for_span(
         &parsed.program,
-        call.caller.function_start,
-        call.caller.function_end,
+        Span::new(call.caller.function_start, call.caller.function_end),
     )
     .test_value("installer parameters")?;
     let handler = parameters[2];
@@ -1076,10 +1075,9 @@ fn forwarding_order_uses_recovered_key_across_delegate_edge() -> TestResult {
         .find(|edge| edge.callee == call.caller)
         .test_value("delegate entry")?;
     assert_eq!(incoming.exact_integer_arguments, vec![None, None, None]);
-    let parameters = super::function_parameter_symbols_at(
+    let parameters = super::parameter_symbols_for_span(
         &parsed.program,
-        call.caller.function_start,
-        call.caller.function_end,
+        Span::new(call.caller.function_start, call.caller.function_end),
     )
     .test_value("write parameters")?;
     assert!(super::symbol_only_forwarded_at_direct_call(
@@ -1130,10 +1128,9 @@ fn forwarding_order_rejects_handler_invocation_before_forward() -> TestResult {
         .iter()
         .find(|call| call.call_start == call_start)
         .test_value("exact forwarding call")?;
-    let parameters = super::function_parameter_symbols_at(
+    let parameters = super::parameter_symbols_for_span(
         &parsed.program,
-        call.caller.function_start,
-        call.caller.function_end,
+        Span::new(call.caller.function_start, call.caller.function_end),
     )
     .test_value("installer parameters")?;
     let handler = parameters[2];

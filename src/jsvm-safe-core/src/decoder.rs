@@ -181,13 +181,13 @@ struct FnInfo {
 }
 
 fn static_string_split(expression: &Expression<'_>) -> Option<LocalStaticArrayInfo> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     if call.optional || call.arguments.len() != 1 || call.arguments[0].is_spread() {
         return None;
     }
-    let Expression::StaticMemberExpression(member) = unparenthesized(&call.callee) else {
+    let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
         return None;
     };
     if member.optional || member.property.name.as_str() != "split" {
@@ -217,7 +217,7 @@ fn static_string_split(expression: &Expression<'_>) -> Option<LocalStaticArrayIn
 /// A provider may produce the dense static allocation in either a local
 /// declaration or a parameter assignment. Both use the same value proof.
 fn static_provider_table(expression: &Expression<'_>) -> Option<LocalStaticArrayInfo> {
-    if let Expression::ArrayExpression(array) = unparenthesized(expression) {
+    if let Expression::ArrayExpression(array) = expression.without_parentheses() {
         let values = array
             .elements
             .iter()
@@ -233,7 +233,7 @@ fn static_provider_table(expression: &Expression<'_>) -> Option<LocalStaticArray
 
 /// Ordinary, argument-free calls used by a self-installing provider.
 fn zero_argument_call<'a>(expression: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     (!call.optional && call.arguments.is_empty()).then_some(&call.callee)
@@ -244,7 +244,7 @@ fn exact_identifier(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
         return None;
     };
     facts.resolved_symbol(scoping, identifier.reference_id.get()?)
@@ -266,7 +266,7 @@ fn provider_installation(
     {
         return None;
     }
-    let Expression::FunctionExpression(replacement) = unparenthesized(value) else {
+    let Expression::FunctionExpression(replacement) = value.without_parentheses() else {
         return None;
     };
     if replacement.r#async
@@ -309,7 +309,7 @@ fn provider_tail(
             &install.expression
         }
         [Statement::ReturnStatement(ret)] => {
-            let argument = unparenthesized(ret.argument.as_ref()?);
+            let argument = Expression::without_parentheses(ret.argument.as_ref()?);
             if let Expression::SequenceExpression(sequence) = argument {
                 let [install, tail] = sequence.expressions.as_slice() else {
                     return None;
@@ -415,7 +415,9 @@ fn parameter_provider_table(
     let [Statement::ReturnStatement(ret)] = statements else {
         return None;
     };
-    let Expression::SequenceExpression(sequence) = unparenthesized(ret.argument.as_ref()?) else {
+    let Expression::SequenceExpression(sequence) =
+        Expression::without_parentheses(ret.argument.as_ref()?)
+    else {
         return None;
     };
     let [assign, install, tail] = sequence.expressions.as_slice() else {
@@ -526,7 +528,7 @@ fn adjusted_index_offset(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<i64> {
-    let Expression::AssignmentExpression(assignment) = unparenthesized(expression) else {
+    let Expression::AssignmentExpression(assignment) = expression.without_parentheses() else {
         return None;
     };
     let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left
@@ -539,7 +541,8 @@ fn adjusted_index_offset(
     match assignment.operator.as_str() {
         "-=" => expression_integer(&assignment.right),
         "=" => {
-            let Expression::BinaryExpression(binary) = unparenthesized(&assignment.right) else {
+            let Expression::BinaryExpression(binary) = assignment.right.without_parentheses()
+            else {
                 return None;
             };
             if binary.operator.as_str() != "-"
@@ -582,7 +585,9 @@ fn sequence_decoder_shape(
     let Statement::ReturnStatement(ret) = &body.statements[0] else {
         return None;
     };
-    let Expression::SequenceExpression(sequence) = unparenthesized(ret.argument.as_ref()?) else {
+    let Expression::SequenceExpression(sequence) =
+        Expression::without_parentheses(ret.argument.as_ref()?)
+    else {
         return None;
     };
     let [
@@ -602,13 +607,13 @@ fn sequence_decoder_shape(
     if !parameter_symbols.contains(&table_symbol) || table_symbol == public_param_symbol {
         return None;
     }
-    let Expression::CallExpression(provider_call) = unparenthesized(table_value) else {
+    let Expression::CallExpression(provider_call) = table_value.without_parentheses() else {
         return None;
     };
     if provider_call.optional || !provider_call.arguments.is_empty() {
         return None;
     }
-    let Expression::Identifier(provider) = unparenthesized(&provider_call.callee) else {
+    let Expression::Identifier(provider) = provider_call.callee.without_parentheses() else {
         return None;
     };
     let provider_symbol = facts.resolved_symbol(scoping, provider.reference_id.get()?)?;
@@ -621,16 +626,17 @@ fn sequence_decoder_shape(
     {
         return None;
     }
-    let Expression::ComputedMemberExpression(member) = unparenthesized(value_expression) else {
+    let Expression::ComputedMemberExpression(member) = value_expression.without_parentheses()
+    else {
         return None;
     };
     if member.optional {
         return None;
     }
-    let Expression::Identifier(table_read) = unparenthesized(&member.object) else {
+    let Expression::Identifier(table_read) = member.object.without_parentheses() else {
         return None;
     };
-    let Expression::Identifier(index_read) = unparenthesized(&member.expression) else {
+    let Expression::Identifier(index_read) = member.expression.without_parentheses() else {
         return None;
     };
     if facts.resolved_symbol(scoping, table_read.reference_id.get()?) != Some(table_symbol)
@@ -639,7 +645,7 @@ fn sequence_decoder_shape(
     {
         return None;
     }
-    let Expression::Identifier(returned) = unparenthesized(returned) else {
+    let Expression::Identifier(returned) = returned.without_parentheses() else {
         return None;
     };
     if facts.resolved_symbol(scoping, returned.reference_id.get()?) != Some(value_symbol) {
@@ -691,7 +697,7 @@ fn table_index<'a>(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<&'a Expression<'a>> {
-    let Expression::ComputedMemberExpression(member) = unparenthesized(expression) else {
+    let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
         return None;
     };
     (!member.optional && exact_identifier(&member.object, scoping, facts) == Some(table))
@@ -786,7 +792,7 @@ fn replacement_decoder_parts<'a>(
             Statement::ReturnStatement(result),
         ] => (&install.expression, result.argument.as_ref()?, true),
         [Statement::ReturnStatement(result)] => {
-            let returned = unparenthesized(result.argument.as_ref()?);
+            let returned = Expression::without_parentheses(result.argument.as_ref()?);
             if let Expression::SequenceExpression(sequence) = returned {
                 let [installation, invocation] = sequence.expressions.as_slice() else {
                     return None;
@@ -808,11 +814,11 @@ fn replacement_decoder_parts<'a>(
     {
         return None;
     }
-    let Expression::FunctionExpression(replacement) = unparenthesized(value) else {
+    let Expression::FunctionExpression(replacement) = value.without_parentheses() else {
         return None;
     };
     let inner_parameters = rotation_proof::simple_parameters(replacement)?;
-    let Expression::CallExpression(call) = unparenthesized(invocation) else {
+    let Expression::CallExpression(call) = invocation.without_parentheses() else {
         return None;
     };
     if call.optional
@@ -1022,13 +1028,6 @@ fn eval_from_char_code_concat(
     }
 }
 
-fn unparenthesized<'a>(mut expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(parenthesized) = expression {
-        expression = &parenthesized.expression;
-    }
-    expression
-}
-
 fn function_parameters_have_no_runtime_effects(function: &oxc_ast::ast::Function<'_>) -> bool {
     formal_parameters_have_no_runtime_effects(&function.params)
 }
@@ -1048,16 +1047,16 @@ fn indexed_table_symbol(
     index_symbol: SymbolId,
     scoping: &Scoping,
 ) -> Option<SymbolId> {
-    let Expression::ComputedMemberExpression(member) = unparenthesized(expression) else {
+    let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
         return None;
     };
     if member.optional {
         return None;
     }
-    let Expression::Identifier(table) = unparenthesized(&member.object) else {
+    let Expression::Identifier(table) = member.object.without_parentheses() else {
         return None;
     };
-    let Expression::Identifier(index) = unparenthesized(&member.expression) else {
+    let Expression::Identifier(index) = member.expression.without_parentheses() else {
         return None;
     };
     if statically_resolved_symbol(scoping, index.reference_id.get()?) != Some(index_symbol) {
@@ -1071,13 +1070,13 @@ fn unresolved_global_call_argument<'a>(
     name: &str,
     scoping: &Scoping,
 ) -> Option<&'a Expression<'a>> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     if call.optional || call.arguments.len() != 1 || call.arguments[0].is_spread() {
         return None;
     }
-    let Expression::Identifier(callee) = unparenthesized(&call.callee) else {
+    let Expression::Identifier(callee) = call.callee.without_parentheses() else {
         return None;
     };
     if callee.name.as_str() != name
@@ -1085,7 +1084,9 @@ fn unresolved_global_call_argument<'a>(
     {
         return None;
     }
-    call.arguments[0].as_expression().map(unparenthesized)
+    call.arguments[0]
+        .as_expression()
+        .map(Expression::without_parentheses)
 }
 
 fn expression_resolves_to_symbol(
@@ -1093,7 +1094,7 @@ fn expression_resolves_to_symbol(
     symbol: SymbolId,
     scoping: &Scoping,
 ) -> bool {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
         return false;
     };
     identifier
@@ -1151,7 +1152,7 @@ fn standard_base64_table_for_function(
             {
                 return Some(table);
             }
-            let Expression::SequenceExpression(sequence) = unparenthesized(argument) else {
+            let Expression::SequenceExpression(sequence) = argument.without_parentheses() else {
                 return None;
             };
             let [assignment, decode] = sequence.expressions.as_slice() else {
@@ -1342,7 +1343,8 @@ fn fixed_direct_decoder(
     if parameters.contains(&value) || !scoping.symbol_redeclarations(value).is_empty() {
         return None;
     }
-    let Expression::ComputedMemberExpression(member) = unparenthesized(declarator.init.as_ref()?)
+    let Expression::ComputedMemberExpression(member) =
+        Expression::without_parentheses(declarator.init.as_ref()?)
     else {
         return None;
     };
@@ -1352,7 +1354,7 @@ fn fixed_direct_decoder(
     {
         return None;
     }
-    let Expression::Identifier(table) = unparenthesized(&member.object) else {
+    let Expression::Identifier(table) = member.object.without_parentheses() else {
         return None;
     };
     let table_reference = table.reference_id.get()?;
@@ -2043,7 +2045,9 @@ impl RotationIifeCollector<'_, '_> {
             );
             return Some(());
         };
-        let Expression::Identifier(provider) = unparenthesized(argument.as_expression()?) else {
+        let Expression::Identifier(provider) =
+            Expression::without_parentheses(argument.as_expression()?)
+        else {
             return None;
         };
         let provider_reference = provider.reference_id.get()?;
@@ -2119,10 +2123,6 @@ fn fixed_count_rotation(iife: &RotationIife, table_len: usize) -> Option<usize> 
         return None;
     }
     usize::try_from(count).ok().map(|count| count % table_len)
-}
-
-const fn span_contains(outer: Span, inner: Span) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// The exact two semantic reads are the entire table exposure.
@@ -2858,10 +2858,10 @@ fn prove_rotation_order(
                     invalid.insert(provider);
                     break 'observations;
                 };
-                if span_contains(function.span, span)
+                if Span::contains_inclusive(function.span, span)
                     || group
                         .iter()
-                        .any(|rotation| span_contains(rotation.call_span, span))
+                        .any(|rotation| Span::contains_inclusive(rotation.call_span, span))
                 {
                     continue;
                 }
@@ -2897,7 +2897,7 @@ fn accessor_internal_references(
             context
                 .reference_spans
                 .get(reference)
-                .is_some_and(|span| span_contains(function.span, *span))
+                .is_some_and(|span| Span::contains_inclusive(function.span, *span))
         })
         .collect()
 }
@@ -2928,7 +2928,18 @@ fn retain_unobservable_installations(
         }
     }
 
-    let intrinsic_writes = primitive_accessor::explicit_intrinsic_write(context.scoping);
+    let intrinsic_writes = has_intrinsic_write(
+        context.scoping,
+        &[
+            "Array",
+            "Object",
+            "Function",
+            "String",
+            "Number",
+            "decodeURIComponent",
+            "undefined",
+        ],
+    );
     for function in functions {
         let Some(decoder) = decoders.get(&function.symbol) else {
             continue;
@@ -2996,7 +3007,9 @@ fn retain_confined_providers(
                     !rotation_references.contains(reference)
                         && !captured_provider_references.contains(reference)
                         && !reference_spans.get(reference).is_some_and(|span| {
-                            spans.iter().any(|region| span_contains(*region, *span))
+                            spans
+                                .iter()
+                                .any(|region| Span::contains_inclusive(*region, *span))
                         })
                 })
                 .then_some(provider)
@@ -3047,9 +3060,9 @@ fn detect_decoders(
                                     .is_member_write_target())
                                 || function.plain_decoder.as_ref().map_or_else(
                                     || {
-                                        reference_spans
-                                            .get(&reference)
-                                            .is_some_and(|span| span_contains(function.span, *span))
+                                        reference_spans.get(&reference).is_some_and(|span| {
+                                            Span::contains_inclusive(function.span, *span)
+                                        })
                                     },
                                     |shape| shape.installation == Some(reference),
                                 ))
@@ -3076,7 +3089,7 @@ fn detect_decoders(
                     facts.resolved_symbol(scoping, reference) == Some(provider.symbol)
                         && reference_spans
                             .get(&reference)
-                            .is_some_and(|span| span_contains(function.span, *span))
+                            .is_some_and(|span| Span::contains_inclusive(function.span, *span))
                 });
             reads.next()?;
             reads.next().is_none().then_some((function.symbol, decoder))
@@ -3638,6 +3651,21 @@ impl<'a> Visit<'a> for AliasCandidateCollector<'_, '_> {
         }
         walk::walk_arrow_function_expression(self, function);
     }
+}
+
+/// Detect writes and member writes to the selected unresolved intrinsics.
+fn has_intrinsic_write(scoping: &Scoping, names: &[&str]) -> bool {
+    names.iter().any(|&name| {
+        scoping
+            .root_unresolved_references()
+            .get(name)
+            .is_some_and(|references| {
+                references.iter().any(|&reference| {
+                    let info = scoping.get_reference(reference);
+                    info.is_write() || info.flags().is_member_write_target()
+                })
+            })
+    })
 }
 
 #[cfg(test)]

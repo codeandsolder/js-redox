@@ -1,7 +1,7 @@
 use anyhow::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, Statement};
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::{GetSpan, SourceType, Span};
 use regex::Regex;
 use rolldown_redox::ecmascript::parse_program;
 use serde::{Deserialize, Serialize};
@@ -461,10 +461,7 @@ fn normalize(
 }
 
 fn fragment(source: &str, start: u32, end: u32) -> String {
-    source
-        .get(start as usize..(end as usize).min(source.len()))
-        .unwrap_or_default()
-        .to_string()
+    crate::source_text::owned_source_text(source, Span::new(start, end))
 }
 
 fn split_effects(source: &str) -> Vec<String> {

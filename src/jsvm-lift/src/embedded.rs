@@ -1,3 +1,4 @@
+use crate::ast_utils::function_expression;
 use jsvm_safe_core::{
     StaticPrimitiveValue as Value, eval_static_primitive as eval_static, string_literal_value,
 };
@@ -45,16 +46,6 @@ fn static_join_separator(argument: Option<&Argument<'_>>) -> Option<String> {
 fn parses_as_script(source: &str) -> bool {
     let allocator = Allocator::default();
     !parse_program(&allocator, source, SourceType::cjs()).fatal_error
-}
-
-fn function_expression<'a>(expr: &'a Expression<'a>) -> Option<&'a Function<'a>> {
-    match expr {
-        Expression::FunctionExpression(function) => Some(function),
-        Expression::ParenthesizedExpression(parenthesized) => {
-            function_expression(&parenthesized.expression)
-        }
-        _ => None,
-    }
 }
 
 fn has_classic_packer_params(function: &Function<'_>) -> bool {

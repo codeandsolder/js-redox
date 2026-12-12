@@ -1,4 +1,6 @@
+use crate::ast_utils::function_expression;
 use crate::cfg_order::prove_event_completion_before_event;
+use crate::numeric::capped_u32;
 use jsvm_safe_core::{
     BindingFacts, ReferenceIdentity, SelectorStructure, arrow_selector_structure,
     function_selector_structure, selector_formal_bindings, selector_literal_comparison,
@@ -15,14 +17,6 @@ use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
 use std::collections::HashSet;
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
-
-fn saturating_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-fn capped_u32(value: usize, cap: u32) -> u32 {
-    saturating_u32(value).min(cap)
-}
 
 #[derive(Debug)]
 pub struct StructuralSignal {
@@ -121,16 +115,6 @@ fn detect_array_rotation(call: &CallExpression<'_>) -> Option<StructuralSignal> 
         subject: Some(subject),
         detail: "same-array push(shift()) rotation".to_string(),
     })
-}
-
-fn function_expression<'a>(expr: &'a Expression<'a>) -> Option<&'a Function<'a>> {
-    match expr {
-        Expression::FunctionExpression(function) => Some(function),
-        Expression::ParenthesizedExpression(parenthesized) => {
-            function_expression(&parenthesized.expression)
-        }
-        _ => None,
-    }
 }
 
 #[derive(Default)]

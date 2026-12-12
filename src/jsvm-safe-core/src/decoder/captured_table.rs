@@ -2,7 +2,7 @@
 use super::{
     CallableUses, Decoder, DecoderBindingContext, DecoderTransform, ProviderIndex, Value,
     adjusted_index_offset, assignment_identifier, exact_identifier,
-    rotation_proof::simple_parameters, unparenthesized, zero_argument_call,
+    rotation_proof::simple_parameters, zero_argument_call,
 };
 use crate::{
     completion::discarded_value_roots,
@@ -51,7 +51,7 @@ fn ordinary_call<'a>(
     expression: &'a Expression<'a>,
     count: usize,
 ) -> Option<&'a CallExpression<'a>> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     (!call.optional
@@ -82,7 +82,8 @@ fn reversed_value(
     }
     let reverse = ordinary_call(method_receiver(&join.callee, "join")?, 0)?;
     let from = ordinary_call(method_receiver(&reverse.callee, "reverse")?, 1)?;
-    let Expression::Identifier(array) = unparenthesized(method_receiver(&from.callee, "from")?)
+    let Expression::Identifier(array) =
+        Expression::without_parentheses(method_receiver(&from.callee, "from")?)
     else {
         return None;
     };
@@ -105,7 +106,8 @@ fn view(function: &Function<'_>, context: &DecoderBindingContext<'_>) -> Option<
     let [Statement::ReturnStatement(returned)] = body.statements.as_slice() else {
         return None;
     };
-    let Expression::SequenceExpression(sequence) = unparenthesized(returned.argument.as_ref()?)
+    let Expression::SequenceExpression(sequence) =
+        Expression::without_parentheses(returned.argument.as_ref()?)
     else {
         return None;
     };
@@ -129,13 +131,13 @@ fn view(function: &Function<'_>, context: &DecoderBindingContext<'_>) -> Option<
     {
         return None;
     }
-    let Expression::ComputedMemberExpression(member) = unparenthesized(read) else {
+    let Expression::ComputedMemberExpression(member) = read.without_parentheses() else {
         return None;
     };
     if member.optional || exact_identifier(&member.expression, scoping, facts) != Some(index) {
         return None;
     }
-    let Expression::Identifier(table) = unparenthesized(&member.object) else {
+    let Expression::Identifier(table) = member.object.without_parentheses() else {
         return None;
     };
     let reference = table.reference_id.get()?;
@@ -170,7 +172,9 @@ impl Inventory<'_, '_> {
         write: Option<ReferenceId>,
         span: Span,
     ) -> Option<()> {
-        let Expression::Identifier(provider) = unparenthesized(zero_argument_call(value)?) else {
+        let Expression::Identifier(provider) =
+            Expression::without_parentheses(zero_argument_call(value)?)
+        else {
             return None;
         };
         let provider_reference = provider.reference_id.get()?;
@@ -214,7 +218,7 @@ impl Inventory<'_, '_> {
     }
 
     fn discarded_assignment(&mut self, expression: &Expression<'_>) -> Option<()> {
-        if let Expression::SequenceExpression(sequence) = unparenthesized(expression) {
+        if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
             for operand in &sequence.expressions {
                 let _ = self.discarded_assignment(operand);
             }
@@ -241,14 +245,17 @@ impl Inventory<'_, '_> {
             table,
             value,
             Some(write),
-            unparenthesized(expression).span(),
+            expression.without_parentheses().span(),
         )
     }
 }
 
 impl<'a> Visit<'a> for Inventory<'_, '_> {
     fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.discarded.contains(&unparenthesized(expression).span()) {
+        if self
+            .discarded
+            .contains(&expression.without_parentheses().span())
+        {
             let _ = self.discarded_assignment(expression);
         }
         walk::walk_expression(self, expression);
@@ -284,7 +291,7 @@ impl<'a> Visit<'a> for Inventory<'_, '_> {
                         table,
                         initializer,
                         None,
-                        unparenthesized(initializer).span(),
+                        initializer.without_parentheses().span(),
                     );
                 }
             }
@@ -326,20 +333,6 @@ impl Capture {
                 && facts.resolved_symbol(scoping, reference) == Some(table)
         })
     }
-}
-
-fn explicit_intrinsic_write(scoping: &Scoping) -> bool {
-    ["Array", "String", "Symbol"].into_iter().any(|name| {
-        scoping
-            .root_unresolved_references()
-            .get(name)
-            .is_some_and(|references| {
-                references.iter().any(|&reference| {
-                    let info = scoping.get_reference(reference);
-                    info.is_write() || info.flags().is_member_write_target()
-                })
-            })
-    })
 }
 
 /// Prove each decoder view observes its confined capture only after publication.
@@ -414,7 +407,7 @@ pub(super) fn recover(
     }
     let regions = collect_completion_regions(program, &wanted);
     let mut accepted = HashSet::new();
-    let intrinsic_write = explicit_intrinsic_write(scoping);
+    let intrinsic_write = super::has_intrinsic_write(scoping, &["Array", "String", "Symbol"]);
     for (table, views) in by_table {
         budget.checkpoint()?;
         let Some([capture]) = captures.get(&table).map(Vec::as_slice) else {

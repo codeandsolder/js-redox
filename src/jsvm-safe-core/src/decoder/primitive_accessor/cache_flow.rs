@@ -1,6 +1,6 @@
 //! Symbolic hit/miss execution of a confined memoized accessor tail.
 //! The proof does not depend on statement layout or temporary names.
-use super::{Bindings, Installation, unparenthesized};
+use super::{Bindings, Installation};
 use crate::value_eval::{eval, exact_computed_property_key};
 use oxc_ast::ast::{
     AssignmentTarget, Expression, Statement, VariableDeclaration, VariableDeclarationKind,
@@ -133,7 +133,7 @@ impl Proof<'_, '_> {
     }
 
     fn read_member(&self, expression: &Expression<'_>, path: &mut Path) -> Option<Role> {
-        match unparenthesized(expression) {
+        match expression.without_parentheses() {
             Expression::StaticMemberExpression(member) if !member.optional => {
                 (self.expression(&member.object, path)? == Role::Decoder
                     && member.property.name == self.installation.method.as_str())
@@ -227,7 +227,7 @@ impl Proof<'_, '_> {
     }
 
     fn expression(&self, expression: &Expression<'_>, path: &mut Path) -> Option<Role> {
-        match unparenthesized(expression) {
+        match expression.without_parentheses() {
             Expression::Identifier(_) => self.identifier(expression, path),
             Expression::BooleanLiteral(value) => Some(Role::Bool(value.value)),
             Expression::ComputedMemberExpression(_) | Expression::StaticMemberExpression(_) => {

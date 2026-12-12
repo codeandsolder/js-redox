@@ -6,8 +6,8 @@
 //! reference, not by its containing bundle.
 
 use super::{
-    GraphBuilder, array_field, bool_field, compact_key, digest_id, field, nonempty_string_field,
-    required_u64, string_field, u64_field,
+    GraphBuilder, array_field, bool_field_or_false, compact_key, digest_id, field,
+    nonempty_string_field, required_u64, string_field, u64_field,
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -110,13 +110,13 @@ fn seed_bundle_module_nodes<'a>(
                 "parent_path":field(module,"parent_path"),
                 "chunk_ids":module.get("chunk_ids").cloned().unwrap_or_else(|| json!([])),
                 "source_path":field(module,"source_path"),
-                "formatted":bool_field(module,"formatted"),
+                "formatted":bool_field_or_false(module,"formatted"),
                 "sha256":field(module,"sha256"),
                 "value_kind":field(module,"value_kind"),
                 "dependencies":module.get("dependencies").cloned().unwrap_or_else(|| json!([])),
                 "dependency_map":module.get("dependency_map").cloned().unwrap_or_else(|| json!({})),
                 "export_names":module.get("export_names").cloned().unwrap_or_else(|| json!([])),
-                "commonjs_export":bool_field(module,"commonjs_export"),
+                "commonjs_export":bool_field_or_false(module,"commonjs_export"),
             }),
         )?;
         if let Some(parent) = bundle_nodes.get(&bundle_id) {

@@ -17,6 +17,7 @@ pub mod framed_handlers;
 pub mod function_analysis;
 pub mod function_surface;
 pub mod report_file;
+mod report_json;
 mod report_markdown;
 pub mod scan_report;
 pub mod scanner;
@@ -35,6 +36,7 @@ pub(crate) mod test_support;
 
 mod har_project;
 pub mod http_capture;
+mod http_semantics;
 mod import_map;
 pub mod invocation_views;
 pub mod js_format;

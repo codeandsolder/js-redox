@@ -151,7 +151,7 @@ fn decode_json<T: DeserializeOwned>(mut reader: impl Read, path: &Path, label: &
 }
 
 /// Decode mandatory project-owned JSON.
-pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
+pub fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
     let file =
         open_regular(path).with_context(|| format!("failed to open {label} {}", path.display()))?;
     decode_json(file, path, label)

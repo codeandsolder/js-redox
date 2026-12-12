@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser as ClapParser, ValueEnum};
+use clap::Parser as ClapParser;
 use jsvm_lift::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     safe_deob::SourceMode,
@@ -19,25 +19,8 @@ struct Args {
     report: Option<PathBuf>,
     #[arg(long, default_value_t = 8)]
     max_iterations: usize,
-    #[arg(long, value_enum, default_value_t = SourceModeArg::Auto)]
-    source_mode: SourceModeArg,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum SourceModeArg {
-    Auto,
-    Module,
-    Commonjs,
-}
-
-impl From<SourceModeArg> for SourceMode {
-    fn from(value: SourceModeArg) -> Self {
-        match value {
-            SourceModeArg::Auto => Self::Auto,
-            SourceModeArg::Module => Self::Module,
-            SourceModeArg::Commonjs => Self::CommonJs,
-        }
-    }
+    #[arg(long, value_enum, default_value_t = SourceMode::Auto)]
+    source_mode: SourceMode,
 }
 
 fn main() -> Result<()> {
@@ -52,7 +35,7 @@ fn main() -> Result<()> {
     let outcome = recover_static_strings(
         &original,
         args.input.display().to_string(),
-        args.source_mode.into(),
+        args.source_mode,
         args.max_iterations,
         &budget,
     )?;

@@ -1,3 +1,4 @@
+use crate::ast_utils::enclosing_function_span;
 use crate::numeric::{eval_js_bitwise_i64, exact_i64, exact_u64, js_int32_from_i64};
 use crate::probe_result::ProbeResult;
 use crate::{
@@ -267,31 +268,25 @@ fn binary_state_comparison_literal(
     binary: &oxc_ast::ast::BinaryExpression<'_>,
     state_var: &str,
 ) -> Option<u64> {
+    let (name, value) = comparison_ident_literal(binary)?;
+    (name == state_var).then_some(value)
+}
+
+fn comparison_ident_literal<'e, 'a>(
+    binary: &'e oxc_ast::ast::BinaryExpression<'a>,
+) -> Option<(&'e str, u64)> {
     if !matches!(binary.operator.as_str(), "==" | "===") {
         return None;
     }
-    if expr_ident(&binary.left) == Some(state_var) {
-        return numeric_u64(&binary.right);
-    }
-    if expr_ident(&binary.right) == Some(state_var) {
-        return numeric_u64(&binary.left);
-    }
-    None
+    expr_ident(&binary.left)
+        .zip(numeric_u64(&binary.right))
+        .or_else(|| expr_ident(&binary.right).zip(numeric_u64(&binary.left)))
 }
 
 fn binary_comparison_ident_literal(
     binary: &oxc_ast::ast::BinaryExpression<'_>,
 ) -> Option<(String, u64)> {
-    if !matches!(binary.operator.as_str(), "==" | "===") {
-        return None;
-    }
-    if let (Some(state_var), Some(state)) = (expr_ident(&binary.left), numeric_u64(&binary.right)) {
-        return Some((state_var.to_string(), state));
-    }
-    if let (Some(state), Some(state_var)) = (numeric_u64(&binary.left), expr_ident(&binary.right)) {
-        return Some((state_var.to_string(), state));
-    }
-    None
+    comparison_ident_literal(binary).map(|(name, value)| (name.to_owned(), value))
 }
 
 fn assignment_expression_state_init(
@@ -2497,17 +2492,6 @@ impl<'a> Visit<'a> for DirectStateCopyCollector<'_, '_> {
         _function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
     ) {
     }
-}
-
-fn enclosing_function_span(semantic: &Semantic<'_>, node_id: oxc_semantic::NodeId) -> Option<Span> {
-    semantic
-        .nodes()
-        .ancestors(node_id)
-        .find_map(|node| match node.kind() {
-            AstKind::Function(function) => Some(function.span),
-            AstKind::ArrowFunctionExpression(function) => Some(function.span),
-            _ => None,
-        })
 }
 
 fn declaring_function_span(semantic: &Semantic<'_>, symbol: SymbolId) -> Option<Span> {

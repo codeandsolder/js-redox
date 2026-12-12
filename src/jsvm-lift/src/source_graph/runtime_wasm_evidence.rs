@@ -4,8 +4,8 @@
 //! independent claims. Never upgrade candidates by selecting the only row.
 
 use super::{
-    GraphBuilder, array_field, bool_field, compact_key, digest_id, field, nonempty_string_field,
-    runtime_evidence::RuntimeInstances,
+    GraphBuilder, array_field, bool_field_or_false, compact_key, digest_id, field,
+    nonempty_string_field, runtime_evidence::RuntimeInstances,
 };
 use crate::runtime_identity::session_name;
 use anyhow::Result;
@@ -101,7 +101,7 @@ struct ObservedResponse {
 impl ObservedResponse {
     fn from_observation(row: &Value, budget: &WorkBudget) -> Result<Self> {
         let ids = resource_ids(row, "wasm_resource_ids", budget)?;
-        let exact_body = bool_field(row, "exact_response_identity")
+        let exact_body = bool_field_or_false(row, "exact_response_identity")
             && nonempty_string_field(row, "sha256").is_some()
             && !ids.is_empty()
             && array_field(row, "wasm_resource_ids")

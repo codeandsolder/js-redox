@@ -1,3 +1,6 @@
+use crate::ast_utils::direct_expression_symbol;
+use crate::ast_utils::positional_parameter_symbols;
+use crate::ast_utils::symbol_has_no_reference_writes;
 use crate::{
     cfg_order::{
         prove_event_before_barriers, prove_event_completion_before_event,
@@ -14,6 +17,7 @@ use crate::{
         structurally_proven_if_ladder_identifier_equalities_at_event,
     },
 };
+use jsvm_safe_core::ast_utils::last_sequence_expression;
 use jsvm_safe_core::{eval_static_primitive, string_literal_value};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
@@ -151,47 +155,6 @@ struct FunctionInfo {
     dynamic_scope: bool,
 }
 
-fn reference_symbol(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
-fn symbol_binding_is_stable(scoping: &Scoping, symbol: SymbolId) -> bool {
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|reference_id| !scoping.get_reference(*reference_id).is_write())
-}
-
-fn parameter_symbols(function: &Function<'_>) -> Option<Vec<SymbolId>> {
-    function
-        .params
-        .items
-        .iter()
-        .map(|parameter| match &parameter.pattern {
-            BindingPattern::BindingIdentifier(identifier) => identifier.symbol_id.get(),
-            _ => None,
-        })
-        .collect()
-}
-
-fn last_sequence_expression<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    match expression {
-        Expression::ParenthesizedExpression(parenthesized) => {
-            last_sequence_expression(&parenthesized.expression)
-        }
-        Expression::SequenceExpression(sequence) => sequence
-            .expressions
-            .last()
-            .map_or(expression, last_sequence_expression),
-        _ => expression,
-    }
-}
-
 fn exact_syntactic_integer(expression: &Expression<'_>) -> Option<i64> {
     match last_sequence_expression(expression) {
         Expression::NumericLiteral(number) => exact_i64(number.value),
@@ -272,7 +235,9 @@ impl FunctionCollector {
         if function.r#async || function.generator {
             return;
         }
-        let (Some(body), Some(parameters)) = (&function.body, parameter_symbols(function)) else {
+        let (Some(body), Some(parameters)) =
+            (&function.body, positional_parameter_symbols(function))
+        else {
             return;
         };
         let key = FunctionKey::of(function);
@@ -383,8 +348,8 @@ impl<'a> Visit<'a> for AllocationCollector<'_, '_> {
 
     fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
         let callee = last_sequence_expression(&expression.callee);
-        if let Some(symbol) = reference_symbol(self.scoping, callee)
-            .filter(|symbol| symbol_binding_is_stable(self.scoping, *symbol))
+        if let Some(symbol) = direct_expression_symbol(self.scoping, callee)
+            .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
             && let Some(function) = self.functions.get(&symbol).copied()
         {
             let origin = ObjectOrigin {
@@ -497,8 +462,8 @@ impl<'c, 'f> ContextProbe<'c, 'f> {
                 .last()
                 .and_then(|expression| self.expression_origin(expression)),
             Expression::Identifier(_) => {
-                let symbol = reference_symbol(self.scoping, expression)?;
-                if !symbol_binding_is_stable(self.scoping, symbol) {
+                let symbol = direct_expression_symbol(self.scoping, expression)?;
+                if !symbol_has_no_reference_writes(self.scoping, symbol) {
                     return None;
                 }
                 self.parameter_origins
@@ -513,8 +478,8 @@ impl<'c, 'f> ContextProbe<'c, 'f> {
 
     fn direct_callee(&self, expression: &Expression<'_>) -> Option<FunctionKey> {
         let expression = last_sequence_expression(expression);
-        let symbol = reference_symbol(self.scoping, expression)?;
-        if !symbol_binding_is_stable(self.scoping, symbol) {
+        let symbol = direct_expression_symbol(self.scoping, expression)?;
+        if !symbol_has_no_reference_writes(self.scoping, symbol) {
             return None;
         }
         self.functions.get(&symbol).copied()
@@ -851,7 +816,7 @@ impl<'a> Visit<'a> for ContextProbe<'_, '_> {
                 let Some(symbol) = identifier.symbol_id.get() else {
                     continue;
                 };
-                if !symbol_binding_is_stable(self.scoping, symbol) {
+                if !symbol_has_no_reference_writes(self.scoping, symbol) {
                     continue;
                 }
                 let Some(init) = declarator.init.as_ref() else {
@@ -3720,7 +3685,7 @@ fn proof_property_key(
 ) -> Option<String> {
     match last_sequence_expression(expression) {
         Expression::Identifier(_) => {
-            let symbol = reference_symbol(scoping, last_sequence_expression(expression))?;
+            let symbol = direct_expression_symbol(scoping, last_sequence_expression(expression))?;
             bindings.get(&symbol).cloned()
         }
         Expression::ArrayExpression(array) if array.elements.is_empty() => Some(String::new()),
@@ -3757,7 +3722,7 @@ impl<'a> Visit<'a> for PropertyKeyCollector<'_> {
             let Some(symbol) = identifier.symbol_id.get() else {
                 continue;
             };
-            if !symbol_binding_is_stable(self.scoping, symbol) {
+            if !symbol_has_no_reference_writes(self.scoping, symbol) {
                 continue;
             }
             let Some(init) = declarator.init.as_ref() else {
@@ -3842,8 +3807,8 @@ impl<'a> Visit<'a> for PrototypeMentionProbe<'_, '_, '_> {
     ) {
         if !member.optional
             && member.property.name.as_str() == "prototype"
-            && let Some(symbol) = reference_symbol(self.scoping, &member.object)
-            && symbol_binding_is_stable(self.scoping, symbol)
+            && let Some(symbol) = direct_expression_symbol(self.scoping, &member.object)
+            && symbol_has_no_reference_writes(self.scoping, symbol)
             && let Some(owner) = self.constructors.get(&symbol).copied()
         {
             self.owners.insert(owner);
@@ -3862,8 +3827,8 @@ struct ConstructorEscapeProbe<'c, 'f, 'k> {
 
 impl ConstructorEscapeProbe<'_, '_, '_> {
     fn constructor_value(&self, expression: &Expression<'_>) -> Option<FunctionKey> {
-        let symbol = reference_symbol(self.scoping, last_sequence_expression(expression))?;
-        symbol_binding_is_stable(self.scoping, symbol)
+        let symbol = direct_expression_symbol(self.scoping, last_sequence_expression(expression))?;
+        symbol_has_no_reference_writes(self.scoping, symbol)
             .then(|| self.constructors.get(&symbol).copied())
             .flatten()
     }
@@ -4009,8 +3974,8 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
         if property != "prototype" {
             return None;
         }
-        let symbol = reference_symbol(self.scoping, last_sequence_expression(object))?;
-        symbol_binding_is_stable(self.scoping, symbol)
+        let symbol = direct_expression_symbol(self.scoping, last_sequence_expression(object))?;
+        symbol_has_no_reference_writes(self.scoping, symbol)
             .then(|| self.constructors.get(&symbol).copied())
             .flatten()
     }
@@ -4020,13 +3985,13 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
         if let Some(owner) = self.constructor_prototype(expression) {
             return Some(owner);
         }
-        let symbol = reference_symbol(self.scoping, expression)?;
+        let symbol = direct_expression_symbol(self.scoping, expression)?;
         self.aliases.get(&symbol).copied()
     }
 
     fn constructor_value(&self, expression: &Expression<'_>) -> Option<FunctionKey> {
-        let symbol = reference_symbol(self.scoping, last_sequence_expression(expression))?;
-        symbol_binding_is_stable(self.scoping, symbol)
+        let symbol = direct_expression_symbol(self.scoping, last_sequence_expression(expression))?;
+        symbol_has_no_reference_writes(self.scoping, symbol)
             .then(|| self.constructors.get(&symbol).copied())
             .flatten()
     }
@@ -4317,7 +4282,7 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
                 self.invalidate_constructor(constructor);
                 return;
             }
-            if let Some(symbol) = reference_symbol(self.scoping, object)
+            if let Some(symbol) = direct_expression_symbol(self.scoping, object)
                 && let Some(constructor) = self.constructors.get(&symbol).copied()
             {
                 self.invalidate_constructor(constructor);
@@ -4422,7 +4387,7 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
                 let property = member.property.name.to_string();
                 self.process_expression(&assignment.right);
                 if property == "prototype" {
-                    if let Some(symbol) = reference_symbol(self.scoping, &member.object)
+                    if let Some(symbol) = direct_expression_symbol(self.scoping, &member.object)
                         && let Some(constructor) = self.constructors.get(&symbol).copied()
                     {
                         self.invalidate_constructor(constructor);

@@ -52,15 +52,8 @@ fn preview(source: &str, span: Span) -> Option<String> {
     Some(out)
 }
 
-fn strip_parens<'a, 'b>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    while let Expression::ParenthesizedExpression(parenthesized) = expr {
-        expr = &parenthesized.expression;
-    }
-    expr
-}
-
 fn call_kind(expr: &Expression<'_>) -> &'static str {
-    match strip_parens(expr) {
+    match expr.without_parentheses() {
         Expression::Identifier(_) => "identifier_call",
         Expression::StaticMemberExpression(_) => "static_member_call",
         Expression::ComputedMemberExpression(_) => "computed_member_call",
@@ -73,7 +66,7 @@ fn call_kind(expr: &Expression<'_>) -> &'static str {
 }
 
 fn is_ident(expr: &Expression<'_>, name: &str) -> bool {
-    matches!(strip_parens(expr), Expression::Identifier(id) if id.name == name)
+    matches!(expr.without_parentheses(), Expression::Identifier(id) if id.name == name)
 }
 
 const fn member_target_kind(target: &oxc_ast::ast::AssignmentTarget<'_>) -> Option<&'static str> {

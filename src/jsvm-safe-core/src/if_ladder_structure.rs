@@ -195,15 +195,8 @@ fn comparison_number(expr: &Expression<'_>, strict: bool) -> Option<u64> {
     }
 }
 
-fn unparen<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    match expr {
-        Expression::ParenthesizedExpression(paren) => unparen(&paren.expression),
-        _ => expr,
-    }
-}
-
 fn state_test(expr: &Expression<'_>, state: &str) -> Option<u64> {
-    let Expression::BinaryExpression(test) = unparen(expr) else {
+    let Expression::BinaryExpression(test) = expr.without_parentheses() else {
         return None;
     };
     let strict = match test.operator.as_str() {
@@ -212,8 +205,8 @@ fn state_test(expr: &Expression<'_>, state: &str) -> Option<u64> {
         _ => return None,
     };
     match (
-        direct_identifier_name(unparen(&test.left)),
-        direct_identifier_name(unparen(&test.right)),
+        direct_identifier_name(test.left.without_parentheses()),
+        direct_identifier_name(test.right.without_parentheses()),
     ) {
         (Some(id), _) if id == state => comparison_number(&test.right, strict),
         (_, Some(id)) if id == state => comparison_number(&test.left, strict),
@@ -222,7 +215,7 @@ fn state_test(expr: &Expression<'_>, state: &str) -> Option<u64> {
 }
 
 fn parse_target(expr: &Expression<'_>, state: &str, source: &str) -> Option<Route> {
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::ConditionalExpression(branch) => Some(Route {
             effects: vec![],
             completion: RouteCompletion::Unproven,
@@ -260,7 +253,7 @@ fn parse_target(expr: &Expression<'_>, state: &str, source: &str) -> Option<Rout
 }
 
 fn parse_route(expr: &Expression<'_>, state: &str, source: &str) -> Option<Route> {
-    let expr = unparen(expr);
+    let expr = expr.without_parentheses();
     match expr {
         Expression::AssignmentExpression(assignment)
             if assignment.operator.as_str() == "="
@@ -298,7 +291,7 @@ fn collect_dispatch(
     source: &str,
     cases: &mut BTreeMap<u64, Option<Route>>,
 ) -> Option<()> {
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::ConditionalExpression(branch) => {
             let value = state_test(&branch.test, state)?;
             // Keep an unsupported case in the index, but only require its
@@ -333,7 +326,7 @@ fn inert_after_state_write(expr: &Expression<'_>) -> bool {
     if inert_literal_value(expr) {
         return true;
     }
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::Identifier(_)
         | Expression::StringLiteral(_)
         | Expression::NumericLiteral(_)
@@ -365,12 +358,12 @@ fn inert_after_state_write(expr: &Expression<'_>) -> bool {
 /// Source-name-only analysis may accept local identifiers in dead contexts;
 /// here global getters must not be allowed to retarget later dispatch cases.
 fn declaration_has_proven_final_state(expr: &Expression<'_>, state: &str) -> bool {
-    let Expression::SequenceExpression(sequence) = unparen(expr) else {
+    let Expression::SequenceExpression(sequence) = expr.without_parentheses() else {
         return false;
     };
     let Some(last_write) = sequence.expressions.iter().rposition(|item| {
         matches!(
-            unparen(item),
+            item.without_parentheses(),
             Expression::AssignmentExpression(assign)
                 if assign.operator.as_str() == "="
                     && direct_assignment_name(&assign.left) == Some(state)
@@ -384,7 +377,7 @@ fn declaration_has_proven_final_state(expr: &Expression<'_>, state: &str) -> boo
 }
 
 fn assigned_state_in_initializer(expr: &Expression<'_>, state: &str) -> Option<u64> {
-    let Expression::SequenceExpression(sequence) = unparen(expr) else {
+    let Expression::SequenceExpression(sequence) = expr.without_parentheses() else {
         return None;
     };
     let (last, prefix) = sequence.expressions.split_last()?;
@@ -393,7 +386,7 @@ fn assigned_state_in_initializer(expr: &Expression<'_>, state: &str) -> Option<u
     }
     let mut result = None;
     for item in prefix {
-        match unparen(item) {
+        match item.without_parentheses() {
             Expression::AssignmentExpression(assign)
                 if assign.operator.as_str() == "="
                     && direct_assignment_name(&assign.left) == Some(state) =>
@@ -425,7 +418,7 @@ fn inert_empty_statement(stmt: &Statement<'_>) -> bool {
 fn expression_completion(expression: &Expression<'_>) -> RouteCompletion {
     // A successful simple assignment supplies its RHS value even when its
     // PutValue has effects. Those effects remain in the retained prefix.
-    let expression = match unparen(expression) {
+    let expression = match expression.without_parentheses() {
         Expression::AssignmentExpression(assignment) if assignment.operator.as_str() == "=" => {
             &assignment.right
         }
@@ -709,7 +702,7 @@ fn collect_dispatch_statement(
 }
 
 fn exit_state(expr: &Expression<'_>, state: &str) -> Option<u64> {
-    let Expression::BinaryExpression(binary) = unparen(expr) else {
+    let Expression::BinaryExpression(binary) = expr.without_parentheses() else {
         return None;
     };
     let strict = match binary.operator.as_str() {
@@ -717,9 +710,9 @@ fn exit_state(expr: &Expression<'_>, state: &str) -> Option<u64> {
         "!==" => true,
         _ => return None,
     };
-    if direct_identifier_name(unparen(&binary.left)) == Some(state) {
+    if direct_identifier_name(binary.left.without_parentheses()) == Some(state) {
         comparison_number(&binary.right, strict)
-    } else if direct_identifier_name(unparen(&binary.right)) == Some(state) {
+    } else if direct_identifier_name(binary.right.without_parentheses()) == Some(state) {
         comparison_number(&binary.left, strict)
     } else {
         None
@@ -1449,13 +1442,13 @@ impl<'a> Visit<'a> for LiveNumericStateBinding<'_> {
                 self.valid = false;
                 break;
             }
-            let Expression::SequenceExpression(sequence) = unparen(init) else {
+            let Expression::SequenceExpression(sequence) = init.without_parentheses() else {
                 self.valid = false;
                 break;
             };
             let Some(last_write) = sequence.expressions.iter().rposition(|expr| {
                 matches!(
-                    unparen(expr),
+                    expr.without_parentheses(),
                     Expression::AssignmentExpression(assign)
                         if assign.operator.as_str() == "="
                             && direct_assignment_name(&assign.left) == Some(self.name)
@@ -1718,14 +1711,17 @@ pub fn while_state_binding<'a>(
     it: &'a WhileStatement<'a>,
     scoping: &Scoping,
 ) -> Option<(SymbolId, &'a str)> {
-    let Expression::BinaryExpression(binary) = unparen(&it.test) else {
+    let Expression::BinaryExpression(binary) = it.test.without_parentheses() else {
         return None;
     };
     if !matches!(binary.operator.as_str(), "!=" | "!==") {
         return None;
     }
     let strict = binary.operator.as_str() == "!==";
-    let id = match (unparen(&binary.left), unparen(&binary.right)) {
+    let id = match (
+        binary.left.without_parentheses(),
+        binary.right.without_parentheses(),
+    ) {
         (Expression::Identifier(id), other) if comparison_number(other, strict).is_some() => id,
         (other, Expression::Identifier(id)) if comparison_number(other, strict).is_some() => id,
         _ => return None,
@@ -1966,7 +1962,7 @@ fn bound_inert_exception_assignment(
     symbol: SymbolId,
     scoping: &Scoping,
 ) -> Option<u64> {
-    let Expression::AssignmentExpression(assignment) = unparen(expression) else {
+    let Expression::AssignmentExpression(assignment) = expression.without_parentheses() else {
         return None;
     };
     let AssignmentTarget::AssignmentTargetIdentifier(id) = &assignment.left else {
@@ -2239,7 +2235,7 @@ impl SequentialExceptionScan<'_> {
         // templates, and the tag invocation follows all of them.
         // Treat direct eval conservatively as with calls.
         if matches!(
-            unparen(&tagged.tag),
+            tagged.tag.without_parentheses(),
             Expression::Identifier(id) if id.name == "eval"
         ) {
             return None;
@@ -2260,7 +2256,7 @@ impl SequentialExceptionScan<'_> {
         if incoming.is_empty() {
             return Some(incoming);
         }
-        match unparen(expression) {
+        match expression.without_parentheses() {
             Expression::SequenceExpression(sequence) => {
                 let mut states = incoming;
                 for item in &sequence.expressions {
@@ -2488,7 +2484,7 @@ fn terminal_rhs_edits(
     silent: &BTreeMap<u64, u64>,
     edits: &mut Vec<TerminalStateEdit>,
 ) {
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::ConditionalExpression(branch) => {
             terminal_rhs_edits(&branch.consequent, silent, edits);
             terminal_rhs_edits(&branch.alternate, silent, edits);
@@ -2521,7 +2517,7 @@ fn terminal_assignment_edits(
     silent: &BTreeMap<u64, u64>,
     edits: &mut Vec<TerminalStateEdit>,
 ) {
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::AssignmentExpression(assign)
             if assign.operator.as_str() == "="
                 && direct_assignment_name(&assign.left) == Some(state) =>
@@ -3697,7 +3693,7 @@ fn nonthrowing_return(
     let Statement::ReturnStatement(ret) = statement else {
         return None;
     };
-    let binding = match ret.argument.as_ref().map(unparen) {
+    let binding = match ret.argument.as_ref().map(Expression::without_parentheses) {
         Some(Expression::Identifier(id)) => {
             let symbol = id
                 .reference_id
@@ -3730,7 +3726,7 @@ fn catch_condition_for_numeric_value(
     value: u64,
     scoping: &Scoping,
 ) -> Option<bool> {
-    let Expression::BinaryExpression(binary) = unparen(test) else {
+    let Expression::BinaryExpression(binary) = test.without_parentheses() else {
         return None;
     };
     let equality = match binary.operator.as_str() {
@@ -3739,7 +3735,7 @@ fn catch_condition_for_numeric_value(
         _ => return None,
     };
     let candidate = |expr: &Expression<'_>| {
-        let Expression::Identifier(id) = unparen(expr) else {
+        let Expression::Identifier(id) = expr.without_parentheses() else {
             return false;
         };
         id.reference_id
@@ -3771,7 +3767,7 @@ fn catch_expression_always_replaces_state(
     scoping: &Scoping,
     selector: Option<(SymbolId, u64)>,
 ) -> bool {
-    match unparen(expression) {
+    match expression.without_parentheses() {
         expr @ Expression::AssignmentExpression(_) => parse_route(expr, state, source).is_some(),
         Expression::SequenceExpression(sequence) => sequence.expressions.iter().any(|expression| {
             catch_expression_always_replaces_state(expression, state, source, scoping, selector)
@@ -4177,7 +4173,8 @@ fn dead_exception_state_writes(
                 })
         }
         Statement::ExpressionStatement(expr) => {
-            if let Expression::AssignmentExpression(assignment) = unparen(&expr.expression)
+            if let Expression::AssignmentExpression(assignment) =
+                expr.expression.without_parentheses()
                 && assignment.operator.as_str() == "="
                 && matches!(
                     &assignment.left,
@@ -4232,7 +4229,7 @@ impl<'a> Visit<'a> for NumericStateCaseLabels<'_> {
         if matches!(binary.operator.as_str(), "==" | "===" | "!=" | "!==") {
             for (candidate, other) in [(&binary.left, &binary.right), (&binary.right, &binary.left)]
             {
-                if matches!(unparen(candidate), Expression::Identifier(id)
+                if matches!(candidate.without_parentheses(), Expression::Identifier(id)
                     if id.reference_id.get().is_some_and(|reference|
                         self.scoping.get_reference(reference).symbol_id() == Some(self.symbol)))
                     && let Some(value) = comparison_number(other, strict)
@@ -4254,7 +4251,7 @@ fn composite_state_dispatch_guard(
     symbol: SymbolId,
     scoping: &Scoping,
 ) -> bool {
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::LogicalExpression(logical) if logical.operator.as_str() == "||" => {
             composite_state_dispatch_guard(&logical.left, symbol, scoping)
                 && composite_state_dispatch_guard(&logical.right, symbol, scoping)
@@ -4266,7 +4263,7 @@ fn composite_state_dispatch_guard(
             [(&binary.left, &binary.right), (&binary.right, &binary.left)]
                 .iter()
                 .any(|(candidate, other)| {
-                    matches!(unparen(candidate), Expression::Identifier(id)
+                    matches!(candidate.without_parentheses(), Expression::Identifier(id)
                         if id.reference_id.get().is_some_and(|reference|
                             scoping.get_reference(reference).symbol_id() == Some(symbol)))
                         && comparison_number(other, strict).is_some()
@@ -4816,15 +4813,18 @@ fn exception_terminal_completion_tail(
                 // This tail is emitted in the original try block, beside
                 // the dispatch statement. A return identifier must bind
                 // to precisely the same symbol in that enclosing scope.
-                let Expression::BinaryExpression(test) = unparen(&branch.test) else {
+                let Expression::BinaryExpression(test) = branch.test.without_parentheses() else {
                     return None;
                 };
-                let state_id = [unparen(&test.left), unparen(&test.right)]
-                    .into_iter()
-                    .find_map(|side| match side {
-                        Expression::Identifier(id) if id.name == state => Some(id),
-                        _ => None,
-                    })?;
+                let state_id = [
+                    test.left.without_parentheses(),
+                    test.right.without_parentheses(),
+                ]
+                .into_iter()
+                .find_map(|side| match side {
+                    Expression::Identifier(id) if id.name == state => Some(id),
+                    _ => None,
+                })?;
                 let scope = scoping
                     .get_reference(state_id.reference_id.get()?)
                     .scope_id();

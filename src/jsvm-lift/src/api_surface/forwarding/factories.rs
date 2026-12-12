@@ -3,7 +3,7 @@ use super::super::callables::BindingSite;
 use super::{
     ApiBindingWitness, AstKind, BTreeSet, CallExpression, Callable, CallableIndex, Expression,
     FrameContext, GetSpan, ProvenConstantEnvironment, Result, Semantic, ValueBuilder, WorkBudget,
-    WrapperIndex, append_local_witnesses, instantiate, member_parts, unparenthesized,
+    WrapperIndex, append_local_witnesses, instantiate, member_parts,
 };
 use super::{Span, Wrapper};
 
@@ -110,7 +110,7 @@ impl<'a> FactoryResult<'a> {
         if !wrapper.returns_value {
             return None;
         }
-        match unparenthesized(wrapper.body) {
+        match wrapper.body.without_parentheses() {
             Expression::CallExpression(call) if !call.optional => {
                 let (object, key) = member_parts(&call.callee, context.scoping, context.constants)?;
                 (key == "bind").then_some(Self::Bind { call, object })
