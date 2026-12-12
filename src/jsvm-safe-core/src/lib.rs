@@ -192,14 +192,9 @@ fn direct_identifier_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
 }
 
 fn array_element(el: &ArrayExpressionElement<'_>) -> Option<Value> {
-    match el {
-        ArrayExpressionElement::StringLiteral(v) => string_literal_value(v).map(Value::String),
-        ArrayExpressionElement::NumericLiteral(v) => Some(Value::Number(v.value)),
-        ArrayExpressionElement::BooleanLiteral(v) => Some(Value::Bool(v.value)),
-        ArrayExpressionElement::NullLiteral(_) => Some(Value::Null),
-        ArrayExpressionElement::UnaryExpression(v) => eval_unary(v),
-        _ => None,
-    }
+    // All exact inert primitive expressions are valid own elements. Holes
+    // and spreads are not expressions and require separate array semantics.
+    eval(el.as_expression()?)
 }
 
 pub(crate) fn expression_integer(expr: &Expression<'_>) -> Option<i64> {

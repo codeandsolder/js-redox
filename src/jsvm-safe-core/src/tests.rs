@@ -5602,6 +5602,48 @@ fn self_installing_decoder_calls_require_unobservable_function_identity() {
 }
 
 #[test]
+#[ignore = "requires Node"]
+fn callable_forwarding_tracks_invocation_and_every_stored_identity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let prefix = "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i){const t=p();return (d=function(x){return t[x-=16]})(i)}";
+    let mut cases = Vec::new();
+    for suffix in [
+        "let a;(a=d)(16);emit('result',d(17),a(16));",
+        "let a,b;(a=b=d)(16);emit('result',d(17),a(16),b(17));",
+        "let a;((emit('before',0),a=d))(16);emit('result',d(17),a(16));",
+        "let a;(true?(a=d):d)(16);emit('result',d(17));",
+        "let a=d;emit('result',typeof a,!a,void a,d(17));",
+        "let a=d;a&&emit('first',a(16));emit('result',d(17));",
+        "let a=(true?d:d);emit('result',a(16),d(17));",
+    ] {
+        let source = format!("(function(){{{prefix}{suffix}}})();");
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert!(!result.source.contains("d(17)"), "{}", result.source);
+        cases.push(serde_json::json!([
+            "callable-forwarding",
+            source,
+            result.source
+        ]));
+    }
+    for suffix in [
+        "let a;(a=d)(16);emit('result',a===d,d(17));",
+        "let a,b;(a=b=d)(16);emit('result',a,d(17));",
+        "let a,b;(a=b=d)(16);emit('result',b,d(17));",
+        "let a;emit('result',a=d,d(17));",
+        "let a=d;emit('result',a||0,d(17));",
+        "let a=d;emit('result',a??0,d(17));",
+        "let a=d;emit('result',+a,d(17));",
+        "let a=d;emit('result',new a(16),d(17));",
+        "let a=d;emit('result',a.name,d(17));",
+    ] {
+        let source = format!("(function(){{{prefix}{suffix}}})();");
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(result.source, source, "{suffix}");
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
 fn decoder_only_recovery_proves_inline_self_rewriting_plain_decoder() {
     let source = r#"
 function provider() {
@@ -6058,9 +6100,156 @@ fn fixed_decoder_rotation_rejects_unproven_counts_and_effects() {
     ]);
 }
 
+#[test]
+#[ignore = "requires Node"]
+fn dense_provider_elements_share_the_exact_primitive_domain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let decoder = "function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}";
+    let table = "[`1${1}`,('2'+'2'),(false?side():33), (0,'44')]";
+    let mut cases = Vec::new();
+    for provider in [
+        format!("function p(){{var t={table};p=function(){{return t;}};return p();}}"),
+        format!("function p(t){{return t={table},p=function(){{return t;}},p();}}"),
+        "function p(){var t='11|22|33|44'.split('|');return (p=function(){return t;})();}"
+            .to_owned(),
+    ] {
+        let source = format!(
+            "(function(){{{provider}{decoder}(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p,22);emit('result',d(0),d(1),d(2),d(3));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(
+            result.transforms.get("string_array_decode"),
+            Some(&4),
+            "{}",
+            result.source
+        );
+        assert_eq!(
+            result.transforms.get("materialize_decoder_rotation"),
+            Some(&1)
+        );
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1)
+        );
+        cases.push(serde_json::json!([
+            "constant-provider",
+            source,
+            result.source
+        ]));
+    }
+    for table in [
+        "['11',side(),'33']",
+        "['11',,'33']",
+        "['11',...['22'],'33']",
+        "['11',`2${side()}`,'33']",
+        "['11',(side(),'22'),'33']",
+    ] {
+        let source = format!(
+            "(function(){{function p(){{var t={table};p=function(){{return t;}};return p();}}{decoder}emit('result',d(0));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert!(
+            !result.transforms.contains_key("string_array_decode"),
+            "{source}: {}",
+            result.source
+        );
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
+#[ignore = "requires Node"]
+fn provider_declaration_prefix_preserves_effects_and_recovers_nested_tables()
+-> Result<(), Box<dyn std::error::Error>> {
+    let outer = "function q(){var t=['11','22'];q=function(){return t;};return q();}function outer(i,t,v){return i=i-0,t=q(),v=t[i],v;}";
+    let decoder = "function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}";
+    let mut cases = Vec::new();
+    for declarations in [
+        "var alias=outer,t=[alias(0),'33',alias(1)];",
+        "const alias=outer;let t=[alias(0),'33',alias(1)];",
+        "var unused=0,alias=outer,t=[alias(0),'33',alias(1)],later=alias;",
+        "let other=['ignored'],t=['11','33','22'];const copy=other;",
+    ] {
+        let source = format!(
+            "(function(){{{outer}function p(){{{declarations}return (p=function(){{return t;}})();}}{decoder}emit('result',d(0),d(1),d(2));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert!(
+            result.source.contains(r#"emit('result',"11","33","22")"#),
+            "{}",
+            result.source
+        );
+        cases.push(serde_json::json!([
+            "provider-prefix",
+            source,
+            result.source
+        ]));
+    }
+    for declarations in [
+        "var ignored=side(),t=['11','33','22'];",
+        "var t=['11','33','22'],ignored=side();",
+        "let ignored=late,t=['11','33','22'];const late=1;",
+        "var ignored=missing,t=['11','33','22'];",
+        "var {ignored}=obj,t=['11','33','22'];",
+        "var t=['11','33','22'];t[0]='wrong';",
+        "var t=['11','33','22'];var t=['bad'];",
+        "var t=['11','33','22'];eval('t[0]=42');",
+    ] {
+        let source = format!(
+            "(function(){{function p(){{{declarations}return (p=function(){{return t;}})();}}{decoder}emit('result',d(0));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(result.source, source, "{declarations}");
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
 const CHECKSUM_PREFIX: &str = "function p(){var t=['11','22','33'];p=function(){return t;};return p();}function d(i,t,v){return i=i-0,t=p(),v=t[i],v;}";
 const CHECKSUM_SETUP: &str = "var alias=d,table=provider();";
 const CHECKSUM_LOOP: &str = "while(true){try{var checksum=parseInt(alias(0));if(checksum===target)break;else table.push(table.shift());}catch(err){table.push(table.shift());}}";
+
+#[test]
+#[ignore = "requires Node"]
+fn checksum_rotation_stops_at_the_first_matching_table_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    for (table, expected) in [
+        (
+            "['11','22','33','22']",
+            r#"emit('result',"22","33","22","11")"#,
+        ),
+        (
+            "['22','11','22','33']",
+            r#"emit('result',"22","11","22","33")"#,
+        ),
+        (
+            "['bad','22','33','22']",
+            r#"emit('result',"22","33","22","bad")"#,
+        ),
+    ] {
+        let prefix = CHECKSUM_PREFIX.replace("['11','22','33']", table);
+        let source = format!(
+            "(function(){{{prefix}(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p,22);emit('result',d(0),d(1),d(2),d(3));}})();"
+        );
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1)
+        );
+        assert!(result.source.contains(expected), "{}", result.source);
+        cases.push(serde_json::json!([
+            "first-checksum-match",
+            source,
+            result.source
+        ]));
+    }
+    let source = format!(
+        "{CHECKSUM_PREFIX}(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p,55);sink(d(0));"
+    );
+    let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+    assert_eq!(result.source, source);
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
 
 #[test]
 fn decoder_rotation_requires_complete_structural_effect_proof() {
@@ -6605,9 +6794,12 @@ const ASSIGNMENT_DECODER_ALIAS_CASES: &[(&str, usize)] = &[
     ("let a=side();a=d;sink(a(16));", 1),
     ("var a;side(),a=d,sink(a(16));", 1),
     ("var a;var x=(side(),a=d);sink(a(17));", 1),
-    ("var a;if((side(),a=d))sink(a(16));sink(a(17));", 2),
     (
-        "var a;switch((side(),a=d)){default:sink(a(16));}sink(a(17));",
+        "var a;if((emit('before',0),a=d))sink(a(16));sink(a(17));",
+        2,
+    ),
+    (
+        "var a;switch((emit('before',0),a=d)){default:sink(a(16));}sink(a(17));",
         2,
     ),
     ("var a;for(side(),a=d;false;){}sink(a(16));", 1),
