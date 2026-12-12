@@ -46,10 +46,13 @@ use std::{
 };
 use work_budget::{BudgetExceeded, WorkBudget};
 
-#[derive(Debug, Clone)]
+/// One source inventory serves the fully known rotation proof and the
+/// partial table-read proof. Unknown elements (including holes) are not
+/// assumed to have an own data value; spreads invalidate positional identity.
+#[derive(Debug)]
 struct StaticArrayInfo {
     symbol: SymbolId,
-    values: Vec<Value>,
+    values: Vec<Option<Value>>,
     span: Span,
 }
 
@@ -59,98 +62,46 @@ struct StaticArrayCollector {
 }
 
 impl<'a> Visit<'a> for StaticArrayCollector {
-    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'a>) {
-        for d in &it.declarations {
-            let BindingPattern::BindingIdentifier(id) = &d.id else {
+    fn visit_variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'a>) {
+        for declarator in &declaration.declarations {
+            let BindingPattern::BindingIdentifier(id) = &declarator.id else {
                 continue;
             };
             let Some(symbol) = id.symbol_id.get() else {
                 continue;
             };
-            let Some(Expression::ArrayExpression(arr)) = &d.init else {
+            let Some(Expression::ArrayExpression(array)) = &declarator.init else {
                 continue;
             };
-            let Some(values) = arr
+            let Some(values) = array
                 .elements
                 .iter()
-                .map(array_element)
+                .map(|element| {
+                    (!matches!(
+                        element,
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(_)
+                    ))
+                    .then(|| array_element(element))
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
             };
-            if !values.is_empty() {
+            if values.iter().any(Option::is_some) {
                 self.candidates.push(StaticArrayInfo {
                     symbol,
                     values,
-                    span: arr.span,
+                    span: array.span,
                 });
             }
         }
-        walk::walk_variable_declaration(self, it);
+        walk::walk_variable_declaration(self, declaration);
     }
 }
 
-fn all_static_arrays(program: &oxc_ast::ast::Program<'_>) -> Vec<StaticArrayInfo> {
+fn collect_static_arrays(program: &oxc_ast::ast::Program<'_>) -> Vec<StaticArrayInfo> {
     let mut collector = StaticArrayCollector::default();
     collector.visit_program(program);
-    collector.candidates
-}
-
-#[derive(Debug, Clone)]
-struct PartialStaticArrayInfo {
-    symbol: SymbolId,
-    values: Vec<Option<Value>>,
-}
-
-#[derive(Default)]
-struct PartialStaticArrayCollector {
-    candidates: Vec<PartialStaticArrayInfo>,
-}
-
-impl<'a> Visit<'a> for PartialStaticArrayCollector {
-    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'a>) {
-        for declaration in &it.declarations {
-            let BindingPattern::BindingIdentifier(id) = &declaration.id else {
-                continue;
-            };
-            let Some(symbol) = id.symbol_id.get() else {
-                continue;
-            };
-            let Some(Expression::ArrayExpression(array)) = &declaration.init else {
-                continue;
-            };
-            let mut values = Vec::with_capacity(array.elements.len());
-            let mut valid = true;
-            for element in &array.elements {
-                let value = match element {
-                    oxc_ast::ast::ArrayExpressionElement::SpreadElement(_) => {
-                        valid = false;
-                        break;
-                    }
-                    // A hole has no own descriptor and can inherit a value.
-                    oxc_ast::ast::ArrayExpressionElement::Elision(_) => None,
-                    _ => array_element(element),
-                };
-                values.push(value);
-            }
-            if valid && !values.is_empty() && values.iter().any(Option::is_some) {
-                self.candidates
-                    .push(PartialStaticArrayInfo { symbol, values });
-            }
-        }
-        walk::walk_variable_declaration(self, it);
-    }
-}
-
-fn partial_decoder_arrays(
-    program: &oxc_ast::ast::Program<'_>,
-    scoping: &Scoping,
-) -> Vec<PartialStaticArrayInfo> {
-    let mut collector = PartialStaticArrayCollector::default();
-    collector.visit_program(program);
-    collector
-        .candidates
-        .retain(|candidate| symbol_has_only_read_references(scoping, candidate.symbol));
     collector.candidates
 }
 
@@ -1678,16 +1629,16 @@ impl DirectTableDecoder {
 }
 
 fn detect_direct_table_decoders(
-    program: &oxc_ast::ast::Program<'_>,
+    arrays: &[StaticArrayInfo],
     functions: &[DirectFnInfo],
     existing: &HashMap<SymbolId, Decoder>,
     scoping: &Scoping,
     facts: &BindingFacts,
     reference_spans: &HashMap<ReferenceId, Span>,
 ) -> HashMap<SymbolId, DirectTableDecoder> {
-    let arrays = partial_decoder_arrays(program, scoping);
     let arrays = arrays
         .iter()
+        .filter(|array| symbol_has_only_read_references(scoping, array.symbol))
         .map(|array| (array.symbol, array))
         .collect::<HashMap<_, _>>();
     let mut out = HashMap::new();
@@ -2218,6 +2169,7 @@ fn detect_fixed_rotated_direct_decoders(
     program: &oxc_ast::ast::Program<'_>,
     context: &DecoderBindingContext<'_>,
     rotations: &[RotationIife],
+    arrays: &[StaticArrayInfo],
 ) -> Result<DecoderDetection, BudgetExceeded> {
     let DecoderBindingContext {
         scoping,
@@ -2225,10 +2177,10 @@ fn detect_fixed_rotated_direct_decoders(
         reference_spans,
         ..
     } = *context;
-    let arrays = all_static_arrays(program);
     let functions = fixed_direct_decoders(program, scoping, facts);
     let arrays_by_symbol = arrays
         .iter()
+        .filter(|array| array.values.iter().all(Option::is_some))
         .map(|array| (array.symbol, array))
         .collect::<HashMap<_, _>>();
     let mut decoders = HashMap::new();
@@ -2269,7 +2221,9 @@ fn detect_fixed_rotated_direct_decoders(
         else {
             continue;
         };
-        let mut values = array.values.clone();
+        let Some(mut values) = array.values.iter().cloned().collect::<Option<Vec<_>>>() else {
+            continue;
+        };
         values.rotate_left(amount);
         let Some(array_text) = render_value_array(&values) else {
             continue;
@@ -3142,15 +3096,16 @@ pub fn analyze_decoders(
     };
     let (mut decoders, mut protected_spans, mut replacements) =
         detect_decoders(source, &functions, program, &context, &rotations)?;
+    let arrays = collect_static_arrays(program);
     let (fixed_decoders, fixed_protected, fixed_replacements) =
-        detect_fixed_rotated_direct_decoders(source, program, &context, &rotations)?;
+        detect_fixed_rotated_direct_decoders(source, program, &context, &rotations, &arrays)?;
     for (symbol, decoder) in fixed_decoders {
         decoders.entry(symbol).or_insert(decoder);
     }
     protected_spans.extend(fixed_protected);
     replacements.extend(fixed_replacements);
     let direct = detect_direct_table_decoders(
-        program,
+        &arrays,
         &direct_functions,
         &decoders,
         scoping,

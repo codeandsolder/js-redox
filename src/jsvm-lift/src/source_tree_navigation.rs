@@ -218,13 +218,13 @@ impl<'a> Visit<'a> for AssignmentOutlineCollector<'_> {
     }
 }
 
-struct AssignmentTree {
+pub(crate) struct AssignmentTree {
     nodes: Vec<AssignmentNode>,
     children: Vec<Vec<usize>>,
 }
 
 impl AssignmentTree {
-    fn collect(source: &str, program: &oxc_ast::ast::Program<'_>) -> Self {
+    pub(crate) fn collect(source: &str, program: &oxc_ast::ast::Program<'_>) -> Self {
         let mut collector = AssignmentOutlineCollector {
             source,
             ..AssignmentOutlineCollector::default()
@@ -248,19 +248,14 @@ impl AssignmentTree {
             .then_some(index)
         })
     }
-}
-
-pub(crate) fn long_assignment_roots(
-    source: &str,
-    program: &oxc_ast::ast::Program<'_>,
-) -> std::collections::BTreeSet<(u32, u32)> {
-    let tree = AssignmentTree::collect(source, program);
-    tree.long_roots()
-        .map(|index| {
-            let span = tree.nodes[index].span;
-            (span.start, span.end)
-        })
-        .collect()
+    pub(crate) fn long_root_spans(&self) -> std::collections::BTreeSet<(u32, u32)> {
+        self.long_roots()
+            .map(|index| {
+                let span = self.nodes[index].span;
+                (span.start, span.end)
+            })
+            .collect()
+    }
 }
 
 /// Append a source-bound AST assignment row and all its nested assignments.
@@ -310,10 +305,9 @@ fn append_assignment_outline_node(
 
 fn assignment_outline(
     source: &str,
-    program: &oxc_ast::ast::Program<'_>,
+    tree: &AssignmentTree,
     lines: &SourceLineIndex,
 ) -> Option<String> {
-    let tree = AssignmentTree::collect(source, program);
     let nodes = &tree.nodes;
     let children = &tree.children;
     let roots = tree.long_roots().collect::<Vec<_>>();
@@ -569,9 +563,15 @@ pub fn helper_navigation(source: &str, helper_path: &str) -> Option<HelperNaviga
         return None;
     }
     let lines = SourceLineIndex::new(source);
-    let assignment_outline_markdown = assignment_outline(source, &parsed.program, &lines);
+    let assignments = AssignmentTree::collect(source, &parsed.program);
+    let assignment_outline_markdown = assignment_outline(source, &assignments, &lines);
     let ordered_assignment_phases_markdown =
-        crate::source_tree_eval_order::ordered_assignment_phases(source, &parsed.program, &lines);
+        crate::source_tree_eval_order::ordered_assignment_phases(
+            source,
+            &parsed.program,
+            &lines,
+            assignments.long_root_spans(),
+        );
     let mut collector = Collector {
         source,
         ..Collector::default()
