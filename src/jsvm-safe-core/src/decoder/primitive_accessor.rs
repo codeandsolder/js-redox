@@ -38,7 +38,8 @@ struct Bindings<'c> {
 
 impl Bindings<'_> {
     fn symbol(self, expression: &Expression<'_>) -> Option<SymbolId> {
-        super::exact_identifier(expression, self.scoping, self.facts)
+        self.facts
+            .resolved_expression_symbol(self.scoping, expression)
     }
 
     fn local<'a>(

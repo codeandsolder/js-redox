@@ -20,21 +20,15 @@ export KNITSAIL_DYNAMIC_DIR="$PWD/inputs/eval"
 node scripts/replay-captured-html.cjs inputs/archived.html \
   > inputs/runtime-report.json 2> inputs/replay.stderr
 
-export CARGO_TARGET_DIR="$PWD/inputs/build"
-cargo build --manifest-path ast-site-probe/Cargo.toml
 node scripts/export-runtime-eval.mjs \
   inputs/runtime-report.json inputs/eval inputs/observed \
   /path/to/deobfuscate-safe
 
-export STATIC=/path/to/complete/knitsail-static-source-tree
-node scripts/link-runtime-source-tree.mjs \
-  "$STATIC" inputs/combined \
-  "$CARGO_TARGET_DIR/debug/knitsail-ast-site-probe" \
-  inputs/observed inputs/outer-vm.js inputs/inner-vm.js
+/path/to/deobfuscate-safe attach-observed \
+  /path/to/complete/knitsail-static-source-tree inputs/combined \
+  --observed-eval inputs/observed inputs/outer-vm.js inputs/inner-vm.js
 
-node --test tests/runtime-eval-export.test.mjs \
-  tests/runtime-source-tree-link.test.mjs
-cargo test --manifest-path ast-site-probe/Cargo.toml
+node --test tests/runtime-eval-export.test.mjs
 ```
 
 The exporter **requires v2** `sourceProvenance`, retaining both
@@ -43,19 +37,24 @@ The exporter **requires v2** `sourceProvenance`, retaining both
 The outer source location is *text-verified* and the loader's indirect eval
 is execution-observed. The inner source is normalized by stripping the
 random leading newline prefix, hashed exactly, and its direct eval callsite
-is independently checked by the Rust/OXC AST+semantic probe.
+is independently checked by the native Rust/OXC AST+semantic resolver.
 
-The linker signature is intentionally incompatible with v1:
-`STATIC_TREE OUTPUT_TREE AST_PROBE_BIN [OBSERVED_TREE OUTER_LOADER_JS INNER_EXECUTABLE_JS]...`.
-Repeat source triplets for multiple archives. It refuses mismatched source
-hashes, invalid sites, absent AST proof, duplicate capture IDs, symlinks,
-overlapping paths and existing outputs; original static JS and
-`reconstruction.json` remain unchanged. The combined tree adds
-`runtime-observed/` navigation, origin manifests and static-side back-links
-marked as **AST lexical-site matches**, not whole-function equivalence.
+The native importer replaces the experimental AST probe and JavaScript linker.
+Repeat `--observed-eval EXPORTED_TREE OUTER_VM_JS INNER_VM_JS` for multiple archives.
+It refuses mismatched source hashes, invalid original sites, duplicate capture
+IDs, symlinks, overlapping paths and existing outputs. The original tree is
+untouched, including its README. Static JS and `reconstruction.json` in the
+combined copy remain byte-identical. The v3 index identifies the exact static
+input snapshot, and adds `runtime-observed/` navigation, origin manifests and
+static-side back-links marked as **AST lexical-site matches**, not whole-function
+equivalence. Missing static matches and parse failures are recorded, not
+fabricated.
 
-The real captured replay completes with an 851-character `SG_SS` value
-both with and without the observer. It records 51 calls, 40 unique operands,
+From the repository root, the Rust regressions run with
+`cargo test --locked -p jsvm-lift observed_eval_import`.
+
+The previously verified captured replay completed with an 851-character `SG_SS` value
+both with and without the observer. It recorded 51 calls, 40 unique operands,
 27 normal results and 24 throws, with no truncation. Setting
 `KNITSAIL_DYNAMIC_MAX_EVENTS=3` tests explicit bounded truncation.
 

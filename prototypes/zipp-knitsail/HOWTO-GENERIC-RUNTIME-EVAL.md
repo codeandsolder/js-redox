@@ -121,7 +121,7 @@ Run focused tests:
 
 ```bash
 node --test tests/generic-vm-eval-capture.test.mjs \
-  tests/runtime-eval-export.test.mjs tests/runtime-source-tree-link.test.mjs
+  tests/runtime-eval-export.test.mjs
 
 # Stronger end-to-end verification requires the built native importer in PR #184:
 JSREDOX_DEOBFUSCATE_BIN=/path/to/deobfuscate-safe \

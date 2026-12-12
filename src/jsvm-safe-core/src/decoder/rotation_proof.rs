@@ -2,8 +2,7 @@
 //! checksum-controlled rotation. Bindings here are semantic IDs, never
 //! names recovered by a regular expression.
 use super::{
-    Decoder, assignment_identifier, exact_identifier, js_number_from_i64, js_parse_int,
-    numeric_object_values,
+    Decoder, assignment_identifier, js_number_from_i64, js_parse_int, numeric_object_values,
 };
 use crate::{
     binding_facts::BindingFacts,
@@ -118,7 +117,8 @@ struct Setup<'a> {
 
 impl Setup<'_> {
     fn identifier(&self, expression: &Expression<'_>) -> Option<SymbolId> {
-        exact_identifier(expression, self.scoping, self.facts)
+        self.facts
+            .resolved_expression_symbol(self.scoping, expression)
     }
 
     fn local(&self, symbol: SymbolId) -> bool {
@@ -451,7 +451,7 @@ fn member(
     facts: &BindingFacts,
 ) -> Option<(SymbolId, String)> {
     let (receiver, key) = exact_member_expression(expression)?;
-    Some((exact_identifier(receiver, scoping, facts)?, key))
+    Some((facts.resolved_expression_symbol(scoping, receiver)?, key))
 }
 
 fn rotation_step(
@@ -658,7 +658,7 @@ pub fn prove_returning_rotation(
     else {
         return None;
     };
-    if exact_identifier(returned.argument.as_ref()?, scoping, facts) != Some(*table) {
+    if facts.resolved_expression_symbol(scoping, returned.argument.as_ref()?) != Some(*table) {
         return None;
     }
 
@@ -670,8 +670,8 @@ pub fn prove_returning_rotation(
     else {
         return None;
     };
-    let left = exact_identifier(&test.left, scoping, facts)?;
-    let right = exact_identifier(&test.right, scoping, facts)?;
+    let left = facts.resolved_expression_symbol(scoping, &test.left)?;
+    let right = facts.resolved_expression_symbol(scoping, &test.right)?;
     if !matches!(
         (
             test.operator.as_str(),
@@ -800,7 +800,7 @@ pub(super) fn prove_fixed_rotation(
         return None;
     };
     if call.optional
-        || exact_identifier(&call.callee, scoping, facts) != Some(helper_symbol)
+        || facts.resolved_expression_symbol(scoping, &call.callee) != Some(helper_symbol)
         || !prefix_update(
             argument.as_expression()?,
             "++",

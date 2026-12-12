@@ -1023,7 +1023,7 @@ mod tests {
         let error = recover_capture_project(&options)
             .err()
             .context("inferred assets must be protected")?;
-        assert!(error.to_string().contains("overlaps capture input"));
+        assert!(error.to_string().contains("overlaps input"));
         assert_eq!(snapshot_tree(&assets)?, before);
         assert_no_staging_directories(work.path())?;
         Ok(())

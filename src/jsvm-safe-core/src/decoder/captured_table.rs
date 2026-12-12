@@ -1,8 +1,8 @@
 //! Captured provider allocations and their confined decoder views.
 use super::{
     CallableUses, Decoder, DecoderBindingContext, DecoderTransform, ProviderIndex, Value,
-    adjusted_index_offset, assignment_identifier, exact_identifier,
-    rotation_proof::simple_parameters, zero_argument_call,
+    adjusted_index_offset, assignment_identifier, rotation_proof::simple_parameters,
+    zero_argument_call,
 };
 use crate::{
     completion::discarded_value_roots,
@@ -91,7 +91,8 @@ fn reversed_value(
     let facts = context.facts;
     if array.name != "Array"
         || !facts.proves_global_reference(scoping, array.reference_id.get()?)
-        || exact_identifier(from.arguments.first()?.as_expression()?, scoping, facts) != Some(value)
+        || facts.resolved_expression_symbol(scoping, from.arguments.first()?.as_expression()?)
+            != Some(value)
     {
         return None;
     }
@@ -134,7 +135,9 @@ fn view(function: &Function<'_>, context: &DecoderBindingContext<'_>) -> Option<
     let Expression::ComputedMemberExpression(member) = read.without_parentheses() else {
         return None;
     };
-    if member.optional || exact_identifier(&member.expression, scoping, facts) != Some(index) {
+    if member.optional
+        || facts.resolved_expression_symbol(scoping, &member.expression) != Some(index)
+    {
         return None;
     }
     let Expression::Identifier(table) = member.object.without_parentheses() else {
@@ -149,7 +152,7 @@ fn view(function: &Function<'_>, context: &DecoderBindingContext<'_>) -> Option<
     {
         return None;
     }
-    let transform = if exact_identifier(result, scoping, facts) == Some(value) {
+    let transform = if facts.resolved_expression_symbol(scoping, result) == Some(value) {
         DecoderTransform::Plain
     } else {
         reversed_value(result, value, context)?;

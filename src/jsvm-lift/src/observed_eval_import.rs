@@ -410,37 +410,73 @@ fn utf16_to_bytes(text: &str, offset: usize) -> Result<u32> {
     Ok(utf16_byte_offset(text, offset)?.try_into()?)
 }
 
-fn js_files(root: &Path) -> Result<Vec<PathBuf>> {
-    fn visit(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+struct StaticTreeEntry {
+    path: PathBuf,
+    relative: String,
+    directory: bool,
+}
+
+fn static_tree_entries(root: &Path) -> Result<Vec<StaticTreeEntry>> {
+    anyhow::ensure!(
+        fs::symlink_metadata(root)?.is_dir(),
+        "static tree must be a regular directory"
+    );
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = Vec::new();
+    while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                bail!("Symlink in static source tree: {}", entry.path().display());
-            }
+            let path = entry.path();
+            anyhow::ensure!(
+                kind.is_file() || kind.is_dir(),
+                "nonregular entry in static source tree: {}",
+                path.display()
+            );
+            let relative = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("static tree path is not UTF-8")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
             if kind.is_dir() {
-                visit(&entry.path(), files)?;
-            } else if kind.is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext,
-                            "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
-                        )
-                    })
-            {
-                files.push(entry.path());
+                pending.push(path.clone());
             }
+            entries.push(StaticTreeEntry {
+                path,
+                relative,
+                directory: kind.is_dir(),
+            });
         }
-        Ok(())
     }
-    let mut result = Vec::new();
-    visit(root, &mut result)?;
-    result.sort();
-    Ok(result)
+    entries.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+    Ok(entries)
+}
+
+fn is_javascript_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext,
+                "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
+            )
+        })
+}
+
+fn copy_static_tree(input: &Path, output: &Path) -> Result<()> {
+    fs::create_dir(output)?;
+    for entry in static_tree_entries(input)? {
+        let destination = output.join(&entry.relative);
+        if entry.directory {
+            fs::create_dir_all(&destination)?;
+        } else {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&entry.path, &destination)?;
+        }
+    }
+    Ok(())
 }
 
 fn stable_named_scope(frames: &[Frame]) -> &[Frame] {
@@ -476,6 +512,20 @@ pub struct ObservedEvalInput {
     pub observed_tree: PathBuf,
     /// One original file for direct execution, two for a decoded loader.
     pub source_files: Vec<PathBuf>,
+}
+
+/// All source and witness paths that must be disjoint from a new output tree.
+#[must_use = "use the paths when validating output placement"]
+pub fn observed_tree_inputs<'a>(
+    input: &'a Path,
+    captures: &'a [ObservedEvalInput],
+) -> Vec<&'a Path> {
+    std::iter::once(input)
+        .chain(captures.iter().flat_map(|capture| {
+            std::iter::once(capture.observed_tree.as_path())
+                .chain(capture.source_files.iter().map(PathBuf::as_path))
+        }))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -864,35 +914,71 @@ fn write_file(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))
 }
 
-fn scan_matches(output: &Path, original: &Site) -> Result<(Vec<AstMatch>, Vec<String>)> {
-    let mut matches = Vec::new();
-    let mut failures = Vec::new();
-    for source in js_files(output)? {
-        let relative = source
-            .strip_prefix(output)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let result = fs::read_to_string(&source)
-            .with_context(|| format!("reading {}", source.display()))
-            .and_then(|code| parse_sites_file(&code, &source));
-        match result {
-            Ok(sites) => {
-                for site in sites {
-                    if same_lexical_structure(original, &site) {
-                        matches.push(AstMatch {
-                            path: relative.clone(),
-                            line: site.line,
-                            byte_span: [site.start, site.end],
-                            relation: "ast-lexical-structure-match",
-                            lexical_frames: site.frames,
-                        });
-                    }
+/// Parse each static source once, even when a run contains many captured
+/// eval sites. The byte snapshot is computed from the exact pre-overlay tree.
+struct StaticSiteIndex {
+    sources: Vec<(String, Vec<Site>)>,
+    failures: Vec<String>,
+    snapshot: serde_json::Value,
+}
+
+impl StaticSiteIndex {
+    fn collect(root: &Path) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let mut sources = Vec::new();
+        let mut failures = Vec::new();
+        let mut hasher = Sha256::new();
+        let mut count = 0usize;
+        for entry in static_tree_entries(root)?
+            .into_iter()
+            .filter(|entry| !entry.directory)
+        {
+            let digest = if is_javascript_file(&entry.path) {
+                let bytes = crate::report_file::read_bytes(&entry.path)?;
+                let digest = sha256_hex(&bytes);
+                let sites = std::str::from_utf8(&bytes)
+                    .context("invalid UTF-8")
+                    .and_then(|source| parse_sites_file(source, &entry.path));
+                match sites {
+                    Ok(sites) if !sites.is_empty() => sources.push((entry.relative.clone(), sites)),
+                    Ok(_) => {}
+                    Err(error) => failures.push(format!("{}: {error}", entry.relative)),
                 }
-            }
-            Err(error) => failures.push(format!("{relative}: {error}")),
+                digest
+            } else {
+                crate::content_dedup::sha256_path(&entry.path)?
+            };
+            hasher.update(entry.relative.as_bytes());
+            hasher.update([0]);
+            hasher.update(digest.as_bytes());
+            hasher.update([b'\n']);
+            count += 1;
         }
+        let snapshot = json!({"sha256":crate::content_dedup::encode_digest(&hasher.finalize()), "files":count});
+        Ok(Self {
+            sources,
+            failures,
+            snapshot,
+        })
     }
-    Ok((matches, failures))
+
+    fn matches(&self, original: &Site) -> Vec<AstMatch> {
+        self.sources
+            .iter()
+            .flat_map(|(relative, sites)| {
+                sites
+                    .iter()
+                    .filter(|site| same_lexical_structure(original, site))
+                    .map(|site| AstMatch {
+                        path: relative.clone(),
+                        line: site.line,
+                        byte_span: [site.start, site.end],
+                        relation: "ast-lexical-structure-match",
+                        lexical_frames: site.frames.clone(),
+                    })
+            })
+            .collect()
+    }
 }
 
 struct CaptureProvenance {
@@ -1097,12 +1183,11 @@ fn load_source_entries(manifest: &mut Manifest, observed_tree: &Path) -> Result<
     Ok(entries)
 }
 
-fn prepare_capture(output: &Path, input: &ObservedEvalInput) -> Result<PreparedCapture> {
+fn prepare_capture(input: &ObservedEvalInput) -> Result<PreparedCapture> {
     let original_manifest = read_observed_file(&input.observed_tree, "manifest.json")?;
     let mut manifest: Manifest = serde_json::from_slice(&original_manifest)?;
     let provenance = CaptureProvenance::from_manifest(&manifest, input)?;
     let original = verify_original_site(&provenance, input)?;
-    let (matches, parse_failures) = scan_matches(output, &original)?;
 
     let entries = load_source_entries(&mut manifest, &input.observed_tree)?;
     let CaptureProvenance {
@@ -1136,8 +1221,8 @@ fn prepare_capture(output: &Path, input: &ObservedEvalInput) -> Result<PreparedC
         stripped_leading_newline,
         relative,
         entries,
-        matches,
-        parse_failures,
+        matches: Vec::new(),
+        parse_failures: Vec::new(),
     })
 }
 
@@ -1347,6 +1432,30 @@ fn index_capture(index: &mut String, capture: &PreparedCapture) -> serde_json::V
     record
 }
 
+/// Create a new copy of an existing static analysis tree and attach verified
+/// observed eval evidence without re-running static recovery. Publication is
+/// transactional and the input tree remains untouched.
+///
+/// # Errors
+/// Rejects empty capture sets, overlapping paths, nonregular source entries,
+/// existing outputs, and any invalid witness or failed output operation.
+pub fn attach_observed_to_existing_tree(
+    input: &Path,
+    destination: &Path,
+    captures: &[ObservedEvalInput],
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !captures.is_empty(),
+        "at least one observed capture is required"
+    );
+    let inputs = observed_tree_inputs(input, captures);
+    let (destination, ()) = crate::stage_new_tree(destination, &inputs, |tree| {
+        copy_static_tree(input, tree)?;
+        attach_observed_eval_sources(tree, captures)
+    })?;
+    Ok(destination)
+}
+
 /// Attach verified observed source evidence without running sample JavaScript.
 ///
 /// # Errors
@@ -1366,12 +1475,17 @@ pub fn attach_observed_eval_sources(output: &Path, inputs: &[ObservedEvalInput])
     let mut captures = Vec::new();
     let mut identities = BTreeSet::new();
     for input in inputs {
-        let capture = prepare_capture(output, input)?;
+        let capture = prepare_capture(input)?;
         anyhow::ensure!(
             identities.insert(capture.relative.clone()),
             "duplicate observed capture"
         );
         captures.push(capture);
+    }
+    let static_sites = StaticSiteIndex::collect(output)?;
+    for capture in &mut captures {
+        capture.matches = static_sites.matches(&capture.original_site);
+        capture.parse_failures.clone_from(&static_sites.failures);
     }
     let staging = tempfile::tempdir_in(output)?;
     let mut index = String::from(
@@ -1395,6 +1509,7 @@ pub fn attach_observed_eval_sources(output: &Path, inputs: &[ObservedEvalInput])
         serde_json::to_string_pretty(&json!({
             "schema":"js-redox/linked-runtime-source-tree/v3",
             "staticJavaScriptAndReconstructionUnmodified":true,
+            "staticInputSnapshot":static_sites.snapshot,
             "captures":records
         }))?
         .as_bytes(),
@@ -1513,6 +1628,81 @@ mod tests {
                 source_files: vec![outer_source, inner_source],
             },
         ))
+    }
+
+    #[test]
+    fn existing_tree_overlay_preserves_bytes_and_identifies_the_static_snapshot() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (input, capture) = sample(temp.path())?;
+        fs::create_dir(input.join("empty"))?;
+        fs::write(input.join("asset.bin"), [0, 255, 17])?;
+        let files = [
+            "README.md",
+            "asset.bin",
+            "original.js",
+            "reconstruction.json",
+        ];
+        let mut fingerprint = Vec::new();
+        let mut originals = Vec::new();
+        for name in files {
+            let bytes = fs::read(input.join(name))?;
+            fingerprint.extend_from_slice(name.as_bytes());
+            fingerprint.push(0);
+            fingerprint.extend_from_slice(sha256_hex(&bytes).as_bytes());
+            fingerprint.push(b'\n');
+            originals.push((name, bytes));
+        }
+        let (_, second) = sample(&temp.path().join("second"))?;
+        let manifest_path = second.observed_tree.join("manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        manifest["htmlSha256"] = json!("b".repeat(64));
+        fs::write(manifest_path, serde_json::to_vec(&manifest)?)?;
+        let output = temp.path().join("combined");
+        attach_observed_to_existing_tree(&input, &output, &[capture.clone(), second])?;
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("runtime-observed/index.json"))?)?;
+        assert_eq!(
+            index["staticInputSnapshot"],
+            json!({"files":4,"sha256":sha256_hex(&fingerprint)})
+        );
+        let captures = index["captures"].as_array().context("missing captures")?;
+        assert_eq!(captures.len(), 2);
+        for capture in captures {
+            assert_eq!(capture["staticAstMatches"], 1);
+        }
+        for (name, bytes) in originals {
+            assert_eq!(fs::read(input.join(name))?, bytes);
+            if name != "README.md" {
+                assert_eq!(fs::read(output.join(name))?, bytes);
+            }
+        }
+        assert!(output.join("empty").is_dir());
+        assert!(output.join("original.js.runtime-evidence.md").is_file());
+        assert!(!input.join("runtime-observed").exists());
+        assert!(
+            attach_observed_to_existing_tree(&input, &output, std::slice::from_ref(&capture))
+                .is_err()
+        );
+        let rejected = temp.path().join("rejected");
+        assert!(
+            attach_observed_to_existing_tree(&input, &rejected, &[capture.clone(), capture])
+                .is_err()
+        );
+        assert!(!rejected.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_tree_overlay_rejects_nonregular_static_entries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (input, capture) = sample(temp.path())?;
+        std::os::unix::fs::symlink(input.join("original.js"), input.join("alias.js"))?;
+        let output = temp.path().join("combined");
+        assert!(attach_observed_to_existing_tree(&input, &output, &[capture]).is_err());
+        assert!(!output.exists());
+        assert!(!input.join("runtime-observed").exists());
+        Ok(())
     }
 
     #[test]
