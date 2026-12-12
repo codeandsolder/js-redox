@@ -987,6 +987,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Node"]
+    fn node_confirms_large_primitive_entry_does_not_block_checksum_rotation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+        let long = "abc".repeat(1500);
+        let encoded = STANDARD_NO_PAD
+            .encode(&long)
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            })
+            .collect::<String>();
+        let provider = format!(
+            "function p(){{var t=[{encoded:?},'mJi'];p=function(){{return t;}};return p();}}"
+        );
+        let input = source(
+            &provider,
+            WRAPPER,
+            HELPER,
+            &format!("{ROTATE}emit('result',d(16),d(17));"),
+        );
+        let result =
+            recover_static_decoders(&input, 8, &WorkBudget::unlimited("large primitive entry"))?
+                .ok_or("recovery rejected")?;
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1)
+        );
+        assert_eq!(result.transforms.get("string_array_decode"), Some(&2));
+        assert!(result.source.contains(&long));
+        crate::completion_runtime::verify_runtime_cases(&[serde_json::json!([
+            "large primitive entry",
+            input,
+            result.source
+        ])])
+    }
+
+    #[test]
     fn memo_keys_respect_all_forwarded_argument_slots() {
         assert!(super::initial_argument_key("", 2));
         assert!(!super::initial_argument_key("1", 2));
