@@ -626,6 +626,35 @@ mod tests {
     }
 
     #[test]
+    fn amortized_phase_detects_expiration_at_publication_and_during_progress()
+    -> Result<(), BudgetExceeded> {
+        let limits = BudgetLimits::wall_time(Duration::from_secs(1));
+        let phase = WorkBudget::new("loop", limits).amortized_charges()?;
+        let clone = phase.clone();
+        let publication = WorkBudget::new("publication", limits).amortized_charges()?;
+        phase.consume(31)?;
+        publication.poll()?;
+        std::thread::sleep(Duration::from_secs(1));
+
+        // A completed phase must check its deadline even when it did
+        // too little work to trigger a periodic clock sample.
+        assert!(matches!(publication.checkpoint(), Err(ref error)
+            if error.kind() == BudgetExceededKind::Deadline));
+
+        // Continued progress cannot postpone expiry beyond one quantum,
+        // even when separate handles alternate charges.
+        let error = (0..CHARGE_POLL_QUANTUM).find_map(|index| {
+            let handle = if index % 2 == 0 { &phase } else { &clone };
+            handle.consume(1).err()
+        });
+        assert!(matches!(error, Some(ref error)
+            if error.kind() == BudgetExceededKind::Deadline));
+        assert!(phase.poll().is_err());
+        assert!(clone.consume(1).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn expired_budget_cannot_enter_an_amortized_phase() {
         let root = WorkBudget::new("root", BudgetLimits::wall_time(Duration::ZERO));
         let phase = root.child("phase", BudgetLimits::unlimited());
