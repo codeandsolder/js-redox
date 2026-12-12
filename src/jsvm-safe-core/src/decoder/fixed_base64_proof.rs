@@ -3,8 +3,9 @@ use super::{
     indexed_table_symbol, is_base64_alphabet, rotation_iife_function,
 };
 use crate::{
-    BindingFacts, expression_integer, statically_resolved_symbol,
-    statically_unresolved_global_reference,
+    BindingFacts,
+    ast_utils::statically_resolved_expression_symbol,
+    expression_integer, statically_unresolved_global_reference,
     value_eval::{Value, eval_with_resolver, inert_literal_value},
 };
 use oxc_allocator::Allocator;
@@ -77,16 +78,6 @@ impl SymbolicValues {
         let third = self.commutative(high, d, false);
         [first, second, third]
     }
-}
-
-fn statically_resolved_identifier_symbol(
-    expression: &Expression<'_>,
-    scoping: &Scoping,
-) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression.without_parentheses() else {
-        return None;
-    };
-    statically_resolved_symbol(scoping, identifier.reference_id.get()?)
 }
 
 #[derive(Clone, Copy)]
@@ -305,7 +296,7 @@ fn iife_target<'a>(
         }
         _ => return None,
     };
-    if statically_resolved_identifier_symbol(pass, bindings.scoping) != Some(alias) {
+    if statically_resolved_expression_symbol(bindings.scoping, pass) != Some(alias) {
         return None;
     }
     let Expression::CallExpression(call) = decode.without_parentheses() else {
@@ -315,7 +306,7 @@ fn iife_target<'a>(
         || call.arguments.len() != 1
         || call.arguments[0]
             .as_expression()
-            .and_then(|arg| statically_resolved_identifier_symbol(arg, bindings.scoping))
+            .and_then(|arg| statically_resolved_expression_symbol(bindings.scoping, arg))
             != Some(alias)
     {
         return None;
@@ -351,7 +342,7 @@ fn unary_member_argument<'a>(
         return None;
     }
     Some((
-        statically_resolved_identifier_symbol(&member.object, scoping)?,
+        statically_resolved_expression_symbol(scoping, &member.object)?,
         argument.as_expression()?,
     ))
 }
@@ -865,18 +856,18 @@ fn fixed_base64_loop_guard(
 
     match test.operator.as_str() {
         "<" => {
-            statically_resolved_identifier_symbol(&test.left, scoping) == Some(cursor)
+            statically_resolved_expression_symbol(scoping, &test.left) == Some(cursor)
                 && matches!(test.right.without_parentheses(), Expression::StaticMemberExpression(member)
                     if !member.optional
                         && member.property.name.as_str() == "length"
-                        && statically_resolved_identifier_symbol(&member.object, scoping) == Some(input))
+                        && statically_resolved_expression_symbol(scoping, &member.object) == Some(input))
         }
         ">" => {
-            statically_resolved_identifier_symbol(&test.right, scoping) == Some(cursor)
+            statically_resolved_expression_symbol(scoping, &test.right) == Some(cursor)
                 && matches!(test.left.without_parentheses(), Expression::StaticMemberExpression(member)
                     if !member.optional
                         && member.property.name.as_str() == "length"
-                        && statically_resolved_identifier_symbol(&member.object, scoping) == Some(input))
+                        && statically_resolved_expression_symbol(scoping, &member.object) == Some(input))
         }
         _ => false,
     }

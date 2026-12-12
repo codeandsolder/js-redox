@@ -1,7 +1,8 @@
 use crate::numeric::exact_u64;
-use oxc_ast::ast::{
-    AssignmentTarget, BindingPattern, Expression, FormalParameter, Function, IdentifierReference,
+pub(crate) use jsvm_safe_core::ast_utils::{
+    direct_expression_symbol, identifier_symbol, parenthesized_expression_symbol,
 };
+use oxc_ast::ast::{AssignmentTarget, BindingPattern, Expression, FormalParameter, Function};
 use oxc_semantic::Scoping;
 use oxc_syntax::symbol::SymbolId;
 
@@ -27,32 +28,6 @@ pub fn numeric_u64(expr: &Expression<'_>) -> Option<u64> {
         Expression::NumericLiteral(number) => exact_u64(number.value),
         _ => None,
     }
-}
-
-/// Raw Oxc lexical symbol identity, not proof against dynamic scope.
-pub(crate) fn identifier_symbol(
-    scoping: &Scoping,
-    id: &IdentifierReference<'_>,
-) -> Option<SymbolId> {
-    scoping.get_reference(id.reference_id.get()?).symbol_id()
-}
-
-/// Only a direct identifier (no parentheses or sequence projection).
-pub(crate) fn direct_expression_symbol(
-    scoping: &Scoping,
-    expression: &Expression<'_>,
-) -> Option<SymbolId> {
-    let Expression::Identifier(id) = expression else {
-        return None;
-    };
-    identifier_symbol(scoping, id)
-}
-
-pub(crate) fn parenthesized_expression_symbol(
-    scoping: &Scoping,
-    expression: &Expression<'_>,
-) -> Option<SymbolId> {
-    direct_expression_symbol(scoping, expression.without_parentheses())
 }
 
 /// A syntactic no-write check, not a proof of runtime binding stability.

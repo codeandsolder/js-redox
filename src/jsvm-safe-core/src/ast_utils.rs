@@ -1,6 +1,62 @@
 //! Syntactic AST projections. These do not prove evaluation purity.
-use oxc_ast::ast::{CallExpression, Expression, FunctionBody, Program, WithStatement};
+use oxc_ast::ast::{
+    CallExpression, Expression, FunctionBody, IdentifierReference, Program, WithStatement,
+};
 use oxc_ast_visit::{Visit, walk};
+use oxc_semantic::{ReferenceId, Scoping};
+use oxc_syntax::symbol::SymbolId;
+
+/// The reference of a bare or parenthesized identifier. Sequences and
+/// other expressions are deliberately not projected to a reference.
+#[must_use = "Use the reference only when this is an identifier expression"]
+pub fn parenthesized_reference_id(expression: &Expression<'_>) -> Option<ReferenceId> {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
+        return None;
+    };
+    identifier.reference_id.get()
+}
+
+/// Raw lexical candidate identity. This is not a dynamic-scope proof.
+#[must_use = "Treat the result as a lexical candidate, not runtime identity"]
+pub fn identifier_symbol(
+    scoping: &Scoping,
+    identifier: &IdentifierReference<'_>,
+) -> Option<SymbolId> {
+    scoping
+        .get_reference(identifier.reference_id.get()?)
+        .symbol_id()
+}
+
+/// Raw lexical candidate identity for a bare identifier only.
+#[must_use = "Treat the result as a lexical candidate, not runtime identity"]
+pub fn direct_expression_symbol(
+    scoping: &Scoping,
+    expression: &Expression<'_>,
+) -> Option<SymbolId> {
+    let Expression::Identifier(identifier) = expression else {
+        return None;
+    };
+    identifier_symbol(scoping, identifier)
+}
+
+/// Raw lexical candidate identity, accepting enclosing parentheses.
+#[must_use = "Treat the result as a lexical candidate, not runtime identity"]
+pub fn parenthesized_expression_symbol(
+    scoping: &Scoping,
+    expression: &Expression<'_>,
+) -> Option<SymbolId> {
+    direct_expression_symbol(scoping, expression.without_parentheses())
+}
+
+/// Resolve an identifier expression when no intervening with scope can
+/// intercept its lookup. This does not account for sloppy direct eval.
+#[must_use = "Use the symbol only when static resolution succeeds"]
+pub fn statically_resolved_expression_symbol(
+    scoping: &Scoping,
+    expression: &Expression<'_>,
+) -> Option<SymbolId> {
+    crate::statically_resolved_symbol(scoping, parenthesized_reference_id(expression)?)
+}
 
 /// The final operand of a parenthesized sequence, recursively. An empty
 /// sequence (not valid parsed JavaScript) is returned unchanged.
@@ -94,6 +150,61 @@ mod tests {
     }
 
     #[test]
+    fn expression_resolution_preserves_dynamic_scope_policy() -> Result<(), String> {
+        use oxc_allocator::Allocator;
+        use oxc_semantic::SemanticBuilder;
+        use oxc_span::SourceType;
+        struct Probe<'s> {
+            scoping: &'s Scoping,
+            facts: &'s crate::BindingFacts,
+            results: Vec<[bool; 3]>,
+        }
+        impl<'a> Visit<'a> for Probe<'_> {
+            fn visit_expression(&mut self, expression: &Expression<'a>) {
+                if matches!(expression, Expression::ParenthesizedExpression(_))
+                    && matches!(expression.without_parentheses(), Expression::Identifier(id) if id.name == "x")
+                {
+                    self.results.push([
+                        parenthesized_expression_symbol(self.scoping, expression).is_some(),
+                        statically_resolved_expression_symbol(self.scoping, expression).is_some(),
+                        self.facts
+                            .resolved_expression_symbol(self.scoping, expression)
+                            .is_some(),
+                    ]);
+                } else {
+                    walk::walk_expression(self, expression);
+                }
+            }
+        }
+        let source = r#"let x=1; ((x)); with (scope) { ((x)); }
+            function f() { eval("var x=2"); ((x)); }"#;
+        let allocator = Allocator::default();
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
+            .ok_or_else(|| "invalid scope fixture".to_owned())?;
+        let built = SemanticBuilder::new()
+            .with_check_syntax_error(true)
+            .build(&program);
+        assert!(built.diagnostics.is_empty());
+        let scoping = built.semantic.scoping();
+        let facts = crate::BindingFacts::analyze(&program, scoping);
+        let mut probe = Probe {
+            scoping,
+            facts: &facts,
+            results: Vec::new(),
+        };
+        probe.visit_program(&program);
+        assert_eq!(
+            probe.results,
+            [
+                [true, true, true],
+                [true, false, false],
+                [true, true, false]
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn lexical_hazards_distinguish_direct_and_indirect_eval() -> Result<(), String> {
         use oxc_allocator::Allocator;
         use oxc_ast::ast::Statement;
@@ -110,7 +221,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("function sample() {{ {body}; }}");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .ok_or_else(|| format!("parse {source}"))?;
             let Some(Statement::FunctionDeclaration(function)) = program.body.first() else {
                 return Err(format!("missing function in {source}"));

@@ -1,11 +1,14 @@
-use crate::ast_utils::parenthesized_expression_symbol;
+use crate::ast_utils::{parenthesized_expression_symbol, symbol_has_no_reference_writes};
 use crate::source_text::SourceLineIndex;
 use crate::source_text::owned_source_text;
 use anyhow::{Result, anyhow};
 use jsvm_safe_core::{
     ProvenConstantEnvironment, StaticPrimitiveValue, exact_property_key, is_prototype_setter,
 };
-use jsvm_safe_core::{ast_utils::contains_with_statement, parse_as};
+use jsvm_safe_core::{
+    ast_utils::{contains_with_statement, parenthesized_reference_id},
+    parse_program_strict,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, ComputedMemberExpression, Expression, NewExpression,
@@ -109,20 +112,6 @@ fn symbol_is_safe_xhr_receiver(
 // Binding reassignment can replace the XMLHttpRequest instance entirely. We
 // still surface calls on escaped instances as candidates, but never calls on a
 // binding whose value may have been overwritten.
-fn xhr_binding_is_not_reassigned(scoping: &Scoping, symbol: SymbolId) -> bool {
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|id| !scoping.get_reference(*id).is_write())
-}
-
-fn direct_reference_id(expression: &Expression<'_>) -> Option<ReferenceId> {
-    let Expression::Identifier(identifier) = expression.without_parentheses() else {
-        return None;
-    };
-    identifier.reference_id.get()
-}
-
 fn safe_xhr_member_name(name: &str) -> bool {
     !matches!(name, "constructor" | "__proto__" | "prototype")
 }
@@ -173,7 +162,7 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
         if !member.optional
             && safe_xhr_member_name(member.property.name.as_str())
-            && let Some(reference_id) = direct_reference_id(&member.object)
+            && let Some(reference_id) = parenthesized_reference_id(&member.object)
         {
             self.refs.insert(reference_id);
         }
@@ -185,7 +174,7 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
             && static_string(&member.expression, self.scoping, self.constants)
                 .as_deref()
                 .is_some_and(safe_xhr_member_name)
-            && let Some(reference_id) = direct_reference_id(&member.object)
+            && let Some(reference_id) = parenthesized_reference_id(&member.object)
         {
             self.refs.insert(reference_id);
         }
@@ -1182,7 +1171,7 @@ pub fn analyze_api_surface(source: &str, budget: &WorkBudget) -> Result<ApiSurfa
     budget.checkpoint()?;
     for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
         let allocator = Allocator::default();
-        let Some(program) = parse_as(&allocator, source, source_type) else {
+        let Some(program) = parse_program_strict(&allocator, source, source_type) else {
             budget.checkpoint()?;
             continue;
         };

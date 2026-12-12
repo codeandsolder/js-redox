@@ -766,7 +766,7 @@ pub fn lower_terminal(
 #[cfg(test)]
 mod tests {
     use super::{BindingFacts, OperandOrder, StatementPlacement, TerminalExit, lower_terminal};
-    use crate::{completion_runtime::verify_runtime_cases, deobfuscate, parse_as};
+    use crate::{completion_runtime::verify_runtime_cases, deobfuscate, parse_program_strict};
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Statement;
     use oxc_semantic::SemanticBuilder;
@@ -1430,7 +1430,7 @@ mod tests {
     fn nested_first_operands_reach_the_reference_barrier_in_one_rewrite() {
         let source = "throw ((a(),b()),(c(),(d(),obj.m)))();";
         let allocator = Allocator::default();
-        let program = parse_as(&allocator, source, SourceType::cjs())
+        let program = parse_program_strict(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("valid nested operand fixture"));
         let semantic = SemanticBuilder::new()
             .with_check_syntax_error(true)
@@ -1456,7 +1456,7 @@ mod tests {
         )
         .unwrap_or_else(|| unreachable!("nested operand can be recovered"));
         let output_allocator = Allocator::default();
-        let output = parse_as(&output_allocator, &recovered, SourceType::cjs())
+        let output = parse_program_strict(&output_allocator, &recovered, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("valid recovered statement list"));
         let [
             Statement::ExpressionStatement(_),
@@ -1587,7 +1587,7 @@ mod tests {
             ("(0,eval)('value');", false),
         ] {
             let allocator = Allocator::default();
-            let program = parse_as(&allocator, source, SourceType::cjs())
+            let program = parse_program_strict(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid expression fixture"));
             let semantic = SemanticBuilder::new()
                 .with_check_syntax_error(true)
@@ -1733,7 +1733,7 @@ mod tests {
     fn assert_semantic_order(cases: &[(&str, bool)]) {
         for &(source, recover) in cases {
             let allocator = Allocator::default();
-            let program = parse_as(&allocator, source, SourceType::cjs())
+            let program = parse_program_strict(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid semantic operand fixture"));
             let semantic = SemanticBuilder::new()
                 .with_check_syntax_error(true)
@@ -1820,7 +1820,7 @@ mod tests {
             ("throw (choice?null:false)??(emit('right',0),7);", true),
         ] {
             let allocator = Allocator::default();
-            let program = parse_as(&allocator, source, SourceType::cjs())
+            let program = parse_program_strict(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid terminal fixture"));
             let semantic = SemanticBuilder::new()
                 .with_check_syntax_error(true)
@@ -1847,7 +1847,7 @@ mod tests {
             assert_eq!(result.is_some(), recover, "{source} -> {result:?}");
             if let Some(output) = result {
                 assert!(
-                    parse_as(&allocator, &output, SourceType::cjs()).is_some(),
+                    parse_program_strict(&allocator, &output, SourceType::cjs()).is_some(),
                     "{output}"
                 );
                 if source.contains("/* inside */") {

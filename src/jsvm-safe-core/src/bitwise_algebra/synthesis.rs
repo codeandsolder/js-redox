@@ -464,7 +464,7 @@ mod tests {
             .unwrap_or_else(|| unreachable!("{table:#x}"));
         let source = format!("{};", result.text);
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("{source}"));
         let [Statement::ExpressionStatement(expression)] = program.body.as_slice() else {
             unreachable!("{source}");
@@ -525,7 +525,7 @@ mod tests {
                 .unwrap_or_else(|| unreachable!());
             let source = format!("{};", rendered.text);
             let allocator = Allocator::default();
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(expression)] = program.body.as_slice() else {
                 unreachable!("{source}");

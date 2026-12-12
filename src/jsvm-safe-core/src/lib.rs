@@ -71,12 +71,13 @@ use proxy::{
 };
 use pure_function::{PureFunction, collect_pure_functions};
 use rewrite::{Counts, Replacement, apply};
+pub use rolldown_redox::ecmascript::parse_program_strict;
 use selector::{SelectorDispatcher, collect_selector_dispatchers};
 pub use selector::{
     SelectorStructure, arrow_selector_structure, function_selector_structure,
     selector_formal_bindings, selector_literal_comparison,
 };
-pub use source_validation::{SafeSourceMode, SafeSourceRecovery, SafeSourceRejection, parse_as};
+pub use source_validation::{SafeSourceMode, SafeSourceRecovery, SafeSourceRejection};
 use source_validation::{SourceDisposition, classify_source, semantically_valid_source_type};
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub use string_exposure::{

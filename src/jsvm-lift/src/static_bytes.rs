@@ -4,7 +4,10 @@ use crate::{
     global_builtin::{collect_global_aliases, global_constructor, namespace_member_name},
     sha256_hex,
 };
-use jsvm_safe_core::{exact_usize as exact_static_usize, statically_resolved_symbol};
+use jsvm_safe_core::{
+    ast_utils::statically_resolved_expression_symbol, exact_usize as exact_static_usize,
+    statically_resolved_symbol,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, Expression, ForStatementInit, Function,
@@ -144,13 +147,6 @@ pub struct SinkRecoveryDiagnostic {
     pub sink_failure: Option<&'static str>,
 }
 
-fn symbol_of(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression.without_parentheses() else {
-        return None;
-    };
-    statically_resolved_symbol(scoping, identifier.reference_id.get()?)
-}
-
 fn simple_target_symbol(
     scoping: &Scoping,
     target: &SimpleAssignmentTarget<'_>,
@@ -204,7 +200,8 @@ fn source_length_of(
     expression: &Expression<'_>,
     source_symbol: SymbolId,
 ) -> bool {
-    static_member(expression, "length").and_then(|object| symbol_of(scoping, object))
+    static_member(expression, "length")
+        .and_then(|object| statically_resolved_expression_symbol(scoping, object))
         == Some(source_symbol)
 }
 
@@ -277,12 +274,14 @@ fn copy_assignment(
     let AssignmentTarget::ComputedMemberExpression(target) = &assignment.left else {
         return false;
     };
-    if target.optional || symbol_of(scoping, &target.object) != Some(buffer_symbol) {
+    if target.optional
+        || statically_resolved_expression_symbol(scoping, &target.object) != Some(buffer_symbol)
+    {
         return false;
     }
 
     let index_matches = if offset_incremented {
-        symbol_of(scoping, &target.expression) == Some(offset_symbol)
+        statically_resolved_expression_symbol(scoping, &target.expression) == Some(offset_symbol)
     } else {
         let Expression::BinaryExpression(index) = target.expression.without_parentheses() else {
             return false;
@@ -290,8 +289,8 @@ fn copy_assignment(
         if index.operator.as_str() != "+" {
             return false;
         }
-        let left = symbol_of(scoping, &index.left);
-        let right = symbol_of(scoping, &index.right);
+        let left = statically_resolved_expression_symbol(scoping, &index.left);
+        let right = statically_resolved_expression_symbol(scoping, &index.right);
         (left == Some(offset_symbol) && right == Some(index_symbol))
             || (left == Some(index_symbol) && right == Some(offset_symbol))
     };
@@ -308,12 +307,12 @@ fn copy_assignment(
     let Some(object) = static_member(&call.callee, "charCodeAt") else {
         return false;
     };
-    if symbol_of(scoping, object) != Some(source_symbol) {
+    if statically_resolved_expression_symbol(scoping, object) != Some(source_symbol) {
         return false;
     }
     call.arguments[0]
         .as_expression()
-        .and_then(|argument| symbol_of(scoping, argument))
+        .and_then(|argument| statically_resolved_expression_symbol(scoping, argument))
         == Some(index_symbol)
 }
 
@@ -331,7 +330,7 @@ fn helper_buffer_symbol(statement: &Statement<'_>, scoping: &Scoping) -> Option<
     let AssignmentTarget::ComputedMemberExpression(target) = &assignment.left else {
         return None;
     };
-    symbol_of(scoping, &target.object)
+    statically_resolved_expression_symbol(scoping, &target.object)
 }
 
 fn classify_copy_helper(
@@ -378,7 +377,8 @@ fn classify_copy_helper(
                         return false;
                     };
                     test.operator.as_str() == "<"
-                        && symbol_of(scoping, &test.left) == Some(index_symbol)
+                        && statically_resolved_expression_symbol(scoping, &test.left)
+                            == Some(index_symbol)
                         && source_length_of(scoping, &test.right, source_symbol)
                 });
 
@@ -848,7 +848,10 @@ impl Evaluator<'_, '_, '_> {
                 }
                 state
                     .values
-                    .get(&symbol_of(self.scoping, expression)?)
+                    .get(&statically_resolved_expression_symbol(
+                        self.scoping,
+                        expression,
+                    )?)
                     .cloned()
             }
             Expression::CallExpression(call)
@@ -930,7 +933,7 @@ impl Evaluator<'_, '_, '_> {
         if call.optional || call.arguments.iter().any(Argument::is_spread) {
             return false;
         }
-        let Some(symbol) = symbol_of(self.scoping, &call.callee) else {
+        let Some(symbol) = statically_resolved_expression_symbol(self.scoping, &call.callee) else {
             return false;
         };
         let Some(helper) = self.helpers.get(&symbol) else {
@@ -1094,7 +1097,8 @@ fn normal_expression(
             if evaluator.eval_checked(expression, state)?.is_some() {
                 return Ok(());
             }
-            let local_callee = symbol_of(evaluator.scoping, &call.callee).is_some();
+            let local_callee =
+                statically_resolved_expression_symbol(evaluator.scoping, &call.callee).is_some();
             let direct_eval = jsvm_safe_core::is_potential_direct_eval(call);
             if local_callee || direct_eval {
                 state.invalidate_all_buffers("unknown_local_call_or_direct_eval");

@@ -1339,7 +1339,7 @@ mod tests {
             ["__proto__"]:14, __proto__(){}, get __proto__(){}
         });"#;
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("literal property fixture"));
         let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
             unreachable!("one expression");
@@ -1434,7 +1434,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1523,7 +1523,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1580,7 +1580,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1628,7 +1628,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1675,7 +1675,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1716,7 +1716,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1733,7 +1733,7 @@ mod tests {
         use oxc_span::SourceType;
 
         let allocator = Allocator::default();
-        let program = crate::parse_as(
+        let program = crate::parse_program_strict(
             &allocator,
             r"tag`\xZ`; tag`\n`; tag`\ud800`;",
             SourceType::cjs(),

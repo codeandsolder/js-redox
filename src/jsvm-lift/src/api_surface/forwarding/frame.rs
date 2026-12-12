@@ -3,7 +3,7 @@ use super::super::{
     ApiBindingWitness, BTreeSet, Expression, GetSpan, ObjectPropertyKind,
     ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, Visit, WorkBudget,
     callables::ForwardedValue, global_path, literal_data_key, parenthesized_expression_symbol,
-    static_string, xhr_binding_is_not_reassigned,
+    static_string, symbol_has_no_reference_writes,
 };
 use super::FrameContext;
 use super::values::{ArgumentList, ValueBuilder, ValueFrame, known_array};
@@ -41,7 +41,7 @@ impl Parameters {
                 .get_binding_identifier()?
                 .symbol_id
                 .get()?;
-            if !xhr_binding_is_not_reassigned(scoping, symbol) {
+            if !symbol_has_no_reference_writes(scoping, symbol) {
                 return None;
             }
             // A rest array can be mutated via a member/escape even if its

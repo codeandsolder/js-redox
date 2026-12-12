@@ -6,7 +6,7 @@
 //! bytes for collision-safe equality. At Knitsail size (~100 KiB, ~50 passes),
 //! the history uses only a few MiB and hashing is negligible versus parsing.
 
-use crate::source_validation::parse_as;
+use crate::parse_program_strict;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -54,7 +54,7 @@ fn with_validated_program<T>(
 ) -> Result<Option<T>, BudgetExceeded> {
     budget.checkpoint()?;
     let allocator = Allocator::default();
-    let program = parse_as(&allocator, source, source_type);
+    let program = parse_program_strict(&allocator, source, source_type);
     budget.checkpoint()?;
     let Some(program) = program else {
         return Ok(None);

@@ -1802,3 +1802,65 @@ fn state_flatten_propagates_work_budget_exhaustion() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn initializer_recognition_tracks_the_tested_binding_and_last_write() {
+    for (initializer, expected) in [
+        ("noise = 7, state = 0, noise = 9", Some(0)),
+        ("let noise = 7, state = 0, tail = 9", Some(0)),
+        ("outer = ((state = 0, noise = 9, 0))", Some(0)),
+        ("state = 1, state = 0", Some(0)),
+        ("state = 0, state = runtime", None),
+        ("state = '0'", None),
+        ("state = null", None),
+        ("var state = 0, state", Some(0)),
+        ("state = 0, state++", None),
+        ("state = 0, state += runtime", None),
+        ("state = 0, flag && (state = 1)", None),
+        ("state = 0, ({state} = other)", None),
+        ("state = 0, [state] = other", None),
+        ("state = 0, state = runtime, state = 0", Some(0)),
+    ] {
+        let source = format!(
+            "function flattened(runtime, flag, other) {{
+                var state, noise, outer;
+                for ({initializer}; ((99 !== state));) {{
+                    if (state === 0) state = 1;
+                    else if (state === 1) state = 2;
+                    else if (state === 2) state = 3;
+                    else if (state === 3) state = 99;
+                }}
+            }}"
+        );
+        let detected = detect(&source);
+        assert_eq!(
+            detected
+                .if_ladder_machines
+                .first()
+                .map(|machine| machine.init_state),
+            expected,
+            "{initializer}"
+        );
+        if let Some(machine) = detected.if_ladder_machines.first() {
+            assert_eq!(machine.state_var, "state");
+        }
+    }
+}
+
+#[test]
+fn while_initializer_does_not_prove_a_value_after_unknown_write() -> TestResult {
+    let source = r"
+        function flattened(runtime) {
+            let state;
+            state = 0, state = runtime;
+            while (state !== 99) {
+                if (state === 0) { target(); state = 99; }
+                else if (state === 1) state = 99;
+                else if (state === 2) state = 99;
+                else if (state === 3) state = 99;
+            }
+        }
+    ";
+    assert!(!prove_while_order(source, "target()", &[])?);
+    Ok(())
+}

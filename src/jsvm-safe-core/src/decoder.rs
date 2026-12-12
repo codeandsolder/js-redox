@@ -190,17 +190,6 @@ fn zero_argument_call<'a>(expression: &'a Expression<'a>) -> Option<&'a Expressi
     (!call.optional && call.arguments.is_empty()).then_some(&call.callee)
 }
 
-fn exact_identifier(
-    expression: &Expression<'_>,
-    scoping: &Scoping,
-    facts: &BindingFacts,
-) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression.without_parentheses() else {
-        return None;
-    };
-    facts.resolved_symbol(scoping, identifier.reference_id.get()?)
-}
-
 /// Prove the sole permitted write: installing a zero-argument function
 /// that returns the exact newly created table, rather than a similarly
 /// spelled or dynamically resolved name.
@@ -234,7 +223,7 @@ fn provider_installation(
     if !body.directives.is_empty() {
         return None;
     }
-    let table = exact_identifier(returned.argument.as_ref()?, scoping, facts)?;
+    let table = facts.resolved_expression_symbol(scoping, returned.argument.as_ref()?)?;
     Some((table, reference))
 }
 
@@ -252,7 +241,8 @@ fn provider_tail(
             Statement::ExpressionStatement(install),
             Statement::ReturnStatement(ret),
         ] => {
-            if exact_identifier(zero_argument_call(ret.argument.as_ref()?)?, scoping, facts)
+            if facts
+                .resolved_expression_symbol(scoping, zero_argument_call(ret.argument.as_ref()?)?)
                 != Some(provider)
             {
                 return None;
@@ -265,7 +255,9 @@ fn provider_tail(
                 let [install, tail] = sequence.expressions.as_slice() else {
                     return None;
                 };
-                if exact_identifier(zero_argument_call(tail)?, scoping, facts) != Some(provider) {
+                if facts.resolved_expression_symbol(scoping, zero_argument_call(tail)?)
+                    != Some(provider)
+                {
                     return None;
                 }
                 install
@@ -378,7 +370,7 @@ fn parameter_provider_table(
     let reference = target.reference_id.get()?;
     if facts.resolved_symbol(scoping, reference) != Some(table)
         || !scoping.get_reference(reference).is_write()
-        || exact_identifier(zero_argument_call(tail)?, scoping, facts) != Some(provider)
+        || facts.resolved_expression_symbol(scoping, zero_argument_call(tail)?) != Some(provider)
         || !scoping
             .get_resolved_reference_ids(table)
             .iter()
@@ -497,7 +489,7 @@ fn adjusted_index_offset(
                 return None;
             };
             if binary.operator.as_str() != "-"
-                || exact_identifier(&binary.left, scoping, facts) != Some(index)
+                || facts.resolved_expression_symbol(scoping, &binary.left) != Some(index)
             {
                 return None;
             }
@@ -637,7 +629,7 @@ fn provider_initializer(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<SymbolId> {
-    exact_identifier(zero_argument_call(expression)?, scoping, facts)
+    facts.resolved_expression_symbol(scoping, zero_argument_call(expression)?)
 }
 
 /// The exact table/index reference roles are shared across the
@@ -651,7 +643,7 @@ fn table_index<'a>(
     let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
         return None;
     };
-    (!member.optional && exact_identifier(&member.object, scoping, facts) == Some(table))
+    (!member.optional && facts.resolved_expression_symbol(scoping, &member.object) == Some(table))
         .then_some(&member.expression)
 }
 
@@ -666,18 +658,15 @@ fn returned_value(
         [Statement::ReturnStatement(result)] => result.argument.as_ref()?,
         [declaration, Statement::ReturnStatement(result)] => {
             let (value, read) = local_initializer(declaration, scoping, &[table, index])?;
-            if exact_identifier(result.argument.as_ref()?, scoping, facts) != Some(value) {
+            if facts.resolved_expression_symbol(scoping, result.argument.as_ref()?) != Some(value) {
                 return None;
             }
             read
         }
         _ => return None,
     };
-    (exact_identifier(
-        table_index(expression, table, scoping, facts)?,
-        scoping,
-        facts,
-    ) == Some(index))
+    (facts.resolved_expression_symbol(scoping, table_index(expression, table, scoping, facts)?)
+        == Some(index))
     .then_some(())
 }
 
@@ -778,7 +767,7 @@ fn replacement_decoder_parts<'a>(
     {
         return None;
     }
-    if named_tail && exact_identifier(&call.callee, scoping, facts) != Some(symbol) {
+    if named_tail && facts.resolved_expression_symbol(scoping, &call.callee) != Some(symbol) {
         return None;
     }
     if !call
@@ -788,7 +777,7 @@ fn replacement_decoder_parts<'a>(
         .all(|(argument, &parameter)| {
             argument
                 .as_expression()
-                .and_then(|expression| exact_identifier(expression, scoping, facts))
+                .and_then(|expression| facts.resolved_expression_symbol(scoping, expression))
                 == Some(parameter)
         })
     {
@@ -1300,8 +1289,8 @@ fn fixed_direct_decoder(
         return None;
     };
     if member.optional
-        || exact_identifier(&member.expression, scoping, facts) != Some(index)
-        || exact_identifier(result.argument.as_ref()?, scoping, facts) != Some(value)
+        || facts.resolved_expression_symbol(scoping, &member.expression) != Some(index)
+        || facts.resolved_expression_symbol(scoping, result.argument.as_ref()?) != Some(value)
     {
         return None;
     }

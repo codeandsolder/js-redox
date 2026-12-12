@@ -10,8 +10,8 @@ use super::{
     StaticPrimitiveValue, SymbolId, VariableDeclarator, Visit, allowed_fetch_path,
     allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, direct_reference_id,
     exact_property_key, fetch_init_method, global_path, literal_method_evidence, method_from_init,
-    method_value_evidence, owned_source_text, parenthesized_expression_symbol, static_string, walk,
-    xhr_binding_is_not_reassigned,
+    method_value_evidence, owned_source_text, parenthesized_expression_symbol, static_string,
+    symbol_has_no_reference_writes, walk,
 };
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, VariableDeclaration, VariableDeclarationKind,
@@ -818,7 +818,7 @@ impl CallableIndex {
         };
         if scoping.symbol_flags(symbol).is_const_variable()
             && scoping.symbol_redeclarations(symbol).is_empty()
-            && xhr_binding_is_not_reassigned(scoping, symbol)
+            && symbol_has_no_reference_writes(scoping, symbol)
         {
             callable.capture_as_argument();
             callable.add_witness("wrapper_return_alias", declaration.span, None);
@@ -1236,7 +1236,7 @@ impl BindingCollector<'_, '_> {
                 let Some(symbol) = identifier.symbol_id.get() else {
                     return;
                 };
-                if !xhr_binding_is_not_reassigned(self.scoping, symbol) {
+                if !symbol_has_no_reference_writes(self.scoping, symbol) {
                     return;
                 }
                 match value {
@@ -1331,7 +1331,7 @@ impl BindingCollector<'_, '_> {
         let Some(symbol) = identifier.symbol_id.get() else {
             return;
         };
-        if !xhr_binding_is_not_reassigned(self.scoping, symbol) {
+        if !symbol_has_no_reference_writes(self.scoping, symbol) {
             return;
         }
         if let Expression::NewExpression(new) = init.without_parentheses()

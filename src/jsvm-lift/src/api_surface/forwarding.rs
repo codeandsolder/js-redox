@@ -8,7 +8,7 @@ use super::{
     ApiBindingWitness, BTreeSet, CallExpression, Callable, CallableIndex, Collector, Expression,
     GetSpan, ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, WorkBudget,
     callables::{DispatchOperands, member_parts},
-    parenthesized_expression_symbol, xhr_binding_is_not_reassigned,
+    parenthesized_expression_symbol, symbol_has_no_reference_writes,
 };
 pub(super) use factories::collect_returned_values;
 use factories::resolve_returned_callable;
@@ -182,7 +182,7 @@ impl<'a> WrapperIndex<'a> {
                 continue;
             };
             if !scoping.symbol_redeclarations(symbol).is_empty()
-                || !xhr_binding_is_not_reassigned(scoping, symbol)
+                || !symbol_has_no_reference_writes(scoping, symbol)
             {
                 continue;
             }

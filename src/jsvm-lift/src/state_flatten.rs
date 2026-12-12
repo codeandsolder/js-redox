@@ -1,10 +1,12 @@
+mod initialization;
 use crate::ast_utils::enclosing_function_span;
 use crate::numeric::{eval_js_bitwise_i64, exact_i64, exact_u64, js_int32_from_i64};
 use crate::probe_result::ProbeResult;
 use crate::{
     ast_utils::{expr_ident, numeric_u64, target_ident},
-    source_text::preview,
+    source_text::{collapsed_source_text, preview},
 };
+use initialization::InitialStates;
 use jsvm_safe_core::eval_static_primitive as eval_static;
 use oxc_ast::{
     AstKind,
@@ -87,7 +89,10 @@ pub struct DetectedStateMachines {
 }
 
 fn static_u64(expr: &Expression<'_>) -> Option<u64> {
-    eval_static(expr).and_then(|value| exact_u64(value.number()))
+    let jsvm_safe_core::StaticPrimitiveValue::Number(number) = eval_static(expr)? else {
+        return None;
+    };
+    exact_u64(number)
 }
 
 fn finite_static_state_targets(expr: &Expression<'_>) -> Option<BTreeSet<u64>> {
@@ -105,110 +110,6 @@ fn finite_static_state_targets(expr: &Expression<'_>) -> Option<BTreeSet<u64>> {
             let mut targets = finite_static_state_targets(&conditional.consequent)?;
             targets.extend(finite_static_state_targets(&conditional.alternate)?);
             Some(targets)
-        }
-        _ => None,
-    }
-}
-
-fn assignment_state_init(
-    assignment: &oxc_ast::ast::AssignmentExpression<'_>,
-) -> Option<(String, u64)> {
-    if !assignment.operator.is_assign() {
-        return None;
-    }
-    let state_var = target_ident(&assignment.left)?.to_string();
-    Some((state_var, static_u64(&assignment.right)?))
-}
-
-fn for_state_init(for_stmt: &ForStatement<'_>) -> Option<(String, u64)> {
-    let init = for_stmt.init.as_ref()?;
-    match init {
-        oxc_ast::ast::ForStatementInit::VariableDeclaration(decl) => {
-            for declarator in &decl.declarations {
-                let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &declarator.id else {
-                    continue;
-                };
-                let value = declarator.init.as_ref().and_then(static_u64)?;
-                return Some((id.name.to_string(), value));
-            }
-            None
-        }
-        oxc_ast::ast::ForStatementInit::AssignmentExpression(assignment) => {
-            assignment_state_init(assignment)
-        }
-        oxc_ast::ast::ForStatementInit::SequenceExpression(sequence) => sequence
-            .expressions
-            .iter()
-            .rev()
-            .find_map(|expr| match expr {
-                Expression::AssignmentExpression(assignment) => assignment_state_init(assignment),
-                Expression::ParenthesizedExpression(paren) => match &paren.expression {
-                    Expression::AssignmentExpression(assignment) => {
-                        assignment_state_init(assignment)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }),
-        _ => None,
-    }
-}
-
-fn assignment_state_value(
-    assignment: &oxc_ast::ast::AssignmentExpression<'_>,
-    state_var: &str,
-) -> Option<u64> {
-    if !assignment.operator.is_assign() || target_ident(&assignment.left) != Some(state_var) {
-        return None;
-    }
-    static_u64(&assignment.right)
-}
-
-fn statement_state_init(statement: &Statement<'_>, state_var: &str) -> Option<u64> {
-    match statement {
-        Statement::ExpressionStatement(statement) => match &statement.expression {
-            Expression::AssignmentExpression(assignment) => {
-                assignment_state_value(assignment, state_var)
-            }
-            Expression::SequenceExpression(sequence) => {
-                sequence
-                    .expressions
-                    .iter()
-                    .rev()
-                    .find_map(|expression| match expression {
-                        Expression::AssignmentExpression(assignment) => {
-                            assignment_state_value(assignment, state_var)
-                        }
-                        Expression::ParenthesizedExpression(parenthesized) => {
-                            match &parenthesized.expression {
-                                Expression::AssignmentExpression(assignment) => {
-                                    assignment_state_value(assignment, state_var)
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    })
-            }
-            Expression::ParenthesizedExpression(parenthesized) => {
-                let Expression::AssignmentExpression(assignment) = &parenthesized.expression else {
-                    return None;
-                };
-                assignment_state_value(assignment, state_var)
-            }
-            _ => None,
-        },
-        Statement::VariableDeclaration(declaration) => {
-            declaration.declarations.iter().find_map(|declarator| {
-                let oxc_ast::ast::BindingPattern::BindingIdentifier(identifier) = &declarator.id
-                else {
-                    return None;
-                };
-                if identifier.name != state_var {
-                    return None;
-                }
-                declarator.init.as_ref().and_then(static_u64)
-            })
         }
         _ => None,
     }
@@ -278,70 +179,22 @@ fn comparison_ident_literal<'e>(
     if !matches!(binary.operator.as_str(), "==" | "===") {
         return None;
     }
+    comparison_ident_value(binary, numeric_u64)
+}
+
+fn comparison_ident_value<'e, T>(
+    binary: &'e oxc_ast::ast::BinaryExpression<'_>,
+    value: impl Fn(&Expression<'_>) -> Option<T>,
+) -> Option<(&'e str, T)> {
     expr_ident(&binary.left)
-        .zip(numeric_u64(&binary.right))
-        .or_else(|| expr_ident(&binary.right).zip(numeric_u64(&binary.left)))
+        .zip(value(&binary.right))
+        .or_else(|| expr_ident(&binary.right).zip(value(&binary.left)))
 }
 
 fn binary_comparison_ident_literal(
     binary: &oxc_ast::ast::BinaryExpression<'_>,
 ) -> Option<(String, u64)> {
     comparison_ident_literal(binary).map(|(name, value)| (name.to_owned(), value))
-}
-
-fn assignment_expression_state_init(
-    assignment: &oxc_ast::ast::AssignmentExpression<'_>,
-    state_var: &str,
-) -> Option<u64> {
-    if !assignment.operator.is_assign() {
-        return None;
-    }
-    if target_ident(&assignment.left) == Some(state_var) {
-        static_u64(&assignment.right)
-    } else {
-        expression_state_init(&assignment.right, state_var)
-    }
-}
-
-fn expression_state_init(expression: &Expression<'_>, state_var: &str) -> Option<u64> {
-    match expression {
-        Expression::ParenthesizedExpression(parenthesized) => {
-            expression_state_init(&parenthesized.expression, state_var)
-        }
-        Expression::SequenceExpression(sequence) => sequence
-            .expressions
-            .iter()
-            .filter_map(|expression| expression_state_init(expression, state_var))
-            .next_back(),
-        Expression::AssignmentExpression(assignment) => {
-            assignment_expression_state_init(assignment, state_var)
-        }
-        _ => None,
-    }
-}
-
-fn for_state_init_for_var(for_stmt: &ForStatement<'_>, state_var: &str) -> Option<u64> {
-    match for_stmt.init.as_ref()? {
-        oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration) => {
-            declaration.declarations.iter().find_map(|declarator| {
-                let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
-                    return None;
-                };
-                (identifier.name == state_var)
-                    .then(|| declarator.init.as_ref().and_then(static_u64))
-                    .flatten()
-            })
-        }
-        oxc_ast::ast::ForStatementInit::AssignmentExpression(assignment) => {
-            assignment_expression_state_init(assignment, state_var)
-        }
-        oxc_ast::ast::ForStatementInit::SequenceExpression(sequence) => sequence
-            .expressions
-            .iter()
-            .filter_map(|expression| expression_state_init(expression, state_var))
-            .next_back(),
-        _ => None,
-    }
 }
 
 struct UnconditionalLoopStateEvidence {
@@ -418,12 +271,13 @@ fn unconditional_for_if_ladder_candidates(
     };
     evidence.visit_statement(&for_stmt.body);
 
+    let initial = InitialStates::from_for(for_stmt);
     let mut candidates = Vec::new();
     for (state_var, compared_states) in evidence.comparisons {
         if compared_states.len() < 4 {
             continue;
         }
-        let Some(init_state) = for_state_init_for_var(for_stmt, &state_var) else {
+        let Some(init_state) = initial.known(&state_var) else {
             continue;
         };
         let mut breaks = GuardedBreakCollector {
@@ -453,40 +307,33 @@ fn unconditional_for_if_ladder_candidates(
     candidates
 }
 
-fn state_exit_literal(expr: &Expression<'_>, state_var: &str) -> Option<u64> {
-    let Expression::BinaryExpression(binary) = expr else {
-        return None;
-    };
-    if !matches!(binary.operator.as_str(), "!=" | "!==") {
-        return None;
-    }
-    if expr_ident(&binary.left) == Some(state_var) {
-        return numeric_u64(&binary.right);
-    }
-    if expr_ident(&binary.right) == Some(state_var) {
-        return numeric_u64(&binary.left);
-    }
-    None
+#[derive(Clone, Copy)]
+enum LoopExit {
+    Number(u64),
+    Undefined,
 }
 
-fn state_exit(expr: &Expression<'_>) -> Option<(String, u64)> {
-    let Expression::BinaryExpression(binary) = expr else {
+fn loop_exit_value(expression: &Expression<'_>) -> Option<LoopExit> {
+    if expr_ident(expression) == Some("undefined")
+        || matches!(
+            eval_static(expression),
+            Some(jsvm_safe_core::StaticPrimitiveValue::Undefined)
+        )
+    {
+        Some(LoopExit::Undefined)
+    } else {
+        numeric_u64(expression).map(LoopExit::Number)
+    }
+}
+
+fn loop_exit_test<'e>(expression: &'e Expression<'_>) -> Option<(&'e str, LoopExit)> {
+    let Expression::BinaryExpression(binary) = expression.without_parentheses() else {
         return None;
     };
     if !matches!(binary.operator.as_str(), "!=" | "!==") {
         return None;
     }
-    if let (Some(state_var), Some(exit_state)) =
-        (expr_ident(&binary.left), numeric_u64(&binary.right))
-    {
-        return Some((state_var.to_string(), exit_state));
-    }
-    if let (Some(exit_state), Some(state_var)) =
-        (numeric_u64(&binary.left), expr_ident(&binary.right))
-    {
-        return Some((state_var.to_string(), exit_state));
-    }
-    None
+    comparison_ident_value(binary, loop_exit_value)
 }
 
 #[derive(Default)]
@@ -524,7 +371,7 @@ impl<'a> Visit<'a> for BranchAssignmentCollector<'_> {
             from_state: self.from_state,
             target_state,
             possible_target_states,
-            target_expression: slice(self.source, assign.right.span()),
+            target_expression: collapsed_source_text(self.source, assign.right.span()),
             assignment_start: assign.span.start,
             assignment_end: assign.span.end,
         });
@@ -3628,14 +3475,16 @@ pub fn detect_while_state_machine(
     init_statement: &Statement<'_>,
     while_statement: &WhileStatement<'_>,
 ) -> Option<IfLadderStateMachineCandidate> {
-    let (state_var, exit_state) = state_exit(&while_statement.test)?;
-    let init_state = statement_state_init(init_statement, &state_var)?;
+    let (state_var, LoopExit::Number(exit_state)) = loop_exit_test(&while_statement.test)? else {
+        return None;
+    };
+    let init_state = InitialStates::from_statement(init_statement).known(state_var)?;
     detect_if_ladder_candidate(
         source,
         function_id,
         while_statement.span,
         &while_statement.body,
-        state_var,
+        state_var.to_owned(),
         init_state,
         exit_state,
     )
@@ -3660,73 +3509,72 @@ pub fn detect_for_state_machines(
             ));
         return detected;
     }
-    let Some((state_var, init_state)) = for_state_init(for_stmt) else {
+    let Some((state_var, exit)) = for_stmt.test.as_ref().and_then(loop_exit_test) else {
         return detected;
     };
-    if let Some(test) = for_stmt.test.as_ref() {
-        let test_preview = preview(source, test.span().start, test.span().end, 180);
-        if test_preview.contains(&state_var)
-            && (test_preview.contains("void") || test_preview.contains("undefined"))
-            && let Statement::BlockStatement(body) = &for_stmt.body
-        {
-            let mut selectors = Vec::new();
-            let mut switches = Vec::new();
-            for stmt in &body.body {
-                match stmt {
-                    Statement::VariableDeclaration(decl) => {
-                        for declarator in &decl.declarations {
-                            let oxc_ast::ast::BindingPattern::BindingIdentifier(id) =
-                                &declarator.id
-                            else {
-                                continue;
-                            };
-                            let Some(init) = declarator.init.as_ref() else {
-                                continue;
-                            };
-                            if let Some((mask, shift)) = selector_shape(init, &state_var) {
-                                selectors.push((id.name.to_string(), mask, shift));
-                            }
+    let initial = InitialStates::from_for(for_stmt);
+    let Some(init_state) = initial.known(state_var) else {
+        return detected;
+    };
+    if matches!(exit, LoopExit::Undefined)
+        && let Statement::BlockStatement(body) = &for_stmt.body
+    {
+        let mut selectors = Vec::new();
+        let mut switches = Vec::new();
+        for stmt in &body.body {
+            match stmt {
+                Statement::VariableDeclaration(decl) => {
+                    for declarator in &decl.declarations {
+                        let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &declarator.id
+                        else {
+                            continue;
+                        };
+                        let Some(init) = declarator.init.as_ref() else {
+                            continue;
+                        };
+                        if let Some((mask, shift)) = selector_shape(init, state_var) {
+                            selectors.push((id.name.to_string(), mask, shift));
                         }
                     }
-                    Statement::SwitchStatement(switch) => {
-                        if let Some(mask) = bitand_state(&switch.discriminant, &state_var) {
-                            switches.push((mask, switch.cases.len()));
-                        }
-                    }
-                    _ => {}
                 }
-            }
-            for (mask, switch_cases) in switches {
-                let selector = selectors
-                    .iter()
-                    .find(|(_, selector_mask, _)| *selector_mask == mask);
-                detected.switch_machines.push(StateMachineCandidate {
-                    function_id: function_id.to_string(),
-                    start: for_stmt.span.start,
-                    end: for_stmt.span.end,
-                    state_var: state_var.clone(),
-                    init_state,
-                    mask,
-                    shift: selector.map(|(_, _, shift)| *shift),
-                    selector_var: selector.map(|(name, _, _)| name.clone()),
-                    switch_cases,
-                    preview: preview(source, for_stmt.span.start, for_stmt.span.end, 180),
-                });
+                Statement::SwitchStatement(switch) => {
+                    if let Some(mask) = bitand_state(&switch.discriminant, state_var) {
+                        switches.push((mask, switch.cases.len()));
+                    }
+                }
+                _ => {}
             }
         }
-        if let Some(exit_state) = state_exit_literal(test, &state_var)
-            && let Some(machine) = detect_if_ladder_candidate(
-                source,
-                function_id,
-                for_stmt.span,
-                &for_stmt.body,
-                state_var,
+        for (mask, switch_cases) in switches {
+            let selector = selectors
+                .iter()
+                .find(|(_, selector_mask, _)| *selector_mask == mask);
+            detected.switch_machines.push(StateMachineCandidate {
+                function_id: function_id.to_string(),
+                start: for_stmt.span.start,
+                end: for_stmt.span.end,
+                state_var: state_var.to_owned(),
                 init_state,
-                exit_state,
-            )
-        {
-            detected.if_ladder_machines.push(machine);
+                mask,
+                shift: selector.map(|(_, _, shift)| *shift),
+                selector_var: selector.map(|(name, _, _)| name.clone()),
+                switch_cases,
+                preview: preview(source, for_stmt.span.start, for_stmt.span.end, 180),
+            });
         }
+    }
+    if let LoopExit::Number(exit_state) = exit
+        && let Some(machine) = detect_if_ladder_candidate(
+            source,
+            function_id,
+            for_stmt.span,
+            &for_stmt.body,
+            state_var.to_owned(),
+            init_state,
+            exit_state,
+        )
+    {
+        detected.if_ladder_machines.push(machine);
     }
     detected
 }
@@ -3752,17 +3600,6 @@ pub struct OpcodeMapCandidate {
     pub opcode_max: u64,
     pub observed_opcodes: Vec<u64>,
     pub handlers: Vec<OpcodeHandler>,
-}
-
-fn slice(source: &str, span: Span) -> String {
-    let start = span.start as usize;
-    let end = (span.end as usize).min(source.len());
-    source
-        .get(start..end)
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4169,7 +4006,7 @@ fn record_ambiguous_effect(
     ambiguous_envs: &mut Vec<HashMap<String, Scalar>>,
 ) {
     ambiguous_envs.push(env.clone());
-    semantic.push(slice(source, span));
+    semantic.push(collapsed_source_text(source, span));
 }
 
 fn exec_control_assignment(
@@ -4470,11 +4307,11 @@ fn exec_statement_impl(
             ExecStatus::Normal
         }
         Statement::ThrowStatement(throw_statement) => {
-            semantic.push(slice(source, throw_statement.span));
+            semantic.push(collapsed_source_text(source, throw_statement.span));
             ExecStatus::Throw
         }
         Statement::ReturnStatement(return_statement) => {
-            semantic.push(slice(source, return_statement.span));
+            semantic.push(collapsed_source_text(source, return_statement.span));
             ExecStatus::Return
         }
         Statement::BreakStatement(_) => ExecStatus::Break,

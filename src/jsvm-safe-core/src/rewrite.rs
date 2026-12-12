@@ -575,7 +575,7 @@ mod tests {
 
     fn rewrite_script(source: &str, edits: Vec<Replacement>) -> String {
         let allocator = oxc_allocator::Allocator::default();
-        let program = crate::parse_as(&allocator, source, oxc_span::SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, oxc_span::SourceType::cjs())
             .unwrap_or_else(|| unreachable!());
         apply(
             &program,
@@ -594,7 +594,7 @@ mod tests {
         let source =
             ";;function outer(){;;function inner(){'other'\n{}\nwork();}\nwork();}\nother();";
         let allocator = oxc_allocator::Allocator::default();
-        let program = crate::parse_as(&allocator, source, oxc_span::SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, oxc_span::SourceType::cjs())
             .unwrap_or_else(|| unreachable!());
         let find = |text: &str| source.find(text).unwrap_or_else(|| unreachable!("{text}"));
         let outer = find(";;function inner");
@@ -691,8 +691,9 @@ mod tests {
             let rewritten =
                 rewrite_script(source, vec![replacement(start, start + old.len(), text)]);
             let allocator = oxc_allocator::Allocator::default();
-            let program = crate::parse_as(&allocator, &rewritten, oxc_span::SourceType::cjs())
-                .unwrap_or_else(|| unreachable!());
+            let program =
+                crate::parse_program_strict(&allocator, &rewritten, oxc_span::SourceType::cjs())
+                    .unwrap_or_else(|| unreachable!());
             assert_eq!(program.directives.len(), 1, "{rewritten}");
             assert_eq!(program.directives[0].directive, "other");
             assert!(
@@ -904,7 +905,7 @@ mod tests {
     fn directive_contract_rejects_before_publishing_counts_or_proofs() {
         let source = "function f(){ /* trivia */ work(); }";
         let allocator = oxc_allocator::Allocator::default();
-        let program = crate::parse_as(&allocator, source, oxc_span::SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, oxc_span::SourceType::cjs())
             .unwrap_or_else(|| unreachable!());
         let Some(opening_brace) = source.find('{') else {
             unreachable!();
@@ -934,7 +935,7 @@ mod tests {
     fn cancelled_transaction_does_not_publish_edits_or_proofs() {
         let source = "work(1);";
         let allocator = oxc_allocator::Allocator::default();
-        let program = crate::parse_as(&allocator, source, oxc_span::SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, oxc_span::SourceType::cjs())
             .unwrap_or_else(|| unreachable!());
         let mut counts = Counts::default();
         let mut proofs = Vec::new();

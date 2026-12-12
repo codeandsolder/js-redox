@@ -5,7 +5,9 @@
 //! or have an explicit affine write hypothesis. Transform scratch storage
 //! admits additional affine candidates, not a proof of their reached keys.
 
-use super::{Constants, RecognitionBudget, Tables, lexical_symbol, literal_number};
+use super::{
+    Constants, RecognitionBudget, Tables, literal_number, parenthesized_expression_symbol,
+};
 use crate::value_eval::Value;
 use crate::{BindingFacts, empty_iife::simple_parameters, string_exposure::ArrayUseInventory};
 use oxc_ast::ast::{
@@ -86,23 +88,12 @@ impl IndexEvidence {
     }
 }
 
-fn resolved_identifier(
-    expression: &Expression<'_>,
-    scoping: &Scoping,
-    facts: &BindingFacts,
-) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression.without_parentheses() else {
-        return None;
-    };
-    facts.resolved_symbol(scoping, identifier.reference_id.get()?)
-}
-
 fn candidate(
     expression: &Expression<'_>,
     constants: &Constants<'_>,
     facts: &BindingFacts,
 ) -> Option<IndexOrigin> {
-    if let Some(symbol) = resolved_identifier(expression, constants.scoping, facts) {
+    if let Some(symbol) = facts.resolved_expression_symbol(constants.scoping, expression) {
         return Some(IndexOrigin::Formal(symbol));
     }
     let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
@@ -111,8 +102,9 @@ fn candidate(
     if member.optional {
         return None;
     }
-    let symbol = lexical_symbol(&member.object, constants.scoping)?;
-    let intercepted = resolved_identifier(&member.object, constants.scoping, facts) != Some(symbol);
+    let symbol = parenthesized_expression_symbol(constants.scoping, &member.object)?;
+    let intercepted =
+        facts.resolved_expression_symbol(constants.scoping, &member.object) != Some(symbol);
     let mut hypothesis = constants.clone();
     if let Some(value) = hypothesis.value(&member.expression) {
         return (value.js_string() == "0").then_some(IndexOrigin::Rest {

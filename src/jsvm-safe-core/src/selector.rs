@@ -16,17 +16,6 @@ use oxc_syntax::{
 };
 use std::collections::{HashMap, HashSet};
 
-fn resolved_symbol(
-    scoping: &Scoping,
-    facts: &BindingFacts,
-    expression: &Expression<'_>,
-) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression.without_parentheses() else {
-        return None;
-    };
-    facts.resolved_symbol(scoping, identifier.reference_id.get()?)
-}
-
 struct SelectorProof<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
@@ -41,7 +30,8 @@ enum Flow<'a, 'ast> {
 
 impl SelectorProof<'_> {
     fn symbol(&self, expression: &Expression<'_>) -> Option<SymbolId> {
-        resolved_symbol(self.scoping, self.facts, expression)
+        self.facts
+            .resolved_expression_symbol(self.scoping, expression)
     }
 
     fn comparison(&self, binary: &oxc_ast::ast::BinaryExpression<'_>, value: i64) -> Option<bool> {

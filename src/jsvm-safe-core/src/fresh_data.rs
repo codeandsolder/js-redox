@@ -2245,7 +2245,7 @@ mod tests {
         ) -> Result<T, BudgetExceeded>,
     ) -> Result<T, BudgetExceeded> {
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("{source}"));
         let semantic = SemanticBuilder::new()
             .with_check_syntax_error(true)
@@ -6032,7 +6032,7 @@ mod tests {
         }
         source.push_str("p0.x;p127.x;");
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!());
         let semantic = SemanticBuilder::new()
             .with_check_syntax_error(true)
