@@ -5,7 +5,10 @@
 //! the caller; abrupt paths own their snapshots until their target consumes
 //! them. A value carried by a return is never reconstructed from the heap.
 use super::{Environment, Fact, Value};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    rc::Rc,
+};
 use work_budget::{BudgetExceeded, WorkBudget};
 
 #[derive(Clone)]
@@ -212,8 +215,19 @@ impl Flow {
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         self.unproved |= other.unproved;
-        for (kind, paths) in other.abrupt {
-            self.extend_abrupt(kind, paths, budget)?;
+        if self.abrupt.is_empty() {
+            // A completed child already owns bounded, nonempty path groups.
+            // Charge exactly the same incoming work before transferring the
+            // tree wholesale; common statement/activation propagation needs
+            // neither new tree nodes nor new per-target vectors.
+            for paths in other.abrupt.values() {
+                super::heap::charge(budget, paths.len())?;
+            }
+            self.abrupt = other.abrupt;
+        } else {
+            for (kind, paths) in other.abrupt {
+                self.extend_abrupt(kind, paths, budget)?;
+            }
         }
         Ok(())
     }
@@ -231,15 +245,28 @@ impl Flow {
             return Ok(());
         }
         super::heap::charge(budget, incoming.len())?;
-        let paths = self.abrupt.entry(kind).or_default();
-        paths.append(&mut incoming);
+        let paths = match self.abrupt.entry(kind) {
+            Entry::Vacant(entry) => entry.insert(incoming),
+            Entry::Occupied(entry) => {
+                let paths = entry.into_mut();
+                paths.append(&mut incoming);
+                paths
+            }
+        };
         if paths.len() > MAX_PATHS_PER_TARGET {
-            let mut pending = std::mem::take(paths).into_iter();
-            if let Some(mut joined) = pending.next() {
-                for path in pending {
+            let mut pending = paths.drain(..);
+            let joined = if let Some(mut joined) = pending.next() {
+                for path in pending.by_ref() {
                     joined.join(&path, budget)?;
                 }
-                paths.push(joined);
+                Some(joined)
+            } else {
+                None
+            };
+            drop(pending);
+            paths.extend(joined);
+            if paths.capacity() > MAX_PATHS_PER_TARGET.saturating_mul(2) {
+                paths.shrink_to(MAX_PATHS_PER_TARGET);
             }
         }
         Ok(())
