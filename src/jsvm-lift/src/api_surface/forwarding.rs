@@ -113,14 +113,8 @@ impl DeferredLookup<'_, '_> {
         {
             return Ok(false);
         }
-        Ok(
-            crate::cfg_order::prove_event_completion_before_nested_event(
-                self.semantic,
-                declaration,
-                self.invocation,
-                budget,
-            )?,
-        )
+        Ok(crate::cfg_order::CfgOrder::new(self.semantic, budget)
+            .completion_before_nested_event(declaration, self.invocation)?)
     }
 }
 

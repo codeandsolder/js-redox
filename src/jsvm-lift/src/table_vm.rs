@@ -1416,86 +1416,7 @@ pub fn analyze(
     program: &oxc_ast::ast::Program<'_>,
     budget: &WorkBudget,
 ) -> Result<TableVmAnalysis, BudgetExceeded> {
-    budget.checkpoint()?;
-    let semantic_ret = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .with_check_syntax_error(true)
-        .build(program);
-    budget.checkpoint()?;
-    let (
-        forwarded_calls,
-        read_calls,
-        forwarded_registry_origins,
-        registry_read_origins,
-        origin_read_proofs,
-    ) = if semantic_ret.diagnostics.is_empty() {
-        let scoping = semantic_ret.semantic.scoping();
-        let forwarded_calls =
-            structurally_proven_registry_forwarding_calls(program, scoping, budget)?;
-        let read_calls = structurally_proven_registry_read_calls(program, scoping, budget)?;
-        let flow =
-            structurally_proven_runtime_origin_flow(program, &semantic_ret.semantic, budget)?;
-        let forwarded_registry_origins =
-            proven_origin_registry_handler_installs(program, scoping, &flow, budget)?
-                .into_iter()
-                .map(|proof| {
-                    (
-                        (proof.install.call_start, proof.install.call_end),
-                        proof.origin,
-                    )
-                })
-                .collect();
-        let origin_read_proofs =
-            proven_origin_registry_read_calls(program, scoping, &flow, budget)?;
-        let registry_read_origins = origin_read_proofs
-            .iter()
-            .map(|proof| {
-                (
-                    (proof.read.call_start, proof.read.call_end),
-                    proof.origin.clone(),
-                )
-            })
-            .collect();
-        (
-            forwarded_calls,
-            read_calls,
-            forwarded_registry_origins,
-            registry_read_origins,
-            origin_read_proofs,
-        )
-    } else {
-        (
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            HashMap::new(),
-            Vec::new(),
-        )
-    };
-    budget.checkpoint()?;
-    let read_proofs = read_calls.clone();
-    let mut analyzer = Analyzer::new(
-        source,
-        budget,
-        forwarded_calls,
-        read_calls,
-        forwarded_registry_origins,
-        registry_read_origins,
-    );
-    analyzer.visit_program(program);
-    let mut analysis = analyzer.finish()?;
-    if semantic_ret.diagnostics.is_empty() {
-        analysis.lazy_registry_indirect_calls = collect_lazy_registry_indirect_calls(
-            program,
-            &semantic_ret.semantic,
-            &read_proofs,
-            &origin_read_proofs,
-            &analysis.handler_function_tables,
-            budget,
-        )?;
-    }
-    Ok(analysis)
+    analyze_impl(source, program, RegistryOrigins::Infer, budget)
 }
 
 /// Analyze handler tables while canonicalizing proven registry receivers by exact
@@ -1515,12 +1436,38 @@ pub fn analyze_with_registry_origins(
     read_flow: &ProvenOriginFlow,
     budget: &WorkBudget,
 ) -> Result<TableVmAnalysis, BudgetExceeded> {
+    analyze_impl(
+        source,
+        program,
+        RegistryOrigins::Supplied {
+            installs: install_flow,
+            reads: read_flow,
+        },
+        budget,
+    )
+}
+
+enum RegistryOrigins<'a> {
+    Infer,
+    Supplied {
+        installs: &'a ProvenOriginFlow,
+        reads: &'a ProvenOriginFlow,
+    },
+}
+
+fn analyze_impl(
+    source: &str,
+    program: &oxc_ast::ast::Program<'_>,
+    origins: RegistryOrigins<'_>,
+    budget: &WorkBudget,
+) -> Result<TableVmAnalysis, BudgetExceeded> {
     budget.checkpoint()?;
     let semantic_ret = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_cfg(true)
         .with_check_syntax_error(true)
         .build(program);
+    budget.checkpoint()?;
     let (
         forwarded_calls,
         read_calls,
@@ -1532,6 +1479,18 @@ pub fn analyze_with_registry_origins(
         let forwarded_calls =
             structurally_proven_registry_forwarding_calls(program, scoping, budget)?;
         let read_calls = structurally_proven_registry_read_calls(program, scoping, budget)?;
+        let inferred;
+        let (install_flow, read_flow) = match origins {
+            RegistryOrigins::Infer => {
+                inferred = structurally_proven_runtime_origin_flow(
+                    program,
+                    &semantic_ret.semantic,
+                    budget,
+                )?;
+                (&inferred, &inferred)
+            }
+            RegistryOrigins::Supplied { installs, reads } => (installs, reads),
+        };
         let forwarded_registry_origins =
             proven_origin_registry_handler_installs(program, scoping, install_flow, budget)?
                 .into_iter()

@@ -2,10 +2,7 @@ use crate::ast_utils::direct_expression_symbol;
 use crate::ast_utils::positional_parameter_symbols;
 use crate::ast_utils::symbol_has_no_reference_writes;
 use crate::{
-    cfg_order::{
-        prove_event_before_barriers, prove_event_completion_before_event,
-        prove_event_completion_before_nested_event,
-    },
+    cfg_order::CfgOrder,
     numeric::exact_i64,
     state_flatten::{
         CallArgumentEvent, IntegerParameterEvent, ProvenIfLadderIdentifierEquality,
@@ -1822,17 +1819,19 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
     let mut visiting = HashSet::new();
     let mut proven = Vec::new();
 
+    let order = CfgOrder::new(semantic, budget);
     for initialization in &initializations {
         let initialization_context = &initialization.context;
         for entry in flow.direct_calls.iter().filter(|call| {
             &call.caller == initialization_context
                 && initialization.evaluation_order < call.evaluation_order
-                && prove_event_completion_before_event(
-                    semantic,
-                    Span::new(initialization.write_start, initialization.write_end),
-                    Span::new(call.call_start, call.call_end),
-                )
         }) {
+            if !order.completion_before_event(
+                Span::new(initialization.write_start, initialization.write_end),
+                Span::new(entry.call_start, entry.call_end),
+            )? {
+                continue;
+            }
             if !root_context_segment_preserves_field(
                 source,
                 program,
@@ -1893,6 +1892,7 @@ struct ExactFieldProof<'a, 'ast> {
     source: &'a str,
     program: &'a Program<'ast>,
     semantic: &'a Semantic<'ast>,
+    order: CfgOrder<'a, 'ast>,
     flow: &'a ProvenOriginFlow,
     stable_prototypes: &'a HashSet<(u32, u32)>,
     memo: HashMap<PreservationKey, bool>,
@@ -1905,7 +1905,7 @@ impl ExactFieldProof<'_, '_> {
         initialization: &ProvenOwnDataFieldInitialization,
         target: &ProvenOriginDirectCall,
         proven: &mut Vec<ProvenExactOwnDataFieldAtDirectCall>,
-    ) {
+    ) -> Result<(), BudgetExceeded> {
         if target.caller == initialization.context
             && context_entry_has_no_prior_property_write(
                 self.source,
@@ -1917,11 +1917,10 @@ impl ExactFieldProof<'_, '_> {
                 self.stable_prototypes,
             )
             && initialization.evaluation_order < target.evaluation_order
-            && prove_event_completion_before_event(
-                self.semantic,
+            && self.order.completion_before_event(
                 Span::new(initialization.write_start, initialization.write_end),
                 Span::new(target.call_start, target.call_end),
-            )
+            )?
             && root_context_segment_preserves_field(
                 self.source,
                 self.program,
@@ -1948,12 +1947,13 @@ impl ExactFieldProof<'_, '_> {
             call.caller == initialization.context
                 && call.callee == target.caller
                 && initialization.evaluation_order < call.evaluation_order
-                && prove_event_completion_before_event(
-                    self.semantic,
-                    Span::new(initialization.write_start, initialization.write_end),
-                    Span::new(call.call_start, call.call_end),
-                )
         }) {
+            if !self.order.completion_before_event(
+                Span::new(initialization.write_start, initialization.write_end),
+                Span::new(entry.call_start, entry.call_end),
+            )? {
+                continue;
+            }
             if !root_context_segment_preserves_field(
                 self.source,
                 self.program,
@@ -1990,6 +1990,7 @@ impl ExactFieldProof<'_, '_> {
                 });
             }
         }
+        Ok(())
     }
 }
 
@@ -2032,6 +2033,7 @@ pub fn proven_exact_own_data_field_at_direct_call(
         source,
         program,
         semantic,
+        order: CfgOrder::new(semantic, budget),
         flow: &flow,
         stable_prototypes: &stable_prototypes,
         memo: HashMap::new(),
@@ -2042,7 +2044,7 @@ pub fn proven_exact_own_data_field_at_direct_call(
         .iter()
         .filter(|initialization| initialization.property == property)
     {
-        proof.collect(initialization, target, &mut proven);
+        proof.collect(initialization, target, &mut proven)?;
     }
 
     proven.sort_by_key(|proof| {
@@ -2172,7 +2174,7 @@ fn noncall_field_barriers(
 fn context_field_prefix_before_event(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     flow: &ProvenOriginFlow,
     stable_prototypes: &HashSet<(u32, u32)>,
     runtime_calls: &[ProvenPrototypeMethodCallTarget],
@@ -2186,6 +2188,7 @@ fn context_field_prefix_before_event(
     standard_function_call_semantics_required: &mut bool,
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
+    let semantic = order.semantic();
     if proven_origin_direct_call_event_unreachable(
         source,
         program,
@@ -2277,7 +2280,7 @@ fn context_field_prefix_before_event(
         return Ok(true);
     }
     budget.checkpoint()?;
-    Ok(prove_event_before_barriers(semantic, event, &barriers)
+    Ok(order.event_before_barriers(event, &barriers)?
         || prove_function_if_ladder_event_before_barriers(
             source,
             program,
@@ -2319,7 +2322,7 @@ fn root_field_event(
 fn prove_own_data_field_at_runtime_method_call_with_facts(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     flow: &ProvenOriginFlow,
     stable_prototypes: &HashSet<(u32, u32)>,
     runtime_calls: &[ProvenPrototypeMethodCallTarget],
@@ -2327,7 +2330,7 @@ fn prove_own_data_field_at_runtime_method_call_with_facts(
     target: &ProvenPrototypeMethodCallTarget,
     budget: &WorkBudget,
 ) -> Result<Option<ProvenOwnDataFieldAtRuntimeMethodCall>, BudgetExceeded> {
-    let scoping = semantic.scoping();
+    let scoping = order.semantic().scoping();
     let call = &target.candidate.call;
     if initialization.allocation_start != call.allocation_start
         || initialization.allocation_end != call.allocation_end
@@ -2346,11 +2349,10 @@ fn prove_own_data_field_at_runtime_method_call_with_facts(
     let Some((root_event, root_order)) = root_field_event(initialization, call, &path) else {
         return Ok(None);
     };
-    if !prove_event_completion_before_event(
-        semantic,
+    if !order.completion_before_event(
         Span::new(initialization.write_start, initialization.write_end),
         root_event,
-    ) || !root_context_segment_preserves_field(
+    )? || !root_context_segment_preserves_field(
         source,
         program,
         scoping,
@@ -2387,7 +2389,7 @@ fn prove_own_data_field_at_runtime_method_call_with_facts(
             if !context_field_prefix_before_event(
                 source,
                 program,
-                semantic,
+                order,
                 flow,
                 stable_prototypes,
                 runtime_calls,
@@ -2473,7 +2475,7 @@ pub fn proven_own_data_field_at_runtime_method_call(
     prove_own_data_field_at_runtime_method_call_with_facts(
         source,
         program,
-        semantic,
+        &CfgOrder::new(semantic, budget),
         &flow,
         &stable_prototypes,
         &runtime_calls,
@@ -2512,6 +2514,7 @@ pub fn structurally_proven_own_data_fields_at_runtime_method_calls(
             .into_iter()
             .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
             .collect::<HashSet<_>>();
+    let order = CfgOrder::new(semantic, budget);
     let mut proven = Vec::new();
 
     for initialization in &initializations {
@@ -2519,7 +2522,7 @@ pub fn structurally_proven_own_data_fields_at_runtime_method_calls(
             if let Some(proof) = prove_own_data_field_at_runtime_method_call_with_facts(
                 source,
                 program,
-                semantic,
+                &order,
                 &flow,
                 &stable_prototypes,
                 &runtime_calls,
@@ -4701,11 +4704,9 @@ pub fn proven_prototype_string_at_allocation(
         return Ok(None);
     };
     if assignments.next().is_some()
-        || !prove_event_completion_before_nested_event(
-            semantic,
+        || !CfgOrder::new(semantic, budget).completion_before_nested_event(
             Span::new(assignment.assignment_start, assignment.assignment_end),
             allocation,
-            budget,
         )?
     {
         return Ok(None);
@@ -4906,6 +4907,7 @@ pub fn structurally_proven_runtime_origin_flow(
             .push(target);
     }
 
+    let order = CfgOrder::new(semantic, budget);
     let mut expanded = HashSet::<ProvenOriginContext>::new();
     loop {
         budget.checkpoint()?;
@@ -4923,11 +4925,9 @@ pub fn structurally_proven_runtime_origin_flow(
             let Some([target]) = targets.get(&key).map(Vec::as_slice) else {
                 continue;
             };
-            if !prove_event_completion_before_nested_event(
-                semantic,
+            if !order.completion_before_nested_event(
                 Span::new(target.assignment_start, target.assignment_end),
                 Span::new(call.allocation_start, call.allocation_end),
-                budget,
             )? {
                 continue;
             }
@@ -5385,14 +5385,14 @@ fn prove_runtime_prototype_method_call_targets(
     candidates: impl IntoIterator<Item = PrototypeMethodCallCandidate>,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenPrototypeMethodCallTarget>, BudgetExceeded> {
+    let order = CfgOrder::new(semantic, budget);
     let mut proven = Vec::new();
     let mut poller = BudgetPoller::new(budget, 128);
     for candidate in candidates {
         if !poller.poll(1) {
             break;
         }
-        if prove_event_completion_before_nested_event(
-            semantic,
+        if order.completion_before_nested_event(
             Span::new(
                 candidate.lookup_target.assignment_start,
                 candidate.lookup_target.assignment_end,
@@ -5401,7 +5401,6 @@ fn prove_runtime_prototype_method_call_targets(
                 candidate.call.allocation_start,
                 candidate.call.allocation_end,
             ),
-            budget,
         )? {
             proven.push(ProvenPrototypeMethodCallTarget {
                 candidate,
@@ -5953,6 +5952,7 @@ pub fn structurally_proven_receiver_preserving_prototype_method_calls(
             .into_iter()
             .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
             .collect::<HashSet<_>>();
+    let order = CfgOrder::new(semantic, budget);
     let mut proven = Vec::new();
 
     for summary in structurally_proven_prototype_method_receiver_preservation_summaries(
@@ -5981,7 +5981,7 @@ pub fn structurally_proven_receiver_preserving_prototype_method_calls(
             let Some(field) = prove_own_data_field_at_runtime_method_call_with_facts(
                 source,
                 program,
-                semantic,
+                &order,
                 &flow,
                 &stable_prototypes,
                 &runtime_calls,

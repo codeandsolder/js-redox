@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
-use jsvm_lift::cfg_order::prove_event_before_barriers;
+use jsvm_lift::cfg_order::CfgOrder;
 use jsvm_lift::{
-    cfg_order::prove_events_before_event,
     forwarding_semantics::{
         structurally_proven_lazy_registry_read_calls,
         structurally_proven_registry_forwarding_calls, structurally_proven_registry_read_calls,
@@ -1009,7 +1008,8 @@ impl Inventory<'_, '_> {
         &self,
         flow: &ProvenOriginFlow,
         own_data_fields: &[jsvm_lift::receiver_identity::ProvenOwnDataFieldInitialization],
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>> {
+        let order = CfgOrder::new(self.semantic, self.budget);
         let mut own_data_field_entry_dominance = Vec::new();
         for field in own_data_fields {
             for call in flow
@@ -1022,15 +1022,14 @@ impl Inventory<'_, '_> {
                     "initialization": [field.write_start, field.write_end],
                     "entry_call": [call.call_start, call.call_end],
                     "caller_function": [call.caller.function_start, call.caller.function_end],
-                    "dominates": prove_events_before_event(
-                        self.semantic,
+                    "dominates": order.events_before_event(
                         &[Span::new(field.write_start, field.write_end)],
                         Span::new(call.call_start, call.call_end),
-                    ),
+                    )?,
                 }));
             }
         }
-        own_data_field_entry_dominance
+        Ok(own_data_field_entry_dominance)
     }
 
     fn flow_rows(&self, flow: &ProvenOriginFlow) -> FlowRows {
@@ -1287,7 +1286,8 @@ impl Inventory<'_, '_> {
         &self,
         flow: &ProvenOriginFlow,
         matched: &[PrototypeMethodCallCandidate],
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>> {
+        let order = CfgOrder::new(self.semantic, self.budget);
         matched
             .iter()
             .map(|candidate| {
@@ -1333,11 +1333,10 @@ impl Inventory<'_, '_> {
                     .collect::<Vec<_>>();
                 barriers.sort_by_key(|span| (span.start, span.end));
                 barriers.dedup();
-                let local_prefix_clean = prove_event_before_barriers(
-                    self.semantic,
+                let local_prefix_clean = order.event_before_barriers(
                     Span::new(candidate.call.call_start, candidate.call.call_end),
                     &barriers,
-                );
+                )?;
                 let local_barriers = barriers
                     .iter()
                     .map(|span| {
@@ -1348,7 +1347,7 @@ impl Inventory<'_, '_> {
                         })
                     })
                     .collect::<Vec<_>>();
-                json!({
+                Ok(json!({
                     "call_start": candidate.call.call_start,
                     "call_end": candidate.call.call_end,
                     "call": snippet(self.source, candidate.call.call_start, candidate.call.call_end),
@@ -1364,9 +1363,9 @@ impl Inventory<'_, '_> {
                     "dynamic_receiver_access": candidate.receiver_effects.dynamic_receiver_access,
                     "local_prefix_clean": local_prefix_clean,
                     "local_barriers": local_barriers,
-                })
+                }))
             })
-            .collect::<Vec<_>>()
+            .collect()
     }
 
     fn runtime_rows(proofs: &[ProvenPrototypeMethodCallTarget]) -> Vec<Value> {
@@ -1436,7 +1435,8 @@ impl Inventory<'_, '_> {
         };
         let runtime_method_calls = Self::runtime_rows(&runtime_method_calls);
         let matched_method_origin_flows = self.matched_flows(&matched, summary)?;
-        let own_data_field_entry_dominance = self.field_dominance(&flow, &evidence.own_data_fields);
+        let own_data_field_entry_dominance =
+            self.field_dominance(&flow, &evidence.own_data_fields)?;
         let FlowRows {
             direct_calls,
             member_reads,
@@ -1453,7 +1453,7 @@ impl Inventory<'_, '_> {
         } = Self::prototype_rows(&evidence);
         let (direct_call_exposure_checks, direct_call_nested_call_checks) =
             self.direct_call_checks(&flow);
-        let candidates = self.candidate_rows(&flow, &matched);
+        let candidates = self.candidate_rows(&flow, &matched)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({

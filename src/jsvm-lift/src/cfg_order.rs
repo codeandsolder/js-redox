@@ -1,4 +1,4 @@
-use crate::ast_utils::enclosing_function_node;
+//! Source-order facts over one immutable semantic/CFG snapshot.
 use oxc_ast::{
     AstKind,
     ast::{Expression, FunctionType},
@@ -10,697 +10,622 @@ use oxc_cfg::{
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::node::NodeId;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
-fn deepest_exact_span_node(semantic: &Semantic<'_>, span: Span) -> Option<NodeId> {
-    let nodes = semantic.nodes();
-    nodes
-        .iter_enumerated()
-        .filter(|(_, node)| node.kind().span() == span)
-        .max_by_key(|(node_id, _)| nodes.ancestor_ids(*node_id).count())
-        .map(|(node_id, _)| node_id)
+#[derive(Clone, Copy, Default)]
+struct NodeInfo {
+    depth: usize,
+    context: Option<NodeId>,
+    in_try: bool,
 }
 
-fn enclosing_execution_context(semantic: &Semantic<'_>, node_id: NodeId) -> Option<NodeId> {
-    semantic
-        .nodes()
-        .ancestors_enumerated(node_id)
-        .find_map(|(ancestor_id, node)| {
-            matches!(
-                node.kind(),
-                AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)
-            )
-            .then_some(ancestor_id)
-        })
+struct SpanIndex {
+    spans: HashMap<Span, NodeId>,
+    info: Vec<NodeInfo>,
+}
+
+fn is_function(kind: AstKind<'_>) -> bool {
+    matches!(
+        kind,
+        AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+    )
+}
+
+impl SpanIndex {
+    fn build(semantic: &Semantic<'_>, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        let nodes = semantic.nodes();
+        let mut spans = HashMap::<Span, NodeId>::with_capacity(nodes.len());
+        let mut info = Vec::<NodeInfo>::with_capacity(nodes.len());
+        let mut poller = BudgetPoller::new(budget, 128);
+        // Oxc adds parents before children and the program as node zero.
+        for (id, node) in nodes.iter_enumerated() {
+            if !poller.poll(1) {
+                break;
+            }
+            let facts = if id == NodeId::ROOT {
+                NodeInfo::default()
+            } else {
+                let parent = nodes.parent_id(id);
+                let inherited = info[parent.index()];
+                let kind = nodes.kind(parent);
+                let boundary = is_function(kind) || matches!(kind, AstKind::Program(_));
+                NodeInfo {
+                    depth: inherited.depth.saturating_add(1),
+                    context: if boundary {
+                        Some(parent)
+                    } else {
+                        inherited.context
+                    },
+                    in_try: !boundary
+                        && (inherited.in_try || matches!(kind, AstKind::TryStatement(_))),
+                }
+            };
+            info.push(facts);
+            // Match the deepest exact AST span, deterministically choosing the
+            // last node on an equal-depth tie (the original iterator policy).
+            spans
+                .entry(node.kind().span())
+                .and_modify(|previous| {
+                    if facts.depth >= info[previous.index()].depth {
+                        *previous = id;
+                    }
+                })
+                .or_insert(id);
+        }
+        poller.finish()?;
+        Ok(Self { spans, info })
+    }
+}
+
+/// Shared CFG queries over a semantic snapshot.
+///
+/// Index construction is lazy and charged once; the most recent target's reverse-reachability set is
+/// retained, bounding cache memory to one graph traversal.
+pub struct CfgOrder<'s, 'a> {
+    semantic: &'s Semantic<'a>,
+    budget: &'s WorkBudget,
+    index: OnceCell<Result<SpanIndex, BudgetExceeded>>,
+    reverse: RefCell<Option<ReverseReachability>>,
+}
+
+struct ReverseReachability {
+    target: BlockNodeId,
+    blocks: Rc<HashSet<BlockNodeId>>,
 }
 
 const fn usable_edge(edge: &EdgeType) -> bool {
     !matches!(edge, EdgeType::NewFunction | EdgeType::Unreachable)
 }
 
-fn expression_is_direct_event(expression: &Expression<'_>, event: Span) -> bool {
-    if expression.span() == event {
-        return true;
-    }
-    match expression {
-        Expression::ParenthesizedExpression(parenthesized) => {
-            expression_is_direct_event(&parenthesized.expression, event)
+enum Prefix<'a> {
+    Required { block: BlockNodeId, span: Span },
+    BeforeBarriers(&'a HashMap<BlockNodeId, u32>),
+}
+
+impl Prefix<'_> {
+    fn crosses(&self, block: BlockNodeId) -> bool {
+        match self {
+            Self::Required {
+                block: required, ..
+            } => block == *required,
+            Self::BeforeBarriers(barriers) => barriers.contains_key(&block),
         }
-        _ => false,
+    }
+
+    fn accepts(&self, crossed: bool, block: BlockNodeId, event: Span) -> bool {
+        match self {
+            Self::Required {
+                block: required,
+                span,
+            } => crossed || (*required == block && span.start < event.start),
+            Self::BeforeBarriers(barriers) => {
+                !crossed
+                    && barriers
+                        .get(&block)
+                        .is_none_or(|start| *start >= event.start)
+            }
+        }
+    }
+
+    const fn rejects_backedges(&self) -> bool {
+        matches!(self, Self::BeforeBarriers(_))
     }
 }
 
-/// Prove a local JavaScript evaluation-order fact that remains valid across
-/// loops and try/catch: if `event` is a complete earlier item of the same
-/// sequence expression containing `barrier`, every execution of the later
-/// item necessarily follows normal completion of the event item in that very
-/// sequence evaluation.
-fn sequence_event_completion_precedes_barrier(
-    semantic: &Semantic<'_>,
-    event_node: NodeId,
-    event: Span,
-    barrier: Span,
-) -> bool {
-    let nodes = semantic.nodes();
-    nodes.ancestors_enumerated(event_node).any(|(_, ancestor)| {
-        let AstKind::SequenceExpression(sequence) = ancestor.kind() else {
-            return false;
-        };
-        let event_index = sequence
-            .expressions
-            .iter()
-            .position(|expression| expression_is_direct_event(expression, event));
-        let barrier_index = sequence.expressions.iter().position(|expression| {
-            let span = expression.span();
-            span.start <= barrier.start && barrier.end <= span.end
+impl<'s, 'a> CfgOrder<'s, 'a> {
+    /// Select the budget shared by the caller's analysis.
+    #[must_use = "Reuse the query context for all proofs over this semantic snapshot"]
+    pub const fn new(semantic: &'s Semantic<'a>, budget: &'s WorkBudget) -> Self {
+        Self {
+            semantic,
+            budget,
+            index: OnceCell::new(),
+            reverse: RefCell::new(None),
+        }
+    }
+
+    /// The immutable semantic snapshot backing every query.
+    #[must_use = "Use the same snapshot for associated AST and binding queries"]
+    pub const fn semantic(&self) -> &'s Semantic<'a> {
+        self.semantic
+    }
+
+    /// Check the caller's budget at a visitor publication boundary.
+    ///
+    /// # Errors
+    /// Returns cancellation or exhaustion of this analysis or its ancestors.
+    pub fn checkpoint(&self) -> Result<(), BudgetExceeded> {
+        self.budget.checkpoint()
+    }
+
+    fn index(&self) -> Result<&SpanIndex, BudgetExceeded> {
+        self.budget.checkpoint()?;
+        self.index
+            .get_or_init(|| SpanIndex::build(self.semantic, self.budget))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn node(&self, span: Span) -> Result<Option<NodeId>, BudgetExceeded> {
+        self.budget.consume(1)?;
+        Ok(self.index()?.spans.get(&span).copied())
+    }
+
+    fn info(&self, id: NodeId) -> Result<NodeInfo, BudgetExceeded> {
+        self.budget.consume(1)?;
+        Ok(self.index()?.info[id.index()])
+    }
+
+    fn context(&self, id: NodeId) -> Result<Option<NodeId>, BudgetExceeded> {
+        Ok(self.info(id)?.context)
+    }
+
+    fn predecessors(
+        &self,
+        target: BlockNodeId,
+    ) -> Result<Rc<HashSet<BlockNodeId>>, BudgetExceeded> {
+        self.budget.checkpoint()?;
+        if let Some(cached) = self.reverse.borrow().as_ref()
+            && cached.target == target
+        {
+            return Ok(Rc::clone(&cached.blocks));
+        }
+        let mut blocks = HashSet::new();
+        if let Some(cfg) = self.semantic.cfg() {
+            let mut queue = VecDeque::from([target]);
+            let mut poller = BudgetPoller::new(self.budget, 128);
+            while let Some(block) = queue.pop_front() {
+                if !poller.poll(1) {
+                    break;
+                }
+                if !blocks.insert(block) {
+                    continue;
+                }
+                for edge in cfg.graph().edges_directed(block, Direction::Incoming) {
+                    if !poller.poll(1) {
+                        break;
+                    }
+                    if usable_edge(edge.weight()) {
+                        queue.push_back(edge.source());
+                    }
+                }
+            }
+            poller.finish()?;
+        }
+        let blocks = Rc::new(blocks);
+        *self.reverse.borrow_mut() = Some(ReverseReachability {
+            target,
+            blocks: Rc::clone(&blocks),
         });
-        matches!((event_index, barrier_index), (Some(event_index), Some(barrier_index)) if event_index < barrier_index)
-    })
-}
-
-fn event_reachable_from(semantic: &Semantic<'_>, from: BlockNodeId, event: BlockNodeId) -> bool {
-    semantic
-        .cfg()
-        .is_some_and(|cfg| cfg.is_reachable(from, event))
-}
-
-/// Prove that, conditional on `event` executing during one invocation of its
-/// enclosing function, none of `barriers` can have executed earlier in that
-/// invocation.
-///
-/// The proof uses Oxc's CFG rather than source-order heuristics. `NewFunction`
-/// and statically unreachable edges are excluded by the CFG reachability
-/// contract. Barriers must belong to the same function as the event; otherwise
-/// the query fails closed. Events and barriers sharing a basic block are
-/// ordered by source position, matching JavaScript's left-to-right evaluation
-/// inside a straight-line block.
-#[must_use = "Only a true result proves the event precedes the barriers"]
-pub fn prove_event_before_barriers(
-    semantic: &Semantic<'_>,
-    event: Span,
-    barriers: &[Span],
-) -> bool {
-    let Some(cfg) = semantic.cfg() else {
-        return false;
-    };
-    let nodes = semantic.nodes();
-    let Some(event_node) = deepest_exact_span_node(semantic, event) else {
-        return false;
-    };
-    let Some(function_node) = enclosing_function_node(semantic.nodes(), event_node) else {
-        return false;
-    };
-    let function_entry = nodes.cfg_id(function_node);
-    let event_block = nodes.cfg_id(event_node);
-
-    let mut barriers_by_block = HashMap::<BlockNodeId, Vec<Span>>::new();
-    for barrier in barriers {
-        if barrier == &event {
-            continue;
-        }
-        let Some(barrier_node) = deepest_exact_span_node(semantic, *barrier) else {
-            return false;
-        };
-        if enclosing_function_node(semantic.nodes(), barrier_node) != Some(function_node) {
-            return false;
-        }
-        if sequence_event_completion_precedes_barrier(semantic, event_node, event, *barrier) {
-            continue;
-        }
-        barriers_by_block
-            .entry(nodes.cfg_id(barrier_node))
-            .or_default()
-            .push(*barrier);
+        Ok(blocks)
     }
 
-    if !event_reachable_from(semantic, function_entry, event_block) {
-        return false;
-    }
-    if barriers_by_block.is_empty() {
-        return true;
-    }
-
-    let mut queue = VecDeque::from([(function_entry, false)]);
-    let mut seen = HashSet::new();
-    let mut reached_event = false;
-    while let Some((block, crossed_barrier)) = queue.pop_front() {
-        if !seen.insert((block, crossed_barrier)) {
-            continue;
-        }
-        if !event_reachable_from(semantic, block, event_block) {
-            continue;
-        }
-
-        let barriers_here = barriers_by_block.get(&block);
-        if block == event_block {
-            reached_event = true;
-            let earlier_here = barriers_here
-                .is_some_and(|spans| spans.iter().any(|barrier| barrier.start < event.start));
-            if crossed_barrier || earlier_here {
-                return false;
-            }
-            continue;
-        }
-
-        let crossed_barrier =
-            crossed_barrier || barriers_here.is_some_and(|spans| !spans.is_empty());
-        for edge in cfg.graph().edges_directed(block, Direction::Outgoing) {
-            if !usable_edge(edge.weight()) {
-                continue;
-            }
-            if matches!(edge.weight(), EdgeType::Backedge)
-                && event_reachable_from(semantic, edge.target(), event_block)
-            {
-                // Re-entering a loop can make a source-later barrier precede a
-                // later execution of the event. This theorem deliberately
-                // reasons about acyclic event prefixes and fails closed here.
-                return false;
-            }
-            queue.push_back((edge.target(), crossed_barrier));
-        }
-    }
-
-    reached_event
-}
-
-fn prove_required_before_node(
-    semantic: &Semantic<'_>,
-    execution_context: NodeId,
-    event_node: NodeId,
-    event: Span,
-    required: Span,
-) -> bool {
-    let Some(cfg) = semantic.cfg() else {
-        return false;
-    };
-    let nodes = semantic.nodes();
-    let event_block = nodes.cfg_id(event_node);
-    let Some(required_node) = deepest_exact_span_node(semantic, required) else {
-        return false;
-    };
-    if enclosing_execution_context(semantic, required_node) != Some(execution_context) {
-        return false;
-    }
-    let required_block = nodes.cfg_id(required_node);
-    let function_entry = nodes.cfg_id(execution_context);
-    let mut queue = VecDeque::from([(function_entry, false)]);
-    let mut seen = HashSet::new();
-    let mut reached_event = false;
-
-    while let Some((block, crossed_required)) = queue.pop_front() {
-        if !seen.insert((block, crossed_required)) {
-            continue;
-        }
-        if !event_reachable_from(semantic, block, event_block) {
-            continue;
-        }
-
-        if block == event_block {
-            reached_event = true;
-            let required_here_before =
-                required_block == event_block && required.start < event.start;
-            if !crossed_required && !required_here_before {
-                return false;
-            }
-            continue;
-        }
-
-        let crossed_required = crossed_required || block == required_block;
-        for edge in cfg.graph().edges_directed(block, Direction::Outgoing) {
-            if !usable_edge(edge.weight()) {
-                continue;
-            }
-            // Cycles are safe here: the visited state includes whether the
-            // required event has already been crossed. A path that reaches the
-            // target before the requirement remains distinguishable from later
-            // loop iterations and therefore fails the proof naturally.
-            queue.push_back((edge.target(), crossed_required));
-        }
-    }
-
-    reached_event
-}
-
-/// Prove that every supplied `required` AST evaluation begins before `event`
-/// on every path that reaches `event` in the same execution context.
-///
-/// This is a conditional dominance-style proof over Oxc's CFG. Cycles are
-/// handled by carrying whether the requirement has been crossed as part of the
-/// traversal state. Cross-function requirements and unresolved spans fail closed.
-#[must_use = "Only a true result proves all required events precede the target"]
-pub fn prove_events_before_event(semantic: &Semantic<'_>, required: &[Span], event: Span) -> bool {
-    let Some(event_node) = deepest_exact_span_node(semantic, event) else {
-        return false;
-    };
-    let Some(execution_context) = enclosing_execution_context(semantic, event_node) else {
-        return false;
-    };
-    !required.is_empty()
-        && required.iter().all(|required| {
-            *required != event
-                && prove_required_before_node(
-                    semantic,
-                    execution_context,
-                    event_node,
-                    event,
-                    *required,
-                )
-        })
-}
-
-fn has_enclosing_try_before_execution_context(
-    semantic: &Semantic<'_>,
-    node_id: NodeId,
-    execution_context: NodeId,
-) -> bool {
-    semantic
-        .nodes()
-        .ancestors_enumerated(node_id)
-        .take_while(|(ancestor_id, _)| *ancestor_id != execution_context)
-        .any(|(_, node)| matches!(node.kind(), AstKind::TryStatement(_)))
-}
-
-/// Prove that a required operation which takes effect on normal completion of
-/// its AST node has completed before `event` in the same execution context.
-///
-/// Oxc associates expression nodes with the CFG block where their evaluation
-/// begins. A throw before the operation's completion could therefore otherwise
-/// make entry dominance look like effect dominance. We fail closed when the
-/// required node is enclosed by `try`; without a local catcher, any abrupt
-/// completion leaves the execution context and cannot reach the later event.
-#[must_use = "Only a true result proves normal completion before the target event"]
-pub fn prove_event_completion_before_event(
-    semantic: &Semantic<'_>,
-    required: Span,
-    event: Span,
-) -> bool {
-    let Some(required_node) = deepest_exact_span_node(semantic, required) else {
-        return false;
-    };
-    let Some(event_node) = deepest_exact_span_node(semantic, event) else {
-        return false;
-    };
-    let Some(execution_context) = enclosing_execution_context(semantic, event_node) else {
-        return false;
-    };
-    if enclosing_execution_context(semantic, required_node) != Some(execution_context)
-        || has_enclosing_try_before_execution_context(semantic, required_node, execution_context)
-    {
-        return false;
-    }
-    required != event
-        && prove_required_before_node(semantic, execution_context, event_node, event, required)
-}
-
-fn function_value_is_runtime_expression(kind: AstKind<'_>) -> bool {
-    matches!(kind, AstKind::Function(function) if function.r#type == FunctionType::FunctionExpression)
-        || matches!(kind, AstKind::ArrowFunctionExpression(_))
-}
-
-/// Find the deepest exact-span AST node while charging the caller's work budget.
-fn deepest_exact_span_node_budgeted(
-    semantic: &Semantic<'_>,
-    span: Span,
-    budget: &WorkBudget,
-) -> Result<Option<NodeId>, BudgetExceeded> {
-    let nodes = semantic.nodes();
-    let mut deepest = None::<(NodeId, usize)>;
-    let mut poller = BudgetPoller::new(budget, 128);
-    for (node_id, node) in nodes.iter_enumerated() {
-        if !poller.poll(1) {
-            break;
-        }
-        if node.kind().span() != span {
-            continue;
-        }
-        let mut depth = 0usize;
-        for _ in nodes.ancestor_ids(node_id) {
-            if !poller.poll(1) {
-                break;
-            }
-            depth = depth.saturating_add(1);
-        }
-        if deepest.is_none_or(|(_, current_depth)| depth > current_depth) {
-            deepest = Some((node_id, depth));
-        }
-    }
-    poller.finish()?;
-    Ok(deepest.map(|(node_id, _)| node_id))
-}
-
-fn enclosing_execution_context_budgeted(
-    semantic: &Semantic<'_>,
-    node_id: NodeId,
-    budget: &WorkBudget,
-) -> Result<Option<NodeId>, BudgetExceeded> {
-    let mut poller = BudgetPoller::new(budget, 128);
-    let mut found = None;
-    for (ancestor_id, node) in semantic.nodes().ancestors_enumerated(node_id) {
-        if !poller.poll(1) {
-            break;
-        }
-        if matches!(
-            node.kind(),
-            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)
-        ) {
-            found = Some(ancestor_id);
-            break;
-        }
-    }
-    poller.finish()?;
-    Ok(found)
-}
-
-fn has_enclosing_try_before_execution_context_budgeted(
-    semantic: &Semantic<'_>,
-    node_id: NodeId,
-    execution_context: NodeId,
-    budget: &WorkBudget,
-) -> Result<bool, BudgetExceeded> {
-    let mut poller = BudgetPoller::new(budget, 128);
-    let mut found = false;
-    for (ancestor_id, node) in semantic.nodes().ancestors_enumerated(node_id) {
-        if !poller.poll(1) {
-            break;
-        }
-        if ancestor_id == execution_context {
-            break;
-        }
-        if matches!(node.kind(), AstKind::TryStatement(_)) {
-            found = true;
-            break;
-        }
-    }
-    poller.finish()?;
-    Ok(found)
-}
-
-fn prove_required_before_node_budgeted(
-    semantic: &Semantic<'_>,
-    execution_context: NodeId,
-    event_node: NodeId,
-    event: Span,
-    required: Span,
-    budget: &WorkBudget,
-) -> Result<bool, BudgetExceeded> {
-    let Some(cfg) = semantic.cfg() else {
-        return Ok(false);
-    };
-    let nodes = semantic.nodes();
-    let event_block = nodes.cfg_id(event_node);
-    let Some(required_node) = deepest_exact_span_node_budgeted(semantic, required, budget)? else {
-        return Ok(false);
-    };
-    if enclosing_execution_context_budgeted(semantic, required_node, budget)?
-        != Some(execution_context)
-    {
-        return Ok(false);
-    }
-    let required_block = nodes.cfg_id(required_node);
-    let function_entry = nodes.cfg_id(execution_context);
-
-    // Precompute the blocks that can reach the event once, rather than
-    // re-running a graph search from every path-state below.
-    let mut event_predecessors = HashSet::new();
-    let mut reverse_queue = VecDeque::from([event_block]);
-    let mut reverse_poller = BudgetPoller::new(budget, 128);
-    while let Some(block) = reverse_queue.pop_front() {
-        if !reverse_poller.poll(1) {
-            break;
-        }
-        if !event_predecessors.insert(block) {
-            continue;
-        }
-        for edge in cfg.graph().edges_directed(block, Direction::Incoming) {
-            if !reverse_poller.poll(1) {
-                break;
-            }
-            if usable_edge(edge.weight()) {
-                reverse_queue.push_back(edge.source());
-            }
-        }
-    }
-    reverse_poller.finish()?;
-    if !event_predecessors.contains(&function_entry) {
-        return Ok(false);
-    }
-
-    let mut queue = VecDeque::from([(function_entry, false)]);
-    let mut seen = HashSet::new();
-    let mut event_reached_on_path = false;
-    let mut poller = BudgetPoller::new(budget, 128);
-
-    while let Some((block, crossed_required)) = queue.pop_front() {
-        if !poller.poll(1) {
-            break;
-        }
-        if !seen.insert((block, crossed_required)) {
-            continue;
-        }
-        if !event_predecessors.contains(&block) {
-            continue;
-        }
-        if block == event_block {
-            event_reached_on_path = true;
-            let required_here_before =
-                required_block == event_block && required.start < event.start;
-            if !crossed_required && !required_here_before {
-                poller.finish()?;
-                return Ok(false);
-            }
-            continue;
-        }
-
-        let crossed_required = crossed_required || block == required_block;
-        for edge in cfg.graph().edges_directed(block, Direction::Outgoing) {
-            if !poller.poll(1) {
-                break;
-            }
-            if usable_edge(edge.weight()) {
-                queue.push_back((edge.target(), crossed_required));
-            }
-        }
-    }
-    poller.finish()?;
-    Ok(event_reached_on_path)
-}
-
-/// Witness a possible path in the *syntactic CFG* from a completed source
-/// assignment to a later call without crossing any write to that binding.
-///
-/// This is an existential graph fact, NOT input-feasibility, branch reachability,
-/// dispatcher identity, or must-reach value provenance. Feasible JavaScript
-/// execution is an independent obligation. The source and sink must resolve to
-/// the same execution context. Oxc's `NewFunction` and `Unreachable` edges are
-/// ignored; graph cycles are handled with a visited set.
-///
-/// Only normal, jump, loop and finalizer traversal is considered; exception
-/// edges are excluded because they may leave an AST assignment before its
-/// side effect completes. This is a soundly scoped witness, not an exhaustive
-/// list of possible JavaScript paths.
-///
-/// Every span lookup and graph traversal is charged to the caller's budget.
-///
-/// # Errors
-///
-/// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
-pub fn cfg_has_write_free_path(
-    semantic: &Semantic<'_>,
-    source: Span,
-    sink: Span,
-    barriers: &[Span],
-    budget: &WorkBudget,
-) -> Result<bool, BudgetExceeded> {
-    budget.checkpoint()?;
-    if source.end > sink.start {
-        return Ok(false);
-    }
-    let Some(cfg) = semantic.cfg() else {
-        return Ok(false);
-    };
-    let Some(source_node) = deepest_exact_span_node_budgeted(semantic, source, budget)? else {
-        return Ok(false);
-    };
-    let Some(sink_node) = deepest_exact_span_node_budgeted(semantic, sink, budget)? else {
-        return Ok(false);
-    };
-    let Some(context) = enclosing_execution_context_budgeted(semantic, source_node, budget)? else {
-        return Ok(false);
-    };
-    if enclosing_execution_context_budgeted(semantic, sink_node, budget)? != Some(context) {
-        return Ok(false);
-    }
-    let nodes = semantic.nodes();
-    let source_block = nodes.cfg_id(source_node);
-    let sink_block = nodes.cfg_id(sink_node);
-    let mut barriers_by_block = HashMap::<BlockNodeId, Vec<Span>>::new();
-    for &barrier in barriers {
-        budget.consume(1)?;
-        let Some(barrier_node) = deepest_exact_span_node_budgeted(semantic, barrier, budget)?
-        else {
+    fn prove_prefix(
+        &self,
+        context: NodeId,
+        event_node: NodeId,
+        event: Span,
+        prefix: Prefix<'_>,
+    ) -> Result<bool, BudgetExceeded> {
+        let Some(cfg) = self.semantic.cfg() else {
             return Ok(false);
         };
-        if enclosing_execution_context_budgeted(semantic, barrier_node, budget)? != Some(context) {
+        let nodes = self.semantic.nodes();
+        let entry = nodes.cfg_id(context);
+        let target = nodes.cfg_id(event_node);
+        let predecessors = self.predecessors(target)?;
+        if !predecessors.contains(&entry) {
             return Ok(false);
         }
-        barriers_by_block
-            .entry(nodes.cfg_id(barrier_node))
-            .or_default()
-            .push(barrier);
-    }
-
-    let mut queue = VecDeque::from([source_block]);
-    let mut visited = HashSet::new();
-    while let Some(block) = queue.pop_front() {
-        budget.consume(1)?;
-        if !visited.insert(block) {
-            continue;
-        }
-        // The source assignment has completed before traversal begins.
-        // An intervening write in the same block is ordered by byte span;
-        // writes in other blocks conservatively block the entire block.
-        let killed = barriers_by_block.get(&block).is_some_and(|writes| {
-            writes.iter().any(|write| {
-                let write_start = write.start;
-                let after_source = block != source_block || write_start >= source.end;
-                let before_sink = block != sink_block || write_start < sink.start;
-                after_source && before_sink
-            })
-        });
-        if killed {
-            continue;
-        }
-        if block == sink_block {
+        if matches!(&prefix, Prefix::BeforeBarriers(barriers) if barriers.is_empty()) {
             return Ok(true);
         }
-        for edge in cfg.graph().edges_directed(block, Direction::Outgoing) {
-            budget.consume(1)?;
-            if usable_edge(edge.weight()) && !matches!(edge.weight(), EdgeType::Error(_)) {
-                queue.push_back(edge.target());
+        let mut queue = VecDeque::from([(entry, false)]);
+        let mut seen = HashSet::new();
+        let mut reached = false;
+        let mut poller = BudgetPoller::new(self.budget, 128);
+        while let Some((block, crossed)) = queue.pop_front() {
+            if !poller.poll(1) {
+                break;
+            }
+            if !predecessors.contains(&block) || !seen.insert((block, crossed)) {
+                continue;
+            }
+            if block == target {
+                reached = true;
+                if !prefix.accepts(crossed, block, event) {
+                    poller.finish()?;
+                    return Ok(false);
+                }
+                continue;
+            }
+            let crossed = crossed || prefix.crosses(block);
+            for edge in cfg.graph().edges_directed(block, Direction::Outgoing) {
+                if !poller.poll(1) {
+                    break;
+                }
+                if !usable_edge(edge.weight()) || !predecessors.contains(&edge.target()) {
+                    continue;
+                }
+                if prefix.rejects_backedges() && matches!(edge.weight(), EdgeType::Backedge) {
+                    // Unlike required-entry dominance, barriers must be absent
+                    // from an acyclic event prefix.
+                    poller.finish()?;
+                    return Ok(false);
+                }
+                queue.push_back((edge.target(), crossed));
             }
         }
-    }
-    Ok(false)
-}
-
-/// Prove that a required operation has completed before execution of an event
-/// inside a later-created nested function value.
-///
-/// The proof is deliberately narrower than general interprocedural ordering:
-/// the directly nested bridge must be a function expression or arrow. Function
-/// declarations fail closed because hoisting decouples body availability from
-/// source evaluation order. For function values, the nearest outer parent
-/// expression begins before the function object can be created, so proving the
-/// required operation complete before that parent is a sufficient premise for
-/// every later execution of the nested body.
-///
-/// All AST/ancestor/CFG traversal on this production-facing path is charged to
-/// the caller's shared work budget.
-///
-/// # Errors
-///
-/// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
-pub fn prove_event_completion_before_nested_event(
-    semantic: &Semantic<'_>,
-    required: Span,
-    nested_event: Span,
-    budget: &WorkBudget,
-) -> Result<bool, BudgetExceeded> {
-    budget.checkpoint()?;
-    let Some(required_node) = deepest_exact_span_node_budgeted(semantic, required, budget)? else {
-        return Ok(false);
-    };
-    let Some(nested_event_node) = deepest_exact_span_node_budgeted(semantic, nested_event, budget)?
-    else {
-        return Ok(false);
-    };
-    let Some(required_context) =
-        enclosing_execution_context_budgeted(semantic, required_node, budget)?
-    else {
-        return Ok(false);
-    };
-    let Some(nested_context) =
-        enclosing_execution_context_budgeted(semantic, nested_event_node, budget)?
-    else {
-        return Ok(false);
-    };
-    if nested_context == required_context {
-        if has_enclosing_try_before_execution_context_budgeted(
-            semantic,
-            required_node,
-            required_context,
-            budget,
-        )? {
-            return Ok(false);
-        }
-        return Ok(required != nested_event
-            && prove_required_before_node_budgeted(
-                semantic,
-                required_context,
-                nested_event_node,
-                nested_event,
-                required,
-                budget,
-            )?);
+        poller.finish()?;
+        Ok(reached)
     }
 
-    let mut bridge_function = nested_context;
-    loop {
-        budget.checkpoint()?;
-        if !matches!(
-            semantic.nodes().kind(bridge_function),
-            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
-        ) {
+    fn sequence_precedes(
+        &self,
+        event_node: NodeId,
+        event: Span,
+        barrier: Span,
+    ) -> Result<bool, BudgetExceeded> {
+        let mut poller = BudgetPoller::new(self.budget, 128);
+        let mut found = false;
+        'ancestors: for (_, ancestor) in self.semantic.nodes().ancestors_enumerated(event_node) {
+            if !poller.poll(1) {
+                break;
+            }
+            let AstKind::SequenceExpression(sequence) = ancestor.kind() else {
+                continue;
+            };
+            let mut earlier = false;
+            for expression in &sequence.expressions {
+                if !poller.poll(1) {
+                    break 'ancestors;
+                }
+                if earlier && expression.span().contains_inclusive(barrier) {
+                    found = true;
+                    break 'ancestors;
+                }
+                let mut expression = expression;
+                loop {
+                    if !poller.poll(1) {
+                        break 'ancestors;
+                    }
+                    if expression.span() == event {
+                        earlier = true;
+                        break;
+                    }
+                    let Expression::ParenthesizedExpression(parenthesized) = expression else {
+                        break;
+                    };
+                    expression = &parenthesized.expression;
+                }
+            }
+        }
+        poller.finish()?;
+        Ok(found)
+    }
+
+    /// Conditional on a function event executing, prove no barrier executed
+    /// earlier. A complete preceding sequence item can discharge a barrier
+    /// even inside a loop. Other relevant backedges invalidate the prefix proof.
+    ///
+    /// # Errors
+    /// Returns the caller's budget error when analysis cannot complete.
+    pub fn event_before_barriers(
+        &self,
+        event: Span,
+        barriers: &[Span],
+    ) -> Result<bool, BudgetExceeded> {
+        if self.semantic.cfg().is_none() {
             return Ok(false);
         }
-        let Some(parent_context) =
-            enclosing_execution_context_budgeted(semantic, bridge_function, budget)?
+        let Some(event_node) = self.node(event)? else {
+            return Ok(false);
+        };
+        let Some(context) = self.context(event_node)? else {
+            return Ok(false);
+        };
+        let nodes = self.semantic.nodes();
+        if !is_function(nodes.kind(context)) {
+            return Ok(false);
+        }
+        let mut by_block = HashMap::<BlockNodeId, u32>::new();
+        for &barrier in barriers {
+            self.budget.consume(1)?;
+            if barrier == event {
+                continue;
+            }
+            let Some(node) = self.node(barrier)? else {
+                return Ok(false);
+            };
+            if self.context(node)? != Some(context) {
+                return Ok(false);
+            }
+            if !self.sequence_precedes(event_node, event, barrier)? {
+                by_block
+                    .entry(nodes.cfg_id(node))
+                    .and_modify(|start| *start = (*start).min(barrier.start))
+                    .or_insert(barrier.start);
+            }
+        }
+        self.prove_prefix(
+            context,
+            event_node,
+            event,
+            Prefix::BeforeBarriers(&by_block),
+        )
+    }
+
+    fn required_before_node(
+        &self,
+        context: NodeId,
+        required_node: NodeId,
+        required: Span,
+        event_node: NodeId,
+        event: Span,
+    ) -> Result<bool, BudgetExceeded> {
+        if required == event || self.context(required_node)? != Some(context) {
+            return Ok(false);
+        }
+        self.prove_prefix(
+            context,
+            event_node,
+            event,
+            Prefix::Required {
+                block: self.semantic.nodes().cfg_id(required_node),
+                span: required,
+            },
+        )
+    }
+
+    /// Prove all required evaluations begin before the target in its execution
+    /// context. This is entry dominance, not normal completion.
+    ///
+    /// # Errors
+    /// Returns the caller's budget error when analysis cannot complete.
+    pub fn events_before_event(
+        &self,
+        required: &[Span],
+        event: Span,
+    ) -> Result<bool, BudgetExceeded> {
+        if self.semantic.cfg().is_none() || required.is_empty() {
+            return Ok(false);
+        }
+        let Some(event_node) = self.node(event)? else {
+            return Ok(false);
+        };
+        let Some(context) = self.context(event_node)? else {
+            return Ok(false);
+        };
+        for &span in required {
+            let Some(node) = self.node(span)? else {
+                return Ok(false);
+            };
+            if !self.required_before_node(context, node, span, event_node, event)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn completion_before_node(
+        &self,
+        context: NodeId,
+        required_node: NodeId,
+        required: Span,
+        event_node: NodeId,
+        event: Span,
+    ) -> Result<bool, BudgetExceeded> {
+        // An event nested within the required operation can execute before that
+        // operation completes. Entry order alone is insufficient in this case.
+        if required.start < event.end && event.start < required.end
+            || self.info(required_node)?.in_try
+        {
+            return Ok(false);
+        }
+        self.required_before_node(context, required_node, required, event_node, event)
+    }
+
+    /// Prove normal completion before a later event in the same execution
+    /// context. A local try may catch an abrupt completion, so reject it.
+    ///
+    /// # Errors
+    /// Returns the caller's budget error when analysis cannot complete.
+    pub fn completion_before_event(
+        &self,
+        required: Span,
+        event: Span,
+    ) -> Result<bool, BudgetExceeded> {
+        if self.semantic.cfg().is_none() {
+            return Ok(false);
+        }
+        let (Some(required_node), Some(event_node)) = (self.node(required)?, self.node(event)?)
         else {
             return Ok(false);
         };
-        if parent_context == required_context {
-            break;
-        }
-        bridge_function = parent_context;
+        let Some(context) = self.context(event_node)? else {
+            return Ok(false);
+        };
+        self.completion_before_node(context, required_node, required, event_node, event)
     }
 
-    let nodes = semantic.nodes();
-    if !function_value_is_runtime_expression(nodes.kind(bridge_function)) {
-        return Ok(false);
-    }
-    let creation_anchor = nodes.parent_id(bridge_function);
-    if enclosing_execution_context_budgeted(semantic, creation_anchor, budget)?
-        != Some(required_context)
-    {
-        return Ok(false);
-    }
-    let anchor_span = nodes.kind(creation_anchor).span();
-    if has_enclosing_try_before_execution_context_budgeted(
-        semantic,
-        required_node,
-        required_context,
-        budget,
-    )? {
-        return Ok(false);
-    }
-    Ok(required != anchor_span
-        && prove_required_before_node_budgeted(
-            semantic,
-            required_context,
-            creation_anchor,
-            anchor_span,
+    /// Extend the completion theorem through creation of a nested function
+    /// expression or arrow, never through a hoisted function declaration.
+    ///
+    /// # Errors
+    /// Returns the caller's budget error when analysis cannot complete.
+    pub fn completion_before_nested_event(
+        &self,
+        required: Span,
+        event: Span,
+    ) -> Result<bool, BudgetExceeded> {
+        if self.semantic.cfg().is_none() {
+            return Ok(false);
+        }
+        let (Some(required_node), Some(event_node)) = (self.node(required)?, self.node(event)?)
+        else {
+            return Ok(false);
+        };
+        let (Some(context), Some(mut bridge)) =
+            (self.context(required_node)?, self.context(event_node)?)
+        else {
+            return Ok(false);
+        };
+        if bridge == context {
+            return self.completion_before_node(
+                context,
+                required_node,
+                required,
+                event_node,
+                event,
+            );
+        }
+        let nodes = self.semantic.nodes();
+        loop {
+            self.budget.consume(1)?;
+            if !is_function(nodes.kind(bridge)) {
+                return Ok(false);
+            }
+            let Some(parent) = self.context(bridge)? else {
+                return Ok(false);
+            };
+            if parent == context {
+                break;
+            }
+            bridge = parent;
+        }
+        let kind = nodes.kind(bridge);
+        if !matches!(kind, AstKind::Function(function) if function.r#type == FunctionType::FunctionExpression)
+            && !matches!(kind, AstKind::ArrowFunctionExpression(_))
+        {
+            return Ok(false);
+        }
+        let anchor = nodes.parent_id(bridge);
+        if self.context(anchor)? != Some(context) {
+            return Ok(false);
+        }
+        self.completion_before_node(
+            context,
+            required_node,
             required,
-            budget,
-        )?)
+            anchor,
+            nodes.kind(anchor).span(),
+        )
+    }
+
+    /// Witness a syntactic path from a completed assignment to a call without
+    /// intervening binding writes. Excludes exception edges; does not establish
+    /// runtime feasibility or must-reach value provenance.
+    ///
+    /// # Errors
+    /// Returns the caller's budget error when analysis cannot complete.
+    pub fn has_write_free_path(
+        &self,
+        source: Span,
+        sink: Span,
+        barriers: &[Span],
+    ) -> Result<bool, BudgetExceeded> {
+        if source.end > sink.start {
+            return Ok(false);
+        }
+        let Some(cfg) = self.semantic.cfg() else {
+            return Ok(false);
+        };
+        let (Some(source_node), Some(sink_node)) = (self.node(source)?, self.node(sink)?) else {
+            return Ok(false);
+        };
+        let Some(context) = self.context(source_node)? else {
+            return Ok(false);
+        };
+        if self.context(sink_node)? != Some(context) {
+            return Ok(false);
+        }
+        let nodes = self.semantic.nodes();
+        let source_block = nodes.cfg_id(source_node);
+        let sink_block = nodes.cfg_id(sink_node);
+        let mut by_block = HashMap::<BlockNodeId, Vec<Span>>::new();
+        for &barrier in barriers {
+            let Some(node) = self.node(barrier)? else {
+                return Ok(false);
+            };
+            if self.context(node)? != Some(context) {
+                return Ok(false);
+            }
+            by_block
+                .entry(nodes.cfg_id(node))
+                .or_default()
+                .push(barrier);
+        }
+        let mut queue = VecDeque::from([source_block]);
+        let mut visited = HashSet::new();
+        let mut poller = BudgetPoller::new(self.budget, 128);
+        while let Some(block) = queue.pop_front() {
+            if !poller.poll(1) {
+                break;
+            }
+            if !visited.insert(block) {
+                continue;
+            }
+            let mut killed = false;
+            for write in by_block.get(&block).into_iter().flatten() {
+                if !poller.poll(1) {
+                    break;
+                }
+                if (block != source_block || write.start >= source.end)
+                    && (block != sink_block || write.start < sink.start)
+                {
+                    killed = true;
+                    break;
+                }
+            }
+            if killed {
+                continue;
+            }
+            if block == sink_block {
+                poller.finish()?;
+                return Ok(true);
+            }
+            for edge in cfg.graph().edges_directed(block, Direction::Outgoing) {
+                if !poller.poll(1) {
+                    break;
+                }
+                if usable_edge(edge.weight()) && !matches!(edge.weight(), EdgeType::Error(_)) {
+                    queue.push_back(edge.target());
+                }
+            }
+        }
+        poller.finish()?;
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        prove_event_before_barriers, prove_event_completion_before_event,
-        prove_event_completion_before_nested_event, prove_events_before_event,
-    };
+    use super::CfgOrder;
     use crate::test_support::{TestFailure, TestResult, TestValue, source_slice};
     use oxc_allocator::Allocator;
     use oxc_ast::{AstKind, ast::Program};
@@ -767,7 +692,9 @@ mod tests {
             .iter()
             .map(|barrier| call_span(&semantic, source, barrier))
             .collect::<Result<Vec<_>, TestFailure>>()?;
-        Ok(prove_event_before_barriers(&semantic, event, &barriers))
+        CfgOrder::new(&semantic, &test_budget())
+            .event_before_barriers(event, &barriers)
+            .test_value("barrier proof")
     }
 
     #[test]
@@ -802,9 +729,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let assignment = assignment_span(&semantic, source, "state.value = 1")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(prove_event_completion_before_event(
-            &semantic, assignment, target
-        ));
+        assert!(
+            CfgOrder::new(&semantic, &test_budget())
+                .completion_before_event(assignment, target)
+                .test_value("completion proof")?
+        );
 
         Ok(())
     }
@@ -817,9 +746,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let assignment = assignment_span(&semantic, source, "state.value = explode()")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(!prove_event_completion_before_event(
-            &semantic, assignment, target
-        ));
+        assert!(
+            !CfgOrder::new(&semantic, &test_budget())
+                .completion_before_event(assignment, target)
+                .test_value("completion proof")?
+        );
 
         Ok(())
     }
@@ -834,7 +765,8 @@ mod tests {
         let install = assignment_span(&semantic, source, "proto.run = function() {}")?;
         let target = call_span(&semantic, source, "target()")?;
         assert!(
-            prove_event_completion_before_nested_event(&semantic, install, target, &test_budget(),)
+            CfgOrder::new(&semantic, &test_budget())
+                .completion_before_nested_event(install, target)
                 .test_value("nested completion proof")?
         );
 
@@ -850,13 +782,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let install = assignment_span(&semantic, source, "proto.run = function() {}")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(!prove_event_completion_before_nested_event(
-            &semantic,
-            install,
-            target,
-            &test_budget(),
-        )
-        .test_value("nested completion proof")?);
+        assert!(
+            !CfgOrder::new(&semantic, &test_budget())
+                .completion_before_nested_event(install, target)
+                .test_value("nested completion proof")?
+        );
 
         Ok(())
     }
@@ -870,13 +800,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let install = assignment_span(&semantic, source, "proto.run = function() {}")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(!prove_event_completion_before_nested_event(
-            &semantic,
-            install,
-            target,
-            &test_budget(),
-        )
-        .test_value("nested completion proof")?);
+        assert!(
+            !CfgOrder::new(&semantic, &test_budget())
+                .completion_before_nested_event(install, target)
+                .test_value("nested completion proof")?
+        );
 
         Ok(())
     }
@@ -892,7 +820,7 @@ mod tests {
         let target = call_span(&semantic, source, "target()")?;
         let budget = WorkBudget::new("cfg-order-fuel", BudgetLimits::work(0));
         assert!(matches!(
-            prove_event_completion_before_nested_event(&semantic, install, target, &budget),
+            CfgOrder::new(&semantic, &budget).completion_before_nested_event(install, target),
             Err(ref error)
                 if error.kind() == BudgetExceededKind::Work
                     && error.scope() == "cfg-order-fuel"
@@ -909,7 +837,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let init = call_span(&semantic, source, "init()")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(prove_events_before_event(&semantic, &[init], target));
+        assert!(
+            CfgOrder::new(&semantic, &test_budget())
+                .events_before_event(&[init], target)
+                .test_value("entry proof")?
+        );
 
         Ok(())
     }
@@ -922,7 +854,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let init = call_span(&semantic, source, "init()")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(prove_events_before_event(&semantic, &[init], target));
+        assert!(
+            CfgOrder::new(&semantic, &test_budget())
+                .events_before_event(&[init], target)
+                .test_value("entry proof")?
+        );
 
         Ok(())
     }
@@ -935,7 +871,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let init = call_span(&semantic, source, "init()")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(!prove_events_before_event(&semantic, &[init], target));
+        assert!(
+            !CfgOrder::new(&semantic, &test_budget())
+                .events_before_event(&[init], target)
+                .test_value("entry proof")?
+        );
 
         Ok(())
     }
@@ -948,7 +888,11 @@ mod tests {
         let semantic = semantic(&parsed.program);
         let init = call_span(&semantic, source, "init()")?;
         let target = call_span(&semantic, source, "target()")?;
-        assert!(!prove_events_before_event(&semantic, &[init], target));
+        assert!(
+            !CfgOrder::new(&semantic, &test_budget())
+                .events_before_event(&[init], target)
+                .test_value("entry proof")?
+        );
 
         Ok(())
     }
@@ -1027,6 +971,30 @@ mod tests {
             &["barrier()"]
         )?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn completion_does_not_precede_an_event_inside_its_rhs() -> TestResult {
+        let source = "function f() { state.value = target(); after(); }";
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        let semantic = semantic(&parsed.program);
+        let assignment = assignment_span(&semantic, source, "state.value = target()")?;
+        let target = call_span(&semantic, source, "target()")?;
+        let after = call_span(&semantic, source, "after()")?;
+        let budget = test_budget();
+        let order = CfgOrder::new(&semantic, &budget);
+        assert!(
+            !order
+                .completion_before_event(assignment, target)
+                .test_value("nested operation")?
+        );
+        assert!(
+            order
+                .completion_before_event(assignment, after)
+                .test_value("later operation")?
+        );
         Ok(())
     }
 }

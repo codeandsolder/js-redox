@@ -369,9 +369,15 @@ fn proves_state_fields_along_concrete_forwarding_chain() -> TestResult {
                     .is_ok_and(|value| value == "\"payload\"")
             })
             .test_value("logical value install")?;
-        let captured =
-            proven_slow_lazy_cell_captured_value_install(source, program, semantic, &exact, value)
-                .test_value("captured non-function value")?;
+        let captured = proven_slow_lazy_cell_captured_value_install(
+            source,
+            program,
+            &crate::cfg_order::CfgOrder::new(semantic, &test_budget()),
+            &exact,
+            value,
+        )
+        .test_value("capture budget")?
+        .test_value("captured non-function value")?;
         assert_eq!(captured.exact_assignment.exact_key_value, 7);
 
         Ok(())
@@ -621,9 +627,15 @@ fn capture_exact_handler(
             .into_iter()
             .find(|install| install.exact_key == exact.exact_key_value)
             .test_value("logical handler install")?;
-    let captured =
-        proven_slow_lazy_cell_captured_handler_install(source, program, semantic, exact, &install)
-            .test_value("captured handler")?;
+    let captured = proven_slow_lazy_cell_captured_handler_install(
+        source,
+        program,
+        &crate::cfg_order::CfgOrder::new(semantic, &test_budget()),
+        exact,
+        &install,
+    )
+    .test_value("capture budget")?
+    .test_value("captured handler")?;
     Ok((install, captured))
 }
 
@@ -649,9 +661,15 @@ fn assert_generic_handler_capture(
                     == Span::new(install.install.handler_start, install.install.handler_end)
         })
         .test_value("same generic value install")?;
-    let captured_value =
-        proven_slow_lazy_cell_captured_value_install(source, program, semantic, exact, value)
-            .test_value("captured generic handler value")?;
+    let captured_value = proven_slow_lazy_cell_captured_value_install(
+        source,
+        program,
+        &crate::cfg_order::CfgOrder::new(semantic, &test_budget()),
+        exact,
+        value,
+    )
+    .test_value("capture budget")?
+    .test_value("captured generic handler value")?;
     let specialized = proven_slow_lazy_cell_captured_handler_from_value(&captured_value, install)
         .test_value("handler specialization")?;
     assert_eq!(&specialized, captured);

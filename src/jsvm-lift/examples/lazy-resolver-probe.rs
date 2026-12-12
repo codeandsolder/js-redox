@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
+    cfg_order::CfgOrder,
     forwarding_semantics::{
         ProvenLazyRegistryReadCall, structurally_proven_lazy_registry_read_calls,
     },
@@ -218,10 +219,11 @@ impl Probe<'_, '_> {
                     let Some(captured) = proven_slow_lazy_cell_captured_handler_install(
                         self.source,
                         self.program,
-                        self.semantic,
+                        &CfgOrder::new(self.semantic, self.budget),
                         &exact,
                         install,
-                    ) else {
+                    )?
+                    else {
                         continue;
                     };
                     let key = exact.exact_key_value;

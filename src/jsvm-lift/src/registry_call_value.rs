@@ -1,9 +1,7 @@
 //! Proven registry-accessor call results flowing into local indirect invocations.
 //! An accessor may project a lazy cell: its result is NOT necessarily a handler.
 use crate::ast_utils::enclosing_function_node;
-use crate::cfg_order::{
-    cfg_has_write_free_path, prove_event_before_barriers, prove_event_completion_before_event,
-};
+use crate::cfg_order::CfgOrder;
 use crate::forwarding_semantics::{ProvenLazyRegistryReadCall, ProvenRegistryReadCall};
 use crate::registry_identity::ProvenOriginRegistryReadCall;
 use oxc_ast::{
@@ -268,12 +266,23 @@ fn eligible_write_barriers(
     Ok(Some(writes))
 }
 
-fn is_definite(s: &Semantic<'_>, d: &Source, call: Span, writes: &[Span]) -> bool {
-    prove_event_completion_before_event(s, d.assignment, call)
-        && writes.iter().all(|&barrier| {
-            prove_event_completion_before_event(s, barrier, d.assignment)
-                || prove_event_before_barriers(s, call, &[barrier])
-        })
+fn is_definite(
+    order: &CfgOrder<'_, '_>,
+    d: &Source,
+    call: Span,
+    writes: &[Span],
+) -> Result<bool, BudgetExceeded> {
+    if !order.completion_before_event(d.assignment, call)? {
+        return Ok(false);
+    }
+    for &barrier in writes {
+        if !order.completion_before_event(barrier, d.assignment)?
+            && !order.event_before_barriers(call, &[barrier])?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// Non-definite edges are structural candidates, never confirmed dispatch.
 ///
@@ -348,6 +357,7 @@ pub fn analyze(
             _ => {}
         }
     }
+    let order = CfgOrder::new(s, budget);
     let mut edges = Vec::new();
     for (symbol, binding, call, context) in calls {
         for d in &defs {
@@ -358,8 +368,8 @@ pub fn analyze(
             let guards = eligible_write_barriers(s, d, budget)?;
             let (definite_accessor_result, cfg_write_free_path) = match guards {
                 Some(ref writes) => (
-                    is_definite(s, d, call, writes),
-                    cfg_has_write_free_path(s, d.assignment, call, writes, budget)?,
+                    is_definite(&order, d, call, writes)?,
+                    order.has_write_free_path(d.assignment, call, writes)?,
                 ),
                 None => (false, false),
             };

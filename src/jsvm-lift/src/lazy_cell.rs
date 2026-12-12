@@ -4,7 +4,7 @@ use crate::ast_utils::fixed_parameter_symbols;
 use crate::ast_utils::parameter_symbol;
 use crate::probe_result::ProbeResult;
 use crate::{
-    cfg_order::prove_event_before_barriers,
+    cfg_order::CfgOrder,
     forwarding_semantics::ProvenLazyRegistryReadCall,
     numeric::{eval_js_bitwise_i64, exact_i64},
     receiver_identity::{
@@ -2066,9 +2066,10 @@ struct IntegerProvenanceQuery<'a> {
 fn symbol_only_forwarded_at_direct_call(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     query: ForwardedSymbolQuery<'_>,
 ) -> bool {
+    let semantic = order.semantic();
     let ForwardedSymbolQuery {
         symbol,
         function_span,
@@ -2125,16 +2126,21 @@ fn symbol_only_forwarded_at_direct_call(
         }
     }
 
-    allowed_references == 1
-        && (prove_event_before_barriers(semantic, call_span, &barriers)
-            || prove_function_if_ladder_event_before_barriers(
-                source,
-                program,
-                function_span.start,
-                function_span.end,
-                call_span,
-                &barriers,
-            ))
+    if allowed_references != 1 {
+        return false;
+    }
+    match order.event_before_barriers(call_span, &barriers) {
+        Ok(true) => true,
+        Ok(false) => prove_function_if_ladder_event_before_barriers(
+            source,
+            program,
+            function_span.start,
+            function_span.end,
+            call_span,
+            &barriers,
+        ),
+        Err(_) => false, // The enclosing proof publication boundary propagates exhaustion.
+    }
 }
 
 fn event_unreachable_with_integer_parameter(
@@ -2405,7 +2411,7 @@ struct CapturedPathCursor<'a> {
 struct CapturedPathProof<'a, 'ast> {
     source: &'a str,
     program: &'a Program<'ast>,
-    semantic: &'a Semantic<'ast>,
+    order: &'a CfgOrder<'a, 'ast>,
     exact_key: i64,
 }
 
@@ -2418,7 +2424,7 @@ impl CapturedPathProof<'_, '_> {
         let mut matches = (0..call.argument_spans.len()).filter(|index| {
             call_argument_symbol_at(
                 self.program,
-                self.semantic.scoping(),
+                self.order.semantic().scoping(),
                 call.call_start,
                 call.call_end,
                 *index,
@@ -2437,7 +2443,7 @@ impl CapturedPathProof<'_, '_> {
         parameter_binding_preserved_before_event(
             self.source,
             self.program,
-            self.semantic,
+            self.order.semantic(),
             cursor.incoming,
             Span::new(context.function_start, context.function_end),
             cursor.value_symbol,
@@ -2455,7 +2461,7 @@ impl CapturedPathProof<'_, '_> {
         symbol_only_forwarded_at_direct_call(
             self.source,
             self.program,
-            self.semantic,
+            self.order,
             ForwardedSymbolQuery {
                 symbol: cursor.value_symbol,
                 function_span: Span::new(context.function_start, context.function_end),
@@ -2502,7 +2508,7 @@ impl CapturedPathProof<'_, '_> {
         if cursor.incoming.callee != call.caller
             || call_argument_symbol_at(
                 self.program,
-                self.semantic.scoping(),
+                self.order.semantic().scoping(),
                 call.call_start,
                 call.call_end,
                 value_index,
@@ -2519,7 +2525,7 @@ impl CapturedPathProof<'_, '_> {
 fn proven_slow_lazy_cell_captured_value_path(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     exact_assignment: &ProvenSlowLazyCellExactRegistryAssignment,
     install: RegistryInstallFacts<'_>,
 ) -> Option<(usize, SymbolId)> {
@@ -2559,7 +2565,7 @@ fn proven_slow_lazy_cell_captured_value_path(
     let proof = CapturedPathProof {
         source,
         program,
-        semantic,
+        order,
         exact_key: exact_assignment.exact_key_value,
     };
     for next in chain.iter().skip(1) {
@@ -2575,35 +2581,39 @@ fn proven_slow_lazy_cell_captured_value_path(
 /// The same exact object-origin, key-provenance, binding-preservation, and
 /// no-use-before-forwarding barriers used for logical function handlers are
 /// required for arbitrary values.
-#[must_use = "Only a returned proof establishes the installed value flows into the cell"]
+/// # Errors
+/// Returns the supplied CFG query budget error.
 pub fn proven_slow_lazy_cell_captured_value_install(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     exact_assignment: &ProvenSlowLazyCellExactRegistryAssignment,
     install: &crate::registry_identity::ProvenOriginRegistryValueInstall,
-) -> Option<ProvenSlowLazyCellCapturedValueInstall> {
-    let (caller_value_parameter_index, caller_value_symbol) =
-        proven_slow_lazy_cell_captured_value_path(
-            source,
-            program,
-            semantic,
-            exact_assignment,
-            RegistryInstallFacts {
-                call: Span::new(install.install.call_start, install.install.call_end),
-                key: Span::new(install.install.key_start, install.install.key_end),
-                value: Span::new(install.install.value_start, install.install.value_end),
-                registry_path: &install.install.registry_path,
-                origin: &install.origin,
-                exact_key: install.exact_key,
-            },
-        )?;
-    Some(ProvenSlowLazyCellCapturedValueInstall {
+) -> Result<Option<ProvenSlowLazyCellCapturedValueInstall>, BudgetExceeded> {
+    let captured = proven_slow_lazy_cell_captured_value_path(
+        source,
+        program,
+        order,
+        exact_assignment,
+        RegistryInstallFacts {
+            call: Span::new(install.install.call_start, install.install.call_end),
+            key: Span::new(install.install.key_start, install.install.key_end),
+            value: Span::new(install.install.value_start, install.install.value_end),
+            registry_path: &install.install.registry_path,
+            origin: &install.origin,
+            exact_key: install.exact_key,
+        },
+    );
+    order.checkpoint()?;
+    let Some((caller_value_parameter_index, caller_value_symbol)) = captured else {
+        return Ok(None);
+    };
+    Ok(Some(ProvenSlowLazyCellCapturedValueInstall {
         exact_assignment: exact_assignment.clone(),
         install: install.clone(),
         caller_value_parameter_index,
         caller_value_symbol,
-    })
+    }))
 }
 
 /// Specialize an already-proven arbitrary captured value to the function-valued
@@ -2649,23 +2659,29 @@ pub fn proven_slow_lazy_cell_captured_handler_from_value(
 ///
 /// This is the function-valued specialization of the generic captured-value
 /// theorem above, using the same exact value-flow proof.
-#[must_use = "Only a returned proof establishes the captured handler identity"]
+/// # Errors
+/// Returns the supplied CFG query budget error.
 pub fn proven_slow_lazy_cell_captured_handler_install(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     exact_assignment: &ProvenSlowLazyCellExactRegistryAssignment,
     install: &crate::registry_identity::ProvenOriginRegistryHandlerInstall,
-) -> Option<ProvenSlowLazyCellCapturedHandlerInstall> {
+) -> Result<Option<ProvenSlowLazyCellCapturedHandlerInstall>, BudgetExceeded> {
     let value = install.into();
-    let captured = proven_slow_lazy_cell_captured_value_install(
+    let Some(captured) = proven_slow_lazy_cell_captured_value_install(
         source,
         program,
-        semantic,
+        order,
         exact_assignment,
         &value,
-    )?;
-    proven_slow_lazy_cell_captured_handler_from_value(&captured, install)
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(proven_slow_lazy_cell_captured_handler_from_value(
+        &captured, install,
+    ))
 }
 
 /// Join the independently proven resolver index and captured logical handler.

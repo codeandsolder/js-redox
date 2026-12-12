@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
+    cfg_order::CfgOrder,
     forwarding_semantics::{
         ProvenLazyRegistryReadCall, structurally_proven_lazy_registry_read_calls,
     },
@@ -394,20 +395,21 @@ impl SlowCallAnalyzer<'_, '_> {
     fn captures(
         &self,
         exact_assignments: &[ProvenSlowLazyCellExactRegistryAssignment],
-    ) -> (
+    ) -> Result<(
         Vec<ProvenSlowLazyCellCapturedValueInstall>,
         Vec<ProvenSlowLazyCellCapturedHandlerInstall>,
-    ) {
+    )> {
+        let order = CfgOrder::new(self.semantic, self.budget);
         let mut captured_values = Vec::new();
         for exact_assignment in exact_assignments {
             for install in self.origin_value_installs {
                 if let Some(proof) = proven_slow_lazy_cell_captured_value_install(
                     self.source,
                     self.program,
-                    self.semantic,
+                    &order,
                     exact_assignment,
                     install,
-                ) {
+                )? {
                     captured_values.push(proof);
                 }
             }
@@ -420,7 +422,7 @@ impl SlowCallAnalyzer<'_, '_> {
                 })
             })
             .collect::<Vec<_>>();
-        (captured_values, captured_handlers)
+        Ok((captured_values, captured_handlers))
     }
     fn resolvers(
         &self,
@@ -480,7 +482,7 @@ impl SlowCallAnalyzer<'_, '_> {
             )
         });
         let (path_state_fields, carrier_proofs) = self.carriers(&exact_assignments)?;
-        let (captured_values, captured_handlers) = self.captures(&exact_assignments);
+        let (captured_values, captured_handlers) = self.captures(&exact_assignments)?;
         let resolver_proofs = self.resolvers(update.as_ref(), &exact_assignments);
         let mut resolved_handlers = Vec::new();
         for resolver in &resolver_proofs {

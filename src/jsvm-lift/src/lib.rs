@@ -16,6 +16,7 @@ pub mod embedded;
 pub mod framed_handlers;
 pub mod function_analysis;
 pub mod function_surface;
+mod recovery_pipeline;
 pub mod report_file;
 mod report_json;
 mod report_markdown;
