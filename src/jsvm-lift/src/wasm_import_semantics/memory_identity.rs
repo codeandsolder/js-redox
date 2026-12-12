@@ -1,8 +1,8 @@
 use super::bulk_import::proof_primitive_expression;
 use super::import_object::WasmInstantiationSite;
 use super::{
-    assignment_import_object, collect_global_aliases, global_constructor, parameter_symbols,
-    parenthesized_expression_symbol, symbol_has_no_reference_writes,
+    assignment_import_object, collect_global_aliases, global_constructor,
+    parenthesized_expression_symbol, positional_parameter_symbols, symbol_has_no_reference_writes,
 };
 use crate::global_builtin::GlobalAliases;
 use oxc_allocator::Allocator;
@@ -87,7 +87,7 @@ impl<'a> Visit<'a> for FunctionCollector<'_> {
         if let Some(identifier) = &function.id
             && let Some(symbol) = identifier.symbol_id.get()
             && symbol_has_no_reference_writes(self.scoping, symbol)
-            && let Some(params) = parameter_symbols(function)
+            && let Some(params) = positional_parameter_symbols(function)
         {
             self.functions.insert(
                 symbol,
@@ -1191,7 +1191,7 @@ struct NormalizedInitializerHelperFinder<'c, 's> {
 impl NormalizedInitializerHelperFinder<'_, '_> {
     /// Missing or ambiguous helper shapes are not evidence of disjoint effects.
     fn proof_for(&self, function: &Function<'_>) -> Option<NormalizedInitializerProof> {
-        let params = parameter_symbols(function)?;
+        let params = positional_parameter_symbols(function)?;
         let parameter_symbol = params.get(self.parameter).copied()?;
         let body = function.body.as_ref()?;
         let mut writes = NormalizedWriteCollector {

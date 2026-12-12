@@ -1,7 +1,7 @@
 use super::import_object::WasmInstantiationSite;
 use super::{
     exact_zero, expression_is_symbol, expression_property_name, global_constructor,
-    parameter_symbols, parenthesized_expression_symbol, static_member_of_symbol,
+    parenthesized_expression_symbol, positional_parameter_symbols, static_member_of_symbol,
     symbol_has_no_reference_writes,
 };
 use crate::global_builtin::GlobalAliases;
@@ -85,7 +85,7 @@ fn stable_parameters(function: &Function<'_>, scoping: &Scoping) -> Option<Vec<S
     if function.r#async || function.generator {
         return None;
     }
-    let params = parameter_symbols(function)?;
+    let params = positional_parameter_symbols(function)?;
     params
         .iter()
         .all(|symbol| symbol_has_no_reference_writes(scoping, *symbol))
