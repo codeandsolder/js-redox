@@ -1,15 +1,17 @@
 //! Source-mode selection and the boundary between safe transformations and
 //! opaque browser-legacy pass-through.
 
+use crate::ast_utils::contains_with_statement;
 use crate::browser_legacy::recover_browser_legacy_call_assignments;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Program, WithStatement};
-use oxc_ast_visit::Visit;
+use oxc_ast::ast::Program;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown_redox::ecmascript::parse_program;
 use work_budget::{BudgetExceeded, WorkBudget};
 
+/// Parse a complete program, rejecting any parser diagnostics.
+#[must_use = "Use only a successfully parsed program"]
 pub fn parse_as<'a>(
     allocator: &'a Allocator,
     source: &'a str,
@@ -17,23 +19,6 @@ pub fn parse_as<'a>(
 ) -> Option<Program<'a>> {
     let parsed = parse_program(allocator, source, source_type);
     parsed.is_clean().then_some(parsed.program)
-}
-
-#[derive(Default)]
-struct WithStatementDetector {
-    found: bool,
-}
-
-impl<'a> Visit<'a> for WithStatementDetector {
-    fn visit_with_statement(&mut self, _statement: &WithStatement<'a>) {
-        self.found = true;
-    }
-}
-
-fn contains_with_statement(program: &Program<'_>) -> bool {
-    let mut detector = WithStatementDetector::default();
-    detector.visit_program(program);
-    detector.found
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

@@ -104,27 +104,45 @@ impl Route {
         self.change_completion(|completion| completion.update_empty(RouteCompletion::Undefined));
     }
 
-    fn transitions(&self, out: &mut Vec<(u64, RouteCompletion, bool)>) {
+    fn all_transitions(&self, visit: &mut impl FnMut(u64, RouteCompletion, bool) -> bool) -> bool {
         match &self.next {
-            Next::State(target) => {
-                out.push((*target, self.completion, self.transition_proven));
-            }
-            Next::Choose { yes, no, .. } => {
-                yes.transitions(out);
-                no.transitions(out);
-            }
+            Next::State(target) => visit(*target, self.completion, self.transition_proven),
+            Next::Choose { yes, no, .. } => yes.all_transitions(visit) && no.all_transitions(visit),
         }
     }
 
-    fn targets(&self, out: &mut Vec<u64>) {
-        match &self.next {
-            Next::State(target) => out.push(*target),
-            Next::Choose { yes, no, .. } => {
-                yes.targets(out);
-                no.targets(out);
-            }
-        }
+    fn transitions(&self, out: &mut Vec<(u64, RouteCompletion, bool)>) {
+        self.all_transitions(&mut |target, completion, proven| {
+            out.push((target, completion, proven));
+            true
+        });
     }
+
+    fn targets(&self, out: &mut Vec<u64>) {
+        self.all_transitions(&mut |target, _, _| {
+            out.push(target);
+            true
+        });
+    }
+
+    /// Require one destination across the selected leaves, with independent
+    /// control over which exits are relevant and which are proven.
+    fn common_destination(&self, normal_only: bool) -> Option<u64> {
+        let mut destination = None;
+        let consistent = self.all_transitions(&mut |target, completion, proven| {
+            if normal_only {
+                if completion == RouteCompletion::Abrupt {
+                    return true;
+                }
+                if !proven {
+                    return false;
+                }
+            }
+            *destination.get_or_insert(target) == target
+        });
+        consistent.then_some(destination).flatten()
+    }
+
     const fn plain_target(&self) -> Option<u64> {
         match self.next {
             Next::State(state) => Some(state),
@@ -2637,13 +2655,7 @@ fn print_terminal_edits(
 /// convergent predecessor may contain effects and conditional arms, as long
 /// as every successful path reaches the same numeric state.
 fn single_numeric_destination(route: &Route) -> Option<u64> {
-    let mut targets = Vec::new();
-    route.targets(&mut targets);
-    let target = *targets.first()?;
-    targets
-        .iter()
-        .all(|candidate| *candidate == target)
-        .then_some(target)
+    route.common_destination(false)
 }
 
 /// Splice the successor route into every matching conditional arm while

@@ -88,6 +88,23 @@ pub struct ProvenOriginDirectCall {
     pub exact_integer_arguments: Vec<Option<i64>>,
 }
 
+impl ProvenOriginDirectCall {
+    /// Resolve a source subspan to exactly one mapped callee argument.
+    pub(crate) fn argument_containing(&self, span: Span) -> Option<usize> {
+        let mut matches =
+            self.argument_spans
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &(start, end))| {
+                    Span::new(start, end)
+                        .contains_inclusive(span)
+                        .then_some(index)
+                });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvenMemberReceiverOrigin {
     pub context: ProvenOriginContext,
@@ -3825,12 +3842,21 @@ struct ConstructorEscapeProbe<'c, 'f, 'k> {
     poller: BudgetPoller,
 }
 
+fn stable_constructor_value(
+    scoping: &Scoping,
+    constructors: &HashMap<SymbolId, FunctionKey>,
+    expression: &Expression<'_>,
+) -> Option<FunctionKey> {
+    let symbol = direct_expression_symbol(scoping, last_sequence_expression(expression))?;
+    constructors
+        .get(&symbol)
+        .copied()
+        .filter(|_| symbol_has_no_reference_writes(scoping, symbol))
+}
+
 impl ConstructorEscapeProbe<'_, '_, '_> {
     fn constructor_value(&self, expression: &Expression<'_>) -> Option<FunctionKey> {
-        let symbol = direct_expression_symbol(self.scoping, last_sequence_expression(expression))?;
-        symbol_has_no_reference_writes(self.scoping, symbol)
-            .then(|| self.constructors.get(&symbol).copied())
-            .flatten()
+        stable_constructor_value(self.scoping, self.constructors, expression)
     }
 }
 
@@ -3990,10 +4016,7 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
     }
 
     fn constructor_value(&self, expression: &Expression<'_>) -> Option<FunctionKey> {
-        let symbol = direct_expression_symbol(self.scoping, last_sequence_expression(expression))?;
-        symbol_has_no_reference_writes(self.scoping, symbol)
-            .then(|| self.constructors.get(&symbol).copied())
-            .flatten()
+        stable_constructor_value(self.scoping, self.constructors, expression)
     }
 
     fn value_owners(

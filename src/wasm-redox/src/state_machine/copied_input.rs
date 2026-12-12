@@ -1,6 +1,6 @@
 use super::{
     helper_recognition::SemanticCallNames,
-    ir::i32_const,
+    ir::{entry_parameter_index, i32_const, table_get_slot},
     value_flow::{incoming_block_param_values, unique_transparent_origin},
 };
 use serde::Serialize;
@@ -135,29 +135,6 @@ fn direct_call(body: &FunctionBody, value: Value, depth: usize) -> Option<(Func,
         ValueDef::PickOutput(source, 0, _) => direct_call(body, *source, depth - 1),
         _ => None,
     }
-}
-
-fn entry_parameter_index(body: &FunctionBody, value: Value) -> Option<usize> {
-    match body.values[body.resolve_alias(value)] {
-        ValueDef::BlockParam(block, index, _)
-            if block == body.entry
-                && usize::try_from(index).is_ok_and(|index| index < body.n_params) =>
-        {
-            usize::try_from(index).ok()
-        }
-        _ => None,
-    }
-}
-
-fn table_get_slot(body: &FunctionBody, value: Value) -> Option<Value> {
-    let value = body.resolve_alias(value);
-    let ValueDef::Operator(Operator::TableGet { .. }, args, _) = &body.values[value] else {
-        return None;
-    };
-    let [slot] = &body.arg_pool[*args] else {
-        return None;
-    };
-    Some(unique_transparent_origin(body, *slot, 8))
 }
 
 fn same_origin(body: &FunctionBody, left: Value, right: Value) -> bool {
@@ -1336,8 +1313,8 @@ fn candidate_for_set_call(
     let [receiver, source, element_offset] = &body.arg_pool[*args] else {
         return None;
     };
-    let receiver_slot = table_get_slot(body, *receiver)?;
-    let source_slot = table_get_slot(body, *source)?;
+    let receiver_slot = unique_transparent_origin(body, table_get_slot(body, *receiver)?, 8);
+    let source_slot = unique_transparent_origin(body, table_get_slot(body, *source)?, 8);
     let source_store = safe_store_before(body, cfg, block, position, source_slot)?;
     let source_entry_parameter = entry_parameter_index(body, source_store.stored)?;
     let destination_base = base_shifted_right_by_two(body, *element_offset)?;
@@ -1349,7 +1326,8 @@ fn candidate_for_set_call(
     if !imported.contains(&constructor_import) || constructor_import == *function_index {
         return None;
     }
-    let constructor_input_slot = table_get_slot(body, *constructor_input)?;
+    let constructor_input_slot =
+        unique_transparent_origin(body, table_get_slot(body, *constructor_input)?, 8);
     let (slot_provider, provider_argument, memory_import) =
         provider_chain(body, constructor_input_slot, names);
     let copy = CopySite {

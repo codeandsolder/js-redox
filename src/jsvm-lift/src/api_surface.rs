@@ -5,16 +5,16 @@ use anyhow::{Result, anyhow};
 use jsvm_safe_core::{
     ProvenConstantEnvironment, StaticPrimitiveValue, exact_property_key, is_prototype_setter,
 };
+use jsvm_safe_core::{ast_utils::contains_with_statement, parse_as};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, ComputedMemberExpression, Expression, NewExpression,
-    ObjectPropertyKind, Program, StaticMemberExpression, VariableDeclarator, WithStatement,
+    ObjectPropertyKind, Program, StaticMemberExpression, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::symbol::SymbolId;
-use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -1071,32 +1071,6 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
     }
 }
 
-fn parse_clean<'a>(
-    allocator: &'a Allocator,
-    source: &'a str,
-    source_type: SourceType,
-) -> Option<Program<'a>> {
-    let parsed = parse_program(allocator, source, source_type);
-    parsed.is_clean().then_some(parsed.program)
-}
-
-#[derive(Default)]
-struct WithStatementDetector {
-    found: bool,
-}
-
-impl<'a> Visit<'a> for WithStatementDetector {
-    fn visit_with_statement(&mut self, _statement: &WithStatement<'a>) {
-        self.found = true;
-    }
-}
-
-fn contains_with_statement(program: &Program<'_>) -> bool {
-    let mut detector = WithStatementDetector::default();
-    detector.visit_program(program);
-    detector.found
-}
-
 fn analyze_validated_program<'a>(
     source: &str,
     program: &'a Program<'a>,
@@ -1208,7 +1182,7 @@ pub fn analyze_api_surface(source: &str, budget: &WorkBudget) -> Result<ApiSurfa
     budget.checkpoint()?;
     for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
         let allocator = Allocator::default();
-        let Some(program) = parse_clean(&allocator, source, source_type) else {
+        let Some(program) = parse_as(&allocator, source, source_type) else {
             budget.checkpoint()?;
             continue;
         };

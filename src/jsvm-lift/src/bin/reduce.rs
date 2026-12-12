@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::Parser as ClapParser;
+use jsvm_lift::ast_utils::{expr_ident, target_ident};
 use jsvm_lift::bytecode::PushBuilderCandidate;
 use jsvm_lift::decoder::DecoderCandidate;
 use jsvm_lift::source_text::collapsed_source_text;
@@ -11,7 +12,7 @@ use jsvm_lift::{
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
-    ast::{Argument, AssignmentExpression, AssignmentTarget, Expression, Statement, SwitchCase},
+    ast::{Argument, AssignmentExpression, Expression, Statement, SwitchCase},
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, SourceType};
@@ -154,25 +155,9 @@ struct ReducedPath {
     terminal: Option<String>,
 }
 
-fn expr_ident(expr: &Expression<'_>) -> Option<String> {
-    match expr {
-        Expression::Identifier(id) => Some(id.name.to_string()),
-        Expression::ParenthesizedExpression(p) => expr_ident(&p.expression),
-        _ => None,
-    }
-}
-
-fn target_ident(target: &AssignmentTarget<'_>) -> Option<String> {
-    match target {
-        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
-        _ => None,
-    }
-}
-
 fn num_literal(expr: &Expression<'_>) -> Option<i64> {
-    match expr {
+    match expr.without_parentheses() {
         Expression::NumericLiteral(n) => exact_i64(n.value),
-        Expression::ParenthesizedExpression(p) => num_literal(&p.expression),
         _ => None,
     }
 }
@@ -193,7 +178,7 @@ fn computed_decoder_value(
     dec: &DecoderCandidate,
     opcode: i64,
 ) -> Val {
-    if expr_ident(&expr.object).as_deref() != Some(dec.object.as_str()) {
+    if expr_ident(&expr.object) != Some(dec.object.as_str()) {
         return Val::Unknown;
     }
     let Ok(width) = i64::try_from(dec.width) else {
@@ -203,7 +188,7 @@ fn computed_decoder_value(
     if let Expression::AssignmentExpression(assign) = &expr.expression
         && assign.operator.is_assign()
         && let (Some(base), Some(expected_base)) = (target_ident(&assign.left), dec.base.as_ref())
-        && &base == expected_base
+        && base == expected_base
         && let Expression::BinaryExpression(bin) = &assign.right
         && bin.operator.as_str() == "*"
     {
@@ -211,10 +196,10 @@ fn computed_decoder_value(
         let right_num = num_literal(&bin.right);
         let left_id = expr_ident(&bin.left);
         let right_id = expr_ident(&bin.right);
-        let matched = (left_num == Some(width) && right_id.as_deref() == Some(dec.ip.as_str()))
-            || (right_num == Some(width) && left_id.as_deref() == Some(dec.ip.as_str()));
+        let matched = (left_num == Some(width) && right_id == Some(dec.ip.as_str()))
+            || (right_num == Some(width) && left_id == Some(dec.ip.as_str()));
         if matched {
-            env.insert(base, Val::Sym("pc".into()));
+            env.insert(base.to_owned(), Val::Sym("pc".into()));
             return Val::Num(opcode);
         }
     }
@@ -223,9 +208,9 @@ fn computed_decoder_value(
         && bin.operator.as_str() == "+"
         && let Some(base) = dec.base.as_ref()
     {
-        let offset = if expr_ident(&bin.left).as_deref() == Some(base.as_str()) {
+        let offset = if expr_ident(&bin.left) == Some(base.as_str()) {
             num_literal(&bin.right)
-        } else if expr_ident(&bin.right).as_deref() == Some(base.as_str()) {
+        } else if expr_ident(&bin.right) == Some(base.as_str()) {
             num_literal(&bin.left)
         } else {
             None
@@ -243,9 +228,9 @@ fn computed_decoder_value(
         && bin.operator.as_str() == "*"
     {
         let matched = (num_literal(&bin.left) == Some(width)
-            && expr_ident(&bin.right).as_deref() == Some(dec.ip.as_str()))
+            && expr_ident(&bin.right) == Some(dec.ip.as_str()))
             || (num_literal(&bin.right) == Some(width)
-                && expr_ident(&bin.left).as_deref() == Some(dec.ip.as_str()));
+                && expr_ident(&bin.left) == Some(dec.ip.as_str()));
         if matched {
             return Val::Num(opcode);
         }
@@ -353,7 +338,7 @@ fn eval_assignment(
         return Val::Unknown;
     };
 
-    if ctx.state_var == Some(name.as_str())
+    if ctx.state_var == Some(name)
         && assign.operator.is_assign()
         && matches!(&assign.right, Expression::ConditionalExpression(_))
         && let Expression::ConditionalExpression(cond) = &assign.right
@@ -387,15 +372,15 @@ fn eval_assignment(
     }
     match assign.operator.as_str() {
         "=" if rhs != Val::Unknown => {
-            env.insert(name.clone(), rhs.clone());
-            if !ctx.structural.contains(&name) {
+            env.insert(name.to_owned(), rhs.clone());
+            if !ctx.structural.contains(name) {
                 effects.push(collapsed_source_text(ctx.source, assign.span));
             }
             rhs
         }
         "+=" | "-=" => {
             let next = env
-                .get(&name)
+                .get(name)
                 .and_then(Val::as_num)
                 .zip(rhs.as_num())
                 .and_then(|(lhs, rhs)| {
@@ -403,8 +388,8 @@ fn eval_assignment(
                 });
             if let Some(next) = next {
                 let out = Val::Num(next);
-                env.insert(name.clone(), out.clone());
-                if !ctx.structural.contains(&name) {
+                env.insert(name.to_owned(), out.clone());
+                if !ctx.structural.contains(name) {
                     effects.push(collapsed_source_text(ctx.source, assign.span));
                 }
                 out
@@ -535,18 +520,18 @@ fn derive_env(
             let rhs = eval_expr(&assign.right, &mut env, &mut sink, &ctx);
             match assign.operator.as_str() {
                 "=" if rhs != Val::Unknown && !matches!(rhs, Val::Fork(_)) => {
-                    env.insert(name, rhs);
+                    env.insert(name.to_owned(), rhs);
                 }
                 "+=" | "-=" => {
                     let next = env
-                        .get(&name)
+                        .get(name)
                         .and_then(Val::as_num)
                         .zip(rhs.as_num())
                         .and_then(|(lhs, rhs)| {
                             wrapping_compound_update(assign.operator.as_str(), lhs, rhs)
                         });
                     if let Some(next) = next {
-                        env.insert(name, Val::Num(next));
+                        env.insert(name.to_owned(), Val::Num(next));
                     }
                 }
                 _ => {}

@@ -1318,30 +1318,10 @@ fn function_body_uses_arguments(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
 }
 
 fn function_subtree_has_dynamic_scope(function: &Function<'_>) -> bool {
-    #[derive(Default)]
-    struct Probe {
-        dynamic: bool,
-    }
-    impl<'a> Visit<'a> for Probe {
-        fn visit_with_statement(&mut self, _statement: &oxc_ast::ast::WithStatement<'a>) {
-            self.dynamic = true;
-        }
-        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-            if matches!(
-                call.callee.without_parentheses(),
-                Expression::Identifier(identifier) if identifier.name.as_str() == "eval"
-            ) {
-                self.dynamic = true;
-            }
-            walk::walk_call_expression(self, call);
-        }
-    }
-    let Some(body) = function.body.as_deref() else {
-        return true;
-    };
-    let mut probe = Probe::default();
-    probe.visit_function_body(body);
-    probe.dynamic
+    function
+        .body
+        .as_deref()
+        .is_none_or(jsvm_safe_core::ast_utils::body_has_dynamic_scope)
 }
 
 fn enclosing_write_event_span(
@@ -2404,22 +2384,6 @@ pub fn proven_slow_lazy_cell_exact_registry_assignments(
     proven
 }
 
-fn unique_argument_containing(
-    argument_spans: &[(u32, u32)],
-    start: u32,
-    end: u32,
-) -> Option<usize> {
-    let mut matches = argument_spans
-        .iter()
-        .enumerate()
-        .filter(|(_, (argument_start, argument_end))| {
-            *argument_start <= start && end <= *argument_end
-        })
-        .map(|(index, _)| index);
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
-}
-
 #[derive(Debug, Clone, Copy)]
 struct RegistryInstallFacts<'a> {
     call: Span,
@@ -2580,10 +2544,8 @@ fn proven_slow_lazy_cell_captured_value_path(
         return None;
     }
 
-    let root_value_parameter_index =
-        unique_argument_containing(&root.argument_spans, install_value.start, install_value.end)?;
-    let root_key_parameter_index =
-        unique_argument_containing(&root.argument_spans, install_key.start, install_key.end)?;
+    let root_value_parameter_index = root.argument_containing(install_value)?;
+    let root_key_parameter_index = root.argument_containing(install_key)?;
     let root_parameters = parameter_symbols_for_span(
         program,
         Span::new(root.callee.function_start, root.callee.function_end),
@@ -4355,30 +4317,8 @@ pub fn proven_slow_lazy_cell_prototype_carrier(
     Ok(proven)
 }
 
-struct FunctionParameterSpanProbe<'o> {
-    span: Span,
-    output: &'o mut Option<Vec<SymbolId>>,
-}
-impl<'a> Visit<'a> for FunctionParameterSpanProbe<'_> {
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        if function.span == self.span {
-            *self.output = fixed_parameter_symbols(function);
-            return;
-        }
-        if function.span.contains_inclusive(self.span) {
-            walk::walk_function(self, function, flags);
-        }
-    }
-}
-
 fn parameter_symbols_for_span(program: &Program<'_>, span: Span) -> Option<Vec<SymbolId>> {
-    let mut output = None;
-    FunctionParameterSpanProbe {
-        span,
-        output: &mut output,
-    }
-    .visit_program(program);
-    output
+    crate::ast_utils::with_function_at_span(program, span, fixed_parameter_symbols).flatten()
 }
 
 #[must_use = "Use the returned shape evidence; structural recognition alone does not prove execution"]

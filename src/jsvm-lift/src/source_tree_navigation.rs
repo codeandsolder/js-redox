@@ -218,29 +218,47 @@ impl<'a> Visit<'a> for AssignmentOutlineCollector<'_> {
     }
 }
 
+struct AssignmentTree {
+    nodes: Vec<AssignmentNode>,
+    children: Vec<Vec<usize>>,
+}
+
+impl AssignmentTree {
+    fn collect(source: &str, program: &oxc_ast::ast::Program<'_>) -> Self {
+        let mut collector = AssignmentOutlineCollector {
+            source,
+            ..AssignmentOutlineCollector::default()
+        };
+        collector.visit_program(program);
+        let nodes = collector.nodes;
+        let mut children = vec![Vec::new(); nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(parent) = node.parent {
+                children[parent].push(index);
+            }
+        }
+        Self { nodes, children }
+    }
+
+    fn long_roots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes.iter().enumerate().filter_map(|(index, node)| {
+            (node.parent.is_none()
+                && node.span.end.saturating_sub(node.span.start) as usize > LONG_EXPRESSION_BYTES
+                && !self.children[index].is_empty())
+            .then_some(index)
+        })
+    }
+}
+
 pub(crate) fn long_assignment_roots(
     source: &str,
     program: &oxc_ast::ast::Program<'_>,
 ) -> std::collections::BTreeSet<(u32, u32)> {
-    let mut collector = AssignmentOutlineCollector {
-        source,
-        ..AssignmentOutlineCollector::default()
-    };
-    collector.visit_program(program);
-    let parents = collector
-        .nodes
-        .iter()
-        .filter_map(|node| node.parent)
-        .collect::<std::collections::BTreeSet<_>>();
-    collector
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
-            (node.parent.is_none()
-                && node.span.end.saturating_sub(node.span.start) as usize > LONG_EXPRESSION_BYTES
-                && parents.contains(&index))
-            .then_some((node.span.start, node.span.end))
+    let tree = AssignmentTree::collect(source, program);
+    tree.long_roots()
+        .map(|index| {
+            let span = tree.nodes[index].span;
+            (span.start, span.end)
         })
         .collect()
 }
@@ -295,28 +313,10 @@ fn assignment_outline(
     program: &oxc_ast::ast::Program<'_>,
     lines: &SourceLineIndex,
 ) -> Option<String> {
-    let mut collector = AssignmentOutlineCollector {
-        source,
-        ..AssignmentOutlineCollector::default()
-    };
-    collector.visit_program(program);
-    let nodes = &collector.nodes;
-    let mut children = vec![Vec::new(); nodes.len()];
-    for (index, node) in nodes.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            children[parent].push(index);
-        }
-    }
-    let roots = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
-            (node.parent.is_none()
-                && node.span.end.saturating_sub(node.span.start) as usize > LONG_EXPRESSION_BYTES
-                && !children[index].is_empty())
-            .then_some(index)
-        })
-        .collect::<Vec<_>>();
+    let tree = AssignmentTree::collect(source, program);
+    let nodes = &tree.nodes;
+    let children = &tree.children;
+    let roots = tree.long_roots().collect::<Vec<_>>();
     if roots.is_empty() {
         return None;
     }
@@ -344,7 +344,7 @@ by AST type and byte length, not evaluated or silently truncated.
             node.span.end - node.span.start,
         );
         output.push_str("| Depth | ID | Assignment target/operator | Assigned RHS | Containment | Nearest guard | Source location |\n|---:|---:|---|---|---|---|---|\n");
-        append_assignment_outline_node(nodes, &children, source, lines, root, 0, &mut output)?;
+        append_assignment_outline_node(nodes, children, source, lines, root, 0, &mut output)?;
         output.push(char::from(10));
     }
     Some(output)

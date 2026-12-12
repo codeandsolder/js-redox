@@ -2,7 +2,7 @@ use jsvm_safe_core::ast_utils::clipped_source_text;
 use oxc_span::Span;
 
 /// Produce an owned source preview with internal whitespace normalized.
-#[must_use]
+#[must_use = "Use the normalized source preview"]
 pub fn collapsed_source_text(source: &str, span: Span) -> String {
     collapsed_whitespace(clipped_source_text(source, span)).collect()
 }
@@ -169,7 +169,7 @@ pub(crate) fn utf16_byte_offset(text: &str, offset: usize) -> anyhow::Result<usi
     Ok(text.len())
 }
 
-#[must_use]
+#[must_use = "Use the copied source fragment"]
 pub fn owned_source_text(source: &str, span: Span) -> String {
     clipped_source_text(source, span).to_owned()
 }

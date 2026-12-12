@@ -135,6 +135,40 @@ pub(crate) fn enclosing_function_span(
     enclosing_function_node(semantic.nodes(), id).map(|id| semantic.nodes().kind(id).span())
 }
 
+/// Project a function found at an exact source span, skipping unrelated subtrees.
+pub(crate) fn with_function_at_span<T>(
+    program: &oxc_ast::ast::Program<'_>,
+    span: oxc_span::Span,
+    project: impl FnMut(&Function<'_>) -> T,
+) -> Option<T> {
+    use oxc_ast_visit::{Visit, walk};
+    use oxc_syntax::scope::ScopeFlags;
+    struct Probe<F, T> {
+        span: oxc_span::Span,
+        project: F,
+        result: Option<T>,
+    }
+    impl<'a, F: FnMut(&Function<'_>) -> T, T> Visit<'a> for Probe<F, T> {
+        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+            if self.result.is_some() {
+                return;
+            }
+            if function.span == self.span {
+                self.result = Some((self.project)(function));
+            } else if function.span.contains_inclusive(self.span) {
+                walk::walk_function(self, function, flags);
+            }
+        }
+    }
+    let mut probe = Probe {
+        span,
+        project,
+        result: None,
+    };
+    probe.visit_program(program);
+    probe.result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

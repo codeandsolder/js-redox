@@ -1605,12 +1605,8 @@ pub fn static_decoder_pass(
     })
 }
 
-fn compile_regex(pattern: &str) -> Option<regex::Regex> {
-    regex::Regex::new(pattern).ok()
-}
-
 static RC4_CHAR_CODE_AT_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-    compile_regex(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*charCodeAt\s*\(([^)]*)\)")
+    regex::Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*charCodeAt\s*\(([^)]*)\)").ok()
 });
 fn function_has_external_write(
     span: Span,
@@ -2526,15 +2522,15 @@ struct DecoderPatterns {
 
 static DECODER_PATTERNS: LazyLock<Option<DecoderPatterns>> = LazyLock::new(|| {
     Some(DecoderPatterns {
-        local: compile_regex(
+        local: regex::Regex::new(
             r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\(\)\s*;",
-        )?,
-        offset: compile_regex(
+        ).ok()?,
+        offset: regex::Regex::new(
             r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*-\s*(0[xX][0-9A-Fa-f]+|[0-9]+)\s*;",
-        )?,
-        index: compile_regex(
+        ).ok()?,
+        index: regex::Regex::new(
             r"\b(?:let|const|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\[([A-Za-z_$][A-Za-z0-9_$]*)\]\s*;",
-        )?,
+        ).ok()?,
     })
 });
 
@@ -2585,7 +2581,8 @@ fn decoder_transform(body: &str, keyed_decode_call: bool) -> Option<DecoderTrans
             let key = &captures[1];
             let argument = &captures[2];
             argument.contains('%')
-                && compile_regex(&format!(r"\b{}\s*\.\s*length\b", regex::escape(key)))
+                && regex::Regex::new(&format!(r"\b{}\s*\.\s*length\b", regex::escape(key)))
+                    .ok()
                     .is_some_and(|length| length.is_match(argument))
         })
     });
@@ -2681,16 +2678,18 @@ fn detect_decoder_candidate(
     let sequence_value_return =
         body.contains(&format!(", {value_var};")) || body.contains(&format!(",{value_var};"));
 
-    let installs_replacement_re = compile_regex(&format!(
+    let installs_replacement_re = regex::Regex::new(&format!(
         r"\b{}\s*=\s*function\s*\(\s*{}\b",
         regex::escape(&function.name),
         regex::escape(&param),
-    ))?;
-    let tail_calls_public_re = compile_regex(&format!(
+    ))
+    .ok()?;
+    let tail_calls_public_re = regex::Regex::new(&format!(
         r"(?:\breturn\b|,)\s*{}\s*\(\s*{}\b",
         regex::escape(&function.name),
         regex::escape(public_param),
-    ))?;
+    ))
+    .ok()?;
     let self_rewriting =
         installs_replacement_re.is_match(body) && tail_calls_public_re.is_match(body);
 
@@ -2698,19 +2697,21 @@ fn detect_decoder_candidate(
         return None;
     }
 
-    let nested_key_param = compile_regex(&format!(
+    let nested_key_param = regex::Regex::new(&format!(
         r"\b{}\s*=\s*function\s*\(\s*{}\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\b",
         regex::escape(&function.name),
         regex::escape(&param),
     ))
+    .ok()
     .and_then(|pattern| pattern.captures(body))
     .map(|captures| captures[1].to_string());
     let keyed_decode_call = nested_key_param.is_some_and(|key| {
-        compile_regex(&format!(
+        regex::Regex::new(&format!(
             r"\(\s*{}\s*,\s*{}\s*\)",
             regex::escape(&value_var),
             regex::escape(&key),
         ))
+        .ok()
         .is_some_and(|pattern| pattern.is_match(body))
     });
 

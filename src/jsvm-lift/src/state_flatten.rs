@@ -2499,51 +2499,13 @@ fn declaring_function_span(semantic: &Semantic<'_>, symbol: SymbolId) -> Option<
 }
 
 fn function_subtree_has_dynamic_scope(program: &Program<'_>, function_span: Span) -> bool {
-    // A dedicated harness starts the probe at the exact function body, so all
-    // nested closures are included conservatively.
-    struct Harness {
-        function_span: Span,
-        result: Option<bool>,
-    }
-    impl<'a> Visit<'a> for Harness {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            if self.result.is_some() {
-                return;
-            }
-            if function.span == self.function_span {
-                let mut probe = DynamicScopeBodyProbe { dynamic: false };
-                if let Some(body) = function.body.as_deref() {
-                    probe.visit_function_body(body);
-                }
-                self.result = Some(probe.dynamic);
-                return;
-            }
-            walk::walk_function(self, function, flags);
-        }
-    }
-    struct DynamicScopeBodyProbe {
-        dynamic: bool,
-    }
-    impl<'a> Visit<'a> for DynamicScopeBodyProbe {
-        fn visit_with_statement(&mut self, _statement: &oxc_ast::ast::WithStatement<'a>) {
-            self.dynamic = true;
-        }
-        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-            if matches!(&call.callee, Expression::Identifier(identifier) if identifier.name.as_str() == "eval")
-            {
-                self.dynamic = true;
-            }
-            walk::walk_call_expression(self, call);
-        }
-    }
-
-    // Keep this function local and fail closed if the exact function cannot be found.
-    let mut harness = Harness {
-        function_span,
-        result: None,
-    };
-    harness.visit_program(program);
-    harness.result.unwrap_or(true)
+    crate::ast_utils::with_function_at_span(program, function_span, |function| {
+        function
+            .body
+            .as_deref()
+            .is_none_or(jsvm_safe_core::ast_utils::body_has_dynamic_scope)
+    })
+    .unwrap_or(true)
 }
 
 fn symbol_write_barriers(
