@@ -123,7 +123,7 @@ pub(super) struct ObservationTransaction {
 impl super::Analyzer<'_, '_> {
     pub(super) fn begin_observations(&mut self, repeated: bool) -> ObservationTransaction {
         self.repeated_depth += usize::from(repeated);
-        let spare = std::mem::take(&mut self.spare_observations);
+        let spare = self.spare_observations.take().unwrap_or_default();
         ObservationTransaction {
             previous: ObservationBuffers {
                 reads: std::mem::replace(&mut self.reads, spare.reads),
@@ -165,7 +165,7 @@ impl super::Analyzer<'_, '_> {
         }
         // Every table in current is empty. Failed or incompatible witnesses
         // can never leak into a later transaction through the spare.
-        self.spare_observations = current;
+        self.spare_observations = Some(current);
         Some(())
     }
 }
