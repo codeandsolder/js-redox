@@ -109,6 +109,13 @@ impl Evaluation {
         !self.facts().types.includes(ResultTypes::REFERENCE)
     }
 
+    /// Determine the short-circuit branch from normal-result facts only.
+    /// The caller must retain evaluation of the left operand.
+    pub(crate) fn logical_rhs(&self, operator: &str) -> Option<bool> {
+        let facts = self.facts();
+        logical_evaluates_right(operator, facts.truthiness, facts.nullish())
+    }
+
     /// Render the evaluations needed when the result value is discarded.
     /// Every retained expression is evaluated for `GetValue` in source order.
     pub fn discarded_statements(self, source: &str) -> String {
