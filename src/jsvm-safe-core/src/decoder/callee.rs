@@ -192,7 +192,7 @@ impl<D> CalleePlan<D> {
     }
 }
 
-/// The exact value of an argument on normal completion. BigInt literal
+/// The exact value of an argument on normal completion. `BigInt` literal
 /// property keys are also representable, although numeric subtraction by a
 /// Number offset would throw for such an argument.
 pub(super) enum ArgumentValue<'a> {
