@@ -18,7 +18,7 @@ use crate::value_eval::{
     render_value_array,
 };
 use crate::{
-    argument_integer, array_element, expression_integer, fragment, statically_resolved_symbol,
+    array_element, expression_integer, fragment, statically_resolved_symbol,
     statically_unresolved_global_reference, string_literal_value, symbol_has_only_read_references,
     template_element_value,
 };
@@ -1536,7 +1536,7 @@ fn decoder_call_rewrite(
     let argument = call.arguments.first()?.as_expression()?;
     plan.render(source, &mut |decoder| {
         callee::rewrite_argument(source, argument, &|expression| {
-            decoder.value_for_call(eval(expression)?.number(), key.as_deref())
+            decoder.value_for_call(expression.number()?, key.as_deref())
         })
     })
 }
@@ -1658,9 +1658,8 @@ struct DirectTableDecoder {
 }
 
 impl DirectTableDecoder {
-    fn value(&self, expression: &Expression<'_>) -> Option<Value> {
-        let key = exact_computed_property_key(expression, eval)?;
-        let index = usize::try_from(canonical_array_index_key(&key)?).ok()?;
+    fn value(&self, argument: callee::ArgumentValue<'_>) -> Option<Value> {
+        let index = usize::try_from(canonical_array_index_key(&argument.property_key())?).ok()?;
         self.transform
             .transform_value(self.values.get(index)?.clone()?, None)
     }
@@ -2063,19 +2062,22 @@ impl RotationIifeCollector<'_, '_> {
                     self.facts,
                 )
                 .map(Self::checksum_operation),
-                [_, target] => argument_integer(target).and_then(|target| {
-                    prove_checksum_rotation(
-                        function,
-                        ChecksumInvocation::ProviderAndTarget(target),
-                        self.scoping,
-                        self.facts,
-                    )
-                    .map(Self::checksum_operation)
-                    .or_else(|| {
-                        prove_fixed_rotation(function, target, self.scoping, self.facts)?;
-                        Some(RotationOperation::FixedCount(target))
-                    })
-                }),
+                [_, target] => target
+                    .as_expression()
+                    .and_then(expression_integer)
+                    .and_then(|target| {
+                        prove_checksum_rotation(
+                            function,
+                            ChecksumInvocation::ProviderAndTarget(target),
+                            self.scoping,
+                            self.facts,
+                        )
+                        .map(Self::checksum_operation)
+                        .or_else(|| {
+                            prove_fixed_rotation(function, target, self.scoping, self.facts)?;
+                            Some(RotationOperation::FixedCount(target))
+                        })
+                    }),
                 _ => None,
             }
         } else {

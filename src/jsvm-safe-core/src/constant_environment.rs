@@ -357,6 +357,18 @@ mod tests {
                 &[Some("3")],
             ),
             (
+                "function outer(){var a=3;function f(){{function g(){sink(a)}}return g;}leak(f());}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){function f(){{function g(){sink(a)}}return g;}leak(f());var a=3;}",
+                &[None],
+            ),
+            (
+                "function outer(){{function g(){sink(a)}}leak(g);var a=3;}",
+                &[None],
+            ),
+            (
                 "function outer(){var a=3;function f(){sink(a)};return f}",
                 &[Some("3")],
             ),

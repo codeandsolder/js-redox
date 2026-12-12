@@ -1044,7 +1044,8 @@ impl Collector<'_, '_> {
             let selector = call
                 .arguments
                 .get(domain.argument_index)
-                .and_then(argument_integer)?;
+                .and_then(Argument::as_expression)
+                .and_then(expression_integer)?;
             let projection = domain.returns.get(&selector)?;
             scalar_call_replacement(call, projection, self.source, self.budget)
         })?;
@@ -1796,17 +1797,6 @@ fn eval_static_argument(arg: &Argument<'_>) -> Option<Value> {
             let test = known_bool(&v.test)?;
             eval(if test { &v.consequent } else { &v.alternate })
         }
-        _ => None,
-    }
-}
-
-fn argument_integer(arg: &Argument<'_>) -> Option<i64> {
-    match arg {
-        Argument::NumericLiteral(v) => exact_i64(v.value),
-        Argument::UnaryExpression(v) if v.operator.as_str() == "-" => match &v.argument {
-            Expression::NumericLiteral(n) => exact_i64(-n.value),
-            _ => None,
-        },
         _ => None,
     }
 }

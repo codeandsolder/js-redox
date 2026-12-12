@@ -573,6 +573,56 @@ impl BindingFacts {
         )
     }
 
+    /// Identify a uniquely instantiated declaration whose complete
+    /// observations can be bounded by its lexical reference graph.
+    fn observed_declaration(
+        &self,
+        scoping: &Scoping,
+        function_scope: ScopeId,
+        owner: ScopeId,
+    ) -> Option<SymbolId> {
+        let &function = self.hoisted_function_bindings.get(&function_scope)?;
+        let function_owner = scoping.symbol_scope_id(function);
+        let owner_flags = scoping.scope_flags(function_owner);
+        let has_possible_annex_b_alias = !owner_flags.is_var()
+            && !owner_flags.is_strict_mode()
+            && !scoping
+                .symbol_flags(function)
+                .contains(oxc_syntax::symbol::SymbolFlags::AsyncOrGeneratorFunction);
+        // Annex B aliases can escape their lexical binding. A subsequent
+        // assignment to an ordinary declaration can replace its value, but
+        // cannot expose the original callable without an observation.
+        (!has_possible_annex_b_alias
+            && self.is_private(scoping, function)
+            && self.instantiated_function_declaration(scoping, function, function_scope)
+            && scoping.symbol_redeclarations(function).is_empty()
+            && !self.is_mapped_arguments_exposed(scoping, function)
+            && scoping
+                .scope_ancestors(function_owner)
+                .any(|ancestor| ancestor == owner))
+        .then_some(function)
+    }
+
+    fn callable_observation_sites(
+        scoping: &Scoping,
+        reference_spans: &HashMap<ReferenceId, Span>,
+        references: &[ReferenceId],
+    ) -> Option<Vec<(ScopeId, Span)>> {
+        let mut sites = Vec::new();
+        for reference in references {
+            let info = scoping.get_reference(*reference);
+            let span = *reference_spans.get(reference)?;
+            if info.is_read() {
+                // Even an intercepted read may observe the callable. It
+                // can invoke, construct, bind, or escape the value.
+                sites.push((info.scope_id(), span));
+            } else if !info.is_write() {
+                return None;
+            }
+        }
+        (!sites.is_empty()).then_some(sites)
+    }
+
     /// The caller must establish that the state being proved persists in
     /// the captured activation once the execution region has been entered.
     /// This is an observation-order proof, not a proof of heap immutability.
@@ -597,79 +647,57 @@ impl BindingFacts {
                 grounded = true;
                 continue;
             }
-            let Some(function_scope) = scoping
+            // Every nested function instance, including an opaque method
+            // or a sloppy block declaration with an Annex B alias, requires
+            // its enclosing activation to have been entered. We need not
+            // prove the inner callable's identity if that necessary outer
+            // activation already establishes the captured state. Never
+            // cross the activation which owns the state being proved.
+            if !scoping
                 .scope_ancestors(scope)
-                .take_while(|&ancestor| ancestor != owner)
-                .find(|&ancestor| scoping.scope_flags(ancestor).is_function())
-            else {
-                return Ok(false);
-            };
-            if !visited.insert(function_scope) {
-                continue;
-            }
-            // An expression's closure captures the current environment at
-            // evaluation, unlike a hoisted declaration installed at entry.
-            // Reaching its creation site is a necessary predecessor of any
-            // invocation, including through an unknown API or a returned value.
-            if let Some(&creation) = self.closure_creation_sites.get(&function_scope) {
-                pending.push(creation);
-                continue;
-            }
-            let Some(&function) = self.hoisted_function_bindings.get(&function_scope) else {
-                return Ok(false);
-            };
-            let function_owner = scoping.symbol_scope_id(function);
-            let owner_flags = scoping.scope_flags(function_owner);
-            // Sloppy block declarations can also install an Annex B var
-            // binding. Its observations need not resolve to this lexical
-            // symbol, so the lexical reference graph is not closed.
-            let has_possible_annex_b_alias = !owner_flags.is_var()
-                && !owner_flags.is_strict_mode()
-                && !scoping
-                    .symbol_flags(function)
-                    .contains(oxc_syntax::symbol::SymbolFlags::AsyncOrGeneratorFunction);
-            // This proves observations of the original instantiated
-            // function, not the current value of its binding. A subsequent
-            // assignment may replace it, but cannot expose it without a
-            // read. Track every read even when the binding is reassigned.
-            if has_possible_annex_b_alias
-                || !self.is_private(scoping, function)
-                || !self.instantiated_function_declaration(scoping, function, function_scope)
-                || !scoping.symbol_redeclarations(function).is_empty()
-                || self.is_mapped_arguments_exposed(scoping, function)
-                || !scoping
-                    .scope_ancestors(function_owner)
-                    .any(|ancestor| ancestor == owner)
+                .any(|ancestor| ancestor == owner)
             {
                 return Ok(false);
             }
-            let invocations = invocation_sites(function)?;
-            let references = invocations
-                .as_deref()
-                .unwrap_or_else(|| scoping.get_resolved_reference_ids(function));
-            if references.is_empty() {
-                return Ok(false);
-            }
-            budget.consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
-            for &reference in references {
-                let info = scoping.get_reference(reference);
-                let Some(&span) = reference_spans.get(&reference) else {
-                    return Ok(false);
-                };
-                // An intercepted lexical read is a *possible* observation
-                // of this callable. Account for its earliest evaluation
-                // instead of demanding that every read be definite.
-                if !info.is_read() {
-                    if info.is_write() {
-                        continue;
-                    }
-                    return Ok(false);
+            let mut observed = false;
+            for function_scope in scoping
+                .scope_ancestors(scope)
+                .take_while(|&ancestor| ancestor != owner)
+                .filter(|&ancestor| scoping.scope_flags(ancestor).is_function())
+            {
+                if visited.contains(&function_scope) {
+                    observed = true;
+                    break;
                 }
-                // Follow every read, not only direct calls. A read might
-                // immediately invoke a getter, construct, bind, or export
-                // a callback. Treat its evaluation as the earliest possible
-                // observation; later invocations cannot precede that read.
-                pending.push((info.scope_id(), span));
+                // Evaluating a closure is a necessary predecessor of
+                // every invocation of that captured instance.
+                if let Some(&creation) = self.closure_creation_sites.get(&function_scope) {
+                    pending.push(creation);
+                } else {
+                    let Some(function) = self.observed_declaration(scoping, function_scope, owner)
+                    else {
+                        continue;
+                    };
+                    let invocations = invocation_sites(function)?;
+                    let references = invocations
+                        .as_deref()
+                        .unwrap_or_else(|| scoping.get_resolved_reference_ids(function));
+                    budget.consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
+                    let Some(sites) =
+                        Self::callable_observation_sites(scoping, reference_spans, references)
+                    else {
+                        // An empty or unproved lexical observation graph is
+                        // not a ground. Bound the enclosing activation instead.
+                        continue;
+                    };
+                    pending.extend(sites);
+                }
+                visited.insert(function_scope);
+                observed = true;
+                break;
+            }
+            if !observed {
+                return Ok(false);
             }
         }
         Ok(grounded)
