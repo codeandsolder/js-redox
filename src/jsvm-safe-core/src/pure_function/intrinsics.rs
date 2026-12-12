@@ -180,6 +180,62 @@ fn index_of(haystack: &[u16], needle: &[u16], position: f64) -> Option<Value> {
 }
 
 impl Intrinsic {
+    pub(super) const fn uses_string_units(self) -> bool {
+        matches!(
+            self,
+            Self::CharAt | Self::CharCodeAt | Self::IndexOf | Self::Slice
+        )
+    }
+
+    /// The caller owns a snapshot of the receiver's UTF-16 code units.
+    /// Repeated indexed accesses can reuse that snapshot without decoding
+    /// or copying the complete UTF-8 string on every iteration.
+    pub(super) fn evaluate_string_units(
+        self,
+        units: &[u16],
+        arguments: &[Value],
+        budget: &WorkBudget,
+    ) -> Option<Value> {
+        let first = arguments.first().unwrap_or(&Value::Undefined);
+        let result = match self {
+            Self::CharAt | Self::CharCodeAt => {
+                let unit = exact_usize(integer(first.number()))
+                    .and_then(|index| units.get(index).copied());
+                if matches!(self, Self::CharCodeAt) {
+                    Value::Number(unit.map_or(f64::NAN, f64::from))
+                } else {
+                    Value::String(match unit {
+                        Some(unit) => String::from_utf16(&[unit]).ok()?,
+                        None => String::new(),
+                    })
+                }
+            }
+            Self::IndexOf => {
+                let needle = first.js_string().encode_utf16().collect::<Vec<_>>();
+                let work = units.len().saturating_mul(needle.len().max(1));
+                budget
+                    .consume(u64::try_from(work).unwrap_or(u64::MAX))
+                    .ok()?;
+                index_of(units, &needle, arguments.get(1).map_or(0.0, Value::number))?
+            }
+            Self::Slice => {
+                let start = slice_index(first.number(), units.len())?;
+                let end = match arguments.get(1) {
+                    None | Some(Value::Undefined) => units.len(),
+                    Some(end) => slice_index(end.number(), units.len())?,
+                }
+                .max(start);
+                budget
+                    .consume(u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX))
+                    .ok()?;
+                Value::String(String::from_utf16(units.get(start..end)?).ok()?)
+            }
+            _ => return None,
+        };
+        charge_value(&result, budget)?;
+        Some(result)
+    }
+
     pub(super) fn evaluate(
         self,
         receiver: Option<Value>,
@@ -202,40 +258,7 @@ impl Intrinsic {
                     return None;
                 };
                 let units = text.encode_utf16().collect::<Vec<_>>();
-                match self {
-                    Self::CharAt | Self::CharCodeAt => {
-                        let unit = exact_usize(integer(first.number()))
-                            .and_then(|index| units.get(index).copied());
-                        if matches!(self, Self::CharCodeAt) {
-                            Value::Number(unit.map_or(f64::NAN, f64::from))
-                        } else {
-                            Value::String(match unit {
-                                Some(unit) => String::from_utf16(&[unit]).ok()?,
-                                None => String::new(),
-                            })
-                        }
-                    }
-                    Self::IndexOf => {
-                        let needle = first.js_string().encode_utf16().collect::<Vec<_>>();
-                        // Bound worst-case substring comparisons as well as
-                        // the allocations charged by the scalar evaluator.
-                        let work = units.len().saturating_mul(needle.len().max(1));
-                        budget
-                            .consume(u64::try_from(work).unwrap_or(u64::MAX))
-                            .ok()?;
-                        index_of(&units, &needle, arguments.get(1).map_or(0.0, Value::number))?
-                    }
-                    Self::Slice => {
-                        let start = slice_index(first.number(), units.len())?;
-                        let end = match arguments.get(1) {
-                            None | Some(Value::Undefined) => units.len(),
-                            Some(end) => slice_index(end.number(), units.len())?,
-                        }
-                        .max(start);
-                        Value::String(String::from_utf16(units.get(start..end)?).ok()?)
-                    }
-                    _ => return None,
-                }
+                return self.evaluate_string_units(&units, arguments, budget);
             }
         };
         charge_value(&result, budget)?;

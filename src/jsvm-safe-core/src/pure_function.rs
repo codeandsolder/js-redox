@@ -24,7 +24,7 @@ use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap};
 use work_budget::{BudgetLimits, WorkBudget};
 
 #[derive(Debug, Clone)]
@@ -81,6 +81,7 @@ enum CellKind {
 
 struct Cell {
     value: Option<Value>,
+    utf16: OnceCell<Vec<u16>>,
     mutable: bool,
     initialized: bool,
 }
@@ -102,6 +103,7 @@ impl CellKind {
                 Self::Var => Some(Value::Undefined),
                 Self::Let | Self::Const | Self::Arguments => None,
             },
+            utf16: OnceCell::new(),
             mutable: !matches!(self, Self::Const),
             initialized: matches!(self, Self::Var | Self::Arguments),
         }
@@ -109,6 +111,47 @@ impl CellKind {
 }
 
 impl Cell {
+    fn replace_value(&mut self, value: Option<Value>) {
+        self.utf16.take();
+        self.value = value;
+    }
+
+    fn string_units(&self, budget: &WorkBudget) -> Option<&[u16]> {
+        let Value::String(text) = self.value.as_ref()? else {
+            return None;
+        };
+        if self.utf16.get().is_none() {
+            budget
+                .consume(u64::try_from(text.len().saturating_add(1)).ok()?)
+                .ok()?;
+            self.utf16.set(text.encode_utf16().collect()).ok()?;
+        }
+        self.utf16.get().map(Vec::as_slice)
+    }
+
+    /// Append to an initialized writable string cell when no observer
+    /// requires the old allocation or the assignment's result.
+    fn append_string(&mut self, suffix: Value, budget: &WorkBudget) -> Option<()> {
+        if !self.mutable || !self.initialized {
+            return None;
+        }
+        let suffix = match suffix {
+            Value::String(text) => text,
+            other => other.js_string(),
+        };
+        let Some(Value::String(text)) = &mut self.value else {
+            return None;
+        };
+        budget
+            .consume(u64::try_from(suffix.len().saturating_add(1)).ok()?)
+            .ok()?;
+        // String's geometric capacity growth makes total reallocation work
+        // linear in the appended bytes. Invalidate the indexed snapshot.
+        text.push_str(&suffix);
+        self.utf16.take();
+        Some(())
+    }
+
     fn read(&self, budget: &WorkBudget) -> Option<Value> {
         let value = self.value.as_ref()?;
         charge_value(value, budget)?;
@@ -122,12 +165,91 @@ impl Cell {
             return None;
         }
         charge_value(&value, budget)?;
-        self.value = Some(value.clone());
+        self.replace_value(Some(value.clone()));
         Some(value)
     }
 }
 
 impl PureExpr {
+    /// All mutations in this IR target explicit declarative cells.
+    /// Use the same recursive effect proof for receiver snapshots and
+    /// compound assignments, preserving receiver/RHS evaluation order.
+    fn may_write(&self, cell: usize) -> bool {
+        match self {
+            Self::Value(_) | Self::Cell(_) => false,
+            Self::Assign { index, value, .. } => *index == cell || value.may_write(cell),
+            Self::Update { index, .. } => *index == cell,
+            Self::Unary { argument, .. } | Self::StringLength(argument) => argument.may_write(cell),
+            Self::Binary { left, right, .. } | Self::Logical { left, right, .. } => {
+                left.may_write(cell) || right.may_write(cell)
+            }
+            Self::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => test.may_write(cell) || consequent.may_write(cell) || alternate.may_write(cell),
+            Self::Sequence(items) => items.iter().any(|item| item.may_write(cell)),
+            Self::Intrinsic {
+                receiver,
+                arguments,
+                ..
+            } => {
+                receiver
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.may_write(cell))
+                    || arguments.iter().any(|argument| argument.may_write(cell))
+            }
+        }
+    }
+
+    fn eval_discarded(&self, cells: &mut [Cell], budget: &WorkBudget) -> Option<()> {
+        match self {
+            Self::Assign {
+                index,
+                operator,
+                value,
+            } if operator.as_str() == "+="
+                && matches!(cells.get(*index)?.value, Some(Value::String(_)))
+                && !value.may_write(*index) =>
+            {
+                budget.consume(1).ok()?;
+                let suffix = value.eval(cells, budget)?;
+                cells.get_mut(*index)?.append_string(suffix, budget)
+            }
+            Self::Sequence(items) => {
+                budget.consume(1).ok()?;
+                for item in items {
+                    item.eval_discarded(cells, budget)?;
+                }
+                Some(())
+            }
+            Self::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                budget.consume(1).ok()?;
+                if test.eval(cells, budget)?.truthy() {
+                    consequent.eval_discarded(cells, budget)
+                } else {
+                    alternate.eval_discarded(cells, budget)
+                }
+            }
+            Self::Logical {
+                operator,
+                left,
+                right,
+            } => {
+                budget.consume(1).ok()?;
+                match eval_logical_left(operator, left.eval(cells, budget)?)? {
+                    LogicalStep::Value(_) => Some(()),
+                    LogicalStep::EvaluateRight => right.eval_discarded(cells, budget),
+                }
+            }
+            _ => self.eval(cells, budget).map(|_| ()),
+        }
+    }
+
     fn eval_intrinsic(
         operation: Intrinsic,
         receiver: Option<&Self>,
@@ -135,6 +257,24 @@ impl PureExpr {
         cells: &mut [Cell],
         budget: &WorkBudget,
     ) -> Option<Value> {
+        if let Some(Self::Cell(index)) = receiver
+            && operation.uses_string_units()
+            && matches!(cells.get(*index)?.value, Some(Value::String(_)))
+            && !arguments.iter().any(|argument| argument.may_write(*index))
+        {
+            // Receiver evaluation precedes argument evaluation. No
+            // argument can overwrite the proven receiver cell.
+            budget.consume(1).ok()?;
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.eval(cells, budget))
+                .collect::<Option<Vec<_>>>()?;
+            return operation.evaluate_string_units(
+                cells.get(*index)?.string_units(budget)?,
+                &arguments,
+                budget,
+            );
+        }
         let receiver = match receiver {
             Some(receiver) => Some(receiver.eval(cells, budget)?),
             None => None,
@@ -226,19 +366,25 @@ impl PureExpr {
                 arguments,
             } => Self::eval_intrinsic(*operation, receiver.as_deref(), arguments, cells, budget),
             Self::StringLength(receiver) => {
-                let Value::String(text) = receiver.eval(cells, budget)? else {
-                    return None;
+                let length = if let Self::Cell(index) = receiver.as_ref() {
+                    budget.consume(1).ok()?;
+                    cells.get(*index)?.string_units(budget)?.len()
+                } else {
+                    let Value::String(text) = receiver.eval(cells, budget)? else {
+                        return None;
+                    };
+                    text.encode_utf16().count()
                 };
                 Some(Value::Number(crate::numeric::js_number_from_u64(
-                    u64::try_from(text.encode_utf16().count()).ok()?,
+                    u64::try_from(length).ok()?,
                 )))
             }
             Self::Sequence(items) => {
-                let mut result = Value::Undefined;
-                for item in items {
-                    result = item.eval(cells, budget)?;
+                let (last, prefix) = items.split_last()?;
+                for item in prefix {
+                    item.eval_discarded(cells, budget)?;
                 }
-                Some(result)
+                last.eval(cells, budget)
             }
         }
     }
@@ -401,11 +547,11 @@ impl Step {
                 charge_value(&value, budget)?;
                 let cell = cells.get_mut(*index)?;
                 cell.initialized = true;
-                cell.value = Some(value);
+                cell.replace_value(Some(value));
             }
             Self::Reset(index, kind) => *cells.get_mut(*index)? = kind.create(),
             Self::Evaluate(expr) => {
-                expr.eval(cells, budget)?;
+                expr.eval_discarded(cells, budget)?;
             }
             Self::Return(expr) => return Some(Completion::Return(expr.eval(cells, budget)?)),
             Self::Block(steps) => return execute_steps(steps, cells, budget),
@@ -443,7 +589,7 @@ impl Step {
                         Completion::Normal | Completion::Continue => {}
                     }
                     if let Some(update) = update {
-                        update.eval(cells, budget)?;
+                        update.eval_discarded(cells, budget)?;
                     }
                 }
             }
@@ -492,7 +638,7 @@ impl PureFunction {
             }
             let cell = cells.get_mut(index)?;
             cell.initialized = true;
-            cell.value = value.cloned();
+            cell.replace_value(value.cloned());
         }
         match execute_steps(&self.steps, &mut cells, budget)? {
             Completion::Normal => Some(Value::Undefined),
@@ -889,6 +1035,18 @@ mod tests {
             (
                 "function f(s){let i=0,out=0;while(i<s.length){const value=s.charCodeAt(i++);out+=value;}return out;}",
                 vec![Value::String("😀é".into())],
+            ),
+            (
+                "function f(s){let first=s.charAt(0);let before=s.charAt((s='changed',1));let next=s.charAt(1);return first+before+next+s.length;}",
+                vec![Value::String("abc".into())],
+            ),
+            (
+                "function f(s){let out=s;let old=out.charAt(0);out+=(out='new','!');let a=out.charAt(1);out+='😀';return old+':'+a+':'+out+':'+out.length;}",
+                vec![Value::String("abc".into())],
+            ),
+            (
+                "function f(s){let out='';for(let i=0;i<s.length;(i<3?out+=s.charAt(i):out+='!'),i++){}return out;}",
+                vec![Value::String("abcdef".into())],
             ),
             (
                 "function f(s){return s.indexOf('😀',1)+':'+s.slice(1,3)+':'+s.length;}",

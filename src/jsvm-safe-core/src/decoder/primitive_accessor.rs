@@ -11,9 +11,10 @@ use crate::{
     value_eval::{Value, eval, exact_computed_property_key, identical_primitive_value, known_bool},
 };
 use oxc_ast::ast::{AssignmentTarget, Expression, Function, Statement, VariableDeclarationKind};
+use oxc_ecmascript::StringToNumber;
 use oxc_semantic::Scoping;
-use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
-use std::collections::HashMap;
+use oxc_syntax::{number::ToJsString, scope::ScopeId, symbol::SymbolId};
+use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetLimits, WorkBudget};
 
 #[derive(Debug)]
@@ -21,6 +22,7 @@ pub(super) struct PrimitiveAccessor {
     pub(super) provider_symbol: SymbolId,
     pub(super) offset: i64,
     helper: PureFunction,
+    forwarded_arguments: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -481,6 +483,7 @@ pub(super) fn prove(
         provider_symbol: parts.provider_symbol,
         offset,
         helper: installation.helper,
+        forwarded_arguments: outer_parameters.len(),
     })
 }
 
@@ -508,62 +511,212 @@ pub(super) fn explicit_intrinsic_write(scoping: &Scoping) -> bool {
     })
 }
 
+/// The first activation's arguments object is created by the original
+/// wrapper forwarding its fixed formal list. An own numeric property would
+/// expose one of those invocation-dependent values before any memo write.
+fn initial_argument_key(first: &str, forwarded_arguments: usize) -> bool {
+    if first.is_empty() {
+        return forwarded_arguments != 0;
+    }
+    // A nonempty suffix cannot follow the one-digit index 0 and still
+    // denote a canonical numeric property. The smallest possible slot
+    // is therefore the decimal number formed by prefixing a 1.
+    let minimum = first.bytes().try_fold(1_usize, |number, digit| {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        number
+            .checked_mul(10)?
+            .checked_add(usize::from(digit - b'0'))
+    });
+    minimum.is_some_and(|minimum| minimum < forwarded_arguments)
+}
+
+/// The cache test is truthiness, not presence. Distinct falsey results
+/// never satisfy the hit branch; equal truthy values are interchangeable.
+/// An unproved result can participate only with the same encoded input.
+fn compatible_memo_results(left: &str, right: &str, values: &HashMap<String, Value>) -> bool {
+    if left == right {
+        return true;
+    }
+    match (values.get(left), values.get(right)) {
+        (Some(left), Some(right)) => {
+            (!left.truthy() && !right.truthy()) || identical_primitive_value(left, right)
+        }
+        _ => false,
+    }
+}
+
+/// A valid array index is a canonical decimal string. If two possible
+/// first elements have different nondecimal suffixes, they cannot produce
+/// equal cache keys for valid indices. Visit only overlapping suffix groups.
+fn cache_suffixes<'a>(
+    table: &'a [Value],
+    forwarded_arguments: usize,
+    rotating: bool,
+    budget: &WorkBudget,
+) -> Option<HashMap<&'a str, Vec<usize>>> {
+    let mut suffixes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let count = if rotating { table.len() } else { 1 };
+    for (rotation, value) in table.iter().take(count).enumerate() {
+        let Value::String(text) = value else {
+            return None;
+        };
+        budget
+            .consume(u64::try_from(text.len().saturating_add(1)).ok()?)
+            .ok()?;
+        if initial_argument_key(text, forwarded_arguments) {
+            return None;
+        }
+        let suffix = text.trim_start_matches(|character: char| character.is_ascii_digit());
+        suffixes.entry(suffix).or_default().push(rotation);
+    }
+    Some(suffixes)
+}
+
+fn cache_entries<'a>(
+    table: &'a [Value],
+    rotations: &[usize],
+    budget: &WorkBudget,
+    mut visit: impl FnMut(String, &'a str),
+) -> Option<()> {
+    for &rotation in rotations {
+        let Value::String(first) = table.get(rotation)? else {
+            return None;
+        };
+        for index in 0..table.len() {
+            let key = format!("{index}{first}");
+            budget
+                .consume(u64::try_from(key.len().saturating_add(1)).ok()?)
+                .ok()?;
+            let Value::String(encoded) = table.get((rotation + index) % table.len())? else {
+                return None;
+            };
+            visit(key, encoded);
+        }
+    }
+    Some(())
+}
+
+fn incompatible_cache_entries<'a>(
+    table: &'a [Value],
+    rotations: &[usize],
+    values: &HashMap<String, Value>,
+    budget: &WorkBudget,
+    conflicts: &mut HashSet<&'a str>,
+) -> Option<()> {
+    let mut keys: HashMap<String, (&str, bool)> = HashMap::new();
+    cache_entries(table, rotations, budget, |key, encoded| {
+        let (representative, conflict) = keys.entry(key).or_insert((encoded, false));
+        *conflict |= !compatible_memo_results(representative, encoded, values);
+    })?;
+    if keys.values().any(|(_, conflict)| *conflict) {
+        // Mark every member of an incompatible equivalence class, not just
+        // the first mismatching pair. Retaining a member could suppress a
+        // cache write that changes a different, unrewritten call.
+        cache_entries(table, rotations, budget, |key, encoded| {
+            if keys.get(&key).is_some_and(|(_, conflict)| *conflict) {
+                conflicts.insert(encoded);
+            }
+        })?;
+    }
+    Some(())
+}
+
+/// A valid index's key can also be the key of a later invalid index,
+/// for instance 1 + ".5x" and 1.5 + "x". The invalid index has no table
+/// entry, but a truthy cached value can make the lookup succeed.
+/// Only suffix-related first elements can collide. Enumerate their
+/// numeric prefix extensions instead of the full quadratic key orbit.
+fn invalid_index_collisions<'a>(
+    table: &'a [Value],
+    values: &HashMap<String, Value>,
+    budget: &WorkBudget,
+    conflicts: &mut HashSet<&'a str>,
+) -> Option<()> {
+    let firsts = table
+        .iter()
+        .map(|value| match value {
+            Value::String(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Option<HashSet<_>>>()?;
+    for (rotation, value) in table.iter().enumerate() {
+        let Value::String(first) = value else {
+            return None;
+        };
+        // Any canonical number beginning with a valid index's decimal
+        // spelling can extend it only with these ASCII characters.
+        for (end, _) in first
+            .bytes()
+            .take_while(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'+' | b'-'))
+            .enumerate()
+        {
+            let (prefix, suffix) = first.split_at(end + 1);
+            budget
+                .consume(u64::try_from(first.len().saturating_add(1)).ok()?)
+                .ok()?;
+            if !firsts.contains(suffix) {
+                continue;
+            }
+            for index in 0..table.len() {
+                let key = format!("{index}{prefix}");
+                budget
+                    .consume(u64::try_from(key.len().saturating_add(1)).ok()?)
+                    .ok()?;
+                if key.as_str().string_to_number().to_js_string() != key
+                    || crate::value_eval::canonical_array_index_key(&key).is_some_and(|number| {
+                        usize::try_from(number).is_ok_and(|number| number < table.len())
+                    })
+                {
+                    continue;
+                }
+                let Value::String(encoded) = table.get((rotation + index) % table.len())? else {
+                    return None;
+                };
+                if values.get(encoded).is_some_and(Value::truthy) {
+                    conflicts.insert(encoded);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 impl PrimitiveAccessor {
     pub(super) fn evaluate(
         &self,
         table: &[Value],
+        rotating: bool,
         budget: &WorkBudget,
     ) -> Option<HashMap<String, Value>> {
         let budget = &budget.child("primitive accessor table", BudgetLimits::work(64_000_000));
+        let suffixes = cache_suffixes(table, self.forwarded_arguments, rotating, budget)?;
         let mut values = HashMap::new();
-        let mut suffixes: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (rotation, value) in table.iter().enumerate() {
+        let mut attempted = HashSet::new();
+        for value in table {
             let Value::String(text) = value else {
                 return None;
             };
-            // Valid keys must not be arguments-object numeric own indices.
-            // A nondecimal suffix also partitions the possible key collisions:
-            // different suffixes cannot be equal after a decimal index prefix.
-            let suffix = text.trim_start_matches(|character: char| character.is_ascii_digit());
-            if suffix.is_empty() {
-                return None;
-            }
-            budget
-                .consume(u64::try_from(text.len().saturating_add(1)).ok()?)
-                .ok()?;
-            suffixes.entry(suffix).or_default().push(rotation);
-            if !values.contains_key(text) {
-                let decoded = self.helper.evaluate([Some(value)], budget)?;
-                values.insert(text.clone(), decoded);
-            }
-        }
-        // Only ambiguous suffix groups require pairwise rotation/index
-        // checks. Every colliding key must denote the same decoded primitive.
-        for rotations in suffixes.values().filter(|rotations| rotations.len() > 1) {
-            let mut keys: HashMap<String, &Value> = HashMap::new();
-            for &rotation in rotations {
-                let Value::String(first) = table.get(rotation)? else {
-                    return None;
-                };
-                for index in 0..table.len() {
-                    let key = format!("{index}{first}");
-                    budget
-                        .consume(u64::try_from(key.len().saturating_add(1)).ok()?)
-                        .ok()?;
-                    let Value::String(encoded) = table.get((rotation + index) % table.len())?
-                    else {
-                        return None;
-                    };
-                    let decoded = values.get(encoded)?;
-                    if let Some(previous) = keys.insert(key, decoded)
-                        && !identical_primitive_value(previous, decoded)
-                    {
-                        return None;
-                    }
+            if attempted.insert(text.as_str()) {
+                // A failed activation has no output certificate. It need
+                // not invalidate unrelated cache keys. The parent budget
+                // must still be live before publishing any partial table.
+                if let Some(decoded) = self.helper.evaluate([Some(value)], budget) {
+                    values.insert(text.clone(), decoded);
                 }
+                budget.checkpoint().ok()?;
             }
         }
-        Some(values)
+        let mut conflicts = HashSet::new();
+        for rotations in suffixes.values().filter(|rotations| rotations.len() > 1) {
+            incompatible_cache_entries(table, rotations, &values, budget, &mut conflicts)?;
+        }
+        if rotating {
+            invalid_index_collisions(table, &values, budget, &mut conflicts)?;
+        }
+        values.retain(|encoded, _| !conflicts.contains(encoded.as_str()));
+        (!values.is_empty()).then_some(values)
     }
 }
 
@@ -675,6 +828,222 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Node"]
+    fn node_confirms_partial_primitive_tables_preserve_unknown_and_conflicting_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            // Invalid UTF-8 cannot be evaluated; it does not share a
+            // cache key with the two normally completing inputs.
+            (
+                "function p(){var t=['%41','%FF','%42'];p=function(){return t;};return p();}",
+                "function(s){return decodeURIComponent(s);}",
+                "emit('first',d(16));try{d(17)}catch(e){emit('caught',e.name)}emit('last',d(18));",
+                2,
+            ),
+            // Numeric first elements are safe when even the smallest
+            // possible canonical key exceeds the forwarded argument count.
+            (
+                "function p(){var t=['1','2'];p=function(){return t;};return p();}",
+                "function(s){return s;}",
+                "emit('result',d(16),d(17));",
+                2,
+            ),
+            // Duplicate entries do not imply conflicting cache keys when
+            // the provider is never rotated.
+            (
+                "function p(){var t=['a','b','a','c'];p=function(){return t;};return p();}",
+                "function(s){return s;}",
+                "emit('result',d(16),d(17),d(18),d(19));",
+                4,
+            ),
+            // Distinct falsey results cannot trigger a memo cache hit.
+            (
+                "function p(){var t=['a','b','a','c'];p=function(){return t;};return p();}",
+                "function(s){return s==='a'?'ok':s==='b'?0:false;}",
+                "emit('result',d(16),d(17),d(18),d(19));",
+                4,
+            ),
+            // With a fixed suffix, an unproved entry cannot poison a
+            // different index even if some input values repeat.
+            (
+                "function p(){var t=['a','b','a','%FF'];p=function(){return t;};return p();}",
+                "function(s){return decodeURIComponent(s);}",
+                "emit('first',d(16));emit('second',d(17));emit('third',d(18));try{d(19)}catch(e){emit('caught',e.name)}",
+                3,
+            ),
+            // A decimal-prefix collision across two different suffixes
+            // is irrelevant when the provider never changes suffix.
+            (
+                "function p(){var t=['2a','b','a','c','d','e','f','g','h','i','j','k','l','m'];p=function(){return t;};return p();}",
+                "function(s){return s;}",
+                "emit('result',d(16),d(17),d(28));",
+                3,
+            ),
+        ];
+        let mut runtime = Vec::new();
+        for (provider, helper, suffix, expected) in cases {
+            let input = source(provider, WRAPPER, helper, suffix);
+            let result = recover_static_decoders(
+                &input,
+                8,
+                &WorkBudget::unlimited("partial primitive table"),
+            )?
+            .ok_or("recovery rejected")?;
+            assert_eq!(
+                result
+                    .transforms
+                    .get("string_array_decode")
+                    .copied()
+                    .unwrap_or_default(),
+                expected,
+                "{}",
+                result.source
+            );
+            runtime.push(serde_json::json!([
+                "partial cached accessor",
+                input,
+                result.source
+            ]));
+        }
+        crate::completion_runtime::verify_runtime_cases(&runtime)
+    }
+
+    #[test]
+    #[ignore = "requires Node"]
+    fn node_confirms_rotating_memo_keys_include_invalid_indices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let budget = WorkBudget::unlimited("rotating memo keys");
+        let rotation = ROTATE.replace("alias(16)", "d(17)");
+        let mut runtime = Vec::new();
+        for (table, invalid) in [
+            ("['.5x','x','22','11']", "17.5"),
+            ("['2x','x','22','11']", "28"),
+            ("['e+21x','x','22','11']", "1e21"),
+        ] {
+            let provider =
+                format!("function p(){{var t={table};p=function(){{return t;}};return p();}}");
+            let input = source(
+                &provider,
+                WRAPPER,
+                "function(s){return s;}",
+                &format!("{rotation}emit('result',d({invalid}),d(17));"),
+            );
+            let result = recover_static_decoders(&input, 8, &budget)?.ok_or("recovery rejected")?;
+            assert!(
+                !result
+                    .transforms
+                    .contains_key("remove_decoder_rotation_iife"),
+                "{}",
+                result.source
+            );
+            runtime.push(serde_json::json!([
+                "invalid memo index",
+                input,
+                result.source
+            ]));
+        }
+        let provider =
+            "function p(){var t=['a','b','a','22','c','22'];p=function(){return t;};return p();}";
+        let input = source(
+            provider,
+            WRAPPER,
+            "function(s){return s;}",
+            &format!("{rotation}emit('result',d(16),d(17));"),
+        );
+        let result = recover_static_decoders(&input, 8, &budget)?.ok_or("recovery rejected")?;
+        assert!(
+            !result
+                .transforms
+                .contains_key("remove_decoder_rotation_iife"),
+            "{}",
+            result.source
+        );
+        runtime.push(serde_json::json!([
+            "conflicting valid memo index",
+            input,
+            result.source
+        ]));
+        let provider = "function p(){var t=['22','%FF','%42'];p=function(){return t;};return p();}";
+        let input = source(
+            provider,
+            WRAPPER,
+            "function(s){return decodeURIComponent(s);}",
+            &format!(
+                "{ROTATE}emit('first',d(16));try{{d(17)}}catch(e){{emit('caught',e.name)}}emit('last',d(18));"
+            ),
+        );
+        let result = recover_static_decoders(&input, 8, &budget)?.ok_or("recovery rejected")?;
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1)
+        );
+        assert_eq!(result.transforms.get("string_array_decode"), Some(&2));
+        runtime.push(serde_json::json!([
+            "partial rotation",
+            input,
+            result.source
+        ]));
+        crate::completion_runtime::verify_runtime_cases(&runtime)
+    }
+
+    #[test]
+    #[ignore = "requires Node"]
+    fn node_confirms_large_primitive_entry_does_not_block_checksum_rotation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+        let long = "abc".repeat(1500);
+        let encoded = STANDARD_NO_PAD
+            .encode(&long)
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            })
+            .collect::<String>();
+        let provider = format!(
+            "function p(){{var t=[{encoded:?},'mJi'];p=function(){{return t;}};return p();}}"
+        );
+        let input = source(
+            &provider,
+            WRAPPER,
+            HELPER,
+            &format!("{ROTATE}emit('result',d(16),d(17));"),
+        );
+        let result =
+            recover_static_decoders(&input, 8, &WorkBudget::unlimited("large primitive entry"))?
+                .ok_or("recovery rejected")?;
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1)
+        );
+        assert_eq!(result.transforms.get("string_array_decode"), Some(&2));
+        assert!(result.source.contains(&long));
+        crate::completion_runtime::verify_runtime_cases(&[serde_json::json!([
+            "large primitive entry",
+            input,
+            result.source
+        ])])
+    }
+
+    #[test]
+    fn memo_keys_respect_all_forwarded_argument_slots() {
+        assert!(super::initial_argument_key("", 2));
+        assert!(!super::initial_argument_key("1", 2));
+        assert!(!super::initial_argument_key("1", 11));
+        assert!(super::initial_argument_key("1", 12));
+        assert!(!super::initial_argument_key("01", 101));
+        assert!(super::initial_argument_key("01", 102));
+        assert!(!super::initial_argument_key("a", usize::MAX));
+        assert!(!super::initial_argument_key(
+            "9999999999999999999999999999999999999",
+            usize::MAX
+        ));
+    }
+
+    #[test]
     fn primitive_cached_accessor_rejects_effects_escapes_and_cache_collisions()
     -> Result<(), Box<dyn std::error::Error>> {
         let helper = "function(s){return s;}";
@@ -702,13 +1071,7 @@ mod tests {
                 "String.prototype.charAt=function(){return 'x';};emit('result',d(16));",
             ),
             (
-                "function p(){var t=['1','2'];p=function(){return t;};return p();}",
-                WRAPPER,
-                helper,
-                suffix,
-            ),
-            (
-                "function p(){var t=['a','b','a','c'];p=function(){return t;};return p();}",
+                "function p(){var t=['','2'];p=function(){return t;};return p();}",
                 WRAPPER,
                 helper,
                 suffix,

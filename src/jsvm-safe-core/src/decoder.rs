@@ -2623,6 +2623,7 @@ fn detect_decoder_candidate(
     patterns: &DecoderPatterns,
     name_counts: &HashMap<String, usize>,
     providers: &ProviderIndex<'_>,
+    rotating_providers: &HashSet<SymbolId>,
     budget: &WorkBudget,
 ) -> Option<Decoder> {
     if !function.parameters_proven || function.params.is_empty() {
@@ -2643,7 +2644,11 @@ fn detect_decoder_candidate(
     if let Some(shape) = &function.primitive_decoder {
         let provider = providers.by_symbol.get(&shape.provider_symbol)?;
         let provider_info = provider.provider.as_ref()?;
-        let values = shape.evaluate(&provider_info.values, budget)?;
+        let values = shape.evaluate(
+            &provider_info.values,
+            rotating_providers.contains(&provider.symbol),
+            budget,
+        )?;
         return Some(Decoder {
             values: provider_info.values.clone().into(),
             proven_alias_reads: None,
@@ -3029,6 +3034,10 @@ fn detect_decoders(
     if providers.by_symbol.is_empty() {
         return Ok((HashMap::new(), Vec::new(), Vec::new()));
     }
+    let rotating_providers = rotations
+        .iter()
+        .map(|rotation| rotation.provider)
+        .collect::<HashSet<_>>();
     let mut decoders = functions
         .iter()
         .filter_map(|function| {
@@ -3062,6 +3071,7 @@ fn detect_decoders(
                 patterns,
                 &name_counts,
                 &providers,
+                &rotating_providers,
                 context.budget,
             )?;
             let provider = providers.by_symbol.get(&decoder.provider)?;
