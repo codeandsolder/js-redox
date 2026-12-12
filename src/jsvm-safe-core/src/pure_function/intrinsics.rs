@@ -78,8 +78,8 @@ impl Compiler<'_> {
     }
 }
 
-/// ToIntegerOrInfinity, with the NaN and signed-zero cases collapsed to 0.
-fn integer(number: f64) -> f64 {
+/// `ToIntegerOrInfinity`, with the NaN and signed-zero cases collapsed to 0.
+const fn integer(number: f64) -> f64 {
     if number.is_nan() { 0.0 } else { number.trunc() }
 }
 

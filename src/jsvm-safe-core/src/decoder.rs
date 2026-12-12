@@ -2944,9 +2944,9 @@ fn retain_unobservable_installations(
         // object's ToPrimitive could observe a partly installed wrapper.
         if intrinsic_writes
             || !context.facts.is_private(context.scoping, decoder.provider)
-            || !uses
+            || uses
                 .primitive_invocation_sites(function.symbol, &internal, context.budget)?
-                .is_some()
+                .is_none()
         {
             decoders.remove(&function.symbol);
         }

@@ -128,6 +128,24 @@ impl Cell {
 }
 
 impl PureExpr {
+    fn eval_intrinsic(
+        operation: Intrinsic,
+        receiver: Option<&Self>,
+        arguments: &[Self],
+        cells: &mut [Cell],
+        budget: &WorkBudget,
+    ) -> Option<Value> {
+        let receiver = match receiver {
+            Some(receiver) => Some(receiver.eval(cells, budget)?),
+            None => None,
+        };
+        let arguments = arguments
+            .iter()
+            .map(|argument| argument.eval(cells, budget))
+            .collect::<Option<Vec<_>>>()?;
+        operation.evaluate(receiver, &arguments, budget)
+    }
+
     fn eval(&self, cells: &mut [Cell], budget: &WorkBudget) -> Option<Value> {
         budget.consume(1).ok()?;
         match self {
@@ -206,17 +224,7 @@ impl PureExpr {
                 operation,
                 receiver,
                 arguments,
-            } => {
-                let receiver = match receiver {
-                    Some(receiver) => Some(receiver.eval(cells, budget)?),
-                    None => None,
-                };
-                let arguments = arguments
-                    .iter()
-                    .map(|argument| argument.eval(cells, budget))
-                    .collect::<Option<Vec<_>>>()?;
-                operation.evaluate(receiver, &arguments, budget)
-            }
+            } => Self::eval_intrinsic(*operation, receiver.as_deref(), arguments, cells, budget),
             Self::StringLength(receiver) => {
                 let Value::String(text) = receiver.eval(cells, budget)? else {
                     return None;
