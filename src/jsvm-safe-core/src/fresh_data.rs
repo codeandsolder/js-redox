@@ -11,6 +11,7 @@ use crate::value_eval::{
     ResultFacts, ResultTypes, Value, eval, eval_unary_value, identical_primitive_value,
     is_prototype_setter, logical_evaluates_right,
 };
+use foldhash::{HashMap as NumericMap, HashSet as NumericSet};
 use oxc_ast::ast::{
     BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
     ObjectMethodKind, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
@@ -205,13 +206,13 @@ enum Observation<T> {
 }
 
 struct ReachingObservations<T> {
-    values: HashMap<(u32, u32), Observation<T>>,
+    values: NumericMap<(u32, u32), Observation<T>>,
 }
 
 impl<T> Default for ReachingObservations<T> {
     fn default() -> Self {
         Self {
-            values: HashMap::new(),
+            values: NumericMap::default(),
         }
     }
 }
@@ -419,7 +420,7 @@ impl FreshDataReads {
 
     fn discard_unobserved(
         &mut self,
-        visited: &mut HashSet<(u32, u32)>,
+        visited: &mut NumericSet<(u32, u32)>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
         let count = self
@@ -461,13 +462,13 @@ struct Analyzer<'c, 'ast> {
     lexical_scopes: Vec<Option<scope_instances::ScopeTicket>>,
     strict_execution: Option<bool>,
     execution_owner: Option<ScopeId>,
-    opaque_binding_owners: HashMap<SymbolId, Option<ScopeId>>,
+    opaque_binding_owners: NumericMap<SymbolId, Option<ScopeId>>,
     opaque_region_writes:
-        HashMap<opaque_regions::RegionKey, std::rc::Rc<opaque_regions::RegionWrites>>,
+        NumericMap<opaque_regions::RegionKey, std::rc::Rc<opaque_regions::RegionWrites>>,
     activation_depth: usize,
     activation_fuel: usize,
     reads: FreshDataReads,
-    visited_lists: HashSet<(u32, u32)>,
+    visited_lists: NumericSet<(u32, u32)>,
     budget: &'c WorkBudget,
     failure: Option<BudgetExceeded>,
     next_identity: AllocationId,
@@ -499,12 +500,12 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             lexical_scopes: Vec::new(),
             strict_execution: None,
             execution_owner: None,
-            opaque_binding_owners: HashMap::new(),
-            opaque_region_writes: HashMap::new(),
+            opaque_binding_owners: NumericMap::default(),
+            opaque_region_writes: NumericMap::default(),
             activation_depth: 0,
             activation_fuel: 0,
             reads: FreshDataReads::default(),
-            visited_lists: HashSet::new(),
+            visited_lists: NumericSet::default(),
             budget,
             failure: None,
             next_identity: 0,

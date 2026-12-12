@@ -4,9 +4,10 @@
 //! just the static scope IDs. In particular, each iteration of a lexical
 //! for loop can have distinct cells with the same semantic symbol IDs.
 use super::cells::InstanceId;
+use foldhash::HashMap;
 use oxc_semantic::Scoping;
 use oxc_syntax::scope::ScopeId;
-use std::{collections::HashMap, rc::Rc};
+use std::rc::Rc;
 use work_budget::{BudgetExceeded, WorkBudget};
 
 /// Oxc uses one static function scope for both parameter and body

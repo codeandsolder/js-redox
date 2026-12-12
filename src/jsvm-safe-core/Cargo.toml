@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+foldhash.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_ast_visit.workspace = true

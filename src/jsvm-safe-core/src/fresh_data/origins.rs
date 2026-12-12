@@ -114,7 +114,11 @@ impl Node {
                 ) => {
                     let left = Self::union(al, bl, budget)?;
                     let right = Self::union(ar, br, budget)?;
-                    Ok(Self::replace_children(a, al, ar, left, right))
+                    if Rc::ptr_eq(bl, &left) && Rc::ptr_eq(br, &right) {
+                        Ok(Rc::clone(b))
+                    } else {
+                        Ok(Self::replace_children(a, al, ar, left, right))
+                    }
                 }
             };
         }

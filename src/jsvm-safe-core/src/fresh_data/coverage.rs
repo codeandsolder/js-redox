@@ -4,8 +4,8 @@
 //! An opaque operation may clear the heap while a saved primitive still
 //! allows the enclosing loop to reach its normal exit.
 
+use foldhash::HashSet;
 use oxc_span::Span;
-use std::collections::HashSet;
 use work_budget::{BudgetExceeded, WorkBudget};
 
 #[derive(Default)]

@@ -4,6 +4,7 @@ use super::{
     Analyzer, Environment, Evaluation, Fact, Value, arguments::ArgumentsSpec, cells::CellId,
     scope_instances::ClosureOrigin,
 };
+use foldhash::{HashMap, HashMapExt as _};
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, CallExpression, Expression, FormalParameters,
     Function, FunctionBody, FunctionType, Program, ThisExpression,
@@ -15,7 +16,7 @@ use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolId,
 };
-use std::{collections::HashMap, rc::Rc};
+use std::rc::Rc;
 use work_budget::{BudgetExceeded, WorkBudget};
 
 const MAX_ACTIVATIONS: usize = 256;

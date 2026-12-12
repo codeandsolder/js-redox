@@ -951,6 +951,7 @@ name = "jsvm-safe-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "foldhash",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
