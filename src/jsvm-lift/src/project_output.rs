@@ -141,6 +141,7 @@ fn ensure_new_destination(destination: &Path) -> Result<()> {
 
 /// Construct a new directory in a private sibling stage and publish it only
 /// after the builder succeeds. Inputs and the destination must be disjoint.
+///
 /// Linux/Android and Apple use an exclusive no-replace rename.
 ///
 /// # Errors
