@@ -134,3 +134,92 @@ pub(crate) fn enclosing_function_span(
     use oxc_span::GetSpan;
     enclosing_function_node(semantic.nodes(), id).map(|id| semantic.nodes().kind(id).span())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsvm_safe_core::ast_utils::last_sequence_expression;
+    use oxc_allocator::Allocator;
+    use oxc_ast::{AstKind, ast::Statement};
+    use oxc_semantic::SemanticBuilder;
+    use oxc_span::SourceType;
+    use rolldown_redox::ecmascript::parse_program;
+
+    #[test]
+    fn lexical_projections_preserve_expression_boundaries() {
+        let allocator = Allocator::default();
+        let parsed = parse_program(
+            &allocator,
+            "let x = 1; x; ((x)); (0, (x));",
+            SourceType::cjs(),
+        );
+        assert!(parsed.is_clean());
+        let built = SemanticBuilder::new().build(&parsed.program);
+        assert!(built.diagnostics.is_empty());
+        let scoping = built.semantic.scoping();
+        let expressions: Vec<_> = parsed
+            .program
+            .body
+            .iter()
+            .filter_map(|statement| {
+                if let Statement::ExpressionStatement(statement) = statement {
+                    Some(&statement.expression)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(expressions.len(), 3);
+        let symbol = direct_expression_symbol(scoping, expressions[0]);
+        assert!(symbol.is_some());
+        assert_eq!(direct_expression_symbol(scoping, expressions[1]), None);
+        assert_eq!(
+            parenthesized_expression_symbol(scoping, expressions[1]),
+            symbol
+        );
+        assert_eq!(
+            parenthesized_expression_symbol(scoping, expressions[2]),
+            None
+        );
+        assert_eq!(
+            direct_expression_symbol(scoping, last_sequence_expression(expressions[2])),
+            symbol
+        );
+    }
+
+    #[test]
+    fn parameter_projections_enforce_distinct_binding_policies() {
+        let allocator = Allocator::default();
+        let parsed = parse_program(
+            &allocator,
+            "function plain(a,b){} function defaults(a=1){} function rest(a,...r){} function destructured({a}){}",
+            SourceType::cjs(),
+        );
+        assert!(parsed.is_clean());
+        let built = SemanticBuilder::new().build(&parsed.program);
+        assert!(built.diagnostics.is_empty());
+        let mut count = 0;
+        for node in built.semantic.nodes().iter() {
+            if let AstKind::Function(function) = node.kind() {
+                let Some(id) = &function.id else { continue };
+                let expected = match id.name.as_str() {
+                    "plain" => [Some(2), Some(2), Some(2)],
+                    "defaults" => [Some(1), Some(1), None],
+                    "rest" => [Some(1), None, None],
+                    "destructured" => [None, None, None],
+                    _ => continue,
+                };
+                assert_eq!(
+                    [
+                        positional_parameter_symbols(function).map(|v| v.len()),
+                        fixed_parameter_symbols(function).map(|v| v.len()),
+                        simple_parameter_symbols(function).map(|v| v.len()),
+                    ],
+                    expected
+                );
+                count += 1;
+            }
+        }
+        assert_eq!(count, 4);
+    }
+}

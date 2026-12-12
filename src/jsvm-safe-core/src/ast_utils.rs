@@ -26,3 +26,20 @@ pub fn clipped_source_text(source: &str, span: oxc_span::Span) -> &str {
     };
     source.get(start..end.min(source.len())).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxc_span::Span;
+
+    #[test]
+    fn preview_slice_respects_utf8_boundaries_and_available_source() {
+        let text = "x💡é";
+        assert_eq!(clipped_source_text(text, Span::new(1, 5)), "💡");
+        assert_eq!(clipped_source_text(text, Span::new(5, 100)), "é");
+        assert_eq!(clipped_source_text(text, Span::new(2, 5)), "");
+        assert_eq!(clipped_source_text(text, Span::new(5, 6)), "");
+        assert_eq!(clipped_source_text(text, Span::new(8, 100)), "");
+        assert_eq!(clipped_source_text(text, Span::new(5, 1)), "");
+    }
+}
