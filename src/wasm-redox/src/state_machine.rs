@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use std::collections::BTreeSet;
 
+mod alignment;
 mod analysis;
 mod copied_input;
 mod helper_recognition;
