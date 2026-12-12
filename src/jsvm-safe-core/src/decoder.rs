@@ -2536,8 +2536,7 @@ fn decoder_transform(body: &str, keyed_decode_call: bool) -> Option<DecoderTrans
             let argument = &captures[2];
             argument.contains('%')
                 && regex::Regex::new(&format!(r"\b{}\s*\.\s*length\b", regex::escape(key)))
-                    .ok()
-                    .is_some_and(|length| length.is_match(argument))
+                    .is_ok_and(|length| length.is_match(argument))
         })
     });
     if keyed_decode_call && rc4_key_shape && body.contains("0x100") && char_code_at_count >= 2 {
@@ -2558,6 +2557,25 @@ fn decoder_transform(body: &str, keyed_decode_call: bool) -> Option<DecoderTrans
         return None;
     }
     Some(DecoderTransform::LowerAlphabetBase64Uri)
+}
+
+fn has_keyed_decode_call(body: &str, function_name: &str, param: &str, value_var: &str) -> bool {
+    let nested_key_param = regex::Regex::new(&format!(
+        r"\b{}\s*=\s*function\s*\(\s*{}\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\b",
+        regex::escape(function_name),
+        regex::escape(param),
+    ))
+    .ok()
+    .and_then(|pattern| pattern.captures(body))
+    .map(|captures| captures[1].to_string());
+    nested_key_param.is_some_and(|key| {
+        regex::Regex::new(&format!(
+            r"\(\s*{}\s*,\s*{}\s*\)",
+            regex::escape(value_var),
+            regex::escape(&key),
+        ))
+        .is_ok_and(|pattern| pattern.is_match(body))
+    })
 }
 
 fn detect_decoder_candidate(
@@ -2651,24 +2669,7 @@ fn detect_decoder_candidate(
         return None;
     }
 
-    let nested_key_param = regex::Regex::new(&format!(
-        r"\b{}\s*=\s*function\s*\(\s*{}\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)\b",
-        regex::escape(&function.name),
-        regex::escape(&param),
-    ))
-    .ok()
-    .and_then(|pattern| pattern.captures(body))
-    .map(|captures| captures[1].to_string());
-    let keyed_decode_call = nested_key_param.is_some_and(|key| {
-        regex::Regex::new(&format!(
-            r"\(\s*{}\s*,\s*{}\s*\)",
-            regex::escape(&value_var),
-            regex::escape(&key),
-        ))
-        .ok()
-        .is_some_and(|pattern| pattern.is_match(body))
-    });
-
+    let keyed_decode_call = has_keyed_decode_call(body, &function.name, &param, &value_var);
     let transform = decoder_transform(body, keyed_decode_call)?;
     // Plain accessors are accepted only by the structural proof above.
     if matches!(transform, DecoderTransform::Plain) {
