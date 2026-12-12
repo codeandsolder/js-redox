@@ -711,7 +711,7 @@ fn run_source_tree(mut args: SourceTreeArgs) -> Result<()> {
     let input = args.input.clone();
     let input_paths = observed_tree_inputs(&input, &observed);
     let (destination, mut result) = stage_new_tree(&output, &input_paths, |tree| {
-        args.output = tree.to_owned();
+        tree.clone_into(&mut args.output);
         build_source_tree(&args, &observed)
     })?;
     result["output"] = json!(destination.display().to_string());
