@@ -342,6 +342,35 @@ impl WorkBudget {
         Ok(())
     }
 
+    /// Mark progress without charging deterministic work.
+    ///
+    /// Normally equivalent to a checkpoint. An explicitly amortized view
+    /// counts this as one polling tick while retaining immediate cancellation.
+    ///
+    /// # Errors
+    /// Returns an observed cancellation or exhausted budget.
+    pub fn poll(&self) -> Result<(), BudgetExceeded> {
+        self.poll_charge(1)
+    }
+
+    fn poll_charge(&self, units: u64) -> Result<(), BudgetExceeded> {
+        if let Some(progress) = &self.charge_progress {
+            let ticks = units.clamp(1, CHARGE_POLL_QUANTUM);
+            let previous = progress.fetch_add(ticks, Ordering::Relaxed);
+            // The power-of-two quantum also divides the wrapping
+            // atomic counter's range, so rollover preserves the bound.
+            if (previous & (CHARGE_POLL_QUANTUM - 1)) + ticks < CHARGE_POLL_QUANTUM
+                && self
+                    .states
+                    .iter()
+                    .all(|state| state.status.load(Ordering::Acquire) == ACTIVE)
+            {
+                return Ok(());
+            }
+        }
+        self.checkpoint()
+    }
+
     /// Charge deterministic work against every bounded scope in the hierarchy.
     ///
     /// The charge is transactional across parent/child scopes: if any scope is
@@ -356,21 +385,7 @@ impl WorkBudget {
         // No shared counter can change, so the transactional debit lock
         // is unnecessary. Cancellation remains visible via atomic status.
         if !self.has_work_limit {
-            if let Some(progress) = &self.charge_progress {
-                let ticks = units.clamp(1, CHARGE_POLL_QUANTUM);
-                let previous = progress.fetch_add(ticks, Ordering::Relaxed);
-                // The power-of-two quantum also divides the wrapping
-                // atomic counter's range, so rollover preserves the bound.
-                if (previous & (CHARGE_POLL_QUANTUM - 1)) + ticks < CHARGE_POLL_QUANTUM
-                    && self
-                        .states
-                        .iter()
-                        .all(|state| state.status.load(Ordering::Acquire) == ACTIVE)
-                {
-                    return Ok(());
-                }
-            }
-            return self.checkpoint();
+            return self.poll_charge(units);
         }
         let _guard = self
             .charge_lock
@@ -595,7 +610,7 @@ mod tests {
         root.cancel();
         assert!(matches!(clone.consume(0), Err(ref error)
             if error.kind() == BudgetExceededKind::Cancelled && error.is_inherited()));
-        assert!(matches!(view.consume(1), Err(ref error)
+        assert!(matches!(view.poll(), Err(ref error)
             if error.kind() == BudgetExceededKind::Cancelled && error.is_inherited()));
         assert!(clone.checkpoint().is_err());
         assert!(clone.amortized_charges().is_err());
@@ -625,6 +640,7 @@ mod tests {
             .child("phase", BudgetLimits::work(2))
             .amortized_charges()?;
         phase.consume(2)?;
+        phase.poll()?;
         assert!(matches!(phase.consume(1), Err(ref error)
             if error.kind() == BudgetExceededKind::Work && error.is_local()));
         assert_eq!(root.remaining_work(), Some(3));

@@ -589,7 +589,7 @@ impl Analyzer<'_, '_> {
         if self.failure.is_some() {
             return false;
         }
-        if let Err(failure) = self.budget.consume(0) {
+        if let Err(failure) = self.budget.poll() {
             self.failure = Some(failure);
             false
         } else {
