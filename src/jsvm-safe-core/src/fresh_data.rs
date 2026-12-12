@@ -5718,6 +5718,44 @@ mod tests {
     }
 
     #[test]
+    fn speculative_loop_observations_do_not_multiply_recursive_call_work()
+    -> Result<(), BudgetExceeded> {
+        // Both unknown loops may enter their bodies, and each recursive
+        // call can reach both loops again. A bounded analysis must not
+        // refund recursive work when an invariant observation rolls back.
+        for source in [
+            "function outer(n){function f(n){for(;n;){f(n);break;}for(;n;){f(n);break;}return [7];}let a=f(n);return a[0];}",
+            "function outer(n){function f(n){for(let i=0;i<n;i++){f(n-1);}for(let i=0;i<n;i++){f(n-1);}return [7];}let a=f(n);return a[0];}",
+            "function outer(n){function f(n){while(n){f(n-1);break;}while(n){f(n-1);break;}return [7];}let a=f(n);return a[0];}",
+        ] {
+            let budget = WorkBudget::new(
+                "recursive-invariant-observation",
+                work_budget::BudgetLimits::work(2_000_000),
+            );
+            let analysis = with_budgeted_analyzer(source, &budget, |program, mut analyzer| {
+                analyzer.visit_program(program);
+                analyzer.failure.map_or(Ok(analyzer.reads), Err)
+            })?;
+            let start = source.find("a[0]").unwrap_or_default();
+            let span = Span::new(
+                u32::try_from(start).unwrap_or_default(),
+                u32::try_from(start + 4).unwrap_or_default(),
+            );
+            // On every normal exit the function returns a new [7].
+            // If opaque recursion prevents proving a normal exit, the
+            // analysis may leave the read untouched, but never invent a
+            // different exact reaching value.
+            assert!(
+                analysis
+                    .get(span)
+                    .is_none_or(|value| matches!(value, Value::Number(7.0))),
+                "{source}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn return_paths_preserve_disjoint_allocation_graphs() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
             (
