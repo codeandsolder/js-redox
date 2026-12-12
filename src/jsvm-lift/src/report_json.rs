@@ -64,6 +64,6 @@ mod tests {
         assert_eq!(nonempty_text(record.get("empty")), None);
         assert_eq!(string_field(&record, "empty"), Some(""));
         assert_eq!(array_field(&record, "list"), &[json!(1), json!(2)]);
-        assert_eq!(array_field(&record, "wrong"), &[]);
+        assert_eq!(array_field(&record, "wrong"), &[] as &[Value]);
     }
 }
