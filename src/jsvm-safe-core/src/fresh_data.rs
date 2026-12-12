@@ -518,6 +518,7 @@ struct Analyzer<'c, 'ast> {
     execution_owner: Option<ScopeId>,
     opaque_binding_owners: Vec<Memo<Option<ScopeId>>>,
     lexical_references: Vec<Cell<Memo<Option<SymbolId>>>>,
+    initialized_references: Vec<Cell<Option<bool>>>,
     cell_layouts: Vec<Cell<Option<CellLayout>>>,
     opaque_region_writes:
         NumericMap<opaque_regions::RegionKey, std::rc::Rc<opaque_regions::RegionWrites>>,
@@ -557,7 +558,7 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             budget,
             scopes
                 .saturating_add(symbols.saturating_mul(2))
-                .saturating_add(references),
+                .saturating_add(references.saturating_mul(2)),
         )?;
         Ok(Self {
             scoping,
@@ -570,6 +571,7 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             execution_owner: None,
             opaque_binding_owners: vec![Memo::Uncomputed; symbols],
             lexical_references: vec![Cell::new(Memo::Uncomputed); references],
+            initialized_references: vec![Cell::new(None); references],
             cell_layouts: vec![Cell::new(None); symbols],
             opaque_region_writes: NumericMap::default(),
             activation_depth: 0,
@@ -711,11 +713,6 @@ impl Analyzer<'_, '_> {
         let (Some(symbol), Some(execution)) = (cell.symbol_id(), self.execution_owner) else {
             return Ok(false);
         };
-        // A lexical symbol can have multiple live cells, including suspended
-        // or recursively entered activations and prior loop iterations.
-        if self.cell_id(symbol) != Some(cell) {
-            return Ok(false);
-        }
         let owner = if let Memo::Known(cached) = self.opaque_binding_owners[symbol.index()] {
             cached
         } else {
@@ -739,7 +736,10 @@ impl Analyzer<'_, '_> {
             self.opaque_binding_owners[symbol.index()] = Memo::Known(owner);
             owner
         };
-        Ok(owner == Some(execution))
+        // Reject unrelated lexical owners before resolving a dynamic
+        // instance. The owner proof is immutable, whereas the cell identity
+        // must still match the active recursive/iteration environment.
+        Ok(owner == Some(execution) && self.cell_id(symbol) == Some(cell))
     }
 
     fn lexical_reference(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolId> {
@@ -828,16 +828,28 @@ impl Analyzer<'_, '_> {
         Evaluation { fact: None, inert }
     }
 
+    /// Initialization proof from the immutable semantic snapshot, not
+    /// from a reaching heap. Only the exact resolved reference is cached;
+    /// each execution still checks its current dynamic cell independently.
     fn initialized(&self, symbol: SymbolId, identifier: &IdentifierReference<'_>) -> bool {
         let Some(reference) = identifier.reference_id.get() else {
             return false;
         };
-        let scope = self.scoping.get_reference(reference).scope_id();
-        self.bindings
-            .proves_value_initialized(self.scoping, symbol, scope, identifier.span)
-            || self
-                .bindings
-                .proves_initialized(self.scoping, symbol, scope, identifier.span)
+        let info = self.scoping.get_reference(reference);
+        debug_assert_eq!(info.symbol_id(), Some(symbol));
+        let cache = &self.initialized_references[reference.index()];
+        if let Some(initialized) = cache.get() {
+            return initialized;
+        }
+        let scope = info.scope_id();
+        let initialized =
+            self.bindings
+                .proves_value_initialized(self.scoping, symbol, scope, identifier.span)
+                || self
+                    .bindings
+                    .proves_initialized(self.scoping, symbol, scope, identifier.span);
+        cache.set(Some(initialized));
+        initialized
     }
 
     const fn fresh_identity(&mut self) -> usize {
