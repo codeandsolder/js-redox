@@ -5644,6 +5644,77 @@ fn callable_forwarding_tracks_invocation_and_every_stored_identity()
 }
 
 #[test]
+#[ignore = "requires Node"]
+fn node_confirms_forwarded_decoder_callees_preserve_evaluation_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let prefix = "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i){const t=p();return(d=function(x){return t[x-=16]})(i)}function q(){var t=['c','d'];q=function(){return t;};return q();}function e(i){const t=q();return(e=function(x){return t[x-=16]})(i)}function choose(v){emit('choose',v);return v;}";
+    let mut cases = Vec::new();
+    for suffix in [
+        "let a;emit('result',(a=d)(16),a(17));",
+        "let a,b;emit('result',(a=b=d)(16),a(17),b(16));",
+        "let a;emit('result',(emit('callee',0),a=d)((emit('arg',1),16)),a(17));",
+        "emit('result',(choose(true)?d:e)(16),(choose(false)?d:e)(17));",
+        "let a;emit('result',(a=(choose(false)?d:e))(16),a(17));",
+        "let a,b;emit('result',(a=b=(choose(true)?d:e))(16),a(17),b(16));",
+        "emit('result',(d||e)(16),(d&&e)(17),(d??e)(16));",
+        "emit('result',(false||d)(16),((emit('before',0),null)??e)(17));",
+        "emit('result',(choose(true)?(emit('left',1),d):(emit('right',2),e))((emit('arg',0),16)));",
+        "emit('result',(choose(false)?d:e)(choose(true)?(emit('arg',1),16):17));",
+    ] {
+        let source = format!("(function(){{{prefix}{suffix}}})();");
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .is_some_and(|count| *count > 0),
+            "{}",
+            result.source
+        );
+        cases.push(serde_json::json!([
+            "forwarded decoder callee",
+            source,
+            result.source
+        ]));
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
+fn direct_table_callees_share_forwarded_value_and_argument_proofs() {
+    for (source, count) in [
+        (
+            "function f(){const t=['YQ==','Yg=='];function d(i){return atob(t[i])}let a;emit('result',(a=d)(0),a(1))}f();",
+            1,
+        ),
+        (
+            "function f(){const t=['YQ==','Yg=='];function d(i){return atob(t[i])}emit('result',(side(),d)((side(),1)))}f();",
+            1,
+        ),
+        (
+            "function f(){const t=['YQ=='];const u=['Yg=='];function d(i){return atob(t[i])}function e(i){return atob(u[i])}emit('result',(flag?d:e)(0))}f();",
+            1,
+        ),
+        (
+            "function f(){let a;emit('result',(a=d)(0));const t=['YQ=='];function d(i){return atob(t[i])}}f();",
+            0,
+        ),
+    ] {
+        let result = recover_static_decoders(source, 8).unwrap_or_else(|| unreachable!("{source}"));
+        assert_eq!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .copied()
+                .unwrap_or_default(),
+            count,
+            "{}",
+            result.source
+        );
+    }
+}
+
+#[test]
 fn decoder_only_recovery_proves_inline_self_rewriting_plain_decoder() {
     let source = r#"
 function provider() {

@@ -288,32 +288,6 @@ impl<'c> CallableUses<'c> {
     }
 }
 
-/// Number conversion of these results cannot reenter user code. The
-/// conditional test and sequence prefixes may be effectful, but execute
-/// before the invocation, not inside the decoder's index adjustment.
-fn primitive_on_completion(expression: &Expression<'_>) -> bool {
-    if crate::value_eval::eval(expression).is_some() {
-        return true;
-    }
-    match expression.without_parentheses() {
-        Expression::ConditionalExpression(branch) => {
-            primitive_on_completion(&branch.consequent)
-                && primitive_on_completion(&branch.alternate)
-        }
-        Expression::SequenceExpression(sequence) => sequence
-            .expressions
-            .last()
-            .is_some_and(primitive_on_completion),
-        Expression::LogicalExpression(logical) => {
-            primitive_on_completion(&logical.left) && primitive_on_completion(&logical.right)
-        }
-        Expression::UnaryExpression(unary) => {
-            matches!(unary.operator.as_str(), "!" | "typeof" | "void" | "+")
-        }
-        _ => false,
-    }
-}
-
 impl<'a> Visit<'a> for CallableUses<'_> {
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         if function.r#type == FunctionType::FunctionDeclaration
@@ -333,9 +307,9 @@ impl<'a> Visit<'a> for CallableUses<'_> {
         let primitive = self.track_primitive_calls
             && !call.arguments.iter().any(oxc_ast::ast::Argument::is_spread)
             && call.arguments.first().is_none_or(|argument| {
-                argument
-                    .as_expression()
-                    .is_some_and(primitive_on_completion)
+                argument.as_expression().is_some_and(|expression| {
+                    crate::effectful_constant::evaluate(expression).is_primitive()
+                })
             });
         self.forwarded(&call.callee, Some(primitive), &mut Vec::new());
         walk::walk_call_expression(self, call);

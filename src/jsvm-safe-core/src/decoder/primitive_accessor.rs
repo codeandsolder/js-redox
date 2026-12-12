@@ -1,6 +1,8 @@
 //! Prove a self-installing table accessor with a primitive helper and a
 //! private arguments-object memo table. The helper is compiled and evaluated
 //! on the exact table domain; no source text or algorithm name is evidence.
+mod cache_flow;
+
 use super::{
     adjusted_index_offset, assignment_identifier, local_initializer, replacement_decoder_parts,
     rotation_proof::simple_parameters, table_index, unparenthesized,
@@ -8,7 +10,10 @@ use super::{
 use crate::{
     BindingFacts,
     pure_function::PureFunction,
-    value_eval::{Value, eval, exact_computed_property_key, identical_primitive_value, known_bool},
+    value_eval::{
+        Value, eval, exact_computed_property_key, exact_member_expression,
+        identical_primitive_value, known_bool,
+    },
 };
 use oxc_ast::ast::{AssignmentTarget, Expression, Function, Statement, VariableDeclarationKind};
 use oxc_ecmascript::StringToNumber;
@@ -69,16 +74,7 @@ impl Bindings<'_> {
     }
 
     fn member_key(self, expression: &Expression<'_>, receiver: SymbolId) -> Option<String> {
-        let (object, key) = match unparenthesized(expression) {
-            Expression::StaticMemberExpression(member) if !member.optional => {
-                (&member.object, member.property.name.to_string())
-            }
-            Expression::ComputedMemberExpression(member) if !member.optional => (
-                &member.object,
-                exact_computed_property_key(&member.expression, eval)?,
-            ),
-            _ => return None,
-        };
+        let (object, key) = exact_member_expression(expression)?;
         (self.symbol(object) == Some(receiver)).then_some(key)
     }
 
@@ -94,45 +90,6 @@ impl Bindings<'_> {
             _ => return None,
         };
         (self.symbol(object) == Some(receiver)).then_some(key)
-    }
-
-    fn assigned_value<'a>(
-        self,
-        expression: &'a Expression<'a>,
-        target: SymbolId,
-    ) -> Option<&'a Expression<'a>> {
-        let (identifier, value) = assignment_identifier(expression)?;
-        (!self.scoping.symbol_flags(target).is_const_variable()
-            && self
-                .facts
-                .fixed_assignment_reference(self.scoping, identifier.reference_id.get()?)
-                == Some(target))
-        .then_some(value)
-    }
-
-    fn indexed(self, expression: &Expression<'_>, receiver: SymbolId, index: SymbolId) -> bool {
-        table_index(expression, receiver, self.scoping, self.facts)
-            .is_some_and(|key| self.symbol(key) == Some(index))
-    }
-
-    fn cache_write(
-        self,
-        expression: &Expression<'_>,
-        receiver: SymbolId,
-        index: SymbolId,
-        value: SymbolId,
-    ) -> bool {
-        let Expression::AssignmentExpression(assignment) = unparenthesized(expression) else {
-            return false;
-        };
-        let AssignmentTarget::ComputedMemberExpression(member) = &assignment.left else {
-            return false;
-        };
-        assignment.operator.as_str() == "="
-            && !member.optional
-            && self.symbol(&member.object) == Some(receiver)
-            && self.symbol(&member.expression) == Some(index)
-            && self.symbol(&assignment.right) == Some(value)
     }
 }
 
@@ -279,140 +236,6 @@ fn installation(
     })
 }
 
-struct CacheRoles {
-    first: SymbolId,
-    key: SymbolId,
-    cached: SymbolId,
-}
-
-/// Collect exactly three ordinary declarators in evaluation order,
-/// regardless of how they are grouped into source statements.
-fn cache_roles(
-    statements: &[Statement<'_>],
-    table: SymbolId,
-    index: SymbolId,
-    cache: SymbolId,
-    scope: ScopeId,
-    bindings: Bindings<'_>,
-) -> Option<CacheRoles> {
-    let mut declarations = Vec::new();
-    for statement in statements {
-        let Statement::VariableDeclaration(declaration) = statement else {
-            return None;
-        };
-        if !super::rotation_proof::ordinary_declaration(declaration) {
-            return None;
-        }
-        for declarator in &declaration.declarations {
-            let symbol = declarator.id.get_binding_identifier()?.symbol_id.get()?;
-            if bindings.scoping.symbol_scope_id(symbol) != scope
-                || !bindings
-                    .facts
-                    .binding_has_stable_value(bindings.scoping, symbol)
-                || bindings
-                    .facts
-                    .implicit_arguments_symbol(bindings.scoping, symbol)
-                || (declaration.kind == VariableDeclarationKind::Var
-                    && bindings
-                        .facts
-                        .var_initializer_target(bindings.scoping, declarator)
-                        != Some(symbol))
-            {
-                return None;
-            }
-            declarations.push((symbol, declarator.init.as_ref()?));
-        }
-    }
-    let [
-        (first, first_value),
-        (key, key_value),
-        (cached, cached_value),
-    ] = declarations.as_slice()
-    else {
-        return None;
-    };
-    let zero = table_index(first_value, table, bindings.scoping, bindings.facts)?;
-    if crate::expression_integer(zero) != Some(0) {
-        return None;
-    }
-    let Expression::BinaryExpression(sum) = unparenthesized(key_value) else {
-        return None;
-    };
-    if sum.operator.as_str() != "+"
-        || bindings.symbol(&sum.left) != Some(index)
-        || bindings.symbol(&sum.right) != Some(*first)
-        || !bindings.indexed(cached_value, cache, *key)
-    {
-        return None;
-    }
-    Some(CacheRoles {
-        first: *first,
-        key: *key,
-        cached: *cached,
-    })
-}
-
-fn decoded_assignment(
-    expression: &Expression<'_>,
-    decoder: SymbolId,
-    method: &str,
-    value: SymbolId,
-    bindings: Bindings<'_>,
-) -> Option<()> {
-    let assigned = bindings.assigned_value(expression, value)?;
-    let Expression::CallExpression(call) = unparenthesized(assigned) else {
-        return None;
-    };
-    let [argument] = call.arguments.as_slice() else {
-        return None;
-    };
-    (!call.optional
-        && bindings.member_key(&call.callee, decoder).as_deref() == Some(method)
-        && bindings.symbol(argument.as_expression()?) == Some(value))
-    .then_some(())
-}
-
-fn cache_return(
-    expression: &Expression<'_>,
-    decoder: SymbolId,
-    installation: &Installation,
-    roles: &CacheRoles,
-    value: SymbolId,
-    bindings: Bindings<'_>,
-) -> Option<()> {
-    let Expression::SequenceExpression(sequence) = unparenthesized(expression) else {
-        return None;
-    };
-    let [choose, result] = sequence.expressions.as_slice() else {
-        return None;
-    };
-    if bindings.symbol(result) != Some(value) {
-        return None;
-    }
-    let Expression::ConditionalExpression(branch) = unparenthesized(choose) else {
-        return None;
-    };
-    let (miss, hit) = if let Expression::UnaryExpression(test) = unparenthesized(&branch.test) {
-        if test.operator.as_str() != "!" || bindings.symbol(&test.argument) != Some(roles.cached) {
-            return None;
-        }
-        (&branch.consequent, &branch.alternate)
-    } else if bindings.symbol(&branch.test) == Some(roles.cached) {
-        (&branch.alternate, &branch.consequent)
-    } else {
-        return None;
-    };
-    let mut effects = Vec::new();
-    flatten_expression(miss, &mut effects);
-    let [decode, store] = effects.as_slice() else {
-        return None;
-    };
-    decoded_assignment(decode, decoder, &installation.method, value, bindings)?;
-    (bindings.cache_write(store, installation.cache, roles.key, value)
-        && bindings.symbol(bindings.assigned_value(hit, value)?) == Some(roles.cached))
-    .then_some(())
-}
-
 pub(super) fn prove(
     function: &Function<'_>,
     scoping: &Scoping,
@@ -424,61 +247,42 @@ pub(super) fn prove(
     let index = *parts.inner_parameters.first()?;
     let scope = parts.replacement.scope_id.get()?;
     let bindings = Bindings { scoping, facts };
-    let [
-        Statement::ExpressionStatement(adjustment),
-        declaration,
-        Statement::IfStatement(guard),
-        rest @ ..,
-        Statement::ReturnStatement(returned),
-    ] = parts.replacement.body.as_ref()?.statements.as_slice()
-    else {
-        return None;
+    let statements = parts.replacement.body.as_ref()?.statements.as_slice();
+    let (adjustment, declaration, guard, rest) = match statements {
+        [
+            Statement::ExpressionStatement(adjustment),
+            declaration,
+            Statement::IfStatement(guard),
+            rest @ ..,
+        ] => (Some(&adjustment.expression), declaration, guard, rest),
+        [declaration, Statement::IfStatement(guard), rest @ ..] => (None, declaration, guard, rest),
+        _ => return None,
     };
-    let offset = adjusted_index_offset(&adjustment.expression, index, scoping, facts)?;
     let (value, initializer) = bindings.local(declaration, scope)?;
     if parts.inner_parameters.contains(&value)
         || bindings.facts.is_mapped_arguments_exposed(scoping, value)
-        || !bindings.indexed(initializer, parts.table, index)
+        || !facts.is_private(scoping, value)
     {
         return None;
     }
+    let table_key = table_index(initializer, parts.table, scoping, facts)?;
+    let offset = match adjustment {
+        Some(adjustment) if bindings.symbol(table_key) == Some(index) => {
+            adjusted_index_offset(adjustment, index, scoping, facts)?
+        }
+        None => adjusted_index_offset(table_key, index, scoping, facts)?,
+        _ => return None,
+    };
     let installation = installation(guard, decoder, scope, &outer_parameters, bindings)?;
-    let roles = cache_roles(
-        rest,
-        parts.table,
-        index,
-        installation.cache,
+    cache_flow::Proof {
+        decoder,
+        table: parts.table,
         scope,
+        parameters: &parts.inner_parameters,
+        installation: &installation,
         bindings,
-    )?;
-    // Every local role is a distinct cell. The cache is a captured outer
-    // formal, not an alias of the inner index or a decoded temporary.
-    let distinct = [
-        index,
-        value,
-        roles.first,
-        roles.key,
-        roles.cached,
-        installation.cache,
-        parts.table,
-        decoder,
-    ];
-    if distinct
-        .iter()
-        .collect::<std::collections::HashSet<_>>()
-        .len()
-        != distinct.len()
-    {
-        return None;
     }
-    cache_return(
-        returned.argument.as_ref()?,
-        decoder,
-        &installation,
-        &roles,
-        value,
-        bindings,
-    )?;
+    .prove(rest, index, value)?;
     Some(PrimitiveAccessor {
         provider_symbol: parts.provider_symbol,
         offset,
@@ -825,6 +629,198 @@ mod tests {
             result.source
         ]));
         crate::completion_runtime::verify_runtime_cases(&cases)
+    }
+
+    #[test]
+    #[ignore = "requires Node"]
+    fn node_confirms_cache_flow_across_equivalent_control_and_dataflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let old_tail = r#"var first=table[0],key=x+first,cached=a[key];
+            return !cached?(value=d["method"](value),a[key]=value):value=cached,value;"#;
+        let mut runtime = Vec::new();
+        for tail in [
+            r#"const key=x+table[0], cached=a[key];
+                if(cached) return cached;
+                return a[key]=d["method"](value);"#,
+            r#"let key=x+table[0], cached=a[key], out;
+                if(!cached){out=d["method"](value);a[key]=out;}
+                else {out=cached;}
+                return out;"#,
+            r#"return a[x+table[0]] || (a[x+table[0]]=d["method"](value));"#,
+            r#"const first=table[0], idx=x, k=idx+first, c=a[k], v=value;
+                return c ? c : (a[k]=d["method"](v));"#,
+            r#"const key=x+table[0], cached=a[key];
+                cached || (value=d["method"](value),a[key]=value);
+                return a[key];"#,
+            r#"const key=x+table[0], cached=a[key];
+                if(!!cached) {const copy=cached;return copy;}
+                let out;out=d["method"](value);a[key]=out;return out;"#,
+            r#"let key=x+table[0];
+                if(!a[key]){const raw=table[x];a[key]=d["method"](raw);}
+                return a[key];"#,
+            r#"let key=x+table[0], c=a[key];
+                if(c){return c;}
+                {let raw=value;value=d["method"](raw);a[key]=value;}
+                return value;"#,
+            r"const t=table,memo=a,fn=d,decode=fn.method,key=x+t[0];
+                if(memo[key])return memo[key];
+                return memo[key]=decode(t[x]);",
+        ] {
+            let wrapper = WRAPPER.replace(old_tail, tail);
+            assert_ne!(wrapper, WRAPPER);
+            for wrapper in [
+                wrapper.clone(),
+                wrapper.replace(
+                    "x=x-16;
+            var value=table[x];",
+                    "var value=table[x-=16];",
+                ),
+            ] {
+                let input = source(
+                    PROVIDER,
+                    &wrapper,
+                    HELPER,
+                    &format!("{ROTATE}emit('result',d(16),d(17),d(18),d(16));"),
+                );
+                let result =
+                    recover_static_decoders(&input, 8, &WorkBudget::unlimited("cache flow"))?
+                        .ok_or("recovery rejected")?;
+                assert_eq!(
+                    result.transforms.get("string_array_decode"),
+                    Some(&4),
+                    "{}",
+                    result.source
+                );
+                assert_eq!(
+                    result.transforms.get("remove_decoder_rotation_iife"),
+                    Some(&1)
+                );
+                runtime.push(serde_json::json!(["cache flow", input, result.source]));
+            }
+        }
+        // The hit test is truthiness, not presence. In particular a
+        // normally completing falsey helper result is repeatedly decoded.
+        let wrapper = WRAPPER.replace(
+            old_tail,
+            r#"let key=x+table[0];if(a[key])return a[key];return a[key]=d["method"](value);"#,
+        );
+        let input = source(
+            PROVIDER,
+            &wrapper,
+            "function(s){return s==='mte'?'':s==='mJi'?0:false;}",
+            "emit('result',d(16),d(17),d(18),d(16),d(17),d(18));",
+        );
+        let result = recover_static_decoders(&input, 8, &WorkBudget::unlimited("falsey cache"))?
+            .ok_or("recovery rejected")?;
+        assert_eq!(result.transforms.get("string_array_decode"), Some(&6));
+        runtime.push(serde_json::json!(["falsey cache", input, result.source]));
+        crate::completion_runtime::verify_runtime_cases(&runtime)
+    }
+
+    #[test]
+    #[ignore = "requires Node"]
+    fn node_confirms_decoder_invocation_uses_normal_result_type_not_operand_purity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut runtime = Vec::new();
+        for expression in [
+            "n-0",
+            "n+0",
+            "n|0",
+            "n++",
+            "(n+=0)",
+            "(n=16)",
+            "n?16:17",
+            "`${n}`",
+            "(n<0?16:17)",
+            "(n,16)",
+        ] {
+            let suffix =
+                format!("function f(n){{return d({expression});}}emit('result',f(16),d(17));");
+            let input = source(PROVIDER, WRAPPER, HELPER, &suffix);
+            let result = recover_static_decoders(
+                &input,
+                8,
+                &WorkBudget::unlimited("primitive argument result"),
+            )?
+            .ok_or("recovery rejected")?;
+            assert!(result.source.contains(r#"f(16),"22""#), "{}", result.source);
+            runtime.push(serde_json::json!([
+                "primitive argument",
+                input,
+                result.source
+            ]));
+        }
+        let suffix = "function f(n){return d(n-0);}const obj={valueOf(){emit('coerce',d(18));return 16;}};emit('result',f(obj),d(17));";
+        let input = source(PROVIDER, WRAPPER, HELPER, suffix);
+        let result =
+            recover_static_decoders(&input, 8, &WorkBudget::unlimited("argument coercion"))?
+                .ok_or("recovery rejected")?;
+        assert!(
+            result.source.contains(r#"f(obj),"22""#),
+            "{}",
+            result.source
+        );
+        runtime.push(serde_json::json!([
+            "argument coercion",
+            input,
+            result.source
+        ]));
+        for expression in [
+            "n",
+            "n||16",
+            "n??16",
+            "n&&16",
+            "(n=external)",
+            "[n]",
+            "factory(n)",
+        ] {
+            let suffix = format!("function f(n){{return d({expression});}}emit('result',d(17));");
+            let input = source(PROVIDER, WRAPPER, "function(s){return s;}", &suffix);
+            let result = recover_static_decoders(
+                &input,
+                8,
+                &WorkBudget::unlimited("nonprimitive argument"),
+            )?
+            .ok_or("recovery rejected")?;
+            assert_eq!(result.source, input, "{expression}");
+        }
+        crate::completion_runtime::verify_runtime_cases(&runtime)
+    }
+
+    #[test]
+    fn cache_flow_rejects_non_equivalent_paths_and_effects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let old_tail = r#"var first=table[0],key=x+first,cached=a[key];
+            return !cached?(value=d["method"](value),a[key]=value):value=cached,value;"#;
+        for tail in [
+            r#"const key=x+table[0],cached=a[key];if(cached)return value;return a[key]=d["method"](value);"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;return d["method"](value);"#,
+            r"const key=x+table[0],cached=a[key];if(cached)return cached;return a[key]=value;",
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;side();return a[key]=d["method"](value);"#,
+            r#"const key=x+table[0],cached=a[key];if(cached){side();return cached;}return a[key]=d["method"](value);"#,
+            r#"const key=x+table[0],cached=a[key];return cached??(a[key]=d["method"](value));"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return later;let later=cached;return a[key]=d["method"](value);"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;x=16;return a[key]=d["method"](value);"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;const decoded=d["method"](value);decoded=cached;return a[key]=decoded;"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;return a[key]=d["method"](value);function hidden(){}"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;return a[key]=d["method"](d["method"](value));"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;a[key]=d["method"](value);a[key]=value;return a[key];"#,
+            r#"const key=x+table[0],cached=a[key];if(cached)return cached;return a[table[0]+x]=d["method"](value);"#,
+        ] {
+            let wrapper = WRAPPER.replace(old_tail, tail);
+            assert_ne!(wrapper, WRAPPER);
+            let input = source(
+                PROVIDER,
+                &wrapper,
+                "function(s){return s;}",
+                "emit('result',d(16));",
+            );
+            let result =
+                recover_static_decoders(&input, 8, &WorkBudget::unlimited("cache flow rejection"))?
+                    .ok_or("recovery rejected")?;
+            assert_eq!(result.source, input, "{tail}");
+        }
+        Ok(())
     }
 
     #[test]
