@@ -5701,8 +5701,8 @@ fn node_confirms_decoder_arguments_preserve_effectful_exact_results()
                 "let n=0;emit('result',d(n={}));emit('assigned',n);",
                 offset + 1
             ),
-            format!("emit('result',d((emit('arg',0),true)?{}:other()));", offset),
-            format!("emit('result',d((emit('arg',0),true)&&{}));", offset),
+            format!("emit('result',d((emit('arg',0),true)?{offset}:other()));"),
+            format!("emit('result',d((emit('arg',0),true)&&{offset}));"),
             format!("emit('result',d((emit('arg',0),0)||{}));", offset + 1),
             format!("emit('result',d((emit('arg',0),null)??{}));", offset + 1),
             format!(

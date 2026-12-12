@@ -357,18 +357,6 @@ mod tests {
                 &[Some("3")],
             ),
             (
-                "function outer(){var a=3;function f(){{function g(){sink(a)}}return g;}leak(f());}",
-                &[Some("3")],
-            ),
-            (
-                "function outer(){function f(){{function g(){sink(a)}}return g;}leak(f());var a=3;}",
-                &[None],
-            ),
-            (
-                "function outer(){{function g(){sink(a)}}leak(g);var a=3;}",
-                &[None],
-            ),
-            (
                 "function outer(){var a=3;function f(){sink(a)};return f}",
                 &[Some("3")],
             ),
@@ -430,6 +418,32 @@ mod tests {
             (
                 "var a=3;let b=4;const c=5;sink(a);sink(b);sink(c)",
                 &[None, None, Some("5")],
+            ),
+        ];
+        for (source, expected) in cases {
+            let actual = observations(source, SourceType::cjs());
+            assert_eq!(
+                actual.iter().map(Option::as_deref).collect::<Vec<_>>(),
+                *expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_initializer_proofs_bound_nested_callable_activation() {
+        let cases: &[(&str, &[Option<&str>])] = &[
+            (
+                "function outer(){var a=3;function f(){{function g(){sink(a)}}return g;}leak(f());}",
+                &[Some("3")],
+            ),
+            (
+                "function outer(){function f(){{function g(){sink(a)}}return g;}leak(f());var a=3;}",
+                &[None],
+            ),
+            (
+                "function outer(){{function g(){sink(a)}}leak(g);var a=3;}",
+                &[None],
             ),
         ];
         for (source, expected) in cases {
