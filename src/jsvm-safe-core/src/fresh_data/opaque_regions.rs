@@ -4,6 +4,7 @@
 //! write in the region (including a declaration initializer).
 use super::{Analyzer, Environment, Evaluation};
 use crate::binding_facts::BindingFacts;
+use foldhash::HashSet as NumericSet;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingIdentifier, Function, IdentifierReference, YieldExpression,
 };
@@ -29,7 +30,7 @@ impl RegionKey {
 
 #[derive(Default)]
 pub(super) struct RegionWrites {
-    symbols: HashSet<SymbolId>,
+    symbols: NumericSet<SymbolId>,
     ambiguous_names: HashSet<String>,
     can_suspend_generator: bool,
 }

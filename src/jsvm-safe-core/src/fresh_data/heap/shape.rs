@@ -8,6 +8,7 @@ use super::{
     AllocationId, Enumerable, Environment, Fact, Locations, LookupKey, Properties, Property,
     Prototype, PrototypeVisit, canonical_array_index_key, charge,
 };
+use foldhash::{HashMap as NumericMap, HashMapExt as _, HashSet as NumericSet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use work_budget::{BudgetExceeded, WorkBudget};
@@ -213,7 +214,7 @@ fn charge_names(names: &[String], budget: &WorkBudget) -> Result<(), BudgetExcee
 }
 
 type OrderedKeys<'a, T = bool> = Vec<(&'a str, T)>;
-type OrderedGraph<'a> = HashMap<AllocationId, OrderedKeys<'a>>;
+type OrderedGraph<'a> = NumericMap<AllocationId, OrderedKeys<'a>>;
 
 impl Properties {
     /// `OrdinaryOwnPropertyKeys` order for a complete descriptor shape: canonical
@@ -457,8 +458,8 @@ impl Environment {
         let Fact::Objects(locations) = source else {
             return Ok(None);
         };
-        let mut ordered = HashMap::new();
-        let mut inherited = HashSet::new();
+        let mut ordered = NumericMap::default();
+        let mut inherited = NumericSet::default();
         let mut alternatives = locations.len() != 1;
         let complete = self.visit_prototype_paths(locations, budget, |data| {
             let Some((id, data)) = data else {
@@ -607,7 +608,7 @@ impl Environment {
         if expected.len() < 2 {
             return Ok(true);
         }
-        let mut positions = HashMap::with_capacity(ordered.len());
+        let mut positions = NumericMap::with_capacity(ordered.len());
         charge(budget, ordered.capacity())?;
         for (&id, keys) in ordered {
             let mut own = HashMap::with_capacity(keys.len());

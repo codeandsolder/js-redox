@@ -2,6 +2,7 @@ use crate::decoder_encoding::{
     decode_fixed_base64_utf16, decode_lower_alphabet_base64_rc4, decode_lower_alphabet_base64_uri,
     decode_standard_base64_latin1,
 };
+mod callee;
 mod captured_table;
 mod fixed_base64_proof;
 mod primitive_accessor;
@@ -12,12 +13,11 @@ use crate::execution_regions::{CompletionRegion, for_each_completion_region};
 use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
-    ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, exact_computed_property_key,
-    identical_primitive_values, inert_facts_with_resolver, js_to_uint32, literal_property_key,
-    render_value_array,
+    ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, identical_primitive_values,
+    inert_facts_with_resolver, js_to_uint32, literal_property_key, render_value_array,
 };
 use crate::{
-    argument_integer, array_element, expression_integer, fragment, statically_resolved_symbol,
+    array_element, expression_integer, fragment, statically_resolved_symbol,
     statically_unresolved_global_reference, string_literal_value, symbol_has_only_read_references,
     template_element_value,
 };
@@ -1514,48 +1514,30 @@ fn decoder_call_rewrite(
     {
         return None;
     }
-    let callee = call.callee.without_parentheses();
-    let Expression::Identifier(identifier) = callee else {
-        return None;
-    };
-    let reference = identifier.reference_id.get()?;
-    let symbol = facts.stable_callable_symbol(scoping, callee)?;
-    let decoder = decoders.get(&symbol)?;
-    if !decoder.permits_read(reference) {
-        return None;
-    }
+    let plan = callee::CalleePlan::prove(&call.callee, scoping, facts, &mut |expression| {
+        let resolved = (|| {
+            let Expression::Identifier(identifier) = expression else {
+                return None;
+            };
+            let reference = identifier.reference_id.get()?;
+            let symbol = facts.stable_callable_symbol(scoping, expression)?;
+            let decoder = decoders.get(&symbol)?;
+            decoder.permits_read(reference).then_some(decoder)
+        })();
+        Ok(resolved)
+    })
+    .ok()??;
     let key = match call.arguments.get(1) {
         Some(Argument::StringLiteral(literal)) => Some(string_literal_value(literal)?),
         Some(_) => return None,
         None => None,
     };
-    let argument = call.arguments.first()?;
-    let primitive_number =
-        |expression: &Expression<'_>| eval(expression).map(|value| value.number());
-    if let Some(raw) = argument.as_expression().and_then(primitive_number) {
-        return decoder
-            .value_for_call(raw, key.as_deref())?
-            .render_expression();
-    }
-    conditional_decoder_rewrite(source, argument, |expression| {
-        decoder.value_for_call(primitive_number(expression)?, key.as_deref())
+    let argument = call.arguments.first()?.as_expression()?;
+    plan.render(source, &mut |decoder| {
+        callee::rewrite_argument(source, argument, &|expression| {
+            decoder.value_for_call(expression.number()?, key.as_deref())
+        })
     })
-}
-
-fn conditional_decoder_rewrite(
-    source: &str,
-    argument: &Argument<'_>,
-    value: impl Fn(&Expression<'_>) -> Option<Value>,
-) -> Option<String> {
-    let Expression::ConditionalExpression(conditional) =
-        argument.as_expression()?.without_parentheses()
-    else {
-        return None;
-    };
-    let consequent = value(&conditional.consequent)?.render()?;
-    let alternate = value(&conditional.alternate)?.render()?;
-    let test = fragment(source, conditional.test.span());
-    Some(format!("(({test}) ? ({consequent}) : ({alternate}))"))
 }
 
 struct DecoderOnlyCallCollector<'c> {
@@ -1675,9 +1657,8 @@ struct DirectTableDecoder {
 }
 
 impl DirectTableDecoder {
-    fn value(&self, expression: &Expression<'_>) -> Option<Value> {
-        let key = exact_computed_property_key(expression, eval)?;
-        let index = usize::try_from(canonical_array_index_key(&key)?).ok()?;
+    fn value(&self, argument: callee::ArgumentValue<'_>) -> Option<Value> {
+        let index = usize::try_from(canonical_array_index_key(&argument.property_key())?).ok()?;
         self.transform
             .transform_value(self.values.get(index)?.clone()?, None)
     }
@@ -1693,11 +1674,8 @@ impl DirectTableDecoder {
         {
             return None;
         }
-        let argument = call.arguments.first()?;
-        if let Some(value) = self.value(argument.as_expression()?) {
-            return value.render_expression();
-        }
-        conditional_decoder_rewrite(source, argument, |expression| self.value(expression))
+        let argument = call.arguments.first()?.as_expression()?;
+        callee::rewrite_argument(source, argument, &|expression| self.value(expression))
     }
 }
 
@@ -1775,35 +1753,46 @@ struct DirectTableCallCollector<'c> {
 
 impl DirectTableCallCollector<'_> {
     fn rewrite(&self, call: &CallExpression<'_>) -> Result<Option<String>, BudgetExceeded> {
-        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+        if call.optional
+            || !(1..=2).contains(&call.arguments.len())
+            || call.arguments.iter().any(Argument::is_spread)
+        {
             return Ok(None);
-        };
-        let Some(reference) = callee.reference_id.get() else {
-            return Ok(None);
-        };
-        let Some(symbol) = self.facts.resolved_symbol(self.scoping, reference) else {
-            return Ok(None);
-        };
-        let Some(decoder) = self.decoders.get(&symbol) else {
-            return Ok(None);
-        };
-        let Some(rewrite) = decoder.rewrite(self.source, call) else {
-            return Ok(None);
-        };
-        let scope = self.scoping.get_reference(reference).scope_id();
-        for &dependency in &decoder.required_initializers {
-            if !self.facts.proves_initialized_through_observations(
-                self.scoping,
-                self.reference_spans,
-                dependency,
-                scope,
-                call.span,
-                self.budget,
-            )? {
-                return Ok(None);
-            }
         }
-        Ok(Some(rewrite))
+        let plan =
+            callee::CalleePlan::prove(&call.callee, self.scoping, self.facts, &mut |expression| {
+                let Expression::Identifier(identifier) = expression else {
+                    return Ok(None);
+                };
+                let Some(reference) = identifier.reference_id.get() else {
+                    return Ok(None);
+                };
+                let Some(symbol) = self.facts.resolved_symbol(self.scoping, reference) else {
+                    return Ok(None);
+                };
+                let Some(decoder) = self.decoders.get(&symbol) else {
+                    return Ok(None);
+                };
+                let scope = self.scoping.get_reference(reference).scope_id();
+                for &dependency in &decoder.required_initializers {
+                    if !self.facts.proves_initialized_through_observations(
+                        self.scoping,
+                        self.reference_spans,
+                        dependency,
+                        scope,
+                        call.span,
+                        self.budget,
+                    )? {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(decoder))
+            })?;
+        Ok(plan.and_then(|plan| {
+            plan.render(self.source, &mut |decoder| {
+                decoder.rewrite(self.source, call)
+            })
+        }))
     }
 }
 
@@ -2072,19 +2061,22 @@ impl RotationIifeCollector<'_, '_> {
                     self.facts,
                 )
                 .map(Self::checksum_operation),
-                [_, target] => argument_integer(target).and_then(|target| {
-                    prove_checksum_rotation(
-                        function,
-                        ChecksumInvocation::ProviderAndTarget(target),
-                        self.scoping,
-                        self.facts,
-                    )
-                    .map(Self::checksum_operation)
-                    .or_else(|| {
-                        prove_fixed_rotation(function, target, self.scoping, self.facts)?;
-                        Some(RotationOperation::FixedCount(target))
-                    })
-                }),
+                [_, target] => target
+                    .as_expression()
+                    .and_then(expression_integer)
+                    .and_then(|target| {
+                        prove_checksum_rotation(
+                            function,
+                            ChecksumInvocation::ProviderAndTarget(target),
+                            self.scoping,
+                            self.facts,
+                        )
+                        .map(Self::checksum_operation)
+                        .or_else(|| {
+                            prove_fixed_rotation(function, target, self.scoping, self.facts)?;
+                            Some(RotationOperation::FixedCount(target))
+                        })
+                    }),
                 _ => None,
             }
         } else {

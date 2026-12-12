@@ -7,7 +7,7 @@ use super::{
 use crate::{
     completion::discarded_value_roots,
     execution_regions::collect_completion_regions,
-    value_eval::{eval, exact_computed_property_key},
+    value_eval::{eval, exact_member_expression},
 };
 use oxc_ast::ast::{
     CallExpression, Expression, Function, FunctionType, Statement, VariableDeclaration,
@@ -64,21 +64,8 @@ fn ordinary_call<'a>(
 }
 
 fn method_receiver<'a>(expression: &'a Expression<'a>, name: &str) -> Option<&'a Expression<'a>> {
-    match unparenthesized(expression) {
-        Expression::StaticMemberExpression(member)
-            if !member.optional && member.property.name == name =>
-        {
-            Some(&member.object)
-        }
-        Expression::ComputedMemberExpression(member)
-            if !member.optional
-                && exact_computed_property_key(&member.expression, eval).as_deref()
-                    == Some(name) =>
-        {
-            Some(&member.object)
-        }
-        _ => None,
-    }
+    let (receiver, key) = exact_member_expression(expression)?;
+    (key == name).then_some(receiver)
 }
 
 /// Under the ordinary-intrinsic contract, string iteration is by Unicode

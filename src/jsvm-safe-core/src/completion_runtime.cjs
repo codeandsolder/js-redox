@@ -25,6 +25,8 @@ function encode(value) {
 function observe(source, choice, mode, awaitCompletion) {
   const events = [];
   const context = {
+    // Node's VM contexts omit this ordinary web intrinsic.
+    atob: globalThis.atob,
     choice,
     emit(label, value) {
       events.push([label, encode(value)]);

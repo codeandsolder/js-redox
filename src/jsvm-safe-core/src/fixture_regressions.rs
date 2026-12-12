@@ -109,6 +109,10 @@ fn selector_projection_preserves_activation_and_argument_effects() {
 fn selector_projection_uses_any_formal_binding() {
     for (source, expected) in [
         (
+            "function outer(){function f(x,s){if(s===1)return x+1;if(s===2)return x*2;return 0;}return [f(3,(7-6)),f(3,3*2-4)];}outer();",
+            2,
+        ),
+        (
             "function outer(){function f(x,s){if(s===1)return x+1;if(s===2)return x*2;return 0;}return [f(3,1),f(3,2)];}outer();",
             2,
         ),

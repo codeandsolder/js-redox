@@ -267,6 +267,7 @@ impl BudgetState {
 pub struct WorkBudget {
     states: Arc<[Arc<BudgetState>]>,
     charge_lock: Arc<Mutex<()>>,
+    has_work_limit: bool,
 }
 
 impl WorkBudget {
@@ -275,6 +276,7 @@ impl WorkBudget {
         Self {
             states: Arc::from([Arc::new(BudgetState::new(scope.into(), limits))]),
             charge_lock: Arc::new(Mutex::new(())),
+            has_work_limit: limits.work.is_some(),
         }
     }
 
@@ -290,6 +292,7 @@ impl WorkBudget {
         Self {
             states: Arc::from(states),
             charge_lock: Arc::clone(&self.charge_lock),
+            has_work_limit: self.has_work_limit || limits.work.is_some(),
         }
     }
 
@@ -319,6 +322,12 @@ impl WorkBudget {
     /// Returns `BudgetExceeded` when any scope has insufficient work allowance
     /// or is cancelled/deadline-exceeded; no work is charged on failure.
     pub fn consume(&self, units: u64) -> Result<(), BudgetExceeded> {
+        // With no deterministic allowance, a charge is just a checkpoint.
+        // No shared counter can change, so the transactional debit lock
+        // is unnecessary. Cancellation remains visible via atomic status.
+        if !self.has_work_limit {
+            return self.checkpoint();
+        }
         let _guard = self
             .charge_lock
             .lock()
@@ -362,8 +371,8 @@ impl WorkBudget {
     }
 
     #[must_use = "Check whether any inherited or local work limit applies"]
-    pub fn has_work_limit(&self) -> bool {
-        self.states.iter().any(|state| state.work_limit.is_some())
+    pub const fn has_work_limit(&self) -> bool {
+        self.has_work_limit
     }
 
     /// Return the tightest deterministic work allowance still available in this
@@ -504,6 +513,30 @@ mod tests {
             sibling.consume(1),
             Err(ref error) if error.scope() == "project" && error.is_inherited()
         ));
+    }
+
+    #[test]
+    fn unmetered_charges_check_inherited_cancellation_and_deadlines() {
+        let root = WorkBudget::unlimited("root");
+        let child = root.child("child", BudgetLimits::wall_time(Duration::from_secs(60)));
+        assert!(!child.has_work_limit());
+        assert!(child.consume(u64::MAX).is_ok());
+        let metered = child.child("metered", BudgetLimits::work(2));
+        let leaf = metered.child("leaf", BudgetLimits::unlimited());
+        assert!(leaf.has_work_limit());
+        assert!(leaf.consume(2).is_ok());
+        assert!(
+            matches!(leaf.consume(1), Err(ref error) if error.kind() == BudgetExceededKind::Work && error.scope() == "metered" && error.is_inherited())
+        );
+        assert!(child.consume(1).is_ok());
+        root.cancel();
+        assert!(
+            matches!(child.consume(0), Err(ref error) if error.kind() == BudgetExceededKind::Cancelled && error.scope() == "root" && error.is_inherited())
+        );
+        let deadline = WorkBudget::new("deadline", BudgetLimits::wall_time(Duration::ZERO));
+        assert!(
+            matches!(deadline.consume(1), Err(ref error) if error.kind() == BudgetExceededKind::Deadline)
+        );
     }
 
     #[test]

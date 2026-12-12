@@ -5644,6 +5644,125 @@ fn callable_forwarding_tracks_invocation_and_every_stored_identity()
 }
 
 #[test]
+#[ignore = "requires Node"]
+fn node_confirms_forwarded_decoder_callees_preserve_evaluation_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let prefix = "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i){const t=p();return(d=function(x){return t[x-=16]})(i)}function q(){var t=['c','d'];q=function(){return t;};return q();}function e(i){const t=q();return(e=function(x){return t[x-=16]})(i)}function choose(v){emit('choose',v);return v;}";
+    let mut cases = Vec::new();
+    for suffix in [
+        "let a;emit('result',(a=d)(16),a(17));",
+        "let a,b;emit('result',(a=b=d)(16),a(17),b(16));",
+        "let a;emit('result',(emit('callee',0),a=d)((emit('arg',1),16)),a(17));",
+        "emit('result',(choose(true)?d:e)(16),(choose(false)?d:e)(17));",
+        "let a;emit('result',(a=(choose(false)?d:e))(16),a(17));",
+        "let a,b;emit('result',(a=b=(choose(true)?d:e))(16),a(17),b(16));",
+        "emit('result',(d||e)(16),(d&&e)(17),(d??e)(16));",
+        "emit('result',(false||d)(16),((emit('before',0),null)??e)(17));",
+        "emit('result',(choose(true)?(emit('left',1),d):(emit('right',2),e))((emit('arg',0),16)));",
+        "emit('result',(choose(false)?d:e)(choose(true)?(emit('arg',1),16):17));",
+    ] {
+        let source = format!("(function(){{{prefix}{suffix}}})();");
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .is_some_and(|count| *count > 0),
+            "{}",
+            result.source
+        );
+        cases.push(serde_json::json!([
+            "forwarded decoder callee",
+            source,
+            result.source
+        ]));
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
+#[ignore = "requires Node"]
+fn node_confirms_decoder_arguments_preserve_effectful_exact_results()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    for (prefix, offset) in [
+        (
+            "function p(){var t=['a','b'];p=function(){return t;};return p();}function d(i){const t=p();return(d=function(x){return t[x-=16]})(i)}",
+            16,
+        ),
+        (
+            "const t=['YQ==','Yg=='];function d(i){return atob(t[i])}",
+            0,
+        ),
+    ] {
+        for suffix in [
+            format!("emit('result',d((emit('arg',0),{})+1));", offset - 1),
+            format!(
+                "let n=0;emit('result',d(n={}));emit('assigned',n);",
+                offset + 1
+            ),
+            format!("emit('result',d((emit('arg',0),true)?{offset}:other()));"),
+            format!("emit('result',d((emit('arg',0),true)&&{offset}));"),
+            format!("emit('result',d((emit('arg',0),0)||{}));", offset + 1),
+            format!("emit('result',d((emit('arg',0),null)??{}));", offset + 1),
+            format!(
+                "emit('result',d((emit('arg',0),true)?(flag()?{offset}:{}):other()));function flag(){{emit('flag',0);return true;}}",
+                offset + 1
+            ),
+        ] {
+            let input = format!("(function(){{{prefix}{suffix}}})();");
+            let result = recover_static_decoders(&input, 8).ok_or("missing decoder result")?;
+            assert_eq!(
+                result.transforms.get("string_array_decode"),
+                Some(&1),
+                "{}",
+                result.source
+            );
+            cases.push(serde_json::json!([
+                "effectful decoder argument",
+                input,
+                result.source
+            ]));
+        }
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
+}
+
+#[test]
+fn direct_table_callees_share_forwarded_value_and_argument_proofs() {
+    for (source, count) in [
+        (
+            "function f(){const t=['YQ==','Yg=='];function d(i){return atob(t[i])}let a;emit('result',(a=d)(0),a(1))}f();",
+            1,
+        ),
+        (
+            "function f(){const t=['YQ==','Yg=='];function d(i){return atob(t[i])}emit('result',(side(),d)((side(),1)))}f();",
+            1,
+        ),
+        (
+            "function f(){const t=['YQ=='];const u=['Yg=='];function d(i){return atob(t[i])}function e(i){return atob(u[i])}emit('result',(flag?d:e)(0))}f();",
+            1,
+        ),
+        (
+            "function f(){let a;emit('result',(a=d)(0));const t=['YQ=='];function d(i){return atob(t[i])}}f();",
+            0,
+        ),
+    ] {
+        let result = recover_static_decoders(source, 8).unwrap_or_else(|| unreachable!("{source}"));
+        assert_eq!(
+            result
+                .transforms
+                .get("string_array_decode")
+                .copied()
+                .unwrap_or_default(),
+            count,
+            "{}",
+            result.source
+        );
+    }
+}
+
+#[test]
 fn decoder_only_recovery_proves_inline_self_rewriting_plain_decoder() {
     let source = r#"
 function provider() {
@@ -6352,6 +6471,78 @@ fn decoder_rotation_requires_complete_structural_effect_proof() {
             result.source
         );
     }
+}
+
+#[test]
+#[ignore = "requires Node"]
+fn node_confirms_arithmetic_checksum_target_and_nested_activation_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut cases = Vec::new();
+    let rotation =
+        format!("(function(provider,target){{{CHECKSUM_SETUP}{CHECKSUM_LOOP}}})(p,((7*3)+1));");
+    for caller in [
+        "function run(){ { function inner(){return d(0);} } return inner();}",
+        "function run(){try{function inner(){return d(0);}return inner();}catch(e){return e.name;}}",
+        "function run(){function unused(){return d(0);}return '22';}",
+        "function run(){let callback;{function inner(){return d(0);}callback=inner;}return callback;}",
+    ] {
+        let suffix = if caller.contains("return callback;") {
+            "emit('result',run()(),d(1));"
+        } else {
+            "emit('result',run(),d(1));"
+        };
+        let input = format!("(function(){{{CHECKSUM_PREFIX}{rotation}{caller}{suffix}}})();");
+        let result = recover_static_decoders(&input, 8).ok_or("missing decoder result")?;
+        assert_eq!(
+            result.transforms.get("remove_decoder_rotation_iife"),
+            Some(&1),
+            "{}",
+            result.source
+        );
+        assert_eq!(
+            result.transforms.get("string_array_decode"),
+            Some(&2),
+            "{}",
+            result.source
+        );
+        cases.push(serde_json::json!([
+            "nested activation",
+            input,
+            result.source
+        ]));
+    }
+    let direct = format!("(function(){{{CHECKSUM_PREFIX}{rotation}emit('result',d(0),d(1));}})();");
+    let result = recover_static_decoders(&direct, 8).ok_or("missing decoder result")?;
+    assert_eq!(
+        result.transforms.get("remove_decoder_rotation_iife"),
+        Some(&1)
+    );
+    cases.push(serde_json::json!([
+        "arithmetic checksum",
+        direct,
+        result.source
+    ]));
+    for source in [
+        format!(
+            "(function(){{{CHECKSUM_PREFIX}function run(){{ {{function inner(){{return d(0);}}}} return inner();}}emit('before',run());{rotation}emit('after',run());}})();"
+        ),
+        format!(
+            "(function(){{{CHECKSUM_PREFIX}{{function inner(){{return d(0);}}}}emit('before',inner());{rotation}emit('after',inner());}})();"
+        ),
+        format!(
+            "(function(){{{CHECKSUM_PREFIX}{}emit('after',d(0));}})();",
+            rotation.replace("((7*3)+1)", "(emit('target',22),22)")
+        ),
+    ] {
+        let result = recover_static_decoders(&source, 8).ok_or("missing decoder result")?;
+        assert_eq!(result.source, source);
+        cases.push(serde_json::json!([
+            "rotation must remain",
+            source,
+            result.source
+        ]));
+    }
+    crate::completion_runtime::verify_runtime_cases(&cases)
 }
 
 #[test]
