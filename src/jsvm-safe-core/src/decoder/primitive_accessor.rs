@@ -662,9 +662,9 @@ mod tests {
                 if(c){return c;}
                 {let raw=value;value=d["method"](raw);a[key]=value;}
                 return value;"#,
-            r#"const t=table,memo=a,fn=d,decode=fn.method,key=x+t[0];
+            r"const t=table,memo=a,fn=d,decode=fn.method,key=x+t[0];
                 if(memo[key])return memo[key];
-                return memo[key]=decode(t[x]);"#,
+                return memo[key]=decode(t[x]);",
         ] {
             let wrapper = WRAPPER.replace(old_tail, tail);
             assert_ne!(wrapper, WRAPPER);
@@ -795,7 +795,7 @@ mod tests {
         for tail in [
             r#"const key=x+table[0],cached=a[key];if(cached)return value;return a[key]=d["method"](value);"#,
             r#"const key=x+table[0],cached=a[key];if(cached)return cached;return d["method"](value);"#,
-            r#"const key=x+table[0],cached=a[key];if(cached)return cached;return a[key]=value;"#,
+            r"const key=x+table[0],cached=a[key];if(cached)return cached;return a[key]=value;",
             r#"const key=x+table[0],cached=a[key];if(cached)return cached;side();return a[key]=d["method"](value);"#,
             r#"const key=x+table[0],cached=a[key];if(cached){side();return cached;}return a[key]=d["method"](value);"#,
             r#"const key=x+table[0],cached=a[key];return cached??(a[key]=d["method"](value));"#,

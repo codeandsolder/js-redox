@@ -32,7 +32,7 @@ struct Path {
 }
 
 impl Path {
-    fn truth(&self, role: Role) -> Option<bool> {
+    const fn truth(&self, role: Role) -> Option<bool> {
         match role {
             Role::Cached => Some(self.hit),
             Role::Bool(value) => Some(value),
@@ -43,7 +43,7 @@ impl Path {
         }
     }
 
-    fn cached(&self) -> Role {
+    const fn cached(&self) -> Role {
         if self.stored {
             Role::Decoded
         } else {
@@ -214,9 +214,12 @@ impl Proof<'_, '_> {
             || self.expression(&call.callee, path)? != Role::Helper
             || path.hit
             || path.decoded
-            || self.expression(argument.as_expression()?, path)? != Role::Raw
-            || path.decoded
         {
+            return None;
+        }
+        // Argument evaluation can itself call the helper.
+        let argument = self.expression(argument.as_expression()?, path)?;
+        if argument != Role::Raw || path.decoded {
             return None;
         }
         path.decoded = true;
