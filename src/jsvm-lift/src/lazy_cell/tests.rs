@@ -1027,7 +1027,7 @@ fn check_forwarding_order(
         super::symbol_only_forwarded_at_direct_call(
             source,
             &parsed.program,
-            &semantic.semantic,
+            &crate::cfg_order::CfgOrder::new(&semantic.semantic, &test_budget()),
             ForwardedSymbolQuery {
                 symbol: parameters[2],
                 function_span,

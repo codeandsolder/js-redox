@@ -2485,6 +2485,38 @@ pub fn proven_own_data_field_at_runtime_method_call(
     )
 }
 
+struct RuntimeFieldFacts {
+    flow: ProvenOriginFlow,
+    initializations: Vec<ProvenOwnDataFieldInitialization>,
+    runtime_calls: Vec<ProvenPrototypeMethodCallTarget>,
+    stable_prototypes: HashSet<(u32, u32)>,
+}
+
+impl RuntimeFieldFacts {
+    fn collect(
+        program: &Program<'_>,
+        semantic: &Semantic<'_>,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        let scoping = semantic.scoping();
+        Ok(Self {
+            flow: structurally_proven_origin_flow(program, scoping, budget)?,
+            initializations: structurally_proven_own_data_field_initializations(
+                program, scoping, budget,
+            )?,
+            runtime_calls: structurally_proven_prototype_method_calls_at_runtime(
+                program, semantic, budget,
+            )?,
+            stable_prototypes: structurally_proven_stable_constructor_prototypes(
+                program, scoping, budget,
+            )?
+            .into_iter()
+            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
+            .collect(),
+        })
+    }
+}
+
 /// Prove ordinary own-data field liveness at runtime-proven prototype method
 /// calls reachable through a unique exact-origin direct-call path.
 ///
@@ -2503,17 +2535,12 @@ pub fn structurally_proven_own_data_fields_at_runtime_method_calls(
     semantic: &Semantic<'_>,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOwnDataFieldAtRuntimeMethodCall>, BudgetExceeded> {
-    let scoping = semantic.scoping();
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let initializations =
-        structurally_proven_own_data_field_initializations(program, scoping, budget)?;
-    let runtime_calls =
-        structurally_proven_prototype_method_calls_at_runtime(program, semantic, budget)?;
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let RuntimeFieldFacts {
+        flow,
+        initializations,
+        runtime_calls,
+        stable_prototypes,
+    } = RuntimeFieldFacts::collect(program, semantic, budget)?;
     let order = CfgOrder::new(semantic, budget);
     let mut proven = Vec::new();
 
@@ -5941,17 +5968,12 @@ pub fn structurally_proven_receiver_preserving_prototype_method_calls(
     semantic: &Semantic<'_>,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenReceiverPreservingPrototypeMethodCall>, BudgetExceeded> {
-    let scoping = semantic.scoping();
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let initializations =
-        structurally_proven_own_data_field_initializations(program, scoping, budget)?;
-    let runtime_calls =
-        structurally_proven_prototype_method_calls_at_runtime(program, semantic, budget)?;
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let RuntimeFieldFacts {
+        flow,
+        initializations,
+        runtime_calls,
+        stable_prototypes,
+    } = RuntimeFieldFacts::collect(program, semantic, budget)?;
     let order = CfgOrder::new(semantic, budget);
     let mut proven = Vec::new();
 

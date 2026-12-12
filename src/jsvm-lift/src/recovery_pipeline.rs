@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{fs, path::Path};
 use work_budget::WorkBudget;
 
-pub(crate) struct RecoveryInput<'a> {
+pub struct RecoveryInput<'a> {
     pub path: &'a Path,
     pub label: &'a str,
     pub sha256: &'a str,
@@ -30,12 +30,12 @@ impl RecoveryInput<'_> {
     }
 }
 
-pub(crate) enum RecoveryAttempt<T> {
+pub enum RecoveryAttempt<T> {
     Recovered(T),
     Rejected(String),
 }
 
-pub(crate) struct VerifiedStrings {
+pub struct VerifiedStrings {
     pub source: String,
     pub report: Value,
     pub output_sha256: String,
@@ -43,7 +43,7 @@ pub(crate) struct VerifiedStrings {
     pub replacements: usize,
 }
 
-pub(crate) fn recover_strings(
+pub fn recover_strings(
     input: &RecoveryInput<'_>,
     budget: &WorkBudget,
 ) -> Result<RecoveryAttempt<VerifiedStrings>> {
@@ -83,13 +83,13 @@ pub(crate) fn recover_strings(
     }))
 }
 
-pub(crate) fn recover_analysis(
+pub fn recover_analysis(
     input: &RecoveryInput<'_>,
     max_iterations: usize,
     budget: &WorkBudget,
 ) -> Result<RecoveryAttempt<SafeDeobOutcome>> {
     let source = input.read()?;
-    let budget = AnalysisOperation::SafeDeobfuscation.under(budget, input.label.to_owned());
+    let budget = AnalysisOperation::SafeDeobfuscation.under(budget, input.label);
     let outcome = match deobfuscate_source(
         &source,
         input.label,
@@ -147,6 +147,8 @@ mod tests {
         let budget = WorkBudget::unlimited("root");
         budget.cancel();
         assert!(recover_strings(&input, &budget).is_err());
+        assert!(recover_analysis(&input, 2, &budget).is_err());
+        let budget = WorkBudget::unlimited("mismatched-recovery-input");
         fs::write(&path, "let a = 2;")?;
         assert!(recover_strings(&input, &budget).is_err());
         assert!(recover_analysis(&input, 2, &budget).is_err());

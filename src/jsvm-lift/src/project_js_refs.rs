@@ -286,7 +286,7 @@ impl ReferenceInputs {
                     unit: unit.clone(),
                     source,
                     source_path: source_path.to_owned(),
-                    digest: digest.clone(),
+                    digest,
                 },
             );
         }

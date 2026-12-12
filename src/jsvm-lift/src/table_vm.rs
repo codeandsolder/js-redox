@@ -1447,6 +1447,7 @@ pub fn analyze_with_registry_origins(
     )
 }
 
+#[derive(Clone, Copy)]
 enum RegistryOrigins<'a> {
     Infer,
     Supplied {

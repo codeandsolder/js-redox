@@ -29,7 +29,7 @@ struct SpanIndex {
     info: Vec<NodeInfo>,
 }
 
-fn is_function(kind: AstKind<'_>) -> bool {
+const fn is_function(kind: AstKind<'_>) -> bool {
     matches!(
         kind,
         AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
@@ -102,6 +102,7 @@ const fn usable_edge(edge: &EdgeType) -> bool {
     !matches!(edge, EdgeType::NewFunction | EdgeType::Unreachable)
 }
 
+#[derive(Clone, Copy)]
 enum Prefix<'a> {
     Required { block: BlockNodeId, span: Span },
     BeforeBarriers(&'a HashMap<BlockNodeId, u32>),
@@ -595,9 +596,10 @@ impl<'s, 'a> CfgOrder<'s, 'a> {
                 if !poller.poll(1) {
                     break;
                 }
-                if (block != source_block || write.start >= source.end)
-                    && (block != sink_block || write.start < sink.start)
-                {
+                let write_start = write.start;
+                let follows_source = block != source_block || write_start >= source.end;
+                let precedes_sink = block != sink_block || write_start < sink.start;
+                if follows_source && precedes_sink {
                     killed = true;
                     break;
                 }

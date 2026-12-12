@@ -40,7 +40,7 @@ pub(crate) struct ContentInventory<K, T> {
 }
 
 impl<K: Ord, T> ContentInventory<K, T> {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             units: Vec::new(),
             groups: std::collections::BTreeMap::new(),
