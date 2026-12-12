@@ -4,7 +4,6 @@
 //! just the static scope IDs. In particular, each iteration of a lexical
 //! for loop can have distinct cells with the same semantic symbol IDs.
 use super::cells::InstanceId;
-use foldhash::HashMap;
 use oxc_semantic::Scoping;
 use oxc_syntax::scope::ScopeId;
 use std::rc::Rc;
@@ -59,35 +58,92 @@ impl ScopeTicket {
     }
 }
 
-#[derive(Clone, Default)]
+/// Static semantic scope IDs are dense, but only a small subset of them
+/// are active at any moment. A sparse-set layout gives constant-time
+/// lookup without hashing and visits/snapshots only the active instances.
 pub(super) struct ScopeInstances {
-    active: HashMap<ScopeId, EnvironmentIdentity>,
+    positions: Vec<usize>,
+    active: Vec<Instance>,
 }
 
+pub(super) struct ScopeSnapshot(Vec<Instance>);
+
 impl ScopeInstances {
+    const VACANT: usize = usize::MAX;
+
+    pub(super) fn new(scopes: usize) -> Self {
+        Self {
+            positions: vec![Self::VACANT; scopes],
+            active: Vec::new(),
+        }
+    }
+
+    fn identity(&self, scope: ScopeId) -> Option<EnvironmentIdentity> {
+        self.active
+            .get(self.positions[scope.index()])
+            .map(|instance| instance.identity)
+    }
+
+    fn identity_mut(&mut self, scope: ScopeId) -> Option<&mut EnvironmentIdentity> {
+        self.active
+            .get_mut(self.positions[scope.index()])
+            .map(|instance| &mut instance.identity)
+    }
+
+    pub(super) fn snapshot(&self) -> ScopeSnapshot {
+        ScopeSnapshot(self.active.clone())
+    }
+
+    pub(super) fn restore(&mut self, snapshot: ScopeSnapshot) {
+        for instance in &self.active {
+            self.positions[instance.scope.index()] = Self::VACANT;
+        }
+        self.active = snapshot.0;
+        for (position, instance) in self.active.iter().enumerate() {
+            self.positions[instance.scope.index()] = position;
+        }
+    }
+
     pub(super) fn enter(&mut self, scope: ScopeId, serial: InstanceId) -> ScopeTicket {
         self.enter_environment(scope, EnvironmentIdentity::single(serial))
     }
 
     fn enter_environment(&mut self, scope: ScopeId, identity: EnvironmentIdentity) -> ScopeTicket {
-        ScopeTicket {
-            scope,
-            previous: self.active.insert(scope, identity),
-        }
+        let position = &mut self.positions[scope.index()];
+        let previous = if *position == Self::VACANT {
+            *position = self.active.len();
+            self.active.push(Instance { scope, identity });
+            None
+        } else {
+            Some(std::mem::replace(
+                &mut self.active[*position].identity,
+                identity,
+            ))
+        };
+        ScopeTicket { scope, previous }
     }
 
     pub(super) fn leave(&mut self, ticket: &ScopeTicket) -> Option<InstanceId> {
         let previous = if let Some(previous) = ticket.previous {
-            self.active.insert(ticket.scope, previous)
+            self.enter_environment(ticket.scope, previous).previous
         } else {
-            self.active.remove(&ticket.scope)
+            let position =
+                std::mem::replace(&mut self.positions[ticket.scope.index()], Self::VACANT);
+            if position == Self::VACANT {
+                return None;
+            }
+            let removed = self.active.swap_remove(position);
+            if let Some(moved) = self.active.get(position) {
+                self.positions[moved.scope.index()] = position;
+            }
+            Some(removed.identity)
         };
         previous.map(|identity| identity.body)
     }
 
     /// `CreatePerIterationEnvironment` copies values into distinct cells.
     pub(super) fn refresh(&mut self, scope: ScopeId, serial: InstanceId) -> Option<InstanceId> {
-        let previous = self.active.get_mut(&scope)?;
+        let previous = self.identity_mut(scope)?;
         if previous.parameters.is_some() {
             return None;
         }
@@ -101,7 +157,7 @@ impl ScopeInstances {
         scope: ScopeId,
         body: InstanceId,
     ) -> Option<InstanceId> {
-        let identity = self.active.get_mut(&scope)?;
+        let identity = self.identity_mut(scope)?;
         if identity.parameters.is_some() {
             return None;
         }
@@ -118,14 +174,13 @@ impl ScopeInstances {
         scope: ScopeId,
         parameter: impl FnOnce() -> bool,
     ) -> Option<InstanceId> {
-        Some(self.active.get(&scope)?.binding(parameter))
+        Some(self.identity(scope)?.binding(parameter))
     }
 
     pub(super) fn roots(&self) -> impl Iterator<Item = InstanceId> + '_ {
         self.active
-            .values()
-            .copied()
-            .flat_map(EnvironmentIdentity::roots)
+            .iter()
+            .flat_map(|instance| instance.identity.roots())
     }
 
     /// Select the closure's original environment chain while its code
@@ -153,7 +208,7 @@ impl ScopeInstances {
         let mut ancestors = Vec::new();
         for parent in scoping.scope_ancestors(scope).skip(1) {
             budget.consume(1)?;
-            let Some(&identity) = self.active.get(&parent) else {
+            let Some(identity) = self.identity(parent) else {
                 return Ok(None);
             };
             ancestors.push(Instance {
@@ -183,7 +238,7 @@ mod tests {
 
     #[test]
     fn split_parameters_preserve_outer_cells_and_restore_prior_instance() {
-        let mut scopes = ScopeInstances::default();
+        let mut scopes = ScopeInstances::new(1);
         let scope = ScopeId::new(0);
         let outer = scopes.enter(scope, 1);
         let inner = scopes.enter(scope, 2);
@@ -198,22 +253,54 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_restore_only_reaching_instances_after_sparse_changes() {
+        let mut scopes = ScopeInstances::new(10_000);
+        let a = ScopeId::new(9_999);
+        let b = ScopeId::new(7);
+        let c = ScopeId::new(9_900);
+        let outer = scopes.enter(a, 1);
+        let second = scopes.enter(b, 2);
+        let snapshot = scopes.snapshot();
+        assert_eq!(scopes.leave(&outer), Some(1));
+        assert_eq!(scopes.get(b, || false), Some(2));
+        let third = scopes.enter(c, 3);
+        assert_eq!(scopes.split_parameters(c, 4), Some(3));
+        let nested = scopes.snapshot();
+        assert_eq!(scopes.refresh(b, 5), Some(2));
+        assert_eq!(scopes.leave(&third), Some(4));
+        scopes.restore(nested);
+        assert_eq!(scopes.get(b, || false), Some(2));
+        assert_eq!(scopes.get(c, || false), Some(4));
+        assert_eq!(scopes.get(c, || true), Some(3));
+        scopes.restore(snapshot);
+        assert_eq!(scopes.get(a, || false), Some(1));
+        assert_eq!(scopes.get(b, || false), Some(2));
+        assert_eq!(scopes.get(c, || false), None);
+        let mut roots = scopes.roots().collect::<Vec<_>>();
+        roots.sort_unstable();
+        assert_eq!(roots, vec![1, 2]);
+        assert_eq!(scopes.leave(&second), Some(2));
+        assert_eq!(scopes.leave(&outer), Some(1));
+        assert_eq!(scopes.roots().count(), 0);
+    }
+
+    #[test]
     fn scope_tickets_restore_instances_and_iteration_refresh_does_not_reuse_them() {
-        let mut scopes = ScopeInstances::default();
+        let mut scopes = ScopeInstances::new(1);
         let scope = ScopeId::new(0);
         let outer = scopes.enter(scope, 1);
-        let first = scopes.active[&scope].body;
+        let first = scopes.get(scope, || false).unwrap_or_default();
         assert_eq!(scopes.refresh(scope, 2), Some(first));
-        let second = scopes.active[&scope].body;
+        let second = scopes.get(scope, || false).unwrap_or_default();
         assert_ne!(first, second);
         let inner = scopes.enter(scope, 3);
-        assert_ne!(scopes.active[&scope].body, second);
+        assert_ne!(scopes.get(scope, || false).unwrap_or_default(), second);
         assert_eq!(scopes.leave(&inner), Some(3));
-        assert_eq!(scopes.active[&scope].body, second);
+        assert_eq!(scopes.get(scope, || false).unwrap_or_default(), second);
         assert_eq!(scopes.leave(&outer), Some(second));
-        assert!(!scopes.active.contains_key(&scope));
+        assert!(scopes.get(scope, || false).is_none());
         let next = scopes.enter(scope, 4);
-        assert_ne!(scopes.active[&scope].body, second);
+        assert_ne!(scopes.get(scope, || false).unwrap_or_default(), second);
         assert_eq!(scopes.leave(&next), Some(4));
     }
 }

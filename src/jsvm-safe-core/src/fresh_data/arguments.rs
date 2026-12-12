@@ -4,10 +4,10 @@ use super::{
     AllocationKind, Analyzer, Environment, Fact, OwnData, Value, cells::CellId, heap::charge,
     parameters::has_parameter_expressions,
 };
+use foldhash::HashSet;
 use oxc_ast::ast::{BindingPattern, FormalParameters};
 use oxc_ecmascript::IsSimpleParameterList;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolFlags};
-use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub(super) struct ArgumentsSpec<'a, 'ast> {
@@ -67,7 +67,7 @@ impl Analyzer<'_, '_> {
         if !strict && params.is_simple_parameter_list() {
             let callee = self.heap_result(callee.map(|fact| fact.copy(self.budget)).transpose())?;
             data.define_hidden_data("callee".into(), callee);
-            let mut mapped = HashSet::new();
+            let mut mapped = HashSet::default();
             // The last occurrence of a duplicate formal wins, even if
             // there is no actual argument at that position.
             for (index, parameter) in params.items.iter().enumerate().rev() {

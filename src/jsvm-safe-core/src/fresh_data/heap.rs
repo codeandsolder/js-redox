@@ -2660,7 +2660,7 @@ impl Environment {
             return Ok(false);
         }
         let mut pending = locations.to_vec();
-        let mut visited = HashSet::new();
+        let mut visited = NumericSet::default();
         while let Some(id) = pending.pop() {
             charge(budget, 1)?;
             if !visited.insert(id) {
@@ -3035,7 +3035,7 @@ impl Environment {
         value: Option<&Fact>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        let mut cells = HashSet::new();
+        let mut cells = NumericSet::default();
         let mut plain = targets.may_skip;
         for id in targets.locations.iter() {
             charge(budget, 1)?;

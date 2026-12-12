@@ -25,6 +25,7 @@ use oxc_syntax::{
     scope::{ScopeFlags, ScopeId},
     symbol::{SymbolFlags, SymbolId},
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
 
@@ -453,6 +454,21 @@ impl FreshDataReads {
     }
 }
 
+/// Memoize immutable lexical facts, including negative proofs. The
+/// cache is owned by one analyzer for one semantic snapshot.
+#[derive(Clone, Copy)]
+enum Memo<T> {
+    Uncomputed,
+    Known(T),
+}
+
+#[derive(Clone, Copy)]
+struct CellLayout {
+    scope: ScopeId,
+    parameter: bool,
+    arguments: bool,
+}
+
 struct Analyzer<'c, 'ast> {
     scoping: &'c Scoping,
     bindings: &'c BindingFacts,
@@ -462,7 +478,9 @@ struct Analyzer<'c, 'ast> {
     lexical_scopes: Vec<Option<scope_instances::ScopeTicket>>,
     strict_execution: Option<bool>,
     execution_owner: Option<ScopeId>,
-    opaque_binding_owners: NumericMap<SymbolId, Option<ScopeId>>,
+    opaque_binding_owners: Vec<Memo<Option<ScopeId>>>,
+    lexical_references: Vec<Cell<Memo<Option<SymbolId>>>>,
+    cell_layouts: Vec<Cell<Option<CellLayout>>>,
     opaque_region_writes:
         NumericMap<opaque_regions::RegionKey, std::rc::Rc<opaque_regions::RegionWrites>>,
     activation_depth: usize,
@@ -491,16 +509,29 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
         pure_functions: &'c HashMap<SymbolId, PureFunction>,
         budget: &'c WorkBudget,
     ) -> Result<Self, BudgetExceeded> {
+        let scopes = scoping.scopes_len();
+        let symbols = scoping.symbols_len();
+        let references = scoping.references_len();
+        // Direct tables are linear in the parser's semantic IDs, never
+        // in source offsets or the number of dynamic abstract identities.
+        heap::charge(
+            budget,
+            scopes
+                .saturating_add(symbols.saturating_mul(2))
+                .saturating_add(references),
+        )?;
         Ok(Self {
             scoping,
             bindings,
             pure_functions,
             callables: activation::CallableIndex::collect(program, budget)?,
-            scope_instances: scope_instances::ScopeInstances::default(),
+            scope_instances: scope_instances::ScopeInstances::new(scopes),
             lexical_scopes: Vec::new(),
             strict_execution: None,
             execution_owner: None,
-            opaque_binding_owners: NumericMap::default(),
+            opaque_binding_owners: vec![Memo::Uncomputed; symbols],
+            lexical_references: vec![Cell::new(Memo::Uncomputed); references],
+            cell_layouts: vec![Cell::new(None); symbols],
             opaque_region_writes: NumericMap::default(),
             activation_depth: 0,
             activation_fuel: 0,
@@ -645,7 +676,7 @@ impl Analyzer<'_, '_> {
         if self.cell_id(symbol) != Some(cell) {
             return Ok(false);
         }
-        let owner = if let Some(&cached) = self.opaque_binding_owners.get(&symbol) {
+        let owner = if let Memo::Known(cached) = self.opaque_binding_owners[symbol.index()] {
             cached
         } else {
             let references = self.scoping.get_resolved_reference_ids(symbol);
@@ -665,7 +696,7 @@ impl Analyzer<'_, '_> {
                     .bindings
                     .binding_has_deferred_write(self.scoping, symbol))
             .then(|| self.execution_owner_of(scope));
-            self.opaque_binding_owners.insert(symbol, owner);
+            self.opaque_binding_owners[symbol.index()] = Memo::Known(owner);
             owner
         };
         Ok(owner == Some(execution))
@@ -673,30 +704,39 @@ impl Analyzer<'_, '_> {
 
     fn lexical_reference(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolId> {
         let reference = identifier.reference_id.get()?;
-        let symbol = crate::statically_resolved_symbol(self.scoping, reference)?;
-        if !self.bindings.has_declarative_storage(self.scoping, symbol) {
-            return None;
+        let cache = &self.lexical_references[reference.index()];
+        if let Memo::Known(symbol) = cache.get() {
+            return symbol;
         }
-        self.bindings
-            .proves_reference_identity(
-                self.scoping,
-                symbol,
-                self.scoping.get_reference(reference).scope_id(),
-            )
-            .then_some(symbol)
+        // The binding proof already rejects with and sloppy-eval
+        // interception; no separate traversal of the same scope chain.
+        let symbol = self
+            .bindings
+            .resolved_symbol(self.scoping, reference)
+            .filter(|&symbol| self.bindings.has_declarative_storage(self.scoping, symbol));
+        cache.set(Memo::Known(symbol));
+        symbol
     }
 
     fn cell_id(&self, symbol: SymbolId) -> Option<CellId> {
-        let owner = self.scoping.symbol_scope_id(symbol);
-        let instance = self.scope_instances.get(owner, || {
-            self.bindings
-                .parameter_binding_survives_body(self.scoping, symbol)
-        })?;
-        if self
-            .bindings
-            .implicit_arguments_symbol(self.scoping, symbol)
-            && self.scope_instances.get(owner, || true) == Some(instance)
-        {
+        let cache = &self.cell_layouts[symbol.index()];
+        let layout = cache.get().unwrap_or_else(|| {
+            let layout = CellLayout {
+                scope: self.scoping.symbol_scope_id(symbol),
+                parameter: self
+                    .bindings
+                    .parameter_binding_survives_body(self.scoping, symbol),
+                arguments: self
+                    .bindings
+                    .implicit_arguments_symbol(self.scoping, symbol),
+            };
+            cache.set(Some(layout));
+            layout
+        });
+        let instance = self
+            .scope_instances
+            .get(layout.scope, || layout.parameter)?;
+        if layout.arguments && self.scope_instances.get(layout.scope, || true) == Some(instance) {
             return Some(CellId::arguments(instance));
         }
         Some(CellId::symbol(instance, symbol))

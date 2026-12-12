@@ -54,7 +54,7 @@ impl Analyzer<'_, '_> {
         let exception = self.exception_generation;
         let opaque = self.opaque_generation;
         let loop_failed = self.loop_failed;
-        let scopes = self.scope_instances.clone();
+        let scopes = self.scope_instances.snapshot();
         let traces = std::mem::take(&mut self.control_traces);
         let probing = self.probing_loop_progress;
         self.probing_loop_progress |= !publish;
@@ -67,7 +67,7 @@ impl Analyzer<'_, '_> {
         // spent this invocation's shared allowance. Refunding them lets
         // nested invariant probes multiply the entire call tree.
         self.loop_failed = loop_failed;
-        self.scope_instances = scopes;
+        self.scope_instances.restore(scopes);
         self.control_traces = traces;
         self.probing_loop_progress = probing;
         self.finish_observations(observations, publish && result)?;
