@@ -259,6 +259,10 @@ impl BudgetState {
     }
 }
 
+/// Maximum approximate work between cooperative checks in an explicitly
+/// amortized, work-unbounded analysis. Large operations check immediately.
+const CHARGE_POLL_QUANTUM: u64 = 64;
+
 /// A hierarchical cooperative budget.
 ///
 /// Each child stores its own constraint plus the inherited ancestor constraints.
@@ -268,6 +272,7 @@ pub struct WorkBudget {
     states: Arc<[Arc<BudgetState>]>,
     charge_lock: Arc<Mutex<()>>,
     has_work_limit: bool,
+    charge_progress: Option<Arc<AtomicU64>>,
 }
 
 impl WorkBudget {
@@ -277,6 +282,7 @@ impl WorkBudget {
             states: Arc::from([Arc::new(BudgetState::new(scope.into(), limits))]),
             charge_lock: Arc::new(Mutex::new(())),
             has_work_limit: limits.work.is_some(),
+            charge_progress: None,
         }
     }
 
@@ -293,7 +299,31 @@ impl WorkBudget {
             states: Arc::from(states),
             charge_lock: Arc::clone(&self.charge_lock),
             has_work_limit: self.has_work_limit || limits.work.is_some(),
+            charge_progress: None,
         }
+    }
+
+    /// Create a cooperative charge view for a bounded analysis phase.
+    ///
+    /// The view shares the same constraints and cancellation state. When no
+    /// deterministic allowance is present, small charges collectively check
+    /// the clock every 64 work units; zero-unit charges count as one polling
+    /// tick. Large charges check immediately. Cancellation and previously
+    /// observed exhaustion remain visible on every charge. Clones share
+    /// polling progress; child budgets start with exact checks. Deterministic work accounting
+    /// is never amortized. Explicit checkpoints always check immediately.
+    ///
+    /// The caller must checkpoint before publishing the phase's results.
+    ///
+    /// # Errors
+    /// Returns an existing cancellation or exhaustion before entering the phase.
+    pub fn amortized_charges(&self) -> Result<Self, BudgetExceeded> {
+        self.checkpoint()?;
+        let mut view = self.clone();
+        if !self.has_work_limit && view.charge_progress.is_none() {
+            view.charge_progress = Some(Arc::new(AtomicU64::new(0)));
+        }
+        Ok(view)
     }
 
     /// Check cancellation/deadline constraints without charging deterministic work.
@@ -326,6 +356,20 @@ impl WorkBudget {
         // No shared counter can change, so the transactional debit lock
         // is unnecessary. Cancellation remains visible via atomic status.
         if !self.has_work_limit {
+            if let Some(progress) = &self.charge_progress {
+                let ticks = units.clamp(1, CHARGE_POLL_QUANTUM);
+                let previous = progress.fetch_add(ticks, Ordering::Relaxed);
+                // The power-of-two quantum also divides the wrapping
+                // atomic counter's range, so rollover preserves the bound.
+                if (previous & (CHARGE_POLL_QUANTUM - 1)) + ticks < CHARGE_POLL_QUANTUM
+                    && self
+                        .states
+                        .iter()
+                        .all(|state| state.status.load(Ordering::Acquire) == ACTIVE)
+                {
+                    return Ok(());
+                }
+            }
             return self.checkpoint();
         }
         let _guard = self
@@ -537,6 +581,55 @@ mod tests {
         assert!(
             matches!(deadline.consume(1), Err(ref error) if error.kind() == BudgetExceededKind::Deadline)
         );
+    }
+
+    #[test]
+    fn amortized_charges_preserve_cancellation_and_explicit_boundaries()
+    -> Result<(), BudgetExceeded> {
+        let root = WorkBudget::unlimited("project");
+        let child = root.child("phase", BudgetLimits::wall_time(Duration::from_secs(60)));
+        let view = child.amortized_charges()?;
+        let clone = view.clone();
+        view.consume(31)?;
+        clone.consume(32)?;
+        root.cancel();
+        assert!(matches!(clone.consume(0), Err(ref error)
+            if error.kind() == BudgetExceededKind::Cancelled && error.is_inherited()));
+        assert!(matches!(view.consume(1), Err(ref error)
+            if error.kind() == BudgetExceededKind::Cancelled && error.is_inherited()));
+        assert!(clone.checkpoint().is_err());
+        assert!(clone.amortized_charges().is_err());
+        assert!(
+            clone
+                .child("exact-child", BudgetLimits::unlimited())
+                .consume(0)
+                .is_err()
+        );
+        assert!(view.consume(u64::MAX).is_err());
+        assert!(child.consume(0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_budget_cannot_enter_an_amortized_phase() {
+        let root = WorkBudget::new("root", BudgetLimits::wall_time(Duration::ZERO));
+        let phase = root.child("phase", BudgetLimits::unlimited());
+        assert!(matches!(phase.amortized_charges(), Err(ref error)
+            if error.kind() == BudgetExceededKind::Deadline && error.is_inherited()));
+    }
+
+    #[test]
+    fn amortized_view_retains_transactional_deterministic_limits() -> Result<(), BudgetExceeded> {
+        let root = WorkBudget::new("root", BudgetLimits::work(5));
+        let phase = root
+            .child("phase", BudgetLimits::work(2))
+            .amortized_charges()?;
+        phase.consume(2)?;
+        assert!(matches!(phase.consume(1), Err(ref error)
+            if error.kind() == BudgetExceededKind::Work && error.is_local()));
+        assert_eq!(root.remaining_work(), Some(3));
+        root.consume(3)?;
+        Ok(())
     }
 
     #[test]
