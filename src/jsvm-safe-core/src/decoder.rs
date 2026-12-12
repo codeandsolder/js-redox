@@ -4,6 +4,7 @@ use crate::decoder_encoding::{
 };
 mod captured_table;
 mod fixed_base64_proof;
+mod primitive_accessor;
 mod rotation_proof;
 
 use crate::binding_facts::{BindingFacts, ReferenceIdentity};
@@ -176,6 +177,7 @@ struct FnInfo {
     provider: Option<LocalStaticArrayInfo>,
     parameters_proven: bool,
     plain_decoder: Option<PlainDecoderShape>,
+    primitive_decoder: Option<primitive_accessor::PrimitiveAccessor>,
 }
 
 fn static_string_split(expression: &Expression<'_>) -> Option<LocalStaticArrayInfo> {
@@ -751,16 +753,33 @@ fn statement_decoder_shape(
 /// Validate the complete replacement function, not a fragment of its
 /// return expression. Forwarded arguments must be the original positional
 /// bindings; the only persistent write is the function installation.
-fn replacement_decoder_shape(
-    function: &oxc_ast::ast::Function<'_>,
+struct ReplacementDecoder<'a> {
+    provider_symbol: SymbolId,
+    table: SymbolId,
+    replacement: &'a oxc_ast::ast::Function<'a>,
+    inner_parameters: Vec<SymbolId>,
+    installation: ReferenceId,
+}
+
+fn replacement_decoder_parts<'a>(
+    function: &'a oxc_ast::ast::Function<'a>,
     parameters: &[SymbolId],
     scoping: &Scoping,
     facts: &BindingFacts,
-) -> Option<PlainDecoderShape> {
+) -> Option<ReplacementDecoder<'a>> {
     let symbol = function.id.as_ref()?.symbol_id.get()?;
     let (declaration, tail) = function.body.as_ref()?.statements.split_first()?;
     let (table, initializer) = local_initializer(declaration, scoping, parameters)?;
     let provider_symbol = provider_initializer(initializer, scoping, facts)?;
+    if !facts.binding_has_stable_value(scoping, table) {
+        return None;
+    }
+    if let Statement::VariableDeclaration(declaration) = declaration
+        && declaration.kind == VariableDeclarationKind::Var
+        && facts.var_initializer_target(scoping, declaration.declarations.first()?) != Some(table)
+    {
+        return None;
+    }
     let (installation, invocation, named_tail) = match tail {
         [
             Statement::ExpressionStatement(install),
@@ -793,7 +812,6 @@ fn replacement_decoder_shape(
         return None;
     };
     let inner_parameters = rotation_proof::simple_parameters(replacement)?;
-    let index = *inner_parameters.first()?;
     let Expression::CallExpression(call) = unparenthesized(invocation) else {
         return None;
     };
@@ -819,6 +837,30 @@ fn replacement_decoder_shape(
     {
         return None;
     }
+    Some(ReplacementDecoder {
+        provider_symbol,
+        table,
+        replacement,
+        inner_parameters,
+        installation: reference,
+    })
+}
+
+fn replacement_decoder_shape(
+    function: &oxc_ast::ast::Function<'_>,
+    parameters: &[SymbolId],
+    scoping: &Scoping,
+    facts: &BindingFacts,
+) -> Option<PlainDecoderShape> {
+    let parts = replacement_decoder_parts(function, parameters, scoping, facts)?;
+    let ReplacementDecoder {
+        provider_symbol,
+        table,
+        replacement,
+        inner_parameters,
+        installation,
+    } = parts;
+    let index = *inner_parameters.first()?;
     let body = replacement.body.as_ref()?;
     let offset = match body.statements.as_slice() {
         [Statement::ReturnStatement(result)] => adjusted_index_offset(
@@ -837,7 +879,7 @@ fn replacement_decoder_shape(
     Some(PlainDecoderShape {
         provider_symbol,
         offset,
-        installation: Some(reference),
+        installation: Some(installation),
     })
 }
 
@@ -889,6 +931,9 @@ fn function_info(
         parameters_proven,
         plain_decoder: parameters_proven
             .then(|| plain_decoder_shape(f, scoping, facts))
+            .flatten(),
+        primitive_decoder: parameters_proven
+            .then(|| primitive_accessor::prove(f, scoping, facts))
             .flatten(),
     })
 }
@@ -1371,6 +1416,7 @@ enum DecoderTransform {
     ReverseCodePoints,
     LowerAlphabetBase64Uri,
     LowerAlphabetBase64Rc4,
+    EvaluatedPrimitive(Rc<HashMap<String, Value>>),
     StandardBase64,
     FixedBase64 { alphabet: String, sanitized: bool },
 }
@@ -1397,6 +1443,9 @@ impl DecoderTransform {
             (Self::LowerAlphabetBase64Rc4, Value::String(encoded)) => {
                 decode_lower_alphabet_base64_rc4(&encoded, key?).map(Value::String)
             }
+            (Self::EvaluatedPrimitive(values), Value::String(encoded)) => {
+                values.get(&encoded).cloned()
+            }
             (Self::StandardBase64, Value::String(encoded)) => {
                 decode_standard_base64_latin1(&encoded).map(Value::String)
             }
@@ -1411,6 +1460,7 @@ impl DecoderTransform {
                 Self::ReverseCodePoints
                 | Self::LowerAlphabetBase64Uri
                 | Self::LowerAlphabetBase64Rc4
+                | Self::EvaluatedPrimitive(_)
                 | Self::StandardBase64,
                 _,
             ) => None,
@@ -2573,6 +2623,7 @@ fn detect_decoder_candidate(
     patterns: &DecoderPatterns,
     name_counts: &HashMap<String, usize>,
     providers: &ProviderIndex<'_>,
+    budget: &WorkBudget,
 ) -> Option<Decoder> {
     if !function.parameters_proven || function.params.is_empty() {
         return None;
@@ -2587,6 +2638,19 @@ fn detect_decoder_candidate(
             provider: provider.symbol,
             provider_array_span: provider_info.span,
             transform: DecoderTransform::Plain,
+        });
+    }
+    if let Some(shape) = &function.primitive_decoder {
+        let provider = providers.by_symbol.get(&shape.provider_symbol)?;
+        let provider_info = provider.provider.as_ref()?;
+        let values = shape.evaluate(&provider_info.values, budget)?;
+        return Some(Decoder {
+            values: provider_info.values.clone().into(),
+            proven_alias_reads: None,
+            offset: shape.offset,
+            provider: provider.symbol,
+            provider_array_span: provider_info.span,
+            transform: DecoderTransform::EvaluatedPrimitive(Rc::new(values)),
         });
     }
     let body = fragment(source, function.span);
@@ -2779,7 +2843,15 @@ fn prove_rotation_order(
             continue;
         }
         'observations: for function in views {
-            let invocations = uses.invocation_sites(function.symbol, None, budget)?;
+            let invocations = if matches!(
+                decoders.get(&function.symbol).map(|d| &d.transform),
+                Some(DecoderTransform::EvaluatedPrimitive(_))
+            ) {
+                let internal = accessor_internal_references(function, context);
+                uses.primitive_invocation_sites(function.symbol, &internal, budget)?
+            } else {
+                uses.invocation_sites(function.symbol, None, budget)?
+            };
             let references = invocations
                 .as_deref()
                 .unwrap_or_else(|| scoping.get_resolved_reference_ids(function.symbol));
@@ -2815,6 +2887,24 @@ fn prove_rotation_order(
     Ok(())
 }
 
+fn accessor_internal_references(
+    function: &FnInfo,
+    context: &DecoderBindingContext<'_>,
+) -> Vec<ReferenceId> {
+    context
+        .scoping
+        .get_resolved_reference_ids(function.symbol)
+        .iter()
+        .copied()
+        .filter(|reference| {
+            context
+                .reference_spans
+                .get(reference)
+                .is_some_and(|span| span_contains(function.span, *span))
+        })
+        .collect()
+}
+
 fn retain_unobservable_installations(
     functions: &[FnInfo],
     uses: &CallableUses<'_>,
@@ -2838,6 +2928,27 @@ fn retain_unobservable_installations(
             if !uses.installation_unobservable(symbol, installation, context.budget)? {
                 decoders.remove(&symbol);
             }
+        }
+    }
+
+    let intrinsic_writes = primitive_accessor::explicit_intrinsic_write(context.scoping);
+    for function in functions {
+        let Some(decoder) = decoders.get(&function.symbol) else {
+            continue;
+        };
+        if !matches!(decoder.transform, DecoderTransform::EvaluatedPrimitive(_)) {
+            continue;
+        }
+        let internal = accessor_internal_references(function, context);
+        // All index conversions must be primitive: reentry during an
+        // object's ToPrimitive could observe a partly installed wrapper.
+        if intrinsic_writes
+            || !context.facts.is_private(context.scoping, decoder.provider)
+            || uses
+                .primitive_invocation_sites(function.symbol, &internal, context.budget)?
+                .is_none()
+        {
+            decoders.remove(&function.symbol);
         }
     }
 
@@ -2945,8 +3056,14 @@ fn detect_decoders(
             {
                 return None;
             }
-            let decoder =
-                detect_decoder_candidate(source, function, patterns, &name_counts, &providers)?;
+            let decoder = detect_decoder_candidate(
+                source,
+                function,
+                patterns,
+                &name_counts,
+                &providers,
+                context.budget,
+            )?;
             let provider = providers.by_symbol.get(&decoder.provider)?;
             // Verify the provider referenced by the matched body, not only a
             // name that happens to be declared in its enclosing scope.
@@ -2964,7 +3081,11 @@ fn detect_decoders(
         })
         .collect::<HashMap<_, _>>();
 
-    let uses = CallableUses::collect(program, scoping, facts);
+    context.budget.checkpoint()?;
+    let track_primitive_calls = decoders
+        .values()
+        .any(|decoder| matches!(decoder.transform, DecoderTransform::EvaluatedPrimitive(_)));
+    let uses = CallableUses::collect(program, scoping, facts, track_primitive_calls);
     retain_unobservable_installations(functions, &uses, &mut decoders, context)?;
     let captures = captured_table::recover(program, &providers, context, &uses, &mut decoders)?;
     retain_confined_providers(functions, rotations, &mut decoders, context, &captures);
