@@ -8,9 +8,7 @@ use super::{
 use crate::{
     binding_facts::BindingFacts,
     expression_integer,
-    value_eval::{
-        eval, exact_computed_property_key, inert_literal_value, known_bool, string_literal_value,
-    },
+    value_eval::{exact_member_expression, inert_literal_value, known_bool, string_literal_value},
 };
 use oxc_ast::ast::{
     CallExpression, Expression, ForStatementInit, Function, Statement, VariableDeclaration,
@@ -451,17 +449,8 @@ fn member(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<(SymbolId, String)> {
-    match unparenthesized(expression) {
-        Expression::StaticMemberExpression(member) if !member.optional => Some((
-            exact_identifier(&member.object, scoping, facts)?,
-            member.property.name.to_string(),
-        )),
-        Expression::ComputedMemberExpression(member) if !member.optional => Some((
-            exact_identifier(&member.object, scoping, facts)?,
-            exact_computed_property_key(&member.expression, eval)?,
-        )),
-        _ => None,
-    }
+    let (receiver, key) = exact_member_expression(expression)?;
+    Some((exact_identifier(receiver, scoping, facts)?, key))
 }
 
 fn rotation_step(

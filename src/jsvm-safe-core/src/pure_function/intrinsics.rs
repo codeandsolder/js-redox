@@ -4,7 +4,7 @@
 use super::{Compiler, PureExpr, charge_value};
 use crate::{
     numeric::{exact_u64, exact_usize, js_number_from_u64},
-    value_eval::{Value, eval, exact_computed_property_key, js_to_uint32},
+    value_eval::{Value, exact_member_expression, js_to_uint32},
 };
 use oxc_ast::ast::{CallExpression, Expression};
 use work_budget::WorkBudget;
@@ -18,21 +18,6 @@ pub(super) enum Intrinsic {
     ToString,
     FromCharCode,
     DecodeUriComponent,
-}
-
-pub(super) fn static_member<'a>(
-    expression: &'a Expression<'a>,
-) -> Option<(&'a Expression<'a>, String)> {
-    match expression.without_parentheses() {
-        Expression::StaticMemberExpression(member) if !member.optional => {
-            Some((&member.object, member.property.name.to_string()))
-        }
-        Expression::ComputedMemberExpression(member) if !member.optional => Some((
-            &member.object,
-            exact_computed_property_key(&member.expression, eval)?,
-        )),
-        _ => None,
-    }
 }
 
 impl Compiler<'_> {
@@ -50,7 +35,7 @@ impl Compiler<'_> {
         let (operation, receiver) = if self.global_name(&call.callee, "decodeURIComponent") {
             (Intrinsic::DecodeUriComponent, None)
         } else {
-            let (receiver, name) = static_member(&call.callee)?;
+            let (receiver, name) = exact_member_expression(&call.callee)?;
             if name == "fromCharCode" && self.global_name(receiver, "String") {
                 (Intrinsic::FromCharCode, None)
             } else {

@@ -75,6 +75,24 @@ pub fn exact_computed_property_key(
     Some(primitive(expression)?.js_string())
 }
 
+/// A nonoptional member access with an exact inert property key.
+/// The receiver is returned unevaluated: callers must prove its identity
+/// and evaluation separately.
+pub(crate) fn exact_member_expression<'a>(
+    expression: &'a Expression<'a>,
+) -> Option<(&'a Expression<'a>, String)> {
+    match expression.without_parentheses() {
+        Expression::StaticMemberExpression(member) if !member.optional => {
+            Some((&member.object, member.property.name.to_string()))
+        }
+        Expression::ComputedMemberExpression(member) if !member.optional => Some((
+            &member.object,
+            exact_computed_property_key(&member.expression, eval)?,
+        )),
+        _ => None,
+    }
+}
+
 /// Canonical ECMAScript property identity. The key node distinguishes
 /// computed expressions from noncomputed names.
 ///

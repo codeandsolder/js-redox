@@ -4,12 +4,12 @@
 //! a macro for reevaluating its expression after a parameter has changed.
 mod intrinsics;
 
-use self::intrinsics::{Intrinsic, static_member};
+use self::intrinsics::Intrinsic;
 use crate::{
     binding_facts::BindingFacts,
     value_eval::{
-        LogicalStep, Value, eval_binary, eval_logical_left, eval_unary_value, string_literal_value,
-        template_element_value,
+        LogicalStep, Value, eval_binary, eval_logical_left, eval_unary_value,
+        exact_member_expression, string_literal_value, template_element_value,
     },
 };
 use oxc_ast::ast::{
@@ -433,7 +433,7 @@ impl Compiler<'_> {
             Expression::ComputedMemberExpression(_) | Expression::StaticMemberExpression(_)
                 if self.intrinsics =>
             {
-                let (receiver, name) = static_member(expr)?;
+                let (receiver, name) = exact_member_expression(expr)?;
                 (name == "length")
                     .then_some(PureExpr::StringLength(Box::new(self.compile(receiver)?)))
             }

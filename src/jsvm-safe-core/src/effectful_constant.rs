@@ -103,6 +103,12 @@ impl Evaluation {
         self.facts().types == ResultTypes::BOOLEAN
     }
 
+    /// The completed result cannot be an object, callable or HTMLDDA.
+    /// The original evaluation may still have arbitrary effects or throw.
+    pub(crate) fn is_primitive(&self) -> bool {
+        !self.facts().types.includes(ResultTypes::REFERENCE)
+    }
+
     /// Render the evaluations needed when the result value is discarded.
     /// Every retained expression is evaluated for `GetValue` in source order.
     pub fn discarded_statements(self, source: &str) -> String {
