@@ -3,10 +3,7 @@
 
 /// Replace runs of unsupported characters with one underscore. Capture
 /// paths can additionally collapse runs of literal underscores.
-pub(crate) fn component_chars(
-    value: &str,
-    collapse_underscores: bool,
-) -> impl Iterator<Item = char> + '_ {
+pub fn component_chars(value: &str, collapse_underscores: bool) -> impl Iterator<Item = char> + '_ {
     let mut previous_separator = false;
     value.chars().filter_map(move |ch| {
         let allowed = ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-');

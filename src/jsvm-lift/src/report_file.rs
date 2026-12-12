@@ -152,6 +152,9 @@ fn decode_json<T: DeserializeOwned>(mut reader: impl Read, path: &Path, label: &
 
 /// Decode an explicitly selected input file. Unlike project artifacts, this
 /// accepts a user-selected symlink.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened, read, or decoded as JSON.
 pub fn read_input_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
     let file =
         File::open(path).with_context(|| format!("failed to open {label} {}", path.display()))?;

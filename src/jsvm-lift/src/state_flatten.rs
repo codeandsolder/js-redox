@@ -272,8 +272,8 @@ fn binary_state_comparison_literal(
     (name == state_var).then_some(value)
 }
 
-fn comparison_ident_literal<'e, 'a>(
-    binary: &'e oxc_ast::ast::BinaryExpression<'a>,
+fn comparison_ident_literal<'e>(
+    binary: &'e oxc_ast::ast::BinaryExpression<'_>,
 ) -> Option<(&'e str, u64)> {
     if !matches!(binary.operator.as_str(), "==" | "===") {
         return None;

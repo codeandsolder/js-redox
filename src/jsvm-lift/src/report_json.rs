@@ -3,44 +3,44 @@
 //! chooses a default.
 use serde_json::{Map, Value};
 
-pub(crate) fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+pub fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value
         .get(key)
         .and_then(Value::as_array)
         .map_or_default(Vec::as_slice)
 }
 
-pub(crate) fn object_field<'a>(value: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {
+pub fn object_field<'a>(value: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {
     value.get(key).and_then(Value::as_object)
 }
 
-pub(crate) fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-pub(crate) fn nonempty_text(value: Option<&Value>) -> Option<&str> {
+pub fn nonempty_text(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
 }
 
-pub(crate) fn u64_field(value: &Value, key: &str) -> Option<u64> {
+pub fn u64_field(value: &Value, key: &str) -> Option<u64> {
     value.get(key).and_then(Value::as_u64)
 }
 
-pub(crate) fn usize_field(value: &Value, key: &str) -> Option<usize> {
+pub fn usize_field(value: &Value, key: &str) -> Option<usize> {
     usize::try_from(u64_field(value, key)?).ok()
 }
 
-pub(crate) fn bool_field(value: &Value, key: &str) -> Option<bool> {
+pub fn bool_field(value: &Value, key: &str) -> Option<bool> {
     value.get(key).and_then(Value::as_bool)
 }
 
-pub(crate) fn bool_field_or_false(value: &Value, key: &str) -> bool {
+pub fn bool_field_or_false(value: &Value, key: &str) -> bool {
     bool_field(value, key).unwrap_or_default()
 }
 
-pub(crate) fn usize_field_or_zero(value: &Value, key: &str) -> usize {
+pub fn usize_field_or_zero(value: &Value, key: &str) -> usize {
     usize_field(value, key).unwrap_or_default()
 }
 
@@ -64,6 +64,6 @@ mod tests {
         assert_eq!(nonempty_text(record.get("empty")), None);
         assert_eq!(string_field(&record, "empty"), Some(""));
         assert_eq!(array_field(&record, "list"), &[json!(1), json!(2)]);
-        assert!(array_field(&record, "wrong").is_empty());
+        assert_eq!(array_field(&record, "wrong"), &[]);
     }
 }
