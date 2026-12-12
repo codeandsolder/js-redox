@@ -4,11 +4,9 @@
 //! activation or copying a loop's per-iteration environment does not clone
 //! the captured cells of unrelated live closures.
 use super::heap::{Fact, MIN_COLLECTION_SIZE, charge, clear_shared};
+use foldhash::{HashMap, HashMapExt as _, HashSet};
 use oxc_syntax::symbol::SymbolId;
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::rc::Rc;
 use work_budget::{BudgetExceeded, WorkBudget};
 
 pub(super) type InstanceId = usize;

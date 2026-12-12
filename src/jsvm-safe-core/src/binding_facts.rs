@@ -1,6 +1,7 @@
 //! Binding initialization and lexical exposure facts shared by rewrites.
 //! Lexical containment alone does not establish execution order:
 //! hoisted function declarations may be invoked before their textual site.
+use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, CatchClause, Declaration,
@@ -18,7 +19,7 @@ use oxc_syntax::{
     symbol::SymbolId,
 };
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap as StdMap;
 
 /// The result of a lexical identity proof, not a claim about the value
 /// currently stored in a binding or about the integrity of host builtins.
@@ -479,7 +480,7 @@ impl BindingFacts {
     pub fn initialized_binding_reference(
         &self,
         scoping: &Scoping,
-        reference_spans: &HashMap<ReferenceId, Span>,
+        reference_spans: &StdMap<ReferenceId, Span>,
         reference: ReferenceId,
         budget: &work_budget::WorkBudget,
     ) -> Result<Option<SymbolId>, work_budget::BudgetExceeded> {
@@ -514,7 +515,7 @@ impl BindingFacts {
     pub(crate) fn proves_initialized_through_observations(
         &self,
         scoping: &Scoping,
-        reference_spans: &HashMap<ReferenceId, Span>,
+        reference_spans: &StdMap<ReferenceId, Span>,
         symbol: SymbolId,
         scope: ScopeId,
         at: Span,
@@ -533,7 +534,7 @@ impl BindingFacts {
     pub(crate) fn proves_execution_region_through_observations(
         &self,
         scoping: &Scoping,
-        reference_spans: &HashMap<ReferenceId, Span>,
+        reference_spans: &StdMap<ReferenceId, Span>,
         owner: ScopeId,
         region: Span,
         site: (ScopeId, Span),
@@ -555,7 +556,7 @@ impl BindingFacts {
     pub(crate) fn proves_execution_region_through_invocations(
         &self,
         scoping: &Scoping,
-        reference_spans: &HashMap<ReferenceId, Span>,
+        reference_spans: &StdMap<ReferenceId, Span>,
         region: crate::execution_regions::CompletionRegion,
         site: (ScopeId, Span),
         budget: &work_budget::WorkBudget,
@@ -605,7 +606,7 @@ impl BindingFacts {
 
     fn callable_observation_sites(
         scoping: &Scoping,
-        reference_spans: &HashMap<ReferenceId, Span>,
+        reference_spans: &StdMap<ReferenceId, Span>,
         references: &[ReferenceId],
     ) -> Option<Vec<(ScopeId, Span)>> {
         let mut sites = Vec::new();
@@ -629,7 +630,7 @@ impl BindingFacts {
     fn proves_through_callable_observations(
         &self,
         scoping: &Scoping,
-        reference_spans: &HashMap<ReferenceId, Span>,
+        reference_spans: &StdMap<ReferenceId, Span>,
         (owner, site): (ScopeId, (ScopeId, Span)),
         budget: &work_budget::WorkBudget,
         invocation_sites: impl Fn(

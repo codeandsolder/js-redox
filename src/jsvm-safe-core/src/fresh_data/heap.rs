@@ -11,6 +11,7 @@ use crate::value_eval::{
     ResultFacts, ResultTypes, Value, canonical_array_index_key, identical_primitive_value,
     strict_primitive_equal,
 };
+use foldhash::{HashMap as NumericMap, HashSet as NumericSet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use work_budget::{BudgetExceeded, WorkBudget};
@@ -1573,7 +1574,7 @@ enum LookupValues {
     Unseen,
     Unknown,
     Single(Fact),
-    Union(HashSet<AllocationId>),
+    Union(NumericSet<AllocationId>),
 }
 
 impl LookupValues {
@@ -1596,7 +1597,7 @@ impl LookupValues {
                     }
                     charge(budget, left.len().saturating_add(right.len()))?;
                     if left != right {
-                        let mut union = HashSet::new();
+                        let mut union = NumericSet::default();
                         union.extend(left.iter().copied());
                         union.extend(right.iter().copied());
                         *self = Self::Union(union);
@@ -1799,7 +1800,7 @@ pub(super) struct MethodCandidates {
 #[derive(Default)]
 struct MethodCandidateBuilder {
     candidates: MethodCandidates,
-    targets: HashSet<AllocationId>,
+    targets: NumericSet<AllocationId>,
     opaque: bool,
 }
 
@@ -1895,7 +1896,7 @@ pub(super) const MIN_COLLECTION_SIZE: usize = 64;
 pub(super) struct Environment {
     reachable: bool,
     bindings: CellStore,
-    allocations: Rc<HashMap<AllocationId, Rc<OwnData>>>,
+    allocations: Rc<NumericMap<AllocationId, Rc<OwnData>>>,
     collection_threshold: usize,
     collection_floor: AllocationId,
     collection_suspended: bool,
@@ -1919,9 +1920,9 @@ impl Default for Environment {
 /// One trace owns its frontier and marks. Charge all traversed edges,
 /// including location unions, rather than merely charging visited nodes.
 struct Reachability<'b> {
-    marked: HashSet<AllocationId>,
+    marked: NumericSet<AllocationId>,
     pending: Vec<AllocationId>,
-    marked_instances: HashSet<InstanceId>,
+    marked_instances: NumericSet<InstanceId>,
     pending_instances: Vec<InstanceId>,
     weight: usize,
     budget: &'b WorkBudget,
@@ -1936,9 +1937,9 @@ struct ExitProjection<'a, 'b> {
 impl<'b> Reachability<'b> {
     fn new(budget: &'b WorkBudget) -> Self {
         Self {
-            marked: HashSet::new(),
+            marked: NumericSet::default(),
             pending: Vec::new(),
-            marked_instances: HashSet::new(),
+            marked_instances: NumericSet::default(),
             pending_instances: Vec::new(),
             weight: 0,
             budget,
@@ -2022,7 +2023,7 @@ impl<'b> Reachability<'b> {
 }
 
 // Avoid cloning an entire shared map merely to discard its contents.
-pub(super) fn clear_shared<K, V>(map: &mut Rc<HashMap<K, V>>)
+pub(super) fn clear_shared<K, V>(map: &mut Rc<NumericMap<K, V>>)
 where
     K: std::hash::Hash + Eq,
 {
@@ -2329,7 +2330,7 @@ impl Environment {
         if self.collection_suspended {
             return Ok(());
         }
-        let retired_cells = self.bindings.instance(retired).map_or(0, HashMap::len);
+        let retired_cells = self.bindings.instance(retired).map_or(0, NumericMap::len);
         if retired_cells >= MIN_COLLECTION_SIZE
             && retired_cells >= self.allocations.len().div_ceil(2)
         {
@@ -2659,7 +2660,7 @@ impl Environment {
             return Ok(false);
         }
         let mut pending = locations.to_vec();
-        let mut visited = HashSet::new();
+        let mut visited = NumericSet::default();
         while let Some(id) = pending.pop() {
             charge(budget, 1)?;
             if !visited.insert(id) {
@@ -3034,7 +3035,7 @@ impl Environment {
         value: Option<&Fact>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        let mut cells = HashSet::new();
+        let mut cells = NumericSet::default();
         let mut plain = targets.may_skip;
         for id in targets.locations.iter() {
             charge(budget, 1)?;
