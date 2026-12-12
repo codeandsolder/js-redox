@@ -5697,7 +5697,10 @@ fn node_confirms_decoder_arguments_preserve_effectful_exact_results()
     ] {
         for suffix in [
             format!("emit('result',d((emit('arg',0),{})+1));", offset - 1),
-            format!("let n=0;emit('result',d(n={}),n);", offset + 1),
+            format!(
+                "let n=0;emit('result',d(n={}));emit('assigned',n);",
+                offset + 1
+            ),
             format!("emit('result',d((emit('arg',0),true)?{}:other()));", offset),
             format!("emit('result',d((emit('arg',0),true)&&{}));", offset),
             format!("emit('result',d((emit('arg',0),0)||{}));", offset + 1),

@@ -13,9 +13,8 @@ use crate::execution_regions::{CompletionRegion, for_each_completion_region};
 use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
-    ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, exact_computed_property_key,
-    identical_primitive_values, inert_facts_with_resolver, js_to_uint32, literal_property_key,
-    render_value_array,
+    ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, identical_primitive_values,
+    inert_facts_with_resolver, js_to_uint32, literal_property_key, render_value_array,
 };
 use crate::{
     array_element, expression_integer, fragment, statically_resolved_symbol,
