@@ -5706,8 +5706,7 @@ fn node_confirms_decoder_arguments_preserve_effectful_exact_results()
             format!("emit('result',d((emit('arg',0),0)||{}));", offset + 1),
             format!("emit('result',d((emit('arg',0),null)??{}));", offset + 1),
             format!(
-                "emit('result',d((emit('arg',0),true)?(flag()?{}:{}):other()));function flag(){{emit('flag',0);return true;}}",
-                offset,
+                "emit('result',d((emit('arg',0),true)?(flag()?{offset}:{}):other()));function flag(){{emit('flag',0);return true;}}",
                 offset + 1
             ),
         ] {
