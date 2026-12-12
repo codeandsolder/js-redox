@@ -8,10 +8,10 @@ use super::{
     ApiBindingWitness, BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod,
     GetSpan, MutationPath, Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span,
     StaticPrimitiveValue, SymbolId, VariableDeclarator, Visit, allowed_fetch_path,
-    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, direct_reference_id,
-    exact_property_key, fetch_init_method, global_path, literal_method_evidence, method_from_init,
-    method_value_evidence, owned_source_text, parenthesized_expression_symbol, static_string,
-    symbol_has_no_reference_writes, walk,
+    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, exact_property_key,
+    fetch_init_method, global_path, literal_method_evidence, method_from_init,
+    method_value_evidence, owned_source_text, parenthesized_expression_symbol,
+    parenthesized_reference_id, static_string, symbol_has_no_reference_writes, walk,
 };
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, VariableDeclaration, VariableDeclarationKind,
@@ -1100,7 +1100,7 @@ impl CallableIndex {
                 callable.receiver.is_some()
                     && parenthesized_expression_symbol(scoping, expr) == callable.receiver
             })
-            .and_then(direct_reference_id);
+            .and_then(parenthesized_reference_id);
         let operation = head.mode.name();
         let dependency = if head.mode.reflect() {
             operation.to_owned()

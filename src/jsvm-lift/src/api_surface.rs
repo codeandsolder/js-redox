@@ -142,7 +142,7 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
                     .filter(|expr| {
                         parenthesized_expression_symbol(self.scoping, expr) == bound.receiver
                     })
-                    .and_then(direct_reference_id);
+                    .and_then(parenthesized_reference_id);
                 Some((bound, receiver_ref))
             });
         if let Some((callable, Some(reference_id))) = resolved
