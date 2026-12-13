@@ -5,7 +5,10 @@ use jsvm_lift::bytecode::PushBuilderCandidate;
 use jsvm_lift::decoder::DecoderCandidate;
 use jsvm_lift::source_text::collapsed_source_text;
 use jsvm_lift::{
-    numeric::{eval_js_bitwise_i64, exact_i64, js_int32_from_i64},
+    numeric::{
+        exact_i64, exact_u64,
+        scalar::{Scalar, eval_scalar_binary, eval_scalar_unary},
+    },
     pipeline::read_json_records,
     report_file::{ReportPathBase, resolve_report_source},
 };
@@ -66,9 +69,7 @@ struct StateMachine {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Val {
-    Num(i64),
-    Bool(bool),
-    Undefined,
+    Scalar(Scalar),
     Sym(String),
     Unknown,
     Fork(Vec<ForkChoice>),
@@ -77,25 +78,27 @@ enum Val {
 #[derive(Clone, Debug, PartialEq)]
 struct ForkChoice {
     guard: String,
-    value: i64,
+    value: Scalar,
 }
 
 impl Val {
-    fn as_num(&self) -> Option<i64> {
+    fn from_integer(value: i64) -> Self {
+        Scalar::from_integer(value).map_or(Self::Unknown, Self::Scalar)
+    }
+
+    const fn scalar(&self) -> Option<Scalar> {
         match self {
-            Self::Num(v) => Some(*v),
-            Self::Bool(v) => Some(i64::from(*v)),
+            Self::Scalar(value) => Some(*value),
             _ => None,
         }
     }
 
-    const fn truthy(&self) -> Option<bool> {
-        match self {
-            Self::Num(v) => Some(*v != 0),
-            Self::Bool(v) => Some(*v),
-            Self::Undefined => Some(false),
-            Self::Sym(_) | Self::Unknown | Self::Fork(_) => None,
-        }
+    fn state_id(&self) -> Option<u64> {
+        self.scalar()?.state_id()
+    }
+
+    fn truthy(&self) -> Option<bool> {
+        self.scalar().map(Scalar::truthy)
     }
 }
 
@@ -200,7 +203,7 @@ fn computed_decoder_value(
             || (right_num == Some(width) && left_id == Some(dec.ip.as_str()));
         if matched {
             env.insert(base.to_owned(), Val::Sym("pc".into()));
-            return Val::Num(opcode);
+            return Val::from_integer(opcode);
         }
     }
 
@@ -232,7 +235,7 @@ fn computed_decoder_value(
             || (num_literal(&bin.right) == Some(width)
                 && expr_ident(&bin.left) == Some(dec.ip.as_str()));
         if matched {
-            return Val::Num(opcode);
+            return Val::from_integer(opcode);
         }
     }
 
@@ -246,16 +249,12 @@ fn eval_unary(
     ctx: &EvalCtx<'_>,
 ) -> Val {
     let v = eval_expr(&un.argument, env, effects, ctx);
-    match un.operator.as_str() {
-        "void" => Val::Undefined,
-        "!" => v.truthy().map_or(Val::Unknown, |x| Val::Bool(!x)),
-        "~" => v
-            .as_num()
-            .map_or(Val::Unknown, |x| Val::Num(i64::from(!js_int32_from_i64(x)))),
-        "+" => v.as_num().map_or(Val::Unknown, Val::Num),
-        "-" => v.as_num().map_or(Val::Unknown, |x| Val::Num(-x)),
-        _ => Val::Unknown,
+    if un.operator.as_str() == "void" {
+        return Val::Scalar(Scalar::Undefined);
     }
+    v.scalar()
+        .and_then(|value| eval_scalar_unary(un.operator.as_str(), value))
+        .map_or(Val::Unknown, Val::Scalar)
 }
 
 fn eval_logical(
@@ -265,25 +264,13 @@ fn eval_logical(
     ctx: &EvalCtx<'_>,
 ) -> Val {
     let left = eval_expr(&log.left, env, effects, ctx);
-    let Some(truth) = left.truthy() else {
-        return Val::Unknown;
-    };
-    match log.operator.as_str() {
-        "&&" => {
-            if truth {
-                eval_expr(&log.right, env, effects, ctx)
-            } else {
-                left
-            }
-        }
-        "||" => {
-            if truth {
-                left
-            } else {
-                eval_expr(&log.right, env, effects, ctx)
-            }
-        }
-        _ => Val::Unknown,
+    match left
+        .scalar()
+        .and_then(|value| value.logical_evaluates_right(log.operator.as_str()))
+    {
+        Some(true) => eval_expr(&log.right, env, effects, ctx),
+        Some(false) => left,
+        None => Val::Unknown,
     }
 }
 
@@ -295,36 +282,10 @@ fn eval_binary(
 ) -> Val {
     let l = eval_expr(&bin.left, env, effects, ctx);
     let r = eval_expr(&bin.right, env, effects, ctx);
-    let (Some(a), Some(b)) = (l.as_num(), r.as_num()) else {
-        return Val::Unknown;
-    };
-    match bin.operator.as_str() {
-        "==" | "===" => Val::Bool(a == b),
-        "!=" | "!==" => Val::Bool(a != b),
-        "<" => Val::Bool(a < b),
-        "<=" => Val::Bool(a <= b),
-        ">" => Val::Bool(a > b),
-        ">=" => Val::Bool(a >= b),
-        "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
-            eval_js_bitwise_i64(bin.operator.as_str(), a, b).map_or(Val::Unknown, Val::Num)
-        }
-        "+" => Val::Num(a.wrapping_add(b)),
-        "-" => Val::Num(a.wrapping_sub(b)),
-        "*" => Val::Num(a.wrapping_mul(b)),
-        "/" if b != 0 => Val::Num(a / b),
-        "%" if b != 0 => Val::Num(a % b),
-        _ => Val::Unknown,
-    }
-}
-
-// Numeric compound updates must have identical wrapping semantics in the
-// reducer and the decoder's bounded constant-propagation pass.
-fn wrapping_compound_update(operator: &str, lhs: i64, rhs: i64) -> Option<i64> {
-    match operator {
-        "+=" => Some(lhs.wrapping_add(rhs)),
-        "-=" => Some(lhs.wrapping_sub(rhs)),
-        _ => None,
-    }
+    l.scalar()
+        .zip(r.scalar())
+        .and_then(|(left, right)| eval_scalar_binary(bin.operator.as_str(), left, right))
+        .map_or(Val::Unknown, Val::Scalar)
 }
 
 fn eval_assignment(
@@ -338,71 +299,77 @@ fn eval_assignment(
         return Val::Unknown;
     };
 
-    if ctx.state_var == Some(name)
+    // Compound assignment reads the old value before evaluating its RHS.
+    let old = env.get(name).and_then(Val::scalar);
+    let rhs = if ctx.state_var == Some(name)
         && assign.operator.is_assign()
-        && matches!(&assign.right, Expression::ConditionalExpression(_))
         && let Expression::ConditionalExpression(cond) = &assign.right
     {
         let test = eval_expr(&cond.test, env, effects, ctx);
-        if test.truthy().is_none() {
-            let mut yes_env = env.clone();
-            let mut no_env = env.clone();
-            let mut sink = Vec::new();
-            let yes = eval_expr(&cond.consequent, &mut yes_env, &mut sink, ctx);
-            let no = eval_expr(&cond.alternate, &mut no_env, &mut sink, ctx);
-            if let (Some(y), Some(n)) = (yes.as_num(), no.as_num()) {
-                let guard = collapsed_source_text(ctx.source, cond.test.span());
-                return Val::Fork(vec![
-                    ForkChoice {
-                        guard: guard.clone(),
-                        value: y,
-                    },
-                    ForkChoice {
-                        guard: format!("!({guard})"),
-                        value: n,
-                    },
-                ]);
-            }
-        }
-    }
-
-    let rhs = eval_expr(&assign.right, env, effects, ctx);
-    if matches!(rhs, Val::Fork(_)) {
-        return rhs;
-    }
-    match assign.operator.as_str() {
-        "=" if rhs != Val::Unknown => {
-            env.insert(name.to_owned(), rhs.clone());
-            if !ctx.structural.contains(name) {
-                effects.push(collapsed_source_text(ctx.source, assign.span));
-            }
-            rhs
-        }
-        "+=" | "-=" => {
-            let next = env
-                .get(name)
-                .and_then(Val::as_num)
-                .zip(rhs.as_num())
-                .and_then(|(lhs, rhs)| {
-                    wrapping_compound_update(assign.operator.as_str(), lhs, rhs)
-                });
-            if let Some(next) = next {
-                let out = Val::Num(next);
-                env.insert(name.to_owned(), out.clone());
-                if !ctx.structural.contains(name) {
-                    effects.push(collapsed_source_text(ctx.source, assign.span));
+        match test.truthy() {
+            Some(true) => eval_expr(&cond.consequent, env, effects, ctx),
+            Some(false) => eval_expr(&cond.alternate, env, effects, ctx),
+            None => {
+                let mut yes_env = env.clone();
+                let mut no_env = env.clone();
+                let mut sink = Vec::new();
+                let yes = eval_expr(&cond.consequent, &mut yes_env, &mut sink, ctx);
+                let no = eval_expr(&cond.alternate, &mut no_env, &mut sink, ctx);
+                if yes_env == *env
+                    && no_env == *env
+                    && sink.is_empty()
+                    && let (Some(y), Some(n)) = (yes.scalar(), no.scalar())
+                    && y.state_id().is_some()
+                    && n.state_id().is_some()
+                {
+                    let guard = collapsed_source_text(ctx.source, cond.test.span());
+                    return Val::Fork(vec![
+                        ForkChoice {
+                            guard: guard.clone(),
+                            value: y,
+                        },
+                        ForkChoice {
+                            guard: format!("!({guard})"),
+                            value: n,
+                        },
+                    ]);
                 }
-                out
-            } else {
-                effects.push(collapsed_source_text(ctx.source, assign.span));
                 Val::Unknown
             }
         }
-        _ => {
-            effects.push(collapsed_source_text(ctx.source, assign.span));
-            Val::Unknown
+    } else if let Some(operator) = assign.operator.to_logical_operator() {
+        match old.and_then(|value| value.logical_evaluates_right(operator.as_str())) {
+            Some(true) => eval_expr(&assign.right, env, effects, ctx),
+            Some(false) => return old.map_or(Val::Unknown, Val::Scalar),
+            None => Val::Unknown,
         }
+    } else {
+        eval_expr(&assign.right, env, effects, ctx)
+    };
+    if matches!(rhs, Val::Fork(_)) {
+        return rhs;
     }
+    let result = if assign.operator.is_assign() || assign.operator.to_logical_operator().is_some() {
+        rhs
+    } else {
+        assign
+            .operator
+            .to_binary_operator()
+            .zip(old.zip(rhs.scalar()))
+            .and_then(|(operator, (left, right))| {
+                eval_scalar_binary(operator.as_str(), left, right)
+            })
+            .map_or(Val::Unknown, Val::Scalar)
+    };
+    if result == Val::Unknown {
+        env.remove(name);
+    } else {
+        env.insert(name.to_owned(), result.clone());
+    }
+    if result == Val::Unknown || !ctx.structural.contains(name) {
+        effects.push(collapsed_source_text(ctx.source, assign.span));
+    }
+    result
 }
 
 fn eval_expr(
@@ -412,9 +379,9 @@ fn eval_expr(
     ctx: &EvalCtx<'_>,
 ) -> Val {
     match expr {
-        Expression::NumericLiteral(n) => exact_i64(n.value).map_or(Val::Unknown, Val::Num),
-        Expression::BooleanLiteral(b) => Val::Bool(b.value),
-        Expression::NullLiteral(_) => Val::Unknown,
+        Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => Scalar::literal(expr).map_or(Val::Unknown, Val::Scalar),
         Expression::Identifier(id) => env.get(id.name.as_str()).cloned().unwrap_or(Val::Unknown),
         Expression::ParenthesizedExpression(p) => eval_expr(&p.expression, env, effects, ctx),
         Expression::ComputedMemberExpression(cm) => {
@@ -441,7 +408,7 @@ fn eval_expr(
             }
         }
         Expression::SequenceExpression(seq) => {
-            let mut last = Val::Undefined;
+            let mut last = Val::Scalar(Scalar::Undefined);
             for item in &seq.expressions {
                 last = eval_expr(item, env, effects, ctx);
                 if matches!(last, Val::Fork(_)) {
@@ -498,7 +465,7 @@ fn derive_env(
 
     let mut env = Env::new();
     if let Some(sel) = dec.selector_var.as_ref() {
-        env.insert(sel.clone(), Val::Num(opcode));
+        env.insert(sel.clone(), Val::from_integer(opcode));
     }
 
     let structural = HashSet::new();
@@ -513,29 +480,8 @@ fn derive_env(
     for _ in 0..4 {
         let before = env.clone();
         for assign in &collector.assignments {
-            let Some(name) = target_ident(&assign.left) else {
-                continue;
-            };
             let mut sink = Vec::new();
-            let rhs = eval_expr(&assign.right, &mut env, &mut sink, &ctx);
-            match assign.operator.as_str() {
-                "=" if rhs != Val::Unknown && !matches!(rhs, Val::Fork(_)) => {
-                    env.insert(name.to_owned(), rhs);
-                }
-                "+=" | "-=" => {
-                    let next = env
-                        .get(name)
-                        .and_then(Val::as_num)
-                        .zip(rhs.as_num())
-                        .and_then(|(lhs, rhs)| {
-                            wrapping_compound_update(assign.operator.as_str(), lhs, rhs)
-                        });
-                    if let Some(next) = next {
-                        env.insert(name.to_owned(), Val::Num(next));
-                    }
-                }
-                _ => {}
-            }
+            let _ = eval_assignment(assign, &mut env, &mut sink, &ctx);
         }
         if env == before {
             break;
@@ -664,12 +610,12 @@ fn exec_stmt(
 }
 
 fn case_for_state<'a>(cases: &'a [SwitchCase<'a>], state: u64) -> Option<&'a SwitchCase<'a>> {
-    let state = i64::try_from(state).ok()?;
     for case in cases {
         let Some(test) = case.test.as_ref() else {
             continue;
         };
-        if num_literal(test) == Some(state) {
+        if matches!(test.without_parentheses(), Expression::NumericLiteral(number) if exact_u64(number.value) == Some(state))
+        {
             return Some(case);
         }
     }
@@ -682,11 +628,11 @@ fn reduce_paths(
     initial_env: Env,
     ctx: &EvalCtx<'_>,
 ) -> Vec<ReducedPath> {
-    let Ok(initial_state) = i64::try_from(sm.init_state) else {
+    let Some(initial_state) = Scalar::from_state_id(sm.init_state) else {
         return Vec::new();
     };
     let mut env = initial_env;
-    env.insert(sm.state_var.clone(), Val::Num(initial_state));
+    env.insert(sm.state_var.clone(), Val::Scalar(initial_state));
 
     let mut queue = VecDeque::new();
     queue.push_back(PathState {
@@ -704,18 +650,15 @@ fn reduce_paths(
 
         while path.iterations < 128 {
             path.iterations += 1;
-            let Some(state_i) = path.env.get(&sm.state_var).and_then(Val::as_num) else {
-                break;
-            };
-            let Ok(state) = u64::try_from(state_i) else {
+            let Some(state) = path.env.get(&sm.state_var).and_then(Val::state_id) else {
                 break;
             };
             if let (Some(sel), Some(shift)) = (sm.selector_var.as_ref(), sm.shift) {
                 let selected = (state >> shift) & sm.mask;
-                let Ok(selected) = i64::try_from(selected) else {
+                let Some(selected) = Scalar::from_state_id(selected) else {
                     break;
                 };
-                path.env.insert(sel.clone(), Val::Num(selected));
+                path.env.insert(sel.clone(), Val::Scalar(selected));
             }
 
             let case_id = state & sm.mask;
@@ -744,7 +687,7 @@ fn reduce_paths(
                             let mut child = path.clone();
                             child
                                 .env
-                                .insert(sm.state_var.clone(), Val::Num(choice.value));
+                                .insert(sm.state_var.clone(), Val::Scalar(choice.value));
                             child.guards.push(choice.guard);
                             queue.push_back(child);
                         }
@@ -859,9 +802,18 @@ fn derived_env_json(env: &Env) -> BTreeMap<String, JsonValue> {
     let mut out = BTreeMap::new();
     for (k, v) in env {
         let value = match v {
-            Val::Num(n) => JsonValue::from(*n),
-            Val::Bool(b) => JsonValue::from(*b),
-            Val::Undefined => JsonValue::Null,
+            Val::Scalar(Scalar::Number(n)) if !n.is_finite() => {
+                serde_json::json!({"number": ecma_semantics::number::number_to_string(*n)})
+            }
+            Val::Scalar(Scalar::Number(n)) if n.to_bits() == (-0.0f64).to_bits() => {
+                JsonValue::from(*n)
+            }
+            Val::Scalar(Scalar::Number(n)) => {
+                exact_i64(*n).map_or_else(|| JsonValue::from(*n), JsonValue::from)
+            }
+            Val::Scalar(Scalar::Boolean(b)) => JsonValue::from(*b),
+            Val::Scalar(Scalar::Null) => JsonValue::Null,
+            Val::Scalar(Scalar::Undefined) => serde_json::json!({"undefined": true}),
             Val::Sym(s) => JsonValue::from(s.clone()),
             Val::Unknown | Val::Fork(_) => continue,
         };
@@ -945,30 +897,79 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use jsvm_lift::numeric::eval_js_bitwise_i64;
+    use super::*;
 
-    #[test]
-    fn compound_updates_share_wrapping_numeric_behavior() {
-        use super::wrapping_compound_update;
-
-        assert_eq!(wrapping_compound_update("+=", i64::MAX, 1), Some(i64::MIN));
-        assert_eq!(wrapping_compound_update("-=", i64::MIN, 1), Some(i64::MAX));
-        assert_eq!(wrapping_compound_update("+=", 9, -3), Some(6));
-        assert_eq!(wrapping_compound_update("-=", 9, -3), Some(12));
-        assert_eq!(wrapping_compound_update("*=", 9, 3), None);
+    fn evaluate(source: &str, env: &mut Env) -> Option<Val> {
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        if !parsed.is_clean() {
+            return None;
+        }
+        let Statement::ExpressionStatement(statement) = parsed.program.body.first()? else {
+            return None;
+        };
+        let ctx = EvalCtx {
+            source,
+            decoder: None,
+            opcode: 0,
+            state_var: None,
+            structural: HashSet::new(),
+        };
+        Some(eval_expr(&statement.expression, env, &mut Vec::new(), &ctx))
     }
 
     #[test]
-    fn bitwise_evaluation_matches_javascript_32_bit_semantics() {
-        assert_eq!(eval_js_bitwise_i64(">>>", -1, 0), Some(4_294_967_295));
+    fn reducer_preserves_types_number_rounding_and_short_circuit() {
+        for (source, expected) in [
+            ("1 === true;", Scalar::Boolean(false)),
+            ("1 == true;", Scalar::Boolean(true)),
+            (
+                "9007199254740992 + 1;",
+                Scalar::Number(9_007_199_254_740_992.0),
+            ),
+            ("1 / 2;", Scalar::Number(0.5)),
+            ("-0;", Scalar::Number(-0.0)),
+            ("1 / -0;", Scalar::Number(f64::NEG_INFINITY)),
+            ("0 / 0;", Scalar::Number(f64::NAN)),
+            ("-1 >>> 0;", Scalar::Number(4_294_967_295.0)),
+            ("null ?? 7;", Scalar::Number(7.0)),
+            ("false ?? 7;", Scalar::Boolean(false)),
+        ] {
+            assert_eq!(
+                evaluate(source, &mut Env::new()),
+                Some(Val::Scalar(expected)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn compound_updates_read_before_rhs_and_invalidate_unknown_values() {
+        let mut env = Env::from([("x".into(), Val::Scalar(Scalar::Number(5.0)))]);
         assert_eq!(
-            eval_js_bitwise_i64(">>", 0x8000_0000, 0),
-            Some(-2_147_483_648)
+            evaluate("x += (x = 2);", &mut env),
+            Some(Val::Scalar(Scalar::Number(7.0)))
         );
-        assert_eq!(eval_js_bitwise_i64("<<", 1, 33), Some(2));
         assert_eq!(
-            eval_js_bitwise_i64("&", 0xffff_ffff, 0x8000_0000),
-            Some(-2_147_483_648)
+            evaluate("x /= 2;", &mut env),
+            Some(Val::Scalar(Scalar::Number(3.5)))
         );
+        assert_eq!(evaluate("x += opaque();", &mut env), Some(Val::Unknown));
+        assert!(!env.contains_key("x"));
+        assert_eq!(
+            evaluate("x = false, x &&= 42;", &mut env),
+            Some(Val::Scalar(Scalar::Boolean(false)))
+        );
+        assert_eq!(
+            evaluate("x ||= 42;", &mut env),
+            Some(Val::Scalar(Scalar::Number(42.0)))
+        );
+    }
+
+    #[test]
+    fn reducer_only_projects_numeric_state_ids() {
+        assert_eq!(Val::Scalar(Scalar::Boolean(true)).state_id(), None);
+        assert_eq!(Val::Scalar(Scalar::Number(1.0)).state_id(), Some(1));
+        assert_eq!(Val::Scalar(Scalar::Number(0.5)).state_id(), None);
     }
 }

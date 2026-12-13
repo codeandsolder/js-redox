@@ -1,4 +1,5 @@
 use super::*;
+use crate::numeric::exact_i64;
 use crate::test_support::{
     TestFailure, TestResult, TestValue, source_offset, source_rfind, source_span,
 };
@@ -1909,26 +1910,6 @@ fn while_initializer_does_not_prove_a_value_after_unknown_write() -> TestResult 
 fn shared_scalar_invocation_uses_effective_formals_and_direct_eval_semantics() -> TestResult {
     let cases = [
         (
-            "function f(x) { if (x === true) target(); }",
-            BTreeMap::from([(0, 1)]),
-            true,
-        ),
-        (
-            "function f(x) { if (x == true) target(); }",
-            BTreeMap::from([(0, 1)]),
-            false,
-        ),
-        (
-            "function f(x) { if (x + 1 !== x) target(); }",
-            BTreeMap::from([(0, 9_007_199_254_740_992)]),
-            true,
-        ),
-        (
-            "function f(x) { if (x === (consume(), true)) target(); }",
-            BTreeMap::from([(0, 1)]),
-            true,
-        ),
-        (
             "function f(x) { { let x = 0; if (x === 0) target(); } }",
             BTreeMap::from([(0, 1)]),
             false,
@@ -1994,6 +1975,39 @@ fn shared_scalar_invocation_uses_effective_formals_and_direct_eval_semantics() -
             true,
         ),
     ];
+    verify_scalar_invocation_cases(cases)
+}
+
+#[test]
+fn scalar_invocation_proofs_use_ecmascript_equality_and_rounding() -> TestResult {
+    let cases = [
+        (
+            "function f(x) { if (x === true) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { if (x == true) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { if (x + 1 !== x) target(); }",
+            BTreeMap::from([(0, 9_007_199_254_740_992)]),
+            true,
+        ),
+        (
+            "function f(x) { if (x === (consume(), true)) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+    ];
+    verify_scalar_invocation_cases(cases)
+}
+
+fn verify_scalar_invocation_cases(
+    cases: impl IntoIterator<Item = (&'static str, BTreeMap<usize, i64>, bool)>,
+) -> TestResult {
     for (source, bindings, expected) in cases {
         let allocator = Allocator::default();
         let parsed = parse_program(&allocator, source, SourceType::cjs());

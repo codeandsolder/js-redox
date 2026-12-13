@@ -1,14 +1,11 @@
 mod initialization;
 use crate::ast_utils::enclosing_function_span;
-use crate::numeric::{exact_i64, exact_u64};
+use crate::numeric::exact_u64;
+use crate::numeric::scalar::{Scalar, eval_scalar_binary, eval_scalar_unary};
 use crate::probe_result::ProbeResult;
 use crate::{
     ast_utils::{expr_ident, numeric_u64, target_ident},
     source_text::{collapsed_source_text, preview},
-};
-use ecma_semantics::{
-    BinaryOp, Limits, Portable, Primitive, UnaryOp, Value as EcmaValue, binary, number, same_value,
-    unary,
 };
 use initialization::InitialStates;
 use jsvm_safe_core::eval_static_primitive as eval_static;
@@ -685,78 +682,21 @@ fn prove_machine_states_before_event(
     })
 }
 
-fn prove_machine_states_before_event_with_integer_bindings(
-    machine: &IfLadderStateMachineCandidate,
-    body: &Statement<'_>,
-    required_states: &[u64],
-    event: Span,
-    bindings: &BTreeMap<String, i64>,
-) -> bool {
-    if required_states.is_empty() {
-        return false;
-    }
-    let Some(event_state) = branch_state_for_span(body, &machine.state_var, event) else {
-        return false;
-    };
-    let Some(init_state) = Scalar::from_state_id(machine.init_state) else {
-        return false;
-    };
-    let Some(mut env) = bindings
-        .iter()
-        .map(|(name, value)| Some((name.clone(), Scalar::from_integer(*value)?)))
-        .collect::<Option<HashMap<_, _>>>()
-    else {
-        return false;
-    };
-    env.insert(machine.state_var.clone(), init_state);
-    let mut seen = BTreeSet::new();
-    let mut visited = BTreeSet::new();
-
-    for _ in 0..256 {
-        let Some(state) = env
-            .get(&machine.state_var)
-            .copied()
-            .and_then(Scalar::state_id)
-        else {
-            return false;
-        };
-        visited.insert(state);
-        if state == event_state {
-            return required_states
-                .iter()
-                .all(|required| visited.contains(required));
-        }
-        if state == machine.exit_state || !seen.insert(state) {
-            return false;
-        }
-
-        let before = env.get(&machine.state_var).copied();
-        let mut semantic = Vec::new();
-        let mut ambiguous_envs = Vec::new();
-        match exec_statement(
-            body,
-            "",
-            &machine.state_var,
-            &mut env,
-            &mut semantic,
-            &mut ambiguous_envs,
-        ) {
-            ExecStatus::Return | ExecStatus::Throw => return false,
-            ExecStatus::Break | ExecStatus::Normal => {}
-        }
-        if env.get(&machine.state_var).copied() == before {
-            return false;
-        }
-    }
-    false
+enum MachineEventGoal<'a> {
+    Before(&'a [u64]),
+    Unreachable,
 }
 
-fn prove_machine_event_unreachable_with_integer_bindings(
+fn prove_machine_event_with_integer_bindings(
     machine: &IfLadderStateMachineCandidate,
     body: &Statement<'_>,
     event: Span,
     bindings: &BTreeMap<String, i64>,
+    goal: MachineEventGoal<'_>,
 ) -> bool {
+    if matches!(goal, MachineEventGoal::Before(required) if required.is_empty()) {
+        return false;
+    }
     let Some(event_state) = branch_state_for_span(body, &machine.state_var, event) else {
         return false;
     };
@@ -772,6 +712,7 @@ fn prove_machine_event_unreachable_with_integer_bindings(
     };
     env.insert(machine.state_var.clone(), init_state);
     let mut seen = BTreeSet::new();
+    let unreachable = matches!(goal, MachineEventGoal::Unreachable);
 
     for _ in 0..256 {
         let Some(state) = env
@@ -782,10 +723,15 @@ fn prove_machine_event_unreachable_with_integer_bindings(
             return false;
         };
         if state == event_state {
-            return false;
+            return match goal {
+                MachineEventGoal::Before(required) => required
+                    .iter()
+                    .all(|required| *required == state || seen.contains(required)),
+                MachineEventGoal::Unreachable => false,
+            };
         }
         if state == machine.exit_state {
-            return true;
+            return unreachable;
         }
         if !seen.insert(state) {
             return false;
@@ -802,7 +748,7 @@ fn prove_machine_event_unreachable_with_integer_bindings(
             &mut semantic,
             &mut ambiguous_envs,
         ) {
-            ExecStatus::Return | ExecStatus::Throw => return true,
+            ExecStatus::Return | ExecStatus::Throw => return unreachable,
             ExecStatus::Break | ExecStatus::Normal => {}
         }
         if env.get(&machine.state_var).copied() == before {
@@ -810,6 +756,37 @@ fn prove_machine_event_unreachable_with_integer_bindings(
         }
     }
     false
+}
+
+fn prove_machine_states_before_event_with_integer_bindings(
+    machine: &IfLadderStateMachineCandidate,
+    body: &Statement<'_>,
+    required_states: &[u64],
+    event: Span,
+    bindings: &BTreeMap<String, i64>,
+) -> bool {
+    prove_machine_event_with_integer_bindings(
+        machine,
+        body,
+        event,
+        bindings,
+        MachineEventGoal::Before(required_states),
+    )
+}
+
+fn prove_machine_event_unreachable_with_integer_bindings(
+    machine: &IfLadderStateMachineCandidate,
+    body: &Statement<'_>,
+    event: Span,
+    bindings: &BTreeMap<String, i64>,
+) -> bool {
+    prove_machine_event_with_integer_bindings(
+        machine,
+        body,
+        event,
+        bindings,
+        MachineEventGoal::Unreachable,
+    )
 }
 
 // Locate the one already-identified machine regardless of whether it is
@@ -3576,125 +3553,6 @@ pub struct OpcodeMapCandidate {
     pub opcode_max: u64,
     pub observed_opcodes: Vec<u64>,
     pub handlers: Vec<OpcodeHandler>,
-}
-
-/// Exact primitive values for the control interpreter. State identifiers are
-/// separately projected to nonnegative integers; booleans are not state IDs.
-#[derive(Debug, Clone, Copy)]
-enum Scalar {
-    Number(f64),
-    Boolean(bool),
-    Null,
-    Undefined,
-}
-
-impl PartialEq for Scalar {
-    fn eq(&self, other: &Self) -> bool {
-        same_value(self.primitive(), other.primitive())
-    }
-}
-impl Eq for Scalar {}
-
-impl Scalar {
-    const fn primitive(self) -> Primitive<'static> {
-        match self {
-            Self::Number(value) => Primitive::Number(value),
-            Self::Boolean(value) => Primitive::Boolean(value),
-            Self::Null => Primitive::Null,
-            Self::Undefined => Primitive::Undefined,
-        }
-    }
-
-    fn from_value(value: EcmaValue) -> Option<Self> {
-        match value {
-            EcmaValue::Number(value) => Some(Self::Number(value)),
-            EcmaValue::Boolean(value) => Some(Self::Boolean(value)),
-            EcmaValue::Null => Some(Self::Null),
-            EcmaValue::Undefined => Some(Self::Undefined),
-            _ => None,
-        }
-    }
-
-    fn from_integer(value: i64) -> Option<Self> {
-        let rounded = number::js_number_from_i64(value);
-        (exact_i64(rounded) == Some(value)).then_some(Self::Number(rounded))
-    }
-
-    fn from_state_id(value: u64) -> Option<Self> {
-        let rounded = number::js_number_from_u64(value);
-        (exact_u64(rounded) == Some(value)).then_some(Self::Number(rounded))
-    }
-
-    fn state_id(self) -> Option<u64> {
-        match self {
-            Self::Number(value) => exact_u64(value),
-            _ => None,
-        }
-    }
-
-    fn matches_event_state(self, event: u64) -> Option<bool> {
-        let Self::Number(value) = self else {
-            return None;
-        };
-        if let Some(state) = exact_u64(value) {
-            Some(state == event)
-        } else {
-            exact_i64(value).map(|_| false)
-        }
-    }
-
-    fn truthy(self) -> bool {
-        self.primitive().truthy()
-    }
-
-    const fn is_nullish(self) -> bool {
-        matches!(self, Self::Undefined | Self::Null)
-    }
-
-    fn logical_evaluates_right(self, operator: &str) -> Option<bool> {
-        match operator {
-            "&&" => Some(self.truthy()),
-            "||" => Some(!self.truthy()),
-            "??" => Some(self.is_nullish()),
-            _ => None,
-        }
-    }
-
-    fn literal(expression: &Expression<'_>) -> Option<Self> {
-        match expression {
-            Expression::NumericLiteral(value) => Some(Self::Number(value.value)),
-            Expression::BooleanLiteral(value) => Some(Self::Boolean(value.value)),
-            Expression::NullLiteral(_) => Some(Self::Null),
-            _ => None,
-        }
-    }
-}
-
-const SCALAR_LIMITS: Limits = Limits::new(0, 0);
-
-fn eval_scalar_binary(operator: &str, left: Scalar, right: Scalar) -> Option<Scalar> {
-    Scalar::from_value(
-        binary(
-            BinaryOp::from_token(operator)?,
-            left.primitive(),
-            right.primitive(),
-            &Portable,
-            SCALAR_LIMITS,
-        )
-        .ok()?,
-    )
-}
-
-fn eval_scalar_unary(operator: &str, value: Scalar) -> Option<Scalar> {
-    Scalar::from_value(
-        unary(
-            UnaryOp::from_token(operator)?,
-            value.primitive(),
-            &Portable,
-            SCALAR_LIMITS,
-        )
-        .ok()?,
-    )
 }
 
 trait ScalarLookup {
