@@ -1,6 +1,7 @@
 //! Syntactic AST projections. These do not prove evaluation purity.
 use oxc_ast::ast::{
-    CallExpression, Expression, FunctionBody, IdentifierReference, Program, WithStatement,
+    CallExpression, Expression, FunctionBody, IdentifierReference, Program, Statement,
+    WithStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
@@ -74,6 +75,37 @@ pub fn last_sequence_expression<'e, 'a>(mut expression: &'e Expression<'a>) -> &
     }
 }
 
+/// Unwrap only blocks with exactly one statement. The result is a
+/// syntactic projection; callers must prove that lexical scope is irrelevant.
+#[must_use]
+pub fn single_nested_statement<'e, 'a>(
+    mut statement: &'e Statement<'a>,
+) -> Option<&'e Statement<'a>> {
+    while let Statement::BlockStatement(block) = statement {
+        let [inner] = block.body.as_slice() else {
+            return None;
+        };
+        statement = inner;
+    }
+    Some(statement)
+}
+
+/// Append the operands of top-level comma expressions in evaluation order.
+/// Preserve parentheses on leaves: consumers choose whether they need the
+/// original source span or the unparenthesized syntax.
+pub fn flatten_sequence_operands<'e, 'a>(
+    expression: &'e Expression<'a>,
+    out: &mut Vec<&'e Expression<'a>>,
+) {
+    if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
+        for operand in &sequence.expressions {
+            flatten_sequence_operands(operand, out);
+        }
+    } else {
+        out.push(expression);
+    }
+}
+
 /// A preview slice may end beyond the available source. Reject inverted or
 /// non-UTF-8-boundary ranges, rather than panicking or moving the start.
 #[must_use = "Use the available UTF-8 source slice"]
@@ -137,6 +169,32 @@ pub fn body_has_dynamic_scope(body: &FunctionBody<'_>) -> bool {
 mod tests {
     use super::*;
     use oxc_span::Span;
+
+    #[test]
+    fn projections_preserve_operand_order_and_leaf_source() -> Result<(), String> {
+        use oxc_allocator::Allocator;
+        use oxc_span::{GetSpan, SourceType};
+        let source = "{ { (a(), ((b()), c()), (d())); } } {} { e(); f(); }";
+        let allocator = Allocator::default();
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
+            .ok_or_else(|| "invalid projection fixture".to_owned())?;
+        let [first, empty, multiple] = program.body.as_slice() else {
+            return Err("unexpected fixture body".to_owned());
+        };
+        let Some(Statement::ExpressionStatement(first)) = single_nested_statement(first) else {
+            return Err("expected nested expression statement".to_owned());
+        };
+        let mut operands = Vec::new();
+        flatten_sequence_operands(&first.expression, &mut operands);
+        let text: Vec<_> = operands
+            .iter()
+            .map(|operand| clipped_source_text(source, operand.span()))
+            .collect();
+        assert_eq!(text, ["a()", "(b())", "c()", "(d())"]);
+        assert!(single_nested_statement(empty).is_none());
+        assert!(single_nested_statement(multiple).is_none());
+        Ok(())
+    }
 
     #[test]
     fn preview_slice_respects_utf8_boundaries_and_available_source() {

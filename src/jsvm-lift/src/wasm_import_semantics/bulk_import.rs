@@ -1,8 +1,8 @@
 use super::import_object::WasmInstantiationSite;
 use super::{
-    exact_zero, expression_is_symbol, expression_property_name, global_constructor,
+    expression_is_symbol, expression_property_name, global_constructor,
     parenthesized_expression_symbol, positional_parameter_symbols, static_member_of_symbol,
-    symbol_has_no_reference_writes,
+    symbol_has_no_reference_writes, u32_coerced_symbol,
 };
 use crate::global_builtin::GlobalAliases;
 use crate::numeric::exact_u64;
@@ -196,18 +196,6 @@ fn uint32_array_constructor(
     ))
 }
 
-fn u32_coerced_symbol(scoping: &Scoping, argument: &Argument<'_>, symbol: SymbolId) -> bool {
-    let Some(expression) = argument.as_expression() else {
-        return false;
-    };
-    let Expression::BinaryExpression(binary) = expression.without_parentheses() else {
-        return false;
-    };
-    binary.operator.as_str() == ">>>"
-        && expression_is_symbol(scoping, &binary.left, symbol)
-        && exact_zero(&binary.right)
-}
-
 fn typed_array_set(
     function: &Function<'_>,
     scoping: &Scoping,
@@ -235,7 +223,7 @@ fn typed_array_set(
     let source_argument = call.arguments[0].as_expression()?;
     if !expression_is_symbol(scoping, call_receiver, *receiver)
         || !expression_is_symbol(scoping, source_argument, *source)
-        || !u32_coerced_symbol(scoping, &call.arguments[1], *offset)
+        || !u32_coerced_symbol(scoping, call.arguments[1].as_expression()?, *offset)
     {
         return None;
     }
