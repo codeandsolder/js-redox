@@ -162,7 +162,7 @@ pub enum Value {
 impl Value {
     /// Borrow the known primitive without copying. Object and Symbol
     /// identity remain separate proof domains.
-    const fn primitive(&self) -> Primitive<'_> {
+    pub(crate) const fn primitive(&self) -> Primitive<'_> {
         match self {
             Self::String(value) => Primitive::String(value.view()),
             Self::Number(value) => Primitive::Number(*value),

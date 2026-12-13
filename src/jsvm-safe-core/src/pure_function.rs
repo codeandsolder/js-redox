@@ -1020,6 +1020,38 @@ mod tests {
     }
 
     #[test]
+    fn bounded_math_helpers_preserve_argument_evaluation_and_coercion() {
+        for (helper, expected) in [
+            ("function f(){return Math.round('-0.5');}", "-0"),
+            ("function f(){return Math['clz32']();}", "32"),
+            ("function f(){return Math.imul(true,'7');}", "7"),
+            (
+                "function f(){return Math.f16round(1.0004882812500002);}",
+                "1.0009765625",
+            ),
+            ("function f(){return Math.sqrt('9');}", "3"),
+            ("function f(){return Math.min(null,-0);}", "-0"),
+            ("function f(){return Math.pow(void 0,0);}", "1"),
+            ("function f(){let x=2;return Math.abs(-3,x=7)+x;}", "10"),
+            ("function f(){return Math.hypot(0,-0);}", "0"),
+            ("function f(){return Math.atan2(-0,0);}", "-0"),
+        ] {
+            let actual = evaluate_helper(helper, &[]).and_then(|value| value.render());
+            assert_eq!(actual.as_deref(), Some(expected), "{helper}");
+        }
+        for helper in [
+            "function f(){return Math.sin(1);}",
+            "function f(){return Math.hypot(3,4);}",
+            "function f(){return Math.random();}",
+            "function f(Math){return Math.abs(-3);}",
+            "function f(){let Math=other;return Math.abs(-3);}",
+            "function f(){return Math.max(1,...other);}",
+        ] {
+            assert!(evaluate_helper(helper, &[]).is_none(), "{helper}");
+        }
+    }
+
+    #[test]
     fn primitive_helpers_share_prefix_parsing_and_radix_coercion() {
         for (helper, expected) in [
             (r"function f(){return parseInt('\ufeff-0x10tail');}", "-16"),
@@ -1065,6 +1097,15 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut cases = Vec::new();
         for (helper, arguments) in [
+            (
+                "function f(s){return Math.imul(s,3)+Math.clz32(s);}",
+                vec![Value::String("4294967295".into())],
+            ),
+            ("function f(){return Math.round(-0.5);}", vec![]),
+            (
+                "function f(){return Math.f16round(1.0004882812500002);}",
+                vec![],
+            ),
             ("function f(){return '😀'.charAt(0);}", vec![]),
             (
                 "function f(s){let out='';for(let i=0;i<s['length'];i++){const c=s['charCodeAt'](i);out+=('%'+('00'+c['toString'](16))['slice'](-2));}return decodeURIComponent(out);}",

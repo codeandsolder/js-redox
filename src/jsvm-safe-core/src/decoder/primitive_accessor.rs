@@ -1026,6 +1026,56 @@ mod tests {
     }
 
     #[test]
+    fn primitive_decoder_math_and_numeric_parser_dependencies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (
+                "function(s){return Math.imul(s.length,3);}",
+                "Math.imul=function(){return 0;};",
+            ),
+            (
+                "function(s){return parseInt(s.length+'0',10);}",
+                "parseInt=function(){return 0;};",
+            ),
+            (
+                "function(s){return parseFloat(s.length+'.5');}",
+                "parseFloat=function(){return 0;};",
+            ),
+        ];
+        for (helper, mutation) in cases {
+            let input = source(
+                PROVIDER,
+                WRAPPER,
+                helper,
+                &format!("{mutation}emit('result',d(16));"),
+            );
+            let result = recover_static_decoders(
+                &input,
+                8,
+                &WorkBudget::unlimited("numeric intrinsic mutation"),
+            )?
+            .ok_or("recovery rejected")?;
+            assert_eq!(result.source, input, "{mutation}");
+        }
+        let input = source(
+            PROVIDER,
+            WRAPPER,
+            "function(s){return Math.imul(s.length,3);}",
+            "emit('result',d(16),d(17),d(18));",
+        );
+        let result =
+            recover_static_decoders(&input, 8, &WorkBudget::unlimited("math intrinsic decoder"))?
+                .ok_or("recovery rejected")?;
+        assert_eq!(
+            result.transforms.get("string_array_decode"),
+            Some(&3),
+            "{}",
+            result.source
+        );
+        Ok(())
+    }
+
+    #[test]
     fn primitive_cached_accessor_rejects_effects_escapes_and_cache_collisions()
     -> Result<(), Box<dyn std::error::Error>> {
         let helper = "function(s){return s;}";

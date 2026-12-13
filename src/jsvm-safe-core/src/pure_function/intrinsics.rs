@@ -6,7 +6,7 @@ use crate::{
     numeric::{exact_u64, exact_usize, js_number_from_u64},
     value_eval::{Value, exact_member_expression},
 };
-use ecma_semantics::{JsString, Portable, number, string};
+use ecma_semantics::{JsString, Portable, math, number, string};
 use oxc_ast::ast::{CallExpression, Expression};
 use work_budget::WorkBudget;
 
@@ -21,6 +21,7 @@ pub(super) enum Intrinsic {
     DecodeUriComponent,
     ParseInt,
     ParseFloat,
+    Math(math::Function),
 }
 
 impl Compiler<'_> {
@@ -45,6 +46,8 @@ impl Compiler<'_> {
             let (receiver, name) = exact_member_expression(&call.callee)?;
             if name == "fromCharCode" && self.global_name(receiver, "String") {
                 (Intrinsic::FromCharCode, None)
+            } else if self.global_name(receiver, "Math") {
+                (Intrinsic::Math(math::Function::from_name(&name)?), None)
             } else {
                 let operation = match name.as_str() {
                     "charAt" => Intrinsic::CharAt,
@@ -235,6 +238,11 @@ impl Intrinsic {
             Self::ParseFloat => {
                 Value::Number(number::parse_float(first.js_string().view(), &Portable).ok()?)
             }
+            Self::Math(function) => Value::Number(
+                function
+                    .call(arguments.iter().map(Value::primitive), &Portable)
+                    .ok()?,
+            ),
             Self::ToString => primitive_to_string(receiver?, arguments)?,
             Self::CharAt | Self::CharCodeAt | Self::IndexOf | Self::Slice => {
                 let Value::String(text) = receiver? else {
