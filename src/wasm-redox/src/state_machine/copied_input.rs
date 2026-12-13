@@ -1053,9 +1053,9 @@ fn cleanup_recipe_for_candidate(
     ))
 }
 
-struct CopyCandidateContext<'s, 'f, 'a, 'b> {
+struct CopyCandidateContext<'s, 'f, 'a, 'b, 'v> {
     flows: &'s ModuleFlows<'f, 'a, 'b>,
-    flow: &'s ValueFlow<'f>,
+    flow: &'s ValueFlow<'v>,
     names: &'s SemanticCallNames,
     cfg: &'s CFGInfo,
     imported: &'s BTreeSet<Func>,
@@ -1063,7 +1063,7 @@ struct CopyCandidateContext<'s, 'f, 'a, 'b> {
 
 fn candidate_for_set_call(
     alignment: &mut AlignmentAnalysis<'_, '_, '_, '_>,
-    context: &CopyCandidateContext<'_, '_, '_, '_>,
+    context: &CopyCandidateContext<'_, '_, '_, '_, '_>,
     location: (Block, usize),
     instruction: Value,
 ) -> Option<Result<ExternrefBulkCopyCandidateReport, BudgetExceeded>> {
