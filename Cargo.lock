@@ -457,6 +457,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecma-semantics"
+version = "0.1.0"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=8a849a04c3b82f4edfd56fb181d0ca9c341b2406#8a849a04c3b82f4edfd56fb181d0ca9c341b2406"
+dependencies = [
+ "ecma-string",
+ "num-bigint",
+ "num-traits",
+ "zmij_ecma",
+]
+
+[[package]]
+name = "ecma-string"
+version = "0.1.0"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=8a849a04c3b82f4edfd56fb181d0ca9c341b2406#8a849a04c3b82f4edfd56fb181d0ca9c341b2406"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -950,6 +966,7 @@ dependencies = [
 name = "jsvm-safe-core"
 version = "0.1.0"
 dependencies = [
+ "ecma-semantics",
  "base64",
  "foldhash",
  "oxc_allocator",

@@ -15,10 +15,10 @@ use crate::{
         identical_primitive_value, known_bool,
     },
 };
+use ecma_semantics::{JsStr, number::canonical_numeric_index};
 use oxc_ast::ast::{AssignmentTarget, Expression, Function, Statement, VariableDeclarationKind};
-use oxc_ecmascript::StringToNumber;
 use oxc_semantic::Scoping;
-use oxc_syntax::{number::ToJsString, scope::ScopeId, symbol::SymbolId};
+use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetLimits, WorkBudget};
 
@@ -445,7 +445,7 @@ fn invalid_index_collisions<'a>(
                 budget
                     .consume(u64::try_from(key.len().saturating_add(1)).ok()?)
                     .ok()?;
-                if key.as_str().string_to_number().to_js_string() != key
+                if (key == "-0" || canonical_numeric_index(JsStr::from_utf8(&key)).is_none())
                     || crate::value_eval::canonical_array_index_key(&key).is_some_and(|number| {
                         usize::try_from(number).is_ok_and(|number| number < table.len())
                     })

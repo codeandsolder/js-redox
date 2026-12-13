@@ -24,7 +24,7 @@ mod execution_regions;
 mod fresh_data;
 mod if_ladder_structure;
 mod iteration_history;
-mod numeric;
+use ecma_semantics::number as numeric;
 mod ordered_dispatch;
 mod proxy;
 mod pure_function;
