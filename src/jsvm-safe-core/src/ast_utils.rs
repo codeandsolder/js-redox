@@ -77,7 +77,7 @@ pub fn last_sequence_expression<'e, 'a>(mut expression: &'e Expression<'a>) -> &
 
 /// Unwrap only blocks with exactly one statement. The result is a
 /// syntactic projection; callers must prove that lexical scope is irrelevant.
-#[must_use]
+#[must_use = "Use the statement only when every enclosing block is a singleton"]
 pub fn single_nested_statement<'e, 'a>(
     mut statement: &'e Statement<'a>,
 ) -> Option<&'e Statement<'a>> {
