@@ -399,7 +399,7 @@ pub fn analyze(
 #[cfg(test)]
 mod tests {
     use super::analyze;
-    use crate::forwarding_semantics::structurally_proven_registry_read_calls;
+    use crate::forwarding_semantics::RegistryAnalysis;
     use crate::test_support::{TestFailure, TestResult, TestValue};
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
@@ -419,9 +419,9 @@ mod tests {
             .build(&parsed.program);
         assert!(ret.diagnostics.is_empty());
         let b = WorkBudget::unlimited("call-value-tests");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, ret.semantic.scoping(), &b)
-                .test_value("reads")?;
+        let reads = RegistryAnalysis::new(&parsed.program, ret.semantic.scoping(), &b)
+            .read_calls()
+            .test_value("reads")?;
         assert_ne!(reads.len(), 0);
         analyze(&ret.semantic, &reads, &b).test_value("edges")
     }
@@ -603,10 +603,34 @@ mod tests {
         Ok(())
     }
 
+    fn lazy_join_fixture(
+        source: &str,
+    ) -> Result<
+        (
+            Vec<super::RegistryAccessorResultUse>,
+            Vec<crate::forwarding_semantics::ProvenLazyRegistryReadCall>,
+        ),
+        crate::test_support::TestFailure,
+    > {
+        let alloc = Allocator::default();
+        let parsed = parse_program(&alloc, source, SourceType::cjs());
+        assert!(parsed.is_clean());
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .with_cfg(true)
+            .build(&parsed.program);
+        assert!(built.diagnostics.is_empty());
+        let budget = WorkBudget::unlimited("lazy-result-fixture");
+        let registry = RegistryAnalysis::new(&parsed.program, built.semantic.scoping(), &budget);
+        let reads = registry.read_calls().test_value("structural reads")?;
+        let lazy = registry.lazy_read_calls().test_value("lazy reads")?;
+        let uses = analyze(&built.semantic, &reads, &budget).test_value("result uses")?;
+        Ok((uses, lazy))
+    }
+
     #[test]
     fn joins_lazy_shape_without_inventing_handler_identity() -> TestResult {
         use super::join_lazy_accessor_results;
-        use crate::forwarding_semantics::structurally_proven_lazy_registry_read_calls;
         let source = r"
             function get(state, index, cell) {
                 if (cell = state.T[index], cell === undefined) throw Error();
@@ -619,26 +643,9 @@ mod tests {
                 h();
             }
         ";
-        let alloc = Allocator::default();
-        let parsed = parse_program(&alloc, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let built = SemanticBuilder::new()
-            .with_build_nodes(true)
-            .with_cfg(true)
-            .build(&parsed.program);
-        assert!(built.diagnostics.is_empty());
+        let (uses, lazy) = lazy_join_fixture(source)?;
         let b = WorkBudget::unlimited("lazy-result-join");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, built.semantic.scoping(), &b)
-                .test_value("structural reads")?;
-        let lazy = structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            built.semantic.scoping(),
-            &b,
-        )
-        .test_value("lazy reads")?;
         assert_eq!(lazy.len(), 1);
-        let uses = analyze(&built.semantic, &reads, &b).test_value("result uses")?;
         assert_eq!(uses.len(), 1);
         let joined = join_lazy_accessor_results(&uses, &lazy, &b).test_value("joined")?;
         assert_eq!(joined.len(), 1);
@@ -655,7 +662,6 @@ mod tests {
     #[test]
     fn unrelated_accessor_does_not_inherit_lazy_shape() -> TestResult {
         use super::join_lazy_accessor_results;
-        use crate::forwarding_semantics::structurally_proven_lazy_registry_read_calls;
         let source = r"
             function get(state, index, cell) {
                 if (cell = state.T[index], cell === undefined) throw Error();
@@ -665,26 +671,9 @@ mod tests {
             function plain(state, index) { return state.T[index]; }
             function run(s, n) { let a = get(s, n); let b = plain(s, n); a(); b(); }
         ";
-        let alloc = Allocator::default();
-        let parsed = parse_program(&alloc, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let built = SemanticBuilder::new()
-            .with_build_nodes(true)
-            .with_cfg(true)
-            .build(&parsed.program);
-        assert!(built.diagnostics.is_empty());
-        let b = WorkBudget::unlimited("lazy-result-mismatch");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, built.semantic.scoping(), &b)
-                .test_value("structural reads")?;
-        let lazy = structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            built.semantic.scoping(),
-            &b,
-        )
-        .test_value("lazy reads")?;
+        let (uses, lazy) = lazy_join_fixture(source)?;
+        let b = WorkBudget::unlimited("lazy-result-join");
         assert_eq!(lazy.len(), 1);
-        let uses = analyze(&built.semantic, &reads, &b).test_value("result uses")?;
         assert_eq!(uses.len(), 2);
         let joined = join_lazy_accessor_results(&uses, &lazy, &b).test_value("joined")?;
         assert_eq!(joined.len(), 1);

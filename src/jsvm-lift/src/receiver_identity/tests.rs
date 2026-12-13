@@ -2520,3 +2520,97 @@ fn does_not_descend_into_uninvoked_nested_functions() {
         ";
     assert_eq!(calls(source).len(), 0);
 }
+
+#[test]
+fn origin_propagation_scales_with_reachable_bodies_not_unrelated_program_size() -> TestResult {
+    use std::fmt::Write as _;
+    use work_budget::BudgetLimits;
+
+    let mut source =
+        String::from("const C = function() { use(this); }; function use(state) { state.ready(); }");
+    for index in 0..500 {
+        writeln!(
+            source,
+            "function unused{index}(x) {{ x.a(); x.b(); x.c(); x.d(); }}"
+        )
+        .test_value("unrelated source generation")?;
+    }
+    source.push_str(&"new C();\n".repeat(100));
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, &source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    assert!(semantic.diagnostics.is_empty());
+    let budget = WorkBudget::new("many-allocations", BudgetLimits::work(150_000));
+    let flow =
+        structurally_proven_origin_flow(&parsed.program, semantic.semantic.scoping(), &budget)
+            .test_value("bounded reachable receiver analysis")?;
+    assert_eq!(flow.direct_calls.len(), 100);
+    assert_eq!(flow.member_calls.len(), 100);
+    assert!(
+        flow.member_calls
+            .iter()
+            .all(|call| call.property == "ready")
+    );
+    let allocations = flow
+        .member_calls
+        .iter()
+        .map(|call| call.allocation_start)
+        .collect::<HashSet<_>>();
+    assert_eq!(allocations.len(), 100);
+    Ok(())
+}
+
+#[test]
+fn runtime_origin_propagation_reaches_recursive_methods_without_nested_body_leakage() -> TestResult
+{
+    let source = r"
+        function C() { this.first(); }
+        C.prototype.first = function() {
+            const unused = () => this.not_called();
+            function nested() { this.also_not_called(); }
+            bridge(this);
+        };
+        function bridge(receiver) { receiver.second(); }
+        C.prototype.second = function() { this.first(); this.done(); };
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_cfg(true)
+        .build(&parsed.program);
+    assert!(semantic.diagnostics.is_empty());
+    let flow = super::structurally_proven_runtime_origin_flow(
+        &parsed.program,
+        &semantic.semantic,
+        &test_budget(),
+    )
+    .test_value("recursive runtime origin propagation")?;
+    let properties = flow
+        .member_calls
+        .iter()
+        .map(|call| call.property.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(properties, ["first", "second", "first", "done"]);
+    assert_eq!(flow.direct_calls.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn redeclared_functions_do_not_establish_receiver_identity() {
+    assert_eq!(
+        calls(
+            r"
+        function C() { helper(this); }
+        function helper(receiver) { receiver.unsound(); }
+        function helper(receiver) { receiver.changed(); }
+        new C();
+    "
+        )
+        .len(),
+        0
+    );
+}

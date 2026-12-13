@@ -1,6 +1,6 @@
 use crate::ast_utils::direct_expression_symbol;
-use crate::ast_utils::fixed_parameter_symbols;
 use crate::ast_utils::symbol_has_no_reference_writes;
+use crate::ast_utils::{FunctionInventory, fixed_parameter_symbols};
 use crate::symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial};
 use jsvm_safe_core::ast_utils::last_sequence_expression;
 use jsvm_safe_core::{exact_u32, string_literal_value};
@@ -10,9 +10,12 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::{operator::UnaryOperator, scope::ScopeFlags, symbol::SymbolId};
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+};
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -212,13 +215,19 @@ fn argument_box_declarations_budgeted(
     Ok(collector.boxes)
 }
 
-fn argument_boxes_budgeted(
-    body: &FunctionBody<'_>,
-    budget: &WorkBudget,
-) -> Result<HashSet<SymbolId>, BudgetExceeded> {
-    Ok(argument_box_declarations_budgeted(body, budget)?
-        .into_keys()
-        .collect())
+struct ArgumentBoxes {
+    symbols: HashSet<SymbolId>,
+    declarations: HashMap<SymbolId, u32>,
+}
+
+impl ArgumentBoxes {
+    fn collect(body: &FunctionBody<'_>, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        let declarations = argument_box_declarations_budgeted(body, budget)?;
+        Ok(Self {
+            symbols: declarations.keys().copied().collect(),
+            declarations,
+        })
+    }
 }
 
 fn expression_access_path(
@@ -311,7 +320,7 @@ struct ArgumentRoleSafety<'c, 'r> {
     scoping: &'c Scoping,
     parameters: HashSet<SymbolId>,
     boxes: &'r HashSet<SymbolId>,
-    declarations: HashMap<SymbolId, u32>,
+    declarations: &'r HashMap<SymbolId, u32>,
     valid: bool,
     poller: Option<BudgetPoller>,
 }
@@ -410,19 +419,35 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
     }
 }
 
-fn argument_roles_are_stable_budgeted(
+fn stable_argument_boxes(
     scoping: &Scoping,
     body: &FunctionBody<'_>,
     parameters: &[SymbolId],
-    boxes: &HashSet<SymbolId>,
+    budget: &WorkBudget,
+) -> Result<Option<ArgumentBoxes>, BudgetExceeded> {
+    let boxes = ArgumentBoxes::collect(body, budget)?;
+    Ok(argument_roles_are_stable_budgeted(
+        scoping,
+        body,
+        parameters.iter().copied().collect(),
+        &boxes,
+        budget,
+    )?
+    .then_some(boxes))
+}
+
+fn argument_roles_are_stable_budgeted(
+    scoping: &Scoping,
+    body: &FunctionBody<'_>,
+    parameters: HashSet<SymbolId>,
+    boxes: &ArgumentBoxes,
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
-    let declarations = argument_box_declarations_budgeted(body, budget)?;
     let mut safety = ArgumentRoleSafety {
         scoping,
-        parameters: parameters.iter().copied().collect(),
-        boxes,
-        declarations,
+        parameters,
+        boxes: &boxes.symbols,
+        declarations: &boxes.declarations,
         valid: true,
         poller: Some(BudgetPoller::new(budget, 256)),
     };
@@ -437,7 +462,7 @@ fn selected_argument_roles_are_stable_budgeted(
     scoping: &Scoping,
     body: &FunctionBody<'_>,
     parameters: &[SymbolId],
-    boxes: &HashSet<SymbolId>,
+    boxes: &ArgumentBoxes,
     indices: &[u32],
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
@@ -449,20 +474,7 @@ fn selected_argument_roles_are_stable_budgeted(
     if selected.len() != indices.len() {
         return Ok(false);
     }
-    let declarations = argument_box_declarations_budgeted(body, budget)?;
-    let mut safety = ArgumentRoleSafety {
-        scoping,
-        parameters: selected,
-        boxes,
-        declarations,
-        valid: true,
-        poller: Some(BudgetPoller::new(budget, 256)),
-    };
-    safety.visit_function_body(body);
-    if let Some(poller) = safety.poller.as_mut() {
-        poller.finish()?;
-    }
-    Ok(safety.valid)
+    argument_roles_are_stable_budgeted(scoping, body, selected, boxes, budget)
 }
 
 fn argument_index_expr(
@@ -771,8 +783,14 @@ fn setter_forwards(
     let Some(body) = &function.body else {
         return Ok(false);
     };
-    let boxes = argument_boxes_budgeted(body, budget)?;
-    if !argument_roles_are_stable_budgeted(scoping, body, &parameters, &boxes, budget)? {
+    let boxes = ArgumentBoxes::collect(body, budget)?;
+    if !argument_roles_are_stable_budgeted(
+        scoping,
+        body,
+        parameters.iter().copied().collect(),
+        &boxes,
+        budget,
+    )? {
         return Ok(false);
     }
     let mut probe = SetterProbe {
@@ -781,7 +799,7 @@ fn setter_forwards(
         outer_parameters,
         outer_boxes,
         inner_parameters: parameters,
-        inner_boxes: boxes,
+        inner_boxes: boxes.symbols,
         good_writes: 0,
         bad_writes: 0,
         poller: BudgetPoller::new(budget, 256),
@@ -1236,34 +1254,21 @@ impl<'a> Visit<'a> for HelperCollector<'_> {
             && parameters.len() == 5
             && let Some(symbol) = identifier.symbol_id.get()
         {
-            let boxes = match argument_boxes_budgeted(body, &self.budget) {
-                Ok(boxes) => boxes,
+            let boxes = match stable_argument_boxes(self.scoping, body, &parameters, &self.budget) {
+                Ok(Some(boxes)) => boxes,
+                Ok(None) => {
+                    walk::walk_function(self, function, flags);
+                    return;
+                }
                 Err(error) => {
                     self.budget_error = Some(error);
                     return;
                 }
             };
-            let stable = match argument_roles_are_stable_budgeted(
-                self.scoping,
-                body,
-                &parameters,
-                &boxes,
-                &self.budget,
-            ) {
-                Ok(stable) => stable,
-                Err(error) => {
-                    self.budget_error = Some(error);
-                    return;
-                }
-            };
-            if !stable {
-                walk::walk_function(self, function, flags);
-                return;
-            }
             let mut probe = HelperProbe {
                 scoping: self.scoping,
                 parameters,
-                boxes,
+                boxes: boxes.symbols,
                 owner_keys: HashSet::new(),
                 target_keys: HashMap::new(),
                 initialized_targets: Vec::new(),
@@ -1405,34 +1410,21 @@ impl InstallerCollector<'_, '_> {
         if !unconditional {
             return;
         }
-        let boxes = match argument_boxes_budgeted(body, &self.budget) {
-            Ok(boxes) => boxes,
+        let boxes = match stable_argument_boxes(self.scoping, body, &parameters, &self.budget) {
+            Ok(Some(boxes)) => boxes,
+            Ok(None) => {
+                return;
+            }
             Err(error) => {
                 self.budget_error = Some(error);
                 return;
             }
         };
-        let stable = match argument_roles_are_stable_budgeted(
-            self.scoping,
-            body,
-            &parameters,
-            &boxes,
-            &self.budget,
-        ) {
-            Ok(stable) => stable,
-            Err(error) => {
-                self.budget_error = Some(error);
-                return;
-            }
-        };
-        if !stable {
-            return;
-        }
         let mut probe = DelegateProbe {
             scoping: self.scoping,
             helpers: self.helpers,
             parameters,
-            boxes,
+            boxes: boxes.symbols,
             matches: 0,
             poller: BudgetPoller::new(&self.budget, 256),
         };
@@ -1787,26 +1779,56 @@ fn registry_key_confined_in_body(
             .all(|span| walker.probe.allowed_path_uses.contains(span)))
 }
 
+struct RegistryFunctionFacts<'a> {
+    function: &'a Function<'a>,
+    body: &'a FunctionBody<'a>,
+    parameters: Vec<SymbolId>,
+    boxes: ArgumentBoxes,
+}
+
+impl<'a> RegistryFunctionFacts<'a> {
+    fn collect(
+        function: &'a Function<'a>,
+        budget: &WorkBudget,
+    ) -> Result<Option<Self>, BudgetExceeded> {
+        if function.r#async || function.generator {
+            return Ok(None);
+        }
+        let (Some(body), Some(parameters)) =
+            (function.body.as_deref(), fixed_parameter_symbols(function))
+        else {
+            return Ok(None);
+        };
+        if parameters.len() < 2 {
+            return Ok(None);
+        }
+        let boxes = ArgumentBoxes::collect(body, budget)?;
+        Ok(Some(Self {
+            function,
+            body,
+            parameters,
+            boxes,
+        }))
+    }
+}
+
 fn registry_forwarder_proof(
     scoping: &Scoping,
-    function: &Function<'_>,
+    facts: &RegistryFunctionFacts<'_>,
     budget: &WorkBudget,
 ) -> Result<Option<RegistryForwarderProof>, BudgetExceeded> {
     budget.checkpoint()?;
-    if function.r#async || function.generator {
-        return Ok(None);
-    }
-    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
-        return Ok(None);
-    };
+    let body = facts.body;
+    let parameters = &facts.parameters;
+    let boxes = &facts.boxes;
     if parameters.len() < 3 {
         return Ok(None);
     }
-    let boxes = argument_boxes_budgeted(body, budget)?;
+
     let mut collector = RegistryWriteCollector {
         scoping,
-        parameters: &parameters,
-        boxes: &boxes,
+        parameters,
+        boxes: &boxes.symbols,
         proofs: Vec::new(),
         budget: budget.clone(),
         poller: BudgetPoller::new(budget, 256),
@@ -1824,12 +1846,12 @@ fn registry_forwarder_proof(
         return Ok(None);
     }
     first.registry_key_confined =
-        registry_key_confined_in_body(scoping, body, &parameters, &boxes, &first, budget)?;
+        registry_key_confined_in_body(scoping, body, parameters, &boxes.symbols, &first, budget)?;
     if !selected_argument_roles_are_stable_budgeted(
         scoping,
         body,
-        &parameters,
-        &boxes,
+        parameters,
+        boxes,
         &[
             first.receiver_argument,
             first.key_argument,
@@ -1842,233 +1864,221 @@ fn registry_forwarder_proof(
     Ok(Some(first))
 }
 
-// Function declarations and function-valued bindings have identical discovery
-// semantics across registry proof families. The resolver owns the proof policy.
-trait RegistryFunctionProofResolver {
-    type Proof;
-    const CHECKPOINT_PER_FUNCTION: bool;
-
-    fn should_prove(&self, _symbol: SymbolId) -> bool {
-        true
-    }
-
-    fn prove(
-        &self,
-        scoping: &Scoping,
-        symbol: SymbolId,
-        function: &Function<'_>,
-        budget: &WorkBudget,
-    ) -> Result<Option<Self::Proof>, BudgetExceeded>;
+// A registry proof snapshot shares function binding discovery and call sites
+// across every proof family, including delegate fixed-point iterations.
+struct RegistryInventory<'a> {
+    bindings: Vec<(SymbolId, &'a Function<'a>)>,
+    calls: Vec<RegistryCallSite<'a>>,
+    facts: HashMap<Span, Option<RegistryFunctionFacts<'a>>>,
 }
 
-struct RegistryFunctionCollector<'c, R: RegistryFunctionProofResolver> {
-    scoping: &'c Scoping,
-    resolver: R,
-    proofs: HashMap<SymbolId, R::Proof>,
-    budget: WorkBudget,
+#[derive(Clone, Copy)]
+struct RegistryCallSite<'a> {
+    symbol: SymbolId,
+    call: &'a CallExpression<'a>,
+}
+
+struct RegistryInventoryCollector<'s, 'a> {
+    scoping: &'s Scoping,
+    functions: FunctionInventory<'a>,
+    calls: Vec<RegistryCallSite<'a>>,
     poller: BudgetPoller,
-    budget_error: Option<BudgetExceeded>,
 }
 
-impl<'c, R: RegistryFunctionProofResolver> RegistryFunctionCollector<'c, R> {
-    fn new(scoping: &'c Scoping, budget: &WorkBudget, resolver: R) -> Self {
-        Self {
-            scoping,
-            resolver,
-            proofs: HashMap::new(),
-            budget: budget.clone(),
-            poller: BudgetPoller::new(budget, 256),
-            budget_error: None,
-        }
-    }
-
-    fn record(&mut self, symbol: SymbolId, function: &Function<'_>) {
-        if !self.resolver.should_prove(symbol) || self.budget_error.is_some() {
-            return;
-        }
-        if R::CHECKPOINT_PER_FUNCTION
-            && let Err(error) = self.budget.checkpoint()
-        {
-            self.budget_error = Some(error);
-            return;
-        }
-        match self
-            .resolver
-            .prove(self.scoping, symbol, function, &self.budget)
-        {
-            Ok(Some(proof)) => {
-                self.proofs.insert(symbol, proof);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.budget_error = Some(error);
-                return;
-            }
-        }
-        if R::CHECKPOINT_PER_FUNCTION
-            && let Err(error) = self.budget.checkpoint()
-        {
-            self.budget_error = Some(error);
-        }
-    }
-}
-
-impl<'a, R: RegistryFunctionProofResolver> Visit<'a> for RegistryFunctionCollector<'_, R> {
+impl<'a> Visit<'a> for RegistryInventoryCollector<'_, 'a> {
     fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if self.budget_error.is_some() || !self.poller.poll(1) {
-            return;
+        if self.poller.poll(1) {
+            walk::walk_statement(self, statement);
         }
-        walk::walk_statement(self, statement);
     }
 
     fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.budget_error.is_some() || !self.poller.poll(1) {
+        if self.poller.poll(1) {
+            walk::walk_expression(self, expression);
+        }
+    }
+
+    fn enter_node(&mut self, kind: oxc_ast::AstKind<'a>) {
+        if !self.poller.poll(1) {
             return;
         }
-        walk::walk_expression(self, expression);
+        match kind {
+            oxc_ast::AstKind::CallExpression(call) if !call.optional => {
+                if let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
+                    && let Some(symbol) = callee
+                        .reference_id
+                        .get()
+                        .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+                {
+                    self.calls.push(RegistryCallSite { symbol, call });
+                }
+            }
+            _ => self.functions.record(kind, &mut self.poller),
+        }
+    }
+}
+
+impl<'a> RegistryInventory<'a> {
+    fn collect(
+        program: &Program<'a>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        let mut collector = RegistryInventoryCollector {
+            scoping,
+            functions: FunctionInventory::default(),
+            calls: Vec::new(),
+            poller: BudgetPoller::new(budget, 256),
+        };
+        collector.visit_program(program);
+        collector.poller.finish()?;
+        let mut eligibility = HashMap::new();
+        collector.functions.bindings.retain(|(symbol, _)| {
+            *eligibility.entry(*symbol).or_insert_with(|| {
+                scoping.symbol_redeclarations(*symbol).is_empty()
+                    && symbol_has_no_reference_writes(scoping, *symbol)
+            })
+        });
+        collector
+            .calls
+            .retain(|site| eligibility.get(&site.symbol) == Some(&true));
+        budget.checkpoint()?;
+        let mut facts = HashMap::new();
+        // One function can have both its expression name and an outer
+        // variable binding. Compute its structural body facts only once.
+        for &(_, function) in &collector.functions.bindings {
+            budget.consume(1)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = facts.entry(function.span) {
+                entry.insert(RegistryFunctionFacts::collect(function, budget)?);
+            }
+        }
+        Ok(Self {
+            bindings: collector.functions.bindings,
+            calls: collector.calls,
+            facts,
+        })
     }
 
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        if let Some(symbol) = function
-            .id
+    fn resolve<T>(
+        &self,
+        budget: &WorkBudget,
+        mut prove: impl FnMut(SymbolId, &RegistryFunctionFacts<'_>) -> Result<Option<T>, BudgetExceeded>,
+    ) -> Result<HashMap<SymbolId, T>, BudgetExceeded> {
+        let mut proofs = HashMap::new();
+        for &(symbol, function) in &self.bindings {
+            budget.consume(1)?;
+            let Some(facts) = self.facts.get(&function.span).and_then(Option::as_ref) else {
+                continue;
+            };
+            if let Some(proof) = prove(symbol, facts)? {
+                proofs.insert(symbol, proof);
+            }
+        }
+        budget.checkpoint()?;
+        Ok(proofs)
+    }
+}
+
+type RegistryProofCache<T> = OnceCell<Result<HashMap<SymbolId, T>, BudgetExceeded>>;
+
+/// Reusable registry analysis over one parsed and scoped program. Structural
+/// inventories and proof maps are evaluated lazily and shared across queries.
+pub struct RegistryAnalysis<'s, 'a> {
+    program: &'s Program<'a>,
+    scoping: &'s Scoping,
+    budget: &'s WorkBudget,
+    inventory: OnceCell<Result<RegistryInventory<'a>, BudgetExceeded>>,
+    forwarders: RegistryProofCache<RegistryForwarderProof>,
+    accessors: RegistryProofCache<RegistryAccessorProof>,
+}
+
+impl<'s, 'a> RegistryAnalysis<'s, 'a> {
+    /// The program and scoping must describe the same immutable parse snapshot.
+    #[must_use = "Reuse the analysis for related registry queries"]
+    pub const fn new(
+        program: &'s Program<'a>,
+        scoping: &'s Scoping,
+        budget: &'s WorkBudget,
+    ) -> Self {
+        Self {
+            program,
+            scoping,
+            budget,
+            inventory: OnceCell::new(),
+            forwarders: OnceCell::new(),
+            accessors: OnceCell::new(),
+        }
+    }
+
+    fn inventory(&self) -> Result<&RegistryInventory<'a>, BudgetExceeded> {
+        self.budget.checkpoint()?;
+        self.inventory
+            .get_or_init(|| RegistryInventory::collect(self.program, self.scoping, self.budget))
             .as_ref()
-            .and_then(|identifier| identifier.symbol_id.get())
-        {
-            self.record(symbol, function);
+            .map_err(Clone::clone)
+    }
+
+    fn forwarders(&self) -> Result<&HashMap<SymbolId, RegistryForwarderProof>, BudgetExceeded> {
+        let inventory = self.inventory()?;
+        self.forwarders
+            .get_or_init(|| {
+                let mut proofs = inventory.resolve(self.budget, |_, facts| {
+                    registry_forwarder_proof(self.scoping, facts, self.budget)
+                })?;
+                loop {
+                    self.budget.consume(1)?;
+                    let delegates = inventory.resolve(self.budget, |symbol, facts| {
+                        if proofs.contains_key(&symbol) {
+                            Ok(None)
+                        } else {
+                            registry_delegate_proof(self.scoping, facts, &proofs, self.budget)
+                        }
+                    })?;
+                    if delegates.is_empty() {
+                        break;
+                    }
+                    proofs.extend(delegates);
+                }
+                Ok(proofs)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn accessors(&self) -> Result<&HashMap<SymbolId, RegistryAccessorProof>, BudgetExceeded> {
+        let inventory = self.inventory()?;
+        self.accessors
+            .get_or_init(|| {
+                inventory.resolve(self.budget, |_, facts| {
+                    registry_accessor_proof(self.scoping, facts, self.budget)
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn project_calls<P, T>(
+        &self,
+        proofs: &HashMap<SymbolId, P>,
+        mut project: impl FnMut(&CallExpression<'_>, &P) -> Option<T>,
+        mut span: impl FnMut(&T) -> (u32, u32),
+    ) -> Result<Vec<T>, BudgetExceeded> {
+        let mut calls = Vec::new();
+        let mut poller = BudgetPoller::new(self.budget, 256);
+        for site in &self.inventory()?.calls {
+            if !poller.poll(1) {
+                break;
+            }
+            if let Some(proof) = proofs.get(&site.symbol)
+                && let Some(call) = project(site.call, proof)
+            {
+                calls.push(call);
+            }
         }
-        walk::walk_function(self, function, flags);
-    }
-
-    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
-        for declarator in &declaration.declarations {
-            let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
-                continue;
-            };
-            let Some(Expression::FunctionExpression(function)) = &declarator.init else {
-                continue;
-            };
-            let Some(symbol) = identifier.symbol_id.get() else {
-                continue;
-            };
-            self.record(symbol, function);
-        }
-        walk::walk_variable_declaration(self, declaration);
-    }
-}
-
-// All registry call proofs have source-span identities; retain the established
-// stable sorting and duplicate-elimination policy across the distinct outputs.
-fn sort_unique_calls_by_key<T, K: Ord>(mut calls: Vec<T>, mut key: impl FnMut(&T) -> K) -> Vec<T> {
-    calls.sort_by_key(|call| key(call));
-    calls.dedup_by_key(|call| key(call));
-    calls
-}
-
-// The proof-specific visitors only supply call recognition; scanning, budget
-// finalization and stable source-span deduplication are common.
-fn collect_registry_calls<'a, C: Visit<'a>, T>(
-    program: &Program<'a>,
-    mut collector: C,
-    poller: impl FnOnce(&mut C) -> &mut BudgetPoller,
-    take_calls: impl FnOnce(C) -> Vec<T>,
-    span: impl FnMut(&T) -> (u32, u32),
-) -> Result<Vec<T>, BudgetExceeded> {
-    collector.visit_program(program);
-    poller(&mut collector).finish()?;
-    Ok(sort_unique_calls_by_key(take_calls(collector), span))
-}
-
-// All direct proof families share the same single-pass collection and
-// fail-closed budget contract. Delegate expansion is deliberately separate:
-// its outer loop consumes budget, but has no extra upfront checkpoint.
-fn collect_registry_function_proofs<R: RegistryFunctionProofResolver>(
-    program: &Program<'_>,
-    scoping: &Scoping,
-    budget: &WorkBudget,
-    resolver: R,
-) -> Result<HashMap<SymbolId, R::Proof>, BudgetExceeded> {
-    budget.checkpoint()?;
-    let mut collector = RegistryFunctionCollector::new(scoping, budget, resolver);
-    collector.visit_program(program);
-    collector.poller.finish()?;
-    if let Some(error) = collector.budget_error.take() {
-        return Err(error);
-    }
-    Ok(collector.proofs)
-}
-
-struct ForwarderResolution;
-
-impl RegistryFunctionProofResolver for ForwarderResolution {
-    type Proof = RegistryForwarderProof;
-    const CHECKPOINT_PER_FUNCTION: bool = true;
-
-    fn prove(
-        &self,
-        scoping: &Scoping,
-        _symbol: SymbolId,
-        function: &Function<'_>,
-        budget: &WorkBudget,
-    ) -> Result<Option<Self::Proof>, BudgetExceeded> {
-        registry_forwarder_proof(scoping, function, budget)
-    }
-}
-
-struct DelegateResolution<'k> {
-    known: &'k HashMap<SymbolId, RegistryForwarderProof>,
-}
-
-impl RegistryFunctionProofResolver for DelegateResolution<'_> {
-    type Proof = RegistryForwarderProof;
-    const CHECKPOINT_PER_FUNCTION: bool = true;
-
-    fn should_prove(&self, symbol: SymbolId) -> bool {
-        !self.known.contains_key(&symbol)
-    }
-
-    fn prove(
-        &self,
-        scoping: &Scoping,
-        _symbol: SymbolId,
-        function: &Function<'_>,
-        budget: &WorkBudget,
-    ) -> Result<Option<Self::Proof>, BudgetExceeded> {
-        registry_delegate_proof(scoping, function, self.known, budget)
-    }
-}
-
-struct AccessorResolution;
-
-impl RegistryFunctionProofResolver for AccessorResolution {
-    type Proof = RegistryAccessorProof;
-    const CHECKPOINT_PER_FUNCTION: bool = true;
-
-    fn prove(
-        &self,
-        scoping: &Scoping,
-        _symbol: SymbolId,
-        function: &Function<'_>,
-        budget: &WorkBudget,
-    ) -> Result<Option<Self::Proof>, BudgetExceeded> {
-        registry_accessor_proof(scoping, function, budget)
-    }
-}
-
-struct LazyAccessorResolution;
-
-impl RegistryFunctionProofResolver for LazyAccessorResolution {
-    type Proof = LazyRegistryAccessorProof;
-    // Lazy proof already checkpoints within its own proof stages.
-    const CHECKPOINT_PER_FUNCTION: bool = false;
-
-    fn prove(
-        &self,
-        scoping: &Scoping,
-        _symbol: SymbolId,
-        function: &Function<'_>,
-        budget: &WorkBudget,
-    ) -> Result<Option<Self::Proof>, BudgetExceeded> {
-        lazy_registry_accessor_proof(scoping, function, budget)
+        poller.finish()?;
+        calls.sort_by_key(|call| span(call));
+        calls.dedup_by_key(|call| span(call));
+        Ok(calls)
     }
 }
 
@@ -2105,12 +2115,9 @@ impl<'a> Visit<'a> for RegistryDelegateProbe<'_, '_, '_> {
                 delegate.value_argument,
             ]
             .map(|role| {
-                usize::try_from(role)
-                    .ok()
-                    .and_then(|index| call.arguments.get(index))
-                    .and_then(|argument| {
-                        argument_index_arg(self.scoping, argument, self.parameters, self.boxes)
-                    })
+                argument_expression(call, role).and_then(|argument| {
+                    argument_index_expr(self.scoping, argument, self.parameters, self.boxes)
+                })
             });
             if let [
                 Some(receiver_argument),
@@ -2143,25 +2150,22 @@ impl<'a> Visit<'a> for RegistryDelegateProbe<'_, '_, '_> {
 
 fn registry_delegate_proof(
     scoping: &Scoping,
-    function: &Function<'_>,
+    facts: &RegistryFunctionFacts<'_>,
     known: &HashMap<SymbolId, RegistryForwarderProof>,
     budget: &WorkBudget,
 ) -> Result<Option<RegistryForwarderProof>, BudgetExceeded> {
     budget.checkpoint()?;
-    if function.r#async || function.generator {
-        return Ok(None);
-    }
-    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
-        return Ok(None);
-    };
+    let body = facts.body;
+    let parameters = &facts.parameters;
+    let boxes = &facts.boxes;
     if parameters.len() < 3 {
         return Ok(None);
     }
-    let boxes = argument_boxes_budgeted(body, budget)?;
+
     let mut probe = RegistryDelegateProbe {
         scoping,
-        parameters: &parameters,
-        boxes: &boxes,
+        parameters,
+        boxes: &boxes.symbols,
         known,
         proofs: Vec::new(),
         poller: BudgetPoller::new(budget, 256),
@@ -2180,12 +2184,19 @@ fn registry_delegate_proof(
         return Ok(None);
     }
     first.registry_key_confined = probe.proofs.iter().all(|proof| proof.registry_key_confined)
-        && registry_key_confined_in_body(scoping, body, &parameters, &boxes, &first, budget)?;
+        && registry_key_confined_in_body(
+            scoping,
+            body,
+            parameters,
+            &boxes.symbols,
+            &first,
+            budget,
+        )?;
     if !selected_argument_roles_are_stable_budgeted(
         scoping,
         body,
-        &parameters,
-        &boxes,
+        parameters,
+        boxes,
         &[
             first.receiver_argument,
             first.key_argument,
@@ -2276,24 +2287,18 @@ impl<'a> Visit<'a> for RegistryReadProbe<'_, '_> {
 
 fn registry_accessor_proof(
     scoping: &Scoping,
-    function: &Function<'_>,
+    facts: &RegistryFunctionFacts<'_>,
     budget: &WorkBudget,
 ) -> Result<Option<RegistryAccessorProof>, BudgetExceeded> {
     budget.checkpoint()?;
-    if function.r#async || function.generator {
-        return Ok(None);
-    }
-    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
-        return Ok(None);
-    };
-    if parameters.len() < 2 {
-        return Ok(None);
-    }
-    let boxes = argument_boxes_budgeted(body, budget)?;
+    let body = facts.body;
+    let parameters = &facts.parameters;
+    let boxes = &facts.boxes;
+
     let mut probe = RegistryReadProbe {
         scoping,
-        parameters: &parameters,
-        boxes: &boxes,
+        parameters,
+        boxes: &boxes.symbols,
         proofs: Vec::new(),
         poller: BudgetPoller::new(budget, 256),
     };
@@ -2308,8 +2313,8 @@ fn registry_accessor_proof(
     if !selected_argument_roles_are_stable_budgeted(
         scoping,
         body,
-        &parameters,
-        &boxes,
+        parameters,
+        boxes,
         &[first.receiver_argument, first.key_argument],
         budget,
     )? {
@@ -2730,24 +2735,22 @@ impl<'a> Visit<'a> for LazyAccessorShapeCollector<'_> {
 
 fn lazy_registry_accessor_proof(
     scoping: &Scoping,
-    function: &Function<'_>,
+    facts: &RegistryFunctionFacts<'_>,
+    accessor: &RegistryAccessorProof,
     budget: &WorkBudget,
 ) -> Result<Option<LazyRegistryAccessorProof>, BudgetExceeded> {
-    let Some(accessor) = registry_accessor_proof(scoping, function, budget)? else {
-        return Ok(None);
-    };
-    let (Some(body), Some(parameters)) = (&function.body, fixed_parameter_symbols(function)) else {
-        return Ok(None);
-    };
+    let function = facts.function;
+    let body = facts.body;
+    let parameters = &facts.parameters;
     if function_body_has_dynamic_scope(body, budget)? {
         return Ok(None);
     }
-    let boxes = argument_boxes_budgeted(body, budget)?;
+    let boxes = &facts.boxes.symbols;
     let mut assignments = RegistryCellAssignmentProbe {
         scoping,
-        parameters: &parameters,
-        boxes: &boxes,
-        accessor: &accessor,
+        parameters,
+        boxes,
+        accessor,
         matches: Vec::new(),
         poller: BudgetPoller::new(budget, 256),
     };
@@ -2804,7 +2807,7 @@ fn lazy_registry_accessor_proof(
         return Ok(None);
     }
     Ok(Some(LazyRegistryAccessorProof {
-        accessor,
+        accessor: accessor.clone(),
         function_start: function.span.start,
         function_end: function.span.end,
         cell_assignment_start: *cell_assignment_start,
@@ -2819,127 +2822,70 @@ fn lazy_registry_accessor_proof(
     }))
 }
 
-struct RegistryReadCallCollector<'c, 'p> {
-    scoping: &'c Scoping,
-    proofs: &'p HashMap<SymbolId, RegistryAccessorProof>,
-    calls: Vec<ProvenRegistryReadCall>,
-    poller: BudgetPoller,
-}
-impl<'a> Visit<'a> for RegistryReadCallCollector<'_, '_> {
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_expression(self, expression);
+fn argument_expression<'c, 'a>(
+    call: &'c CallExpression<'a>,
+    index: u32,
+) -> Option<&'c Expression<'a>> {
+    let index = usize::try_from(index).ok()?;
+    let prefix = call.arguments.get(..=index)?;
+    if prefix
+        .iter()
+        .any(|argument| matches!(argument, Argument::SpreadElement(_)))
+    {
+        return None;
     }
-
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional
-            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
-            && let Some(symbol) = callee
-                .reference_id
-                .get()
-                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
-            && let Some(proof) = self.proofs.get(&symbol)
-        {
-            let receiver = usize::try_from(proof.receiver_argument)
-                .ok()
-                .and_then(|index| call.arguments.get(index))
-                .and_then(Argument::as_expression)
-                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
-            let key = usize::try_from(proof.key_argument)
-                .ok()
-                .and_then(|index| call.arguments.get(index))
-                .and_then(Argument::as_expression)
-                .map(last_sequence_expression);
-            if let (Some(receiver), Some(key)) = (receiver, key) {
-                self.calls.push(ProvenRegistryReadCall {
-                    call_start: call.span.start,
-                    call_end: call.span.end,
-                    receiver_start: receiver.span().start,
-                    receiver_end: receiver.span().end,
-                    key_start: key.span().start,
-                    key_end: key.span().end,
-                    registry_path: proof.registry_path.clone(),
-                });
-            }
-        }
-        walk::walk_call_expression(self, call);
-    }
+    prefix.last()?.as_expression()
 }
 
-/// Identify registry reads backed by recognized accessor proofs.
-///
-/// # Errors
-///
-/// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
-pub fn structurally_proven_registry_read_calls(
-    program: &Program<'_>,
+fn project_registry_read(
     scoping: &Scoping,
-    budget: &WorkBudget,
-) -> Result<Vec<ProvenRegistryReadCall>, BudgetExceeded> {
-    let proofs = collect_registry_function_proofs(program, scoping, budget, AccessorResolution)?;
-    collect_registry_calls(
-        program,
-        RegistryReadCallCollector {
-            scoping,
-            proofs: &proofs,
-            calls: Vec::new(),
-            poller: BudgetPoller::new(budget, 256),
-        },
-        |collector| &mut collector.poller,
-        |collector| collector.calls,
-        |call| (call.call_start, call.call_end),
-    )
+    call: &CallExpression<'_>,
+    proof: &RegistryAccessorProof,
+) -> Option<ProvenRegistryReadCall> {
+    let receiver =
+        stable_receiver_expression(scoping, argument_expression(call, proof.receiver_argument)?)?;
+    let key = last_sequence_expression(argument_expression(call, proof.key_argument)?);
+    Some(ProvenRegistryReadCall {
+        call_start: call.span.start,
+        call_end: call.span.end,
+        receiver_start: receiver.span().start,
+        receiver_end: receiver.span().end,
+        key_start: key.span().start,
+        key_end: key.span().end,
+        registry_path: proof.registry_path.clone(),
+    })
 }
 
-struct LazyRegistryReadCallCollector<'c, 'p> {
-    scoping: &'c Scoping,
-    proofs: &'p HashMap<SymbolId, LazyRegistryAccessorProof>,
-    calls: Vec<ProvenLazyRegistryReadCall>,
-    poller: BudgetPoller,
-}
-
-impl<'a> Visit<'a> for LazyRegistryReadCallCollector<'_, '_> {
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_expression(self, expression);
+impl RegistryAnalysis<'_, '_> {
+    /// Identify registry reads backed by recognized accessor proofs.
+    ///
+    /// # Errors
+    /// Returns the supplied analysis budget error.
+    pub fn read_calls(&self) -> Result<Vec<ProvenRegistryReadCall>, BudgetExceeded> {
+        self.project_calls(
+            self.accessors()?,
+            |call, proof| project_registry_read(self.scoping, call, proof),
+            |call| (call.call_start, call.call_end),
+        )
     }
 
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional
-            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
-            && let Some(symbol) = callee
-                .reference_id
-                .get()
-                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
-            && let Some(proof) = self.proofs.get(&symbol)
-        {
-            let receiver = usize::try_from(proof.accessor.receiver_argument)
-                .ok()
-                .and_then(|index| call.arguments.get(index))
-                .and_then(Argument::as_expression)
-                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
-            let key = usize::try_from(proof.accessor.key_argument)
-                .ok()
-                .and_then(|index| call.arguments.get(index))
-                .and_then(Argument::as_expression)
-                .map(last_sequence_expression);
-            if let (Some(receiver), Some(key)) = (receiver, key) {
-                self.calls.push(ProvenLazyRegistryReadCall {
-                    read: ProvenRegistryReadCall {
-                        call_start: call.span.start,
-                        call_end: call.span.end,
-                        receiver_start: receiver.span().start,
-                        receiver_end: receiver.span().end,
-                        key_start: key.span().start,
-                        key_end: key.span().end,
-                        registry_path: proof.accessor.registry_path.clone(),
-                    },
+    /// Find registry read sites whose loaded cell has a proven lazy shape.
+    ///
+    /// # Errors
+    /// Returns the supplied analysis budget error.
+    pub fn lazy_read_calls(&self) -> Result<Vec<ProvenLazyRegistryReadCall>, BudgetExceeded> {
+        let accessors = self.accessors()?;
+        let proofs = self.inventory()?.resolve(self.budget, |symbol, facts| {
+            let Some(accessor) = accessors.get(&symbol) else {
+                return Ok(None);
+            };
+            lazy_registry_accessor_proof(self.scoping, facts, accessor, self.budget)
+        })?;
+        self.project_calls(
+            &proofs,
+            |call, proof| {
+                Some(ProvenLazyRegistryReadCall {
+                    read: project_registry_read(self.scoping, call, &proof.accessor)?,
                     accessor_function_start: proof.function_start,
                     accessor_function_end: proof.function_end,
                     cell_assignment_start: proof.cell_assignment_start,
@@ -2951,65 +2897,11 @@ impl<'a> Visit<'a> for LazyRegistryReadCallCollector<'_, '_> {
                     selector_end: proof.selector_end,
                     selector_key_symbol: proof.selector_key_symbol,
                     selector_polynomial: proof.selector_polynomial.clone(),
-                });
-            }
-        }
-        walk::walk_call_expression(self, call);
+                })
+            },
+            |call| (call.read.call_start, call.read.call_end),
+        )
     }
-}
-
-/// Find call sites of registry accessors whose loaded cell follows one proven
-/// lazy-accessor shape.
-///
-/// The returned selector span belongs to the accessor function body; callers may
-/// feed it into symbolic normalization separately.
-///
-/// # Errors
-///
-/// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
-pub fn structurally_proven_lazy_registry_read_calls(
-    program: &Program<'_>,
-    scoping: &Scoping,
-    budget: &WorkBudget,
-) -> Result<Vec<ProvenLazyRegistryReadCall>, BudgetExceeded> {
-    let proofs =
-        collect_registry_function_proofs(program, scoping, budget, LazyAccessorResolution)?;
-    collect_registry_calls(
-        program,
-        LazyRegistryReadCallCollector {
-            scoping,
-            proofs: &proofs,
-            calls: Vec::new(),
-            poller: BudgetPoller::new(budget, 256),
-        },
-        |collector| &mut collector.poller,
-        |collector| collector.calls,
-        |call| (call.read.call_start, call.read.call_end),
-    )
-}
-
-fn registry_forwarder_proofs(
-    program: &Program<'_>,
-    scoping: &Scoping,
-    budget: &WorkBudget,
-) -> Result<HashMap<SymbolId, RegistryForwarderProof>, BudgetExceeded> {
-    let mut proofs =
-        collect_registry_function_proofs(program, scoping, budget, ForwarderResolution)?;
-    loop {
-        budget.consume(1)?;
-        let mut delegates =
-            RegistryFunctionCollector::new(scoping, budget, DelegateResolution { known: &proofs });
-        delegates.visit_program(program);
-        delegates.poller.finish()?;
-        if let Some(error) = delegates.budget_error.take() {
-            return Err(error);
-        }
-        if delegates.proofs.is_empty() {
-            break;
-        }
-        proofs.extend(delegates.proofs);
-    }
-    Ok(proofs)
 }
 
 // The two forwarding call results have identical callee/argument proof
@@ -3107,113 +2999,41 @@ impl ForwardingCallProof for ForwardingHandlerMode {
     }
 }
 
-struct RegistryForwardingCallCollector<'c, 'p, M: ForwardingCallProof> {
-    scoping: &'c Scoping,
-    proofs: &'p HashMap<SymbolId, RegistryForwarderProof>,
-    calls: Vec<M::Call>,
-    poller: BudgetPoller,
-    mode: std::marker::PhantomData<M>,
-}
-
-impl<'c, 'p, M: ForwardingCallProof> RegistryForwardingCallCollector<'c, 'p, M> {
-    fn new(
-        scoping: &'c Scoping,
-        proofs: &'p HashMap<SymbolId, RegistryForwarderProof>,
-        budget: &WorkBudget,
-    ) -> Self {
-        Self {
-            scoping,
-            proofs,
-            calls: Vec::new(),
-            poller: BudgetPoller::new(budget, 256),
-            mode: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<'a, M: ForwardingCallProof> Visit<'a> for RegistryForwardingCallCollector<'_, '_, M> {
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_expression(self, expression);
+impl RegistryAnalysis<'_, '_> {
+    fn collect_forwarding<M: ForwardingCallProof>(&self) -> Result<Vec<M::Call>, BudgetExceeded> {
+        self.project_calls(
+            self.forwarders()?,
+            |call, proof| {
+                let receiver = stable_receiver_expression(
+                    self.scoping,
+                    argument_expression(call, proof.receiver_argument)?,
+                )?;
+                let key = last_sequence_expression(argument_expression(call, proof.key_argument)?);
+                let value =
+                    last_sequence_expression(argument_expression(call, proof.value_argument)?);
+                M::build(call, receiver, key, value, proof)
+            },
+            M::source_span,
+        )
     }
 
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !call.optional
-            && let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
-            && let Some(symbol) = callee
-                .reference_id
-                .get()
-                .and_then(|reference_id| self.scoping.get_reference(reference_id).symbol_id())
-                .filter(|symbol| symbol_has_no_reference_writes(self.scoping, *symbol))
-            && let Some(proof) = self.proofs.get(&symbol)
-        {
-            let receiver = usize::try_from(proof.receiver_argument)
-                .ok()
-                .and_then(|index| call.arguments.get(index))
-                .and_then(Argument::as_expression)
-                .and_then(|expression| stable_receiver_expression(self.scoping, expression));
-            let key = usize::try_from(proof.key_argument)
-                .ok()
-                .and_then(|index| call.arguments.get(index))
-                .and_then(Argument::as_expression)
-                .map(last_sequence_expression);
-            let value = usize::try_from(proof.value_argument)
-                .ok()
-                .and_then(|index| call.arguments.get(index))
-                .and_then(Argument::as_expression)
-                .map(last_sequence_expression);
-            if let (Some(receiver), Some(key), Some(value)) = (receiver, key, value)
-                && let Some(evidence) = M::build(call, receiver, key, value, proof)
-            {
-                self.calls.push(evidence);
-            }
-        }
-        walk::walk_call_expression(self, call);
+    /// Preserve the source span of the value entering a proven forwarder.
+    ///
+    /// # Errors
+    /// Returns the supplied analysis budget error.
+    pub fn forwarding_value_calls(
+        &self,
+    ) -> Result<Vec<ProvenRegistryForwardingValueCall>, BudgetExceeded> {
+        self.collect_forwarding::<ForwardingValueMode>()
     }
-}
 
-fn collect_forwarding_call_proofs<M: ForwardingCallProof>(
-    program: &Program<'_>,
-    scoping: &Scoping,
-    budget: &WorkBudget,
-) -> Result<Vec<M::Call>, BudgetExceeded> {
-    let proofs = registry_forwarder_proofs(program, scoping, budget)?;
-    collect_registry_calls(
-        program,
-        RegistryForwardingCallCollector::<M>::new(scoping, &proofs, budget),
-        |collector| &mut collector.poller,
-        |collector| collector.calls,
-        M::source_span,
-    )
-}
-
-/// Find all calls through structurally proven registry forwarders, preserving
-/// the exact source span of the evaluated value that enters the forwarder.
-///
-/// # Errors
-///
-/// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
-pub fn structurally_proven_registry_forwarding_value_calls(
-    program: &Program<'_>,
-    scoping: &Scoping,
-    budget: &WorkBudget,
-) -> Result<Vec<ProvenRegistryForwardingValueCall>, BudgetExceeded> {
-    collect_forwarding_call_proofs::<ForwardingValueMode>(program, scoping, budget)
-}
-
-/// Identify forwarding calls with proven registry connections.
-///
-/// # Errors
-///
-/// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
-pub fn structurally_proven_registry_forwarding_calls(
-    program: &Program<'_>,
-    scoping: &Scoping,
-    budget: &WorkBudget,
-) -> Result<Vec<ProvenRegistryForwardingCall>, BudgetExceeded> {
-    collect_forwarding_call_proofs::<ForwardingHandlerMode>(program, scoping, budget)
+    /// Identify function-literal handler installs through proven forwarders.
+    ///
+    /// # Errors
+    /// Returns the supplied analysis budget error.
+    pub fn forwarding_calls(&self) -> Result<Vec<ProvenRegistryForwardingCall>, BudgetExceeded> {
+        self.collect_forwarding::<ForwardingHandlerMode>()
+    }
 }
 
 /// Find source-proven forwarding installer calls.

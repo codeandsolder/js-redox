@@ -1,6 +1,6 @@
 use crate::ast_utils::direct_expression_symbol;
-use crate::ast_utils::positional_parameter_symbols;
 use crate::ast_utils::symbol_has_no_reference_writes;
+use crate::ast_utils::{FunctionInventory, positional_parameter_symbols};
 use crate::{
     cfg_order::CfgOrder,
     numeric::exact_i64,
@@ -163,8 +163,8 @@ pub struct ProvenOriginExposure {
     pub kind: &'static str,
 }
 
-#[derive(Clone)]
-struct FunctionInfo {
+struct FunctionInfo<'a> {
+    body: &'a FunctionBody<'a>,
     parameters: Vec<SymbolId>,
     dynamic_scope: bool,
 }
@@ -226,83 +226,144 @@ fn has_dynamic_scope(body: &FunctionBody<'_>) -> bool {
     probe.direct_eval || probe.with_statement || probe.arguments_object
 }
 
-struct FunctionCollector {
-    by_key: HashMap<FunctionKey, FunctionInfo>,
+/// Shared immutable receiver facts. Every propagated context resolves its
+/// body directly, and prototype proofs reuse the same lexical/key inventory.
+struct ReceiverInventory<'a> {
+    bodies: HashMap<FunctionKey, &'a FunctionBody<'a>>,
+    by_key: HashMap<FunctionKey, FunctionInfo<'a>>,
     by_symbol: HashMap<SymbolId, FunctionKey>,
-    poller: BudgetPoller,
+    property_keys: HashMap<SymbolId, String>,
 }
 
-impl FunctionCollector {
-    fn new(budget: &WorkBudget) -> Self {
-        Self {
-            by_key: HashMap::new(),
-            by_symbol: HashMap::new(),
-            poller: BudgetPoller::new(budget, 256),
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), BudgetExceeded> {
-        self.poller.finish()
-    }
-
-    fn record(&mut self, function: &Function<'_>) {
-        if function.r#async || function.generator {
-            return;
-        }
-        let (Some(body), Some(parameters)) =
-            (&function.body, positional_parameter_symbols(function))
-        else {
-            return;
-        };
-        let key = FunctionKey::of(function);
-        self.by_key.entry(key).or_insert_with(|| FunctionInfo {
-            parameters,
-            dynamic_scope: has_dynamic_scope(body),
-        });
-        if let Some(symbol) = function
-            .id
-            .as_ref()
-            .and_then(|identifier| identifier.symbol_id.get())
-        {
-            self.by_symbol.insert(symbol, key);
-        }
-    }
-}
-
-impl<'a> Visit<'a> for FunctionCollector {
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_statement(self, statement);
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_expression(self, expression);
-    }
-
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        self.record(function);
-        walk::walk_function(self, function, flags);
-    }
-
-    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
-        for declarator in &declaration.declarations {
-            let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
+impl<'a> ReceiverInventory<'a> {
+    fn collect(
+        program: &Program<'a>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        let inventory = FunctionInventory::collect(program, budget)?;
+        let mut bodies = HashMap::new();
+        let mut by_key = HashMap::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        for function in inventory.functions {
+            if !poller.poll(1) {
+                break;
+            }
+            let Some(body) = function.body.as_deref() else {
                 continue;
             };
-            let Some(Expression::FunctionExpression(function)) = &declarator.init else {
+            bodies.insert(FunctionKey::of(function), body);
+            if function.r#async || function.generator {
+                continue;
+            }
+            let Some(parameters) = positional_parameter_symbols(function) else {
                 continue;
             };
-            self.record(function);
-            if let Some(symbol) = identifier.symbol_id.get() {
-                self.by_symbol.insert(symbol, FunctionKey::of(function));
+            by_key.insert(
+                FunctionKey::of(function),
+                FunctionInfo {
+                    body,
+                    parameters,
+                    dynamic_scope: has_dynamic_scope(body),
+                },
+            );
+        }
+        poller.finish()?;
+        let mut by_symbol = HashMap::new();
+        for (symbol, function) in inventory.bindings {
+            if !poller.poll(1) {
+                break;
+            }
+            let key = FunctionKey::of(function);
+            if bodies.contains_key(&key)
+                && !function.r#async
+                && !function.generator
+                && scoping.symbol_redeclarations(symbol).is_empty()
+            {
+                by_symbol.insert(symbol, key);
             }
         }
-        walk::walk_variable_declaration(self, declaration);
+        poller.finish()?;
+        let property_keys = collect_property_key_bindings(program, scoping, budget)?;
+        Ok(Self {
+            bodies,
+            by_key,
+            by_symbol,
+            property_keys,
+        })
+    }
+
+    fn allocation_contexts(
+        &self,
+        program: &Program<'_>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<Vec<FunctionContext>, BudgetExceeded> {
+        let mut allocations = AllocationCollector {
+            scoping,
+            functions: &self.by_symbol,
+            contexts: Vec::new(),
+            poller: BudgetPoller::new(budget, 256),
+        };
+        allocations.visit_program(program);
+        allocations.poller.finish()?;
+        Ok(allocations.contexts)
+    }
+
+    fn seed_context(&self, seed: &ProvenOriginContext) -> Option<FunctionContext> {
+        let function = FunctionKey {
+            start: seed.function_start,
+            end: seed.function_end,
+        };
+        let constructor = FunctionKey {
+            start: seed.constructor_start,
+            end: seed.constructor_end,
+        };
+        let info = self.by_key.get(&function)?;
+        self.by_key.get(&constructor)?;
+        let origin = ObjectOrigin {
+            allocation_start: seed.allocation_start,
+            allocation_end: seed.allocation_end,
+            constructor,
+        };
+        let mut parameter_origins = vec![None; info.parameters.len()];
+        for &index in &seed.parameter_indices {
+            *parameter_origins.get_mut(index)? = Some(origin);
+        }
+        (seed.this_origin || !seed.parameter_indices.is_empty()).then_some(FunctionContext {
+            function,
+            this_origin: seed.this_origin.then_some(origin),
+            parameter_origins,
+        })
+    }
+
+    fn direct_flow(
+        &self,
+        program: &Program<'_>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<ProvenOriginFlow, BudgetExceeded> {
+        let contexts = self.allocation_contexts(program, scoping, budget)?;
+        let mut flow =
+            analyze_origin_contexts(scoping, self, contexts, &mut HashSet::new(), budget)?;
+        flow.normalize();
+        Ok(flow)
+    }
+
+    fn prototype_facts(
+        &self,
+        program: &Program<'_>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<PrototypeFacts, BudgetExceeded> {
+        let proof = collect_prototype_method_proof(
+            program,
+            scoping,
+            &self.by_symbol,
+            &self.property_keys,
+            budget,
+        )?;
+        Ok(PrototypeFacts::from_proof(proof))
     }
 }
 
@@ -397,10 +458,10 @@ struct MemberCallee<'a> {
     span: Span,
 }
 
-struct ContextProbe<'c, 'f> {
+struct ContextProbe<'c, 'f, 'a> {
     scoping: &'c Scoping,
     functions: &'f HashMap<SymbolId, FunctionKey>,
-    function_info: &'f HashMap<FunctionKey, FunctionInfo>,
+    function_info: &'f HashMap<FunctionKey, FunctionInfo<'a>>,
     property_keys: &'f HashMap<SymbolId, String>,
     context: &'f FunctionContext,
     parameter_origins: HashMap<SymbolId, ObjectOrigin>,
@@ -413,19 +474,15 @@ struct ContextProbe<'c, 'f> {
     direct_calls: Vec<ProvenOriginDirectCall>,
     suppressed_member_reads: HashSet<(u32, u32)>,
     evaluation_order: u64,
-    target: FunctionKey,
-    active: bool,
     poller: BudgetPoller,
 }
 
-impl<'c, 'f> ContextProbe<'c, 'f> {
+impl<'c, 'f, 'ast> ContextProbe<'c, 'f, 'ast> {
     fn new(
         scoping: &'c Scoping,
-        functions: &'f HashMap<SymbolId, FunctionKey>,
-        function_info: &'f HashMap<FunctionKey, FunctionInfo>,
-        property_keys: &'f HashMap<SymbolId, String>,
+        inventory: &'f ReceiverInventory<'ast>,
         context: &'f FunctionContext,
-        info: &FunctionInfo,
+        info: &FunctionInfo<'_>,
         budget: &WorkBudget,
     ) -> Self {
         let parameter_origins = info
@@ -436,9 +493,9 @@ impl<'c, 'f> ContextProbe<'c, 'f> {
             .collect();
         Self {
             scoping,
-            functions,
-            function_info,
-            property_keys,
+            functions: &inventory.by_symbol,
+            function_info: &inventory.by_key,
+            property_keys: &inventory.property_keys,
             context,
             parameter_origins,
             local_origins: HashMap::new(),
@@ -450,8 +507,6 @@ impl<'c, 'f> ContextProbe<'c, 'f> {
             direct_calls: Vec::new(),
             suppressed_member_reads: HashSet::new(),
             evaluation_order: 0,
-            target: context.function,
-            active: false,
             poller: BudgetPoller::new(budget, 256),
         }
     }
@@ -781,83 +836,67 @@ impl<'c, 'f> ContextProbe<'c, 'f> {
     }
 }
 
-impl<'a> Visit<'a> for ContextProbe<'_, '_> {
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_statement(self, statement);
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_expression(self, expression);
-    }
-
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        let key = FunctionKey::of(function);
-        if self.active {
-            return;
-        }
-        if key == self.target {
-            self.active = true;
-            if let Some(body) = &function.body {
-                self.visit_function_body(body);
+// Local body proofs share cancellation and nested-function boundaries.
+macro_rules! visit_local_body {
+    ($ast:lifetime) => {
+        fn visit_statement(&mut self, statement: &Statement<$ast>) {
+            if !self.poller.poll(1) {
+                return;
             }
-            self.active = false;
-            return;
+            walk::walk_statement(self, statement);
         }
-        walk::walk_function(self, function, flags);
-    }
 
-    fn visit_arrow_function_expression(
-        &mut self,
-        function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
-        if !self.active {
-            walk::walk_arrow_function_expression(self, function);
+        fn visit_expression(&mut self, expression: &Expression<$ast>) {
+            if !self.poller.poll(1) {
+                return;
+            }
+            walk::walk_expression(self, expression);
         }
-    }
+
+        fn visit_function(&mut self, _function: &Function<$ast>, _flags: ScopeFlags) {}
+
+        fn visit_arrow_function_expression(
+            &mut self,
+            _function: &oxc_ast::ast::ArrowFunctionExpression<$ast>,
+        ) {
+        }
+    };
+}
+
+impl<'a> Visit<'a> for ContextProbe<'_, '_, '_> {
+    visit_local_body!('a);
 
     fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
-        if self.active {
-            for declarator in &declaration.declarations {
-                let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
-                    continue;
-                };
-                let Some(symbol) = identifier.symbol_id.get() else {
-                    continue;
-                };
-                if !symbol_has_no_reference_writes(self.scoping, symbol) {
-                    continue;
-                }
-                let Some(init) = declarator.init.as_ref() else {
-                    continue;
-                };
-                if let Some(origin) = self.expression_origin(init) {
-                    self.local_origins.insert(symbol, origin);
-                }
+        for declarator in &declaration.declarations {
+            let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
+                continue;
+            };
+            let Some(symbol) = identifier.symbol_id.get() else {
+                continue;
+            };
+            if !symbol_has_no_reference_writes(self.scoping, symbol) {
+                continue;
+            }
+            let Some(init) = declarator.init.as_ref() else {
+                continue;
+            };
+            if let Some(origin) = self.expression_origin(init) {
+                self.local_origins.insert(symbol, origin);
             }
         }
+
         walk::walk_variable_declaration(self, declaration);
     }
 
     fn visit_return_statement(&mut self, statement: &oxc_ast::ast::ReturnStatement<'a>) {
         walk::walk_return_statement(self, statement);
-        if self.active
-            && let Some(argument) = statement.argument.as_ref()
-        {
+        if let Some(argument) = statement.argument.as_ref() {
             self.record_exposure(argument, statement.span, "return");
         }
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
-        let member_target = self
-            .active
-            .then(|| self.assignment_member(&assignment.left))
-            .flatten();
+        let member_target = self.assignment_member(&assignment.left);
         let suppressed = assignment
             .operator
             .is_assign()
@@ -873,53 +912,51 @@ impl<'a> Visit<'a> for ContextProbe<'_, '_> {
         if let Some(key) = suppressed {
             self.suppressed_member_reads.remove(&key);
         }
-        if self.active {
-            if let Some((receiver, property)) = member_target {
-                let internal_self_store = self
-                    .expression_origin(receiver)
-                    .zip(self.expression_origin(&assignment.right))
-                    .is_some_and(|(destination, value)| destination == value);
-                self.record_member_write(receiver, property, assignment.span, "assignment");
-                if !internal_self_store {
-                    self.record_exposure(&assignment.right, assignment.span, "store");
-                }
-            } else if !matches!(
-                assignment.left,
-                AssignmentTarget::AssignmentTargetIdentifier(_)
-            ) {
+
+        if let Some((receiver, property)) = member_target {
+            let internal_self_store = self
+                .expression_origin(receiver)
+                .zip(self.expression_origin(&assignment.right))
+                .is_some_and(|(destination, value)| destination == value);
+            self.record_member_write(receiver, property, assignment.span, "assignment");
+            if !internal_self_store {
                 self.record_exposure(&assignment.right, assignment.span, "store");
             }
+        } else if !matches!(
+            assignment.left,
+            AssignmentTarget::AssignmentTargetIdentifier(_)
+        ) {
+            self.record_exposure(&assignment.right, assignment.span, "store");
         }
     }
 
     fn visit_update_expression(&mut self, update: &oxc_ast::ast::UpdateExpression<'a>) {
         walk::walk_update_expression(self, update);
-        if self.active {
-            match &update.argument {
-                oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(member)
-                    if !member.optional =>
-                {
-                    self.record_member_write(
-                        &member.object,
-                        Some(member.property.name.to_string()),
-                        update.span,
-                        "update",
-                    );
-                }
-                oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(member)
-                    if !member.optional =>
-                {
-                    let property =
-                        proof_property_key(&member.expression, self.scoping, self.property_keys);
-                    self.record_member_write(&member.object, property, update.span, "update");
-                }
-                _ => {}
+
+        match &update.argument {
+            oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(member)
+                if !member.optional =>
+            {
+                self.record_member_write(
+                    &member.object,
+                    Some(member.property.name.to_string()),
+                    update.span,
+                    "update",
+                );
             }
+            oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(member)
+                if !member.optional =>
+            {
+                let property =
+                    proof_property_key(&member.expression, self.scoping, self.property_keys);
+                self.record_member_write(&member.object, property, update.span, "update");
+            }
+            _ => {}
         }
     }
 
     fn visit_unary_expression(&mut self, unary: &oxc_ast::ast::UnaryExpression<'a>) {
-        let delete_member = if self.active && unary.operator.as_str() == "delete" {
+        let delete_member = if unary.operator.as_str() == "delete" {
             match last_sequence_expression(&unary.argument) {
                 Expression::StaticMemberExpression(member) if !member.optional => Some((
                     &member.object,
@@ -947,11 +984,6 @@ impl<'a> Visit<'a> for ContextProbe<'_, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !self.active {
-            walk::walk_call_expression(self, call);
-            return;
-        }
-
         let invocation = self.resolve_direct_invocation(call);
         let exact_member = if invocation.is_none() {
             self.resolve_member_callee(&call.callee)
@@ -989,10 +1021,9 @@ impl<'a> Visit<'a> for ContextProbe<'_, '_> {
         member: &oxc_ast::ast::StaticMemberExpression<'a>,
     ) {
         walk::walk_static_member_expression(self, member);
-        if self.active
-            && !self
-                .suppressed_member_reads
-                .contains(&(member.span.start, member.span.end))
+        if !self
+            .suppressed_member_reads
+            .contains(&(member.span.start, member.span.end))
         {
             self.record_member_read(
                 &member.object,
@@ -1007,10 +1038,9 @@ impl<'a> Visit<'a> for ContextProbe<'_, '_> {
         member: &oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
         walk::walk_computed_member_expression(self, member);
-        if self.active
-            && !self
-                .suppressed_member_reads
-                .contains(&(member.span.start, member.span.end))
+        if !self
+            .suppressed_member_reads
+            .contains(&(member.span.start, member.span.end))
         {
             let property = proof_property_key(&member.expression, self.scoping, self.property_keys);
             self.record_member_read(&member.object, property, member.span);
@@ -1027,16 +1057,74 @@ pub struct ProvenOriginFlow {
     pub direct_calls: Vec<ProvenOriginDirectCall>,
 }
 
+impl ProvenOriginFlow {
+    fn normalize(&mut self) {
+        self.member_calls.sort_by_key(|call| {
+            (
+                call.call_start,
+                call.call_end,
+                call.context.allocation_start,
+                call.context.function_start,
+            )
+        });
+        self.member_calls.dedup();
+        self.member_reads.sort_by_key(|read| {
+            (
+                read.read_start,
+                read.read_end,
+                read.context.allocation_start,
+                read.context.function_start,
+            )
+        });
+        self.member_reads.dedup();
+        self.member_writes.sort_by_key(|write| {
+            (
+                write.write_start,
+                write.write_end,
+                write.context.allocation_start,
+                write.context.function_start,
+            )
+        });
+        self.member_writes.dedup();
+        self.exposures.sort_by_key(|exposure| {
+            (
+                exposure.exposure_start,
+                exposure.exposure_end,
+                exposure.context.allocation_start,
+                exposure.context.function_start,
+                exposure.kind,
+            )
+        });
+        self.exposures.dedup();
+        self.direct_calls.sort_by_key(|call| {
+            (
+                call.call_start,
+                call.call_end,
+                call.caller.allocation_start,
+                call.caller.function_start,
+                call.callee.function_start,
+            )
+        });
+        self.direct_calls.dedup();
+    }
+
+    fn append(&mut self, mut extension: Self) {
+        self.member_calls.append(&mut extension.member_calls);
+        self.member_reads.append(&mut extension.member_reads);
+        self.member_writes.append(&mut extension.member_writes);
+        self.exposures.append(&mut extension.exposures);
+        self.direct_calls.append(&mut extension.direct_calls);
+    }
+}
+
 fn analyze_origin_contexts(
-    program: &Program<'_>,
     scoping: &Scoping,
-    functions: &FunctionCollector,
+    functions: &ReceiverInventory<'_>,
     initial_contexts: impl IntoIterator<Item = FunctionContext>,
+    seen: &mut HashSet<FunctionContext>,
     budget: &WorkBudget,
 ) -> Result<ProvenOriginFlow, BudgetExceeded> {
-    let property_keys = collect_property_key_bindings(program, scoping, budget)?;
     let mut queue = initial_contexts.into_iter().collect::<VecDeque<_>>();
-    let mut seen = HashSet::new();
     let mut flow = ProvenOriginFlow::default();
     while let Some(mut context) = queue.pop_front() {
         budget.checkpoint()?;
@@ -1054,16 +1142,8 @@ fn analyze_origin_contexts(
         if !seen.insert(context.clone()) {
             continue;
         }
-        let mut probe = ContextProbe::new(
-            scoping,
-            &functions.by_symbol,
-            &functions.by_key,
-            &property_keys,
-            &context,
-            info,
-            budget,
-        );
-        probe.visit_program(program);
+        let mut probe = ContextProbe::new(scoping, functions, &context, info, budget);
+        probe.visit_function_body(info.body);
         probe.finish()?;
         queue.extend(probe.discovered);
         flow.member_calls.extend(probe.member_calls);
@@ -1073,54 +1153,42 @@ fn analyze_origin_contexts(
         flow.direct_calls.extend(probe.direct_calls);
     }
 
-    flow.member_calls.sort_by_key(|call| {
-        (
-            call.call_start,
-            call.call_end,
-            call.context.allocation_start,
-            call.context.function_start,
-        )
-    });
-    flow.member_calls.dedup();
-    flow.member_reads.sort_by_key(|read| {
-        (
-            read.read_start,
-            read.read_end,
-            read.context.allocation_start,
-            read.context.function_start,
-        )
-    });
-    flow.member_reads.dedup();
-    flow.member_writes.sort_by_key(|write| {
-        (
-            write.write_start,
-            write.write_end,
-            write.context.allocation_start,
-            write.context.function_start,
-        )
-    });
-    flow.member_writes.dedup();
-    flow.exposures.sort_by_key(|exposure| {
-        (
-            exposure.exposure_start,
-            exposure.exposure_end,
-            exposure.context.allocation_start,
-            exposure.context.function_start,
-            exposure.kind,
-        )
-    });
-    flow.exposures.dedup();
-    flow.direct_calls.sort_by_key(|call| {
-        (
-            call.call_start,
-            call.call_end,
-            call.caller.allocation_start,
-            call.caller.function_start,
-            call.callee.function_start,
-        )
-    });
-    flow.direct_calls.dedup();
     Ok(flow)
+}
+
+struct ReceiverFacts {
+    flow: ProvenOriginFlow,
+    prototypes: PrototypeFacts,
+}
+
+impl ReceiverFacts {
+    fn collect(
+        program: &Program<'_>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+        Self::from_inventory(&inventory, program, scoping, budget)
+    }
+
+    fn from_inventory(
+        inventory: &ReceiverInventory<'_>,
+        program: &Program<'_>,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        Ok(Self {
+            flow: inventory.direct_flow(program, scoping, budget)?,
+            prototypes: inventory.prototype_facts(program, scoping, budget)?,
+        })
+    }
+
+    fn initializations(
+        &self,
+        budget: &WorkBudget,
+    ) -> Result<Vec<ProvenOwnDataFieldInitialization>, BudgetExceeded> {
+        own_data_field_initializations(&self.flow, &self.prototypes.stable, budget)
+    }
 }
 
 /// Trace source-backed allocation origins through supported flows.
@@ -1133,19 +1201,7 @@ pub fn structurally_proven_origin_flow(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<ProvenOriginFlow, BudgetExceeded> {
-    let mut functions = FunctionCollector::new(budget);
-    functions.visit_program(program);
-    functions.finish()?;
-
-    let mut allocations = AllocationCollector {
-        scoping,
-        functions: &functions.by_symbol,
-        contexts: Vec::new(),
-        poller: BudgetPoller::new(budget, 256),
-    };
-    allocations.visit_program(program);
-    allocations.poller.finish()?;
-    analyze_origin_contexts(program, scoping, &functions, allocations.contexts, budget)
+    ReceiverInventory::collect(program, scoping, budget)?.direct_flow(program, scoping, budget)
 }
 
 /// Continue exact-origin propagation from contexts proven by another theorem.
@@ -1164,45 +1220,12 @@ pub fn propagate_proven_origin_contexts(
     seeds: &[ProvenOriginContext],
     budget: &WorkBudget,
 ) -> Result<ProvenOriginFlow, BudgetExceeded> {
-    let mut functions = FunctionCollector::new(budget);
-    functions.visit_program(program);
-    functions.finish()?;
-
-    let initial_contexts = seeds.iter().filter_map(|seed| {
-        let function = FunctionKey {
-            start: seed.function_start,
-            end: seed.function_end,
-        };
-        let constructor = FunctionKey {
-            start: seed.constructor_start,
-            end: seed.constructor_end,
-        };
-        let info = functions.by_key.get(&function)?;
-        functions.by_key.get(&constructor)?;
-        if seed
-            .parameter_indices
-            .iter()
-            .any(|index| *index >= info.parameters.len())
-        {
-            return None;
-        }
-        let origin = ObjectOrigin {
-            allocation_start: seed.allocation_start,
-            allocation_end: seed.allocation_end,
-            constructor,
-        };
-        let mut parameter_origins = vec![None; info.parameters.len()];
-        for index in &seed.parameter_indices {
-            parameter_origins[*index] = Some(origin);
-        }
-        (seed.this_origin || !seed.parameter_indices.is_empty()).then_some(FunctionContext {
-            function,
-            this_origin: seed.this_origin.then_some(origin),
-            parameter_origins,
-        })
-    });
-
-    analyze_origin_contexts(program, scoping, &functions, initial_contexts, budget)
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    let contexts = seeds.iter().filter_map(|seed| inventory.seed_context(seed));
+    let mut flow =
+        analyze_origin_contexts(scoping, &inventory, contexts, &mut HashSet::new(), budget)?;
+    flow.normalize();
+    Ok(flow)
 }
 
 fn origin_prefix_is_fresh(
@@ -1252,12 +1275,14 @@ pub fn structurally_proven_own_data_field_initializations(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOwnDataFieldInitialization>, BudgetExceeded> {
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let stable = structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-        .into_iter()
-        .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-        .collect::<HashSet<_>>();
+    ReceiverFacts::collect(program, scoping, budget)?.initializations(budget)
+}
 
+fn own_data_field_initializations(
+    flow: &ProvenOriginFlow,
+    stable: &HashSet<(u32, u32)>,
+    budget: &WorkBudget,
+) -> Result<Vec<ProvenOwnDataFieldInitialization>, BudgetExceeded> {
     let mut fresh_contexts = HashSet::new();
     for context in flow
         .member_calls
@@ -1281,11 +1306,12 @@ pub fn structurally_proven_own_data_field_initializations(
     }
 
     loop {
+        budget.checkpoint()?;
         let mut changed = false;
         for call in &flow.direct_calls {
             if fresh_contexts.contains(&call.caller)
                 && !fresh_contexts.contains(&call.callee)
-                && origin_prefix_is_fresh(&flow, &call.caller, call.evaluation_order, &stable)
+                && origin_prefix_is_fresh(flow, &call.caller, call.evaluation_order, stable)
             {
                 fresh_contexts.insert(call.callee.clone());
                 changed = true;
@@ -1305,7 +1331,7 @@ pub fn structurally_proven_own_data_field_initializations(
                 || property == "__proto__"
                 || !fresh_contexts.contains(&write.context)
                 || !stable.contains(&(write.constructor_start, write.constructor_end))
-                || !origin_prefix_is_fresh(&flow, &write.context, write.evaluation_order, &stable)
+                || !origin_prefix_is_fresh(flow, &write.context, write.evaluation_order, stable)
                 || flow.member_writes.iter().any(|earlier| {
                     earlier.context == write.context
                         && earlier.evaluation_order < write.evaluation_order
@@ -1502,21 +1528,18 @@ pub fn proven_origin_direct_call_preserves_own_field(
     property: &str,
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let facts = ReceiverFacts::collect(program, scoping, budget)?;
+    let flow = &facts.flow;
+    let stable_prototypes = &facts.prototypes.stable;
     budget.checkpoint()?;
     Ok(direct_call_preserves_field(
         source,
         program,
         scoping,
-        &flow,
+        flow,
         call,
         property,
-        &stable_prototypes,
+        stable_prototypes,
         false,
         &mut HashMap::new(),
         &mut HashSet::new(),
@@ -1538,21 +1561,18 @@ pub fn proven_origin_direct_call_preserves_exact_property(
     property: &str,
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let facts = ReceiverFacts::collect(program, scoping, budget)?;
+    let flow = &facts.flow;
+    let stable_prototypes = &facts.prototypes.stable;
     budget.checkpoint()?;
     Ok(direct_call_preserves_field(
         source,
         program,
         scoping,
-        &flow,
+        flow,
         call,
         property,
-        &stable_prototypes,
+        stable_prototypes,
         true,
         &mut HashMap::new(),
         &mut HashSet::new(),
@@ -1578,28 +1598,25 @@ pub fn proven_origin_direct_call_prefix_preserves_exact_property_before_direct_c
     property: &str,
     budget: &WorkBudget,
 ) -> Result<bool, BudgetExceeded> {
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
+    let facts = ReceiverFacts::collect(program, scoping, budget)?;
+    let flow = &facts.flow;
     if !flow.direct_calls.contains(entry)
         || !flow.direct_calls.contains(before)
         || before.caller != entry.callee
     {
         return Ok(false);
     }
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let stable_prototypes = &facts.prototypes.stable;
     budget.checkpoint()?;
     Ok(direct_call_prefix_preserves_field(
         source,
         program,
         scoping,
-        &flow,
+        flow,
         entry,
         before.evaluation_order,
         property,
-        &stable_prototypes,
+        stable_prototypes,
         true,
         &mut HashMap::new(),
         &mut HashSet::new(),
@@ -1807,14 +1824,10 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOwnDataFieldAtMemberCall>, BudgetExceeded> {
     let scoping = semantic.scoping();
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let initializations =
-        structurally_proven_own_data_field_initializations(program, scoping, budget)?;
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let facts = ReceiverFacts::collect(program, scoping, budget)?;
+    let flow = &facts.flow;
+    let initializations = facts.initializations(budget)?;
+    let stable_prototypes = &facts.prototypes.stable;
     let mut memo = HashMap::new();
     let mut visiting = HashSet::new();
     let mut proven = Vec::new();
@@ -1836,12 +1849,12 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
                 source,
                 program,
                 scoping,
-                &flow,
+                flow,
                 &initialization.context,
                 initialization.evaluation_order,
                 entry.evaluation_order,
                 &initialization.property,
-                &stable_prototypes,
+                stable_prototypes,
                 false,
                 &mut memo,
                 &mut visiting,
@@ -1857,11 +1870,11 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
                     source,
                     program,
                     scoping,
-                    &flow,
+                    flow,
                     entry,
                     member_call.evaluation_order,
                     &initialization.property,
-                    &stable_prototypes,
+                    stable_prototypes,
                     false,
                     &mut memo,
                     &mut visiting,
@@ -2018,24 +2031,20 @@ pub fn proven_exact_own_data_field_at_direct_call(
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenExactOwnDataFieldAtDirectCall>, BudgetExceeded> {
     let scoping = semantic.scoping();
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
+    let facts = ReceiverFacts::collect(program, scoping, budget)?;
+    let flow = &facts.flow;
     if !flow.direct_calls.contains(target) {
         return Ok(Vec::new());
     }
-    let initializations =
-        structurally_proven_own_data_field_initializations(program, scoping, budget)?;
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let initializations = facts.initializations(budget)?;
+    let stable_prototypes = &facts.prototypes.stable;
     let mut proof = ExactFieldProof {
         source,
         program,
         semantic,
         order: CfgOrder::new(semantic, budget),
-        flow: &flow,
-        stable_prototypes: &stable_prototypes,
+        flow,
+        stable_prototypes,
         memo: HashMap::new(),
         visiting: HashSet::new(),
     };
@@ -2443,43 +2452,29 @@ pub fn proven_own_data_field_at_runtime_method_call(
     property: &str,
     budget: &WorkBudget,
 ) -> Result<Option<ProvenOwnDataFieldAtRuntimeMethodCall>, BudgetExceeded> {
-    let scoping = semantic.scoping();
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let mut initializations =
-        structurally_proven_own_data_field_initializations(program, scoping, budget)?
-            .into_iter()
-            .filter(|initialization| {
-                let call = &target.candidate.call;
-                initialization.property == property
-                    && initialization.allocation_start == call.allocation_start
-                    && initialization.allocation_end == call.allocation_end
-                    && initialization.constructor_start == call.constructor_start
-                    && initialization.constructor_end == call.constructor_end
-            });
+    let facts = RuntimeFieldFacts::collect(program, semantic, budget)?;
+    let call = &target.candidate.call;
+    let mut initializations = facts.initializations.iter().filter(|initialization| {
+        initialization.property == property
+            && initialization.allocation_start == call.allocation_start
+            && initialization.allocation_end == call.allocation_end
+            && initialization.constructor_start == call.constructor_start
+            && initialization.constructor_end == call.constructor_end
+    });
     let Some(initialization) = initializations.next() else {
         return Ok(None);
     };
-    if initializations.next().is_some() {
+    if initializations.next().is_some() || !facts.runtime_calls.contains(target) {
         return Ok(None);
     }
-    let runtime_calls =
-        structurally_proven_prototype_method_calls_at_runtime(program, semantic, budget)?;
-    if !runtime_calls.iter().any(|candidate| candidate == target) {
-        return Ok(None);
-    }
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
     prove_own_data_field_at_runtime_method_call_with_facts(
         source,
         program,
         &CfgOrder::new(semantic, budget),
-        &flow,
-        &stable_prototypes,
-        &runtime_calls,
-        &initialization,
+        &facts.flow,
+        &facts.stable_prototypes,
+        &facts.runtime_calls,
+        initialization,
         target,
         budget,
     )
@@ -2499,20 +2494,24 @@ impl RuntimeFieldFacts {
         budget: &WorkBudget,
     ) -> Result<Self, BudgetExceeded> {
         let scoping = semantic.scoping();
+        let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+        let facts = ReceiverFacts::from_inventory(&inventory, program, scoping, budget)?;
+        let initializations = facts.initializations(budget)?;
+        let runtime_calls = prove_runtime_prototype_method_call_targets(
+            semantic,
+            match_prototype_method_calls(
+                &inventory,
+                &facts.prototypes,
+                facts.flow.member_calls.iter().cloned(),
+                budget,
+            )?,
+            budget,
+        )?;
         Ok(Self {
-            flow: structurally_proven_origin_flow(program, scoping, budget)?,
-            initializations: structurally_proven_own_data_field_initializations(
-                program, scoping, budget,
-            )?,
-            runtime_calls: structurally_proven_prototype_method_calls_at_runtime(
-                program, semantic, budget,
-            )?,
-            stable_prototypes: structurally_proven_stable_constructor_prototypes(
-                program, scoping, budget,
-            )?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect(),
+            flow: facts.flow,
+            initializations,
+            runtime_calls,
+            stable_prototypes: facts.prototypes.stable,
         })
     }
 }
@@ -2809,23 +2808,20 @@ pub fn proven_prototype_string_at_direct_calls(
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenPrototypeStringAtDirectCall>, BudgetExceeded> {
     let scoping = semantic.scoping();
-    let flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let stable_prototypes =
-        structurally_proven_stable_constructor_prototypes(program, scoping, budget)?
-            .into_iter()
-            .map(|prototype| (prototype.constructor_start, prototype.constructor_end))
-            .collect::<HashSet<_>>();
+    let facts = ReceiverFacts::collect(program, scoping, budget)?;
+    let flow = &facts.flow;
+    let stable_prototypes = &facts.prototypes.stable;
     let Some(reachability) = exact_origin_property_reachability(
         source,
         program,
         scoping,
-        &flow,
+        flow,
         string.allocation_start,
         string.allocation_end,
         string.assignment.constructor_start,
         string.assignment.constructor_end,
         &string.assignment.property,
-        &stable_prototypes,
+        stable_prototypes,
     ) else {
         return Ok(Vec::new());
     };
@@ -3891,27 +3887,7 @@ impl ConstructorEscapeProbe<'_, '_, '_> {
 }
 
 impl<'a> Visit<'a> for ConstructorEscapeProbe<'_, '_, '_> {
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_statement(self, statement);
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_expression(self, expression);
-    }
-
-    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
-
-    fn visit_arrow_function_expression(
-        &mut self,
-        _function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
-    }
+    visit_local_body!('a);
 
     fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
         if let Some(symbol) = identifier
@@ -4641,6 +4617,63 @@ fn collect_prototype_method_proof<'c, 'f>(
     Ok(collector.proof)
 }
 
+struct PrototypeFacts {
+    methods: Vec<ProvenPrototypeMethodAssignment>,
+    strings: Vec<ProvenPrototypeStringAssignment>,
+    stable: HashSet<(u32, u32)>,
+}
+
+impl PrototypeFacts {
+    fn from_proof(proof: PrototypeMethodProof<'_, '_>) -> Self {
+        let stable = proof
+            .constructors
+            .values()
+            .filter(|key| !proof.lookup_invalid_constructors.contains(key))
+            .map(|key| (key.start, key.end))
+            .collect();
+        let mut methods = proof.methods.into_values().collect::<Vec<_>>();
+        methods.sort_by_key(|method| {
+            (
+                method.constructor_start,
+                method.property.clone(),
+                method.assignment_start,
+            )
+        });
+        let mut strings = proof.strings.into_values().collect::<Vec<_>>();
+        strings.sort_by_key(|assignment| {
+            (
+                assignment.constructor_start,
+                assignment.property.clone(),
+                assignment.assignment_start,
+            )
+        });
+        Self {
+            methods,
+            strings,
+            stable,
+        }
+    }
+
+    fn lookup_targets(&self) -> Vec<ProvenPrototypeMethodLookupTarget> {
+        self.methods
+            .iter()
+            .filter(|method| {
+                self.stable
+                    .contains(&(method.constructor_start, method.constructor_end))
+            })
+            .map(|method| ProvenPrototypeMethodLookupTarget {
+                constructor_start: method.constructor_start,
+                constructor_end: method.constructor_end,
+                property: method.property.clone(),
+                assignment_start: method.assignment_start,
+                assignment_end: method.assignment_end,
+                possible_functions: method.possible_functions.clone(),
+                standard_prototype_semantics_required: true,
+            })
+            .collect()
+    }
+}
+
 /// Identify prototype method assignments with proven identities.
 ///
 /// # Errors
@@ -4651,26 +4684,8 @@ pub fn structurally_proven_prototype_method_assignments(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenPrototypeMethodAssignment>, BudgetExceeded> {
-    let mut functions = FunctionCollector::new(budget);
-    functions.visit_program(program);
-    functions.finish()?;
-    let property_keys = collect_property_key_bindings(program, scoping, budget)?;
-    let proof = collect_prototype_method_proof(
-        program,
-        scoping,
-        &functions.by_symbol,
-        &property_keys,
-        budget,
-    )?;
-    let mut methods = proof.methods.into_values().collect::<Vec<_>>();
-    methods.sort_by_key(|method| {
-        (
-            method.constructor_start,
-            method.property.clone(),
-            method.assignment_start,
-        )
-    });
-    Ok(methods)
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    Ok(inventory.prototype_facts(program, scoping, budget)?.methods)
 }
 
 /// Identify supported string-valued prototype property assignments.
@@ -4683,26 +4698,8 @@ pub fn structurally_proven_prototype_string_assignments(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenPrototypeStringAssignment>, BudgetExceeded> {
-    let mut functions = FunctionCollector::new(budget);
-    functions.visit_program(program);
-    functions.finish()?;
-    let property_keys = collect_property_key_bindings(program, scoping, budget)?;
-    let proof = collect_prototype_method_proof(
-        program,
-        scoping,
-        &functions.by_symbol,
-        &property_keys,
-        budget,
-    )?;
-    let mut strings = proof.strings.into_values().collect::<Vec<_>>();
-    strings.sort_by_key(|assignment| {
-        (
-            assignment.constructor_start,
-            assignment.property.clone(),
-            assignment.assignment_start,
-        )
-    });
-    Ok(strings)
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    Ok(inventory.prototype_facts(program, scoping, budget)?.strings)
 }
 
 /// Prove the prototype string property at a concrete allocation.
@@ -4756,30 +4753,18 @@ pub fn structurally_proven_stable_constructor_prototypes(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenStableConstructorPrototype>, BudgetExceeded> {
-    let mut functions = FunctionCollector::new(budget);
-    functions.visit_program(program);
-    functions.finish()?;
-    let property_keys = collect_property_key_bindings(program, scoping, budget)?;
-    let proof = collect_prototype_method_proof(
-        program,
-        scoping,
-        &functions.by_symbol,
-        &property_keys,
-        budget,
-    )?;
-    let invalid = proof.lookup_invalid_constructors;
-    let mut constructors = functions
-        .by_symbol
-        .values()
-        .copied()
-        .collect::<HashSet<_>>()
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    let mut constructors = inventory
+        .prototype_facts(program, scoping, budget)?
+        .stable
         .into_iter()
-        .filter(|constructor| !invalid.contains(constructor))
-        .map(|constructor| ProvenStableConstructorPrototype {
-            constructor_start: constructor.start,
-            constructor_end: constructor.end,
-            standard_prototype_semantics_required: true,
-        })
+        .map(
+            |(constructor_start, constructor_end)| ProvenStableConstructorPrototype {
+                constructor_start,
+                constructor_end,
+                standard_prototype_semantics_required: true,
+            },
+        )
         .collect::<Vec<_>>();
     constructors
         .sort_by_key(|constructor| (constructor.constructor_start, constructor.constructor_end));
@@ -4796,105 +4781,10 @@ pub fn structurally_proven_prototype_method_lookup_targets(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenPrototypeMethodLookupTarget>, BudgetExceeded> {
-    let mut functions = FunctionCollector::new(budget);
-    functions.visit_program(program);
-    functions.finish()?;
-    let property_keys = collect_property_key_bindings(program, scoping, budget)?;
-    let proof = collect_prototype_method_proof(
-        program,
-        scoping,
-        &functions.by_symbol,
-        &property_keys,
-        budget,
-    )?;
-    let invalid = proof.lookup_invalid_constructors;
-    let mut targets = proof
-        .methods
-        .into_values()
-        .filter(|method| {
-            let owner = FunctionKey {
-                start: method.constructor_start,
-                end: method.constructor_end,
-            };
-            !invalid.contains(&owner)
-        })
-        .map(|method| ProvenPrototypeMethodLookupTarget {
-            constructor_start: method.constructor_start,
-            constructor_end: method.constructor_end,
-            property: method.property,
-            assignment_start: method.assignment_start,
-            assignment_end: method.assignment_end,
-            possible_functions: method.possible_functions,
-            standard_prototype_semantics_required: true,
-        })
-        .collect::<Vec<_>>();
-    targets.sort_by_key(|target| {
-        (
-            target.constructor_start,
-            target.property.clone(),
-            target.assignment_start,
-        )
-    });
-    Ok(targets)
-}
-
-fn merge_origin_flow(target: &mut ProvenOriginFlow, mut extension: ProvenOriginFlow) {
-    target.member_calls.append(&mut extension.member_calls);
-    target.member_calls.sort_by_key(|call| {
-        (
-            call.call_start,
-            call.call_end,
-            call.context.allocation_start,
-            call.context.function_start,
-        )
-    });
-    target.member_calls.dedup();
-
-    target.member_reads.append(&mut extension.member_reads);
-    target.member_reads.sort_by_key(|read| {
-        (
-            read.read_start,
-            read.read_end,
-            read.context.allocation_start,
-            read.context.function_start,
-        )
-    });
-    target.member_reads.dedup();
-
-    target.member_writes.append(&mut extension.member_writes);
-    target.member_writes.sort_by_key(|write| {
-        (
-            write.write_start,
-            write.write_end,
-            write.context.allocation_start,
-            write.context.function_start,
-        )
-    });
-    target.member_writes.dedup();
-
-    target.exposures.append(&mut extension.exposures);
-    target.exposures.sort_by_key(|exposure| {
-        (
-            exposure.exposure_start,
-            exposure.exposure_end,
-            exposure.context.allocation_start,
-            exposure.context.function_start,
-            exposure.kind,
-        )
-    });
-    target.exposures.dedup();
-
-    target.direct_calls.append(&mut extension.direct_calls);
-    target.direct_calls.sort_by_key(|call| {
-        (
-            call.call_start,
-            call.call_end,
-            call.caller.allocation_start,
-            call.caller.function_start,
-            call.callee.function_start,
-        )
-    });
-    target.direct_calls.dedup();
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    Ok(inventory
+        .prototype_facts(program, scoping, budget)?
+        .lookup_targets())
 }
 
 /// Prove the exact-origin flow reachable through ordinary direct calls and
@@ -4918,9 +4808,15 @@ pub fn structurally_proven_runtime_origin_flow(
 
     budget.checkpoint()?;
     let scoping = semantic.scoping();
-    let mut flow = structurally_proven_origin_flow(program, scoping, budget)?;
-    let lookup_targets =
-        structurally_proven_prototype_method_lookup_targets(program, scoping, budget)?;
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    let contexts = inventory.allocation_contexts(program, scoping, budget)?;
+    let mut visited = HashSet::new();
+    let mut extension =
+        analyze_origin_contexts(scoping, &inventory, contexts, &mut visited, budget)?;
+    let mut flow = ProvenOriginFlow::default();
+    let lookup_targets = inventory
+        .prototype_facts(program, scoping, budget)?
+        .lookup_targets();
 
     let mut targets = HashMap::<MethodKey, Vec<ProvenPrototypeMethodLookupTarget>>::new();
     for target in lookup_targets {
@@ -4940,7 +4836,7 @@ pub fn structurally_proven_runtime_origin_flow(
         budget.checkpoint()?;
         let mut poller = BudgetPoller::new(budget, 128);
         let mut seeds = Vec::new();
-        for call in &flow.member_calls {
+        for call in &extension.member_calls {
             if !poller.poll(1) {
                 break;
             }
@@ -4975,12 +4871,14 @@ pub fn structurally_proven_runtime_origin_flow(
             }
         }
         poller.finish()?;
+        flow.append(extension);
         if seeds.is_empty() {
             break;
         }
-        let extension = propagate_proven_origin_contexts(program, scoping, &seeds, budget)?;
-        merge_origin_flow(&mut flow, extension);
+        let contexts = seeds.iter().filter_map(|seed| inventory.seed_context(seed));
+        extension = analyze_origin_contexts(scoping, &inventory, contexts, &mut visited, budget)?;
     }
+    flow.normalize();
     Ok(flow)
 }
 
@@ -5181,47 +5079,6 @@ impl<'a> Visit<'a> for ReceiverEffectProbe {
     }
 }
 
-struct FunctionEffectCollector<'e> {
-    targets: &'e HashSet<FunctionKey>,
-    effects: HashMap<FunctionKey, ReceiverEffectProbe>,
-    budget: WorkBudget,
-    poller: BudgetPoller,
-    budget_error: Option<BudgetExceeded>,
-}
-
-impl<'a> Visit<'a> for FunctionEffectCollector<'_> {
-    fn visit_statement(&mut self, statement: &Statement<'a>) {
-        if self.budget_error.is_some() || !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_statement(self, statement);
-    }
-
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if self.budget_error.is_some() || !self.poller.poll(1) {
-            return;
-        }
-        walk::walk_expression(self, expression);
-    }
-
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        let key = FunctionKey::of(function);
-        if self.targets.contains(&key) {
-            let mut effect = ReceiverEffectProbe::new(&self.budget);
-            if let Some(body) = &function.body {
-                effect.visit_function_body(body);
-            }
-            if let Err(error) = effect.finish() {
-                self.budget_error = Some(error);
-                return;
-            }
-            self.effects.insert(key, effect);
-            return;
-        }
-        walk::walk_function(self, function, flags);
-    }
-}
-
 /// Analyze receiver effects of structurally proven prototype methods.
 ///
 /// # Errors
@@ -5232,30 +5089,38 @@ pub fn structurally_proven_prototype_method_receiver_effects(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenPrototypeMethodReceiverEffects>, BudgetExceeded> {
-    let assignments = structurally_proven_prototype_method_assignments(program, scoping, budget)?;
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    let facts = inventory.prototype_facts(program, scoping, budget)?;
+    receiver_effects(&inventory, &facts.methods, budget)
+}
+
+fn receiver_effects(
+    inventory: &ReceiverInventory<'_>,
+    assignments: &[ProvenPrototypeMethodAssignment],
+    budget: &WorkBudget,
+) -> Result<Vec<ProvenPrototypeMethodReceiverEffects>, BudgetExceeded> {
     let targets = assignments
         .iter()
-        .flat_map(|assignment| assignment.possible_functions.iter())
+        .flat_map(|assignment| &assignment.possible_functions)
         .map(|function| FunctionKey {
             start: function.function_start,
             end: function.function_end,
         })
         .collect::<HashSet<_>>();
-    let mut collector = FunctionEffectCollector {
-        targets: &targets,
-        effects: HashMap::new(),
-        budget: budget.clone(),
-        poller: BudgetPoller::new(budget, 256),
-        budget_error: None,
-    };
-    collector.visit_program(program);
-    collector.poller.finish()?;
-    if let Some(error) = collector.budget_error.take() {
-        return Err(error);
+    let mut effects = HashMap::new();
+    for key in targets {
+        budget.consume(1)?;
+        let Some(body) = inventory.bodies.get(&key) else {
+            continue;
+        };
+        let mut effect = ReceiverEffectProbe::new(budget);
+        effect.visit_function_body(body);
+        effect.finish()?;
+        effects.insert(key, effect);
     }
 
     let proven = assignments
-        .into_iter()
+        .iter()
         .filter_map(|assignment| {
             let mut reads = HashSet::new();
             let mut calls = HashSet::new();
@@ -5267,7 +5132,7 @@ pub fn structurally_proven_prototype_method_receiver_effects(
                     start: function.function_start,
                     end: function.function_end,
                 };
-                let effect = collector.effects.get(&key)?;
+                let effect = effects.get(&key)?;
                 reads.extend(effect.reads.iter().cloned());
                 calls.extend(effect.calls.iter().cloned());
                 mutates |= effect.mutates;
@@ -5281,10 +5146,10 @@ pub fn structurally_proven_prototype_method_receiver_effects(
             Some(ProvenPrototypeMethodReceiverEffects {
                 constructor_start: assignment.constructor_start,
                 constructor_end: assignment.constructor_end,
-                property: assignment.property,
+                property: assignment.property.clone(),
                 assignment_start: assignment.assignment_start,
                 assignment_end: assignment.assignment_end,
-                possible_functions: assignment.possible_functions,
+                possible_functions: assignment.possible_functions.clone(),
                 receiver_reads,
                 receiver_calls,
                 mutates_receiver: mutates,
@@ -5304,15 +5169,15 @@ pub fn structurally_proven_prototype_method_receiver_effects(
 /// structural facts needed by a later ordering/barrier theorem. Ambiguous
 /// lookup targets or effect summaries fail closed.
 fn match_prototype_method_calls(
-    program: &Program<'_>,
-    scoping: &Scoping,
+    inventory: &ReceiverInventory<'_>,
+    prototypes: &PrototypeFacts,
     calls: impl IntoIterator<Item = ProvenMemberReceiverOrigin>,
     budget: &WorkBudget,
 ) -> Result<Vec<PrototypeMethodCallCandidate>, BudgetExceeded> {
     type MethodKey = (u32, u32, String);
 
     let mut targets = HashMap::<MethodKey, Vec<ProvenPrototypeMethodLookupTarget>>::new();
-    for target in structurally_proven_prototype_method_lookup_targets(program, scoping, budget)? {
+    for target in prototypes.lookup_targets() {
         targets
             .entry((
                 target.constructor_start,
@@ -5323,7 +5188,7 @@ fn match_prototype_method_calls(
             .push(target);
     }
     let mut effects = HashMap::<MethodKey, Vec<ProvenPrototypeMethodReceiverEffects>>::new();
-    for effect in structurally_proven_prototype_method_receiver_effects(program, scoping, budget)? {
+    for effect in receiver_effects(inventory, &prototypes.methods, budget)? {
         effects
             .entry((
                 effect.constructor_start,
@@ -5381,10 +5246,12 @@ pub fn structurally_matched_prototype_method_calls(
     scoping: &Scoping,
     budget: &WorkBudget,
 ) -> Result<Vec<PrototypeMethodCallCandidate>, BudgetExceeded> {
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    let facts = ReceiverFacts::from_inventory(&inventory, program, scoping, budget)?;
     match_prototype_method_calls(
-        program,
-        scoping,
-        structurally_proven_member_receiver_origins(program, scoping, budget)?,
+        &inventory,
+        &facts.prototypes,
+        facts.flow.member_calls,
         budget,
     )
 }
@@ -5404,7 +5271,14 @@ pub fn structurally_matched_prototype_method_calls_in_flow(
     flow: &ProvenOriginFlow,
     budget: &WorkBudget,
 ) -> Result<Vec<PrototypeMethodCallCandidate>, BudgetExceeded> {
-    match_prototype_method_calls(program, scoping, flow.member_calls.iter().cloned(), budget)
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    let prototypes = inventory.prototype_facts(program, scoping, budget)?;
+    match_prototype_method_calls(
+        &inventory,
+        &prototypes,
+        flow.member_calls.iter().cloned(),
+        budget,
+    )
 }
 
 fn prove_runtime_prototype_method_call_targets(
