@@ -89,7 +89,8 @@ use value_eval::{Value, eval, eval_binary_expression, eval_logical, eval_unary, 
 pub use value_eval::{
     Value as StaticPrimitiveValue, eval as eval_static_primitive,
     eval_with_resolver as eval_static_primitive_with_resolver, exact_computed_property_key,
-    exact_property_key, inert_literal_value as is_inert_static_literal, is_prototype_setter,
+    exact_computed_property_key_utf8, exact_property_key, exact_property_key_utf8,
+    inert_literal_value as is_inert_static_literal, is_prototype_setter,
     known_bool_with_resolver as known_static_bool_with_resolver, string_literal_utf8,
     string_literal_value, template_element_value,
 };

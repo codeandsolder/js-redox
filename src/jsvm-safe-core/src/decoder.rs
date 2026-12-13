@@ -14,7 +14,7 @@ use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
     ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, identical_primitive_values,
-    inert_facts_with_resolver, literal_property_key, render_value_array,
+    inert_facts_with_resolver, literal_property_key_utf8, render_value_array,
 };
 use crate::{
     array_element, expression_integer, fragment, statically_resolved_symbol,
@@ -1928,7 +1928,7 @@ fn numeric_object_values(
         if property.key.is_computed() || property.shorthand {
             return None;
         }
-        let key = literal_property_key(&property.key)?;
+        let key = literal_property_key_utf8(&property.key)?;
         // In an object initializer, a non-computed `__proto__` key mutates the
         // object's prototype rather than defining an ordinary own property.
         if key == "__proto__" {

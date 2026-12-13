@@ -1,6 +1,6 @@
 //! Descriptive source metadata; only the presentation copy uses these names.
 use jsvm_safe_core::{
-    StaticPrimitiveValue, eval_static_primitive, exact_property_key, is_prototype_setter,
+    StaticPrimitiveValue, eval_static_primitive, exact_property_key_utf8, is_prototype_setter,
     statically_resolved_symbol, statically_unresolved_global_reference,
 };
 use oxc_ast::ast::{
@@ -33,7 +33,7 @@ fn own_property<'e, 'a>(object: &'e ObjectExpression<'a>, wanted: &str) -> OwnPr
     for entry in object.properties.iter().rev() {
         let Some(key) = entry
             .key()
-            .and_then(|key| exact_property_key(key, eval_static_primitive))
+            .and_then(|key| exact_property_key_utf8(key, eval_static_primitive))
         else {
             return OwnProperty::Unknown;
         };
@@ -75,7 +75,7 @@ fn ordinary_copy_source(object: &ObjectExpression<'_>) -> bool {
     for entry in object.properties.iter().rev() {
         let Some(key) = entry
             .key()
-            .and_then(|key| exact_property_key(key, eval_static_primitive))
+            .and_then(|key| exact_property_key_utf8(key, eval_static_primitive))
         else {
             return false;
         };
@@ -97,7 +97,7 @@ fn ordinary_copy_source(object: &ObjectExpression<'_>) -> bool {
 
 fn unknown_descriptor_prototype(entry: &ObjectPropertyKind<'_>) -> bool {
     matches!(entry, ObjectPropertyKind::ObjectProperty(property)
-        if exact_property_key(&property.key, eval_static_primitive).as_deref() == Some("__proto__")
+        if exact_property_key_utf8(&property.key, eval_static_primitive).as_deref() == Some("__proto__")
             && is_prototype_setter(property, "__proto__")
             && eval_static_primitive(&property.value).is_none())
 }

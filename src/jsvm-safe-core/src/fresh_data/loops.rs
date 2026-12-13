@@ -264,8 +264,8 @@ impl Analyzer<'_, '_> {
         let mut run = LoopRun::new();
         for key in &plan.keys {
             self.consume_iteration()?;
-            self.heap_result(super::heap::charge(self.budget, key.len()))?;
-            let value = Fact::Primitive(Value::String(key.clone().into()));
+            self.heap_result(super::heap::charge(self.budget, key.len_bytes()))?;
+            let value = Fact::Primitive(Value::String(key.clone()));
             let body = self.iteration_body(
                 &node.left,
                 &node.body,

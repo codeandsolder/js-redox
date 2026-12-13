@@ -46,14 +46,21 @@ pub fn string_literal_utf8(literal: &StringLiteral<'_>) -> Option<String> {
 /// Exact `ToPropertyKey` for noncomputed object-literal keys. Oxc's
 /// `StaticPropertyName` uses Rust float display for numeric literals, which
 /// disagrees with JavaScript at exponential magnitudes and signed zero.
-pub fn literal_property_key(key: &PropertyKey<'_>) -> Option<String> {
+pub fn literal_property_key(key: &PropertyKey<'_>) -> Option<JsString> {
     match key {
-        PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
-        PropertyKey::StaticStringLiteral(literal) => string_literal_utf8(literal),
-        PropertyKey::StaticNumericLiteral(literal) => Some(number::number_to_string(literal.value)),
-        PropertyKey::StaticBigIntLiteral(literal) => Some(literal.value.to_string()),
+        PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str().into()),
+        PropertyKey::StaticStringLiteral(literal) => string_literal_value(literal),
+        PropertyKey::StaticNumericLiteral(literal) => {
+            Some(number::number_to_string(literal.value).into())
+        }
+        PropertyKey::StaticBigIntLiteral(literal) => Some(literal.value.to_string().into()),
         _ => None,
     }
+}
+
+/// Project an exact literal key into a text-only consumer's UTF-8 domain.
+pub fn literal_property_key_utf8(key: &PropertyKey<'_>) -> Option<String> {
+    literal_property_key(key)?.into_utf8().ok()
 }
 
 /// Evaluate a computed property key only when its complete primitive
@@ -63,12 +70,22 @@ pub fn literal_property_key(key: &PropertyKey<'_>) -> Option<String> {
 pub fn exact_computed_property_key(
     expression: &Expression<'_>,
     primitive: impl FnOnce(&Expression<'_>) -> Option<Value>,
-) -> Option<String> {
+) -> Option<JsString> {
     let expression = expression.without_parentheses();
     if let Expression::BigIntLiteral(literal) = expression {
-        return Some(literal.value.to_string());
+        return Some(literal.value.to_string().into());
     }
-    primitive(expression)?.js_utf8()
+    Some(primitive(expression)?.js_string())
+}
+
+/// Project an exact computed key into a text-only consumer's UTF-8 domain.
+pub fn exact_computed_property_key_utf8(
+    expression: &Expression<'_>,
+    primitive: impl FnOnce(&Expression<'_>) -> Option<Value>,
+) -> Option<String> {
+    exact_computed_property_key(expression, primitive)?
+        .into_utf8()
+        .ok()
 }
 
 /// A nonoptional member access with an exact inert property key.
@@ -83,7 +100,7 @@ pub fn exact_member_expression<'a>(
         }
         Expression::ComputedMemberExpression(member) if !member.optional => Some((
             &member.object,
-            exact_computed_property_key(&member.expression, eval)?,
+            exact_computed_property_key_utf8(&member.expression, eval)?,
         )),
         _ => None,
     }
@@ -98,19 +115,30 @@ pub fn exact_member_expression<'a>(
 pub fn exact_property_key(
     key: &PropertyKey<'_>,
     primitive: impl FnOnce(&Expression<'_>) -> Option<Value>,
-) -> Option<String> {
+) -> Option<JsString> {
     key.as_expression().map_or_else(
         || literal_property_key(key),
         |expression| exact_computed_property_key(expression, primitive),
     )
 }
 
+/// Project an exact property key into a text-only consumer's UTF-8 domain.
+pub fn exact_property_key_utf8(
+    key: &PropertyKey<'_>,
+    primitive: impl FnOnce(&Expression<'_>) -> Option<Value>,
+) -> Option<String> {
+    exact_property_key(key, primitive)?.into_utf8().ok()
+}
+
 /// The special object initializer colon-form is a prototype setter, not an
 /// own property. Computed, shorthand, method and accessor forms are ordinary
 /// definitions, even if the key has the same text.
 #[must_use = "Check whether the property has special prototype setter semantics"]
-pub fn is_prototype_setter(property: &oxc_ast::ast::ObjectProperty<'_>, name: &str) -> bool {
-    name == "__proto__" && !property.key.is_computed() && !property.shorthand
+pub fn is_prototype_setter<'a>(
+    property: &oxc_ast::ast::ObjectProperty<'_>,
+    name: impl Into<JsStr<'a>>,
+) -> bool {
+    name.into() == "__proto__" && !property.key.is_computed() && !property.shorthand
 }
 
 /// Recover the cooked value of a template quasi. Invalid tagged-template
@@ -1312,7 +1340,7 @@ mod tests {
                     item.key().unwrap_or_else(|| unreachable!("property key")), super::eval,
                 );
                 let prototype = matches!(item, ObjectPropertyKind::ObjectProperty(property)
-                    if name.as_deref().is_some_and(|name| super::is_prototype_setter(property, name)));
+                    if name.as_ref().is_some_and(|name| super::is_prototype_setter(property, name)));
                 (name, prototype)
             })
             .collect::<Vec<_>>();
@@ -1330,7 +1358,7 @@ mod tests {
                 (Some("undefined".into()), false),
                 (None, false),
                 (None, false),
-                (None, false),
+                (Some(JsString::from_utf16([0xd800])), false),
                 (Some("__proto__".into()), true),
                 (Some("__proto__".into()), false),
                 (Some("__proto__".into()), false),

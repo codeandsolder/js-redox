@@ -11,6 +11,7 @@ use crate::value_eval::{
     ResultFacts, ResultTypes, Value, eval, eval_unary_value, identical_primitive_value,
     is_prototype_setter, logical_evaluates_right, normal_unary_result,
 };
+use ecma_semantics::{JsStr, JsString};
 use foldhash::{HashMap as NumericMap, HashSet as NumericSet};
 use oxc_ast::ast::{
     BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
@@ -58,7 +59,7 @@ use heap::{
 
 enum Reference {
     Binding(CellId),
-    Member { receiver: Fact, key: String },
+    Member { receiver: Fact, key: JsString },
     // The source reference has been evaluated, but GetValue/PutValue
     // may run arbitrary external code. It cannot directly name a private
     // declarative cell (mapped arguments and deferred writers are excluded
@@ -83,7 +84,7 @@ impl Reference {
                 .heap_result(environment.read_binding(*symbol, analyzer.budget))
                 .map(|fact| Evaluation { fact, inert: true }),
             Self::Member { receiver, key } => {
-                let read = analyzer.read_descriptor(receiver, key, environment);
+                let read = analyzer.read_descriptor(receiver, key.view(), environment);
                 if read.is_none() && environment.reachable() {
                     Some(analyzer.opaque_effect(environment))
                 } else {
@@ -122,7 +123,7 @@ impl Reference {
                 let written = match receiver {
                     Fact::PartialPrimitive(_) => None,
                     Fact::Objects(locations) => {
-                        analyzer.write_descriptor(locations, key, value, environment)
+                        analyzer.write_descriptor(locations, key.view(), value, environment)
                     }
                     Fact::Primitive(receiver) => {
                         let plan = analyzer.heap_result(heap::plan_primitive_write(
@@ -920,7 +921,7 @@ impl Analyzer<'_, '_> {
     fn write_descriptor(
         &mut self,
         locations: &Locations,
-        key: &str,
+        key: JsStr<'_>,
         value: Option<&Fact>,
         environment: &mut Environment,
     ) -> Option<bool> {
@@ -974,7 +975,7 @@ impl Analyzer<'_, '_> {
     fn read_descriptor(
         &mut self,
         receiver: &Fact,
-        key: &str,
+        key: JsStr<'_>,
         environment: &mut Environment,
     ) -> Option<Evaluation> {
         let access = self.heap_result(environment.read_plan(receiver, key, self.budget))?;
@@ -1072,7 +1073,7 @@ impl Analyzer<'_, '_> {
             // key. Nullish receivers fail without invoking ToPropertyKey.
             return self.intrinsic_failure(environment);
         }
-        let Some(name) = key.primitive_value().and_then(Value::js_utf8) else {
+        let Some(name) = key.primitive_value().map(Value::js_string) else {
             return self.opaque_effect(environment);
         };
         let Some(receiver) = object.fact else {
@@ -1080,7 +1081,7 @@ impl Analyzer<'_, '_> {
         };
         // The receiver was evaluated before the key, but its contents must
         // be read *after* key evaluation, including any effects on aliases.
-        let Some(mut result) = self.read_descriptor(&receiver, &name, environment) else {
+        let Some(mut result) = self.read_descriptor(&receiver, name.view(), environment) else {
             return self.opaque_effect(environment);
         };
         result.inert &= object.inert && key.inert;
@@ -1133,13 +1134,10 @@ impl Analyzer<'_, '_> {
             return Some(Reference::NullishMember);
         }
         Some(match (object.fact, key.primitive_value()) {
-            (Some(receiver), Some(key)) => {
-                key.js_utf8()
-                    .map_or(Reference::External, |key| Reference::Member {
-                        receiver,
-                        key,
-                    })
-            }
+            (Some(receiver), Some(key)) => Reference::Member {
+                receiver,
+                key: key.js_string(),
+            },
             _ => Reference::External,
         })
     }
@@ -1473,7 +1471,7 @@ impl Analyzer<'_, '_> {
         if object.fact.as_ref().is_some_and(Fact::is_nullish) {
             return Some(self.intrinsic_failure(environment));
         }
-        let Some(name) = key.primitive_value().and_then(Value::js_utf8) else {
+        let Some(name) = key.primitive_value().map(Value::js_string) else {
             return Some(self.opaque_effect(environment));
         };
         let Some(receiver) = object.fact else {
@@ -1481,7 +1479,7 @@ impl Analyzer<'_, '_> {
         };
         Some(match receiver {
             Fact::PartialPrimitive(_) => self.opaque_effect(environment),
-            Fact::Objects(locations) => self.delete_reference(&locations, &name, environment),
+            Fact::Objects(locations) => self.delete_reference(&locations, name.view(), environment),
             Fact::Primitive(value) => {
                 let access = self.heap_result(heap::delete_primitive(
                     &value,
@@ -1500,7 +1498,7 @@ impl Analyzer<'_, '_> {
     fn delete_reference(
         &mut self,
         locations: &Locations,
-        key: &str,
+        key: JsStr<'_>,
         environment: &mut Environment,
     ) -> Evaluation {
         let Some(plan) = self.heap_result(environment.plan_delete(
@@ -1625,9 +1623,7 @@ impl Analyzer<'_, '_> {
             if !self.charge_values([key]) {
                 return self.barrier(environment);
             }
-            let Some(key) = key.js_utf8() else {
-                return self.opaque_effect(environment);
-            };
+            let key = key.js_string();
             let Some(access) =
                 self.heap_result(environment.has_property(locations, &key, self.budget))
             else {
@@ -1795,7 +1791,7 @@ impl Analyzer<'_, '_> {
                     let key = self.pattern_key(&property.key, environment);
                     let value = self.expression(&property.value, environment);
                     inert &= key.inert && value.inert;
-                    if let Some(key) = key.primitive_value().and_then(Value::js_utf8) {
+                    if let Some(key) = key.primitive_value().map(Value::js_string) {
                         if is_prototype_setter(property, &key) {
                             data.set_literal_prototype(value.fact);
                         } else {
@@ -1812,7 +1808,7 @@ impl Analyzer<'_, '_> {
                     let key = self.pattern_key(&method.key, environment);
                     let value = self.allocate_callable(method.value.scope_id.get(), environment);
                     inert &= key.inert && value.inert;
-                    let key = key.primitive_value().and_then(Value::js_utf8);
+                    let key = key.primitive_value().map(Value::js_string);
                     if method.kind != ObjectMethodKind::Method {
                         if self
                             .heap_result(data.define_literal_accessor(
@@ -2328,6 +2324,34 @@ mod tests {
                 ))
             })
             .collect())
+    }
+
+    #[test]
+    fn exact_property_keys_keep_surrogates_distinct_in_the_heap() -> Result<(), BudgetExceeded> {
+        for (source, expected) in [
+            (
+                r"let o={['\ud800']:7,['\ufffd']:8};o['\ud800'];o['\ufffd'];",
+                vec![(r"o['\ud800']", "7"), (r"o['\ufffd']", "8")],
+            ),
+            (
+                r"let o={['\ud800']:7,['\ufffd']:8};o['\ud800']=9;delete o['\ufffd'];o['\ud800'];",
+                vec![(r"o['\ud800']", "9")],
+            ),
+            (
+                r"let o={['\ud800']:7};let p={...o};p['\ud800'];",
+                vec![(r"p['\ud800']", "7")],
+            ),
+        ] {
+            assert_eq!(
+                reads(source)?,
+                expected
+                    .into_iter()
+                    .map(|(expr, value)| (expr.to_owned(), value.to_owned()))
+                    .collect::<Vec<_>>(),
+                "{source}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

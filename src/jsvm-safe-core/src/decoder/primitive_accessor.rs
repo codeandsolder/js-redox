@@ -11,7 +11,7 @@ use crate::{
     BindingFacts,
     pure_function::PureFunction,
     value_eval::{
-        Value, eval, exact_computed_property_key, exact_member_expression,
+        Value, eval, exact_computed_property_key_utf8, exact_member_expression,
         identical_primitive_value, known_bool,
     },
 };
@@ -86,7 +86,7 @@ impl Bindings<'_> {
             }
             AssignmentTarget::ComputedMemberExpression(member) if !member.optional => (
                 &member.object,
-                exact_computed_property_key(&member.expression, eval)?,
+                exact_computed_property_key_utf8(&member.expression, eval)?,
             ),
             _ => return None,
         };

@@ -1,5 +1,5 @@
 use crate::binding_facts::BindingFacts;
-use crate::value_eval::{Value, eval, exact_property_key, is_prototype_setter};
+use crate::value_eval::{Value, eval, exact_property_key_utf8, is_prototype_setter};
 use crate::{direct_identifier_name, reference_is_statically_resolved_read};
 use oxc_ast::ast::{
     BindingPattern, ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
@@ -202,7 +202,10 @@ fn analyze_proxy_object(
 ) -> HashMap<String, ProxyProperty> {
     let mut properties = HashMap::new();
     for item in &object.properties {
-        let Some(key) = item.key().and_then(|key| exact_property_key(key, eval)) else {
+        let Some(key) = item
+            .key()
+            .and_then(|key| exact_property_key_utf8(key, eval))
+        else {
             // A spread or unknown key can overwrite any earlier own key.
             properties.clear();
             continue;

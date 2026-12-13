@@ -8,7 +8,7 @@ use super::{
     ApiBindingWitness, BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod,
     GetSpan, MutationPath, Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span,
     StaticPrimitiveValue, SymbolId, VariableDeclarator, Visit, allowed_fetch_path,
-    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, exact_property_key,
+    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, exact_property_key_utf8,
     fetch_init_method, global_path, literal_method_evidence, method_from_init,
     method_value_evidence, owned_source_text, parenthesized_expression_symbol,
     parenthesized_reference_id, static_string, symbol_has_no_reference_writes, walk,
@@ -1278,7 +1278,7 @@ impl BindingCollector<'_, '_> {
                     return;
                 };
                 for property in &object.properties {
-                    let key = exact_property_key(&property.key, |expr| {
+                    let key = exact_property_key_utf8(&property.key, |expr| {
                         self.constants.exact_primitive(expr, self.scoping)
                     });
                     let Some(key) = key else {

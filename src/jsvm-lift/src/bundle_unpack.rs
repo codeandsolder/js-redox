@@ -2,8 +2,8 @@ use crate::ast_utils::identifier_symbol;
 use crate::ast_utils::parenthesized_expression_symbol;
 use jsvm_safe_core::ast_utils::clipped_source_text;
 use jsvm_safe_core::{
-    StaticPrimitiveValue, eval_static_primitive, exact_computed_property_key, exact_property_key,
-    exact_u32, is_prototype_setter, string_literal_utf8,
+    StaticPrimitiveValue, eval_static_primitive, exact_computed_property_key_utf8,
+    exact_property_key_utf8, exact_u32, is_prototype_setter, string_literal_utf8,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::{
@@ -75,7 +75,7 @@ fn arrow_block_body<'a>(
 }
 
 fn computed_key(expr: &Expression<'_>) -> Option<String> {
-    exact_computed_property_key(expr, eval_static_primitive)
+    exact_computed_property_key_utf8(expr, eval_static_primitive)
 }
 
 /// Recognized loader IDs are strings or numbers. Both select the same
@@ -227,7 +227,7 @@ impl ExportCollector<'_> {
         for item in &object.properties {
             if let Some(name) = item
                 .key()
-                .and_then(|key| exact_property_key(key, eval_static_primitive))
+                .and_then(|key| exact_property_key_utf8(key, eval_static_primitive))
                 && !matches!(item, ObjectPropertyKind::ObjectProperty(property) if is_prototype_setter(property, &name))
             {
                 self.add_name(name);
@@ -677,7 +677,7 @@ impl Collector<'_, '_> {
         let mut modules = Vec::with_capacity(module_table.properties.len());
         let mut seen_ids = HashSet::with_capacity(module_table.properties.len());
         for item in &module_table.properties {
-            let id = exact_property_key(item.key()?, eval_static_primitive)?;
+            let id = exact_property_key_utf8(item.key()?, eval_static_primitive)?;
             if !seen_ids.insert(id.clone()) {
                 return None;
             }
@@ -735,7 +735,7 @@ impl Collector<'_, '_> {
             let ObjectPropertyKind::ObjectProperty(prop) = item else {
                 return None;
             };
-            let name = exact_property_key(&prop.key, eval_static_primitive)?;
+            let name = exact_property_key_utf8(&prop.key, eval_static_primitive)?;
             if is_prototype_setter(prop, &name) {
                 return None;
             }
@@ -785,7 +785,7 @@ impl Collector<'_, '_> {
             let ObjectPropertyKind::ObjectProperty(prop) = item else {
                 return None;
             };
-            let id = exact_property_key(&prop.key, eval_static_primitive)?;
+            let id = exact_property_key_utf8(&prop.key, eval_static_primitive)?;
             if is_prototype_setter(prop, &id) || !seen_ids.insert(id.clone()) {
                 return None;
             }

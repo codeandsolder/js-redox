@@ -58,7 +58,7 @@ impl Analyzer<'_, '_> {
                     .map(|fact| fact.copy(self.budget))
                     .transpose(),
             )?;
-            data.define_data(index.to_string(), value);
+            data.define_data(index.to_string().into(), value);
         }
         data.define_hidden_data(
             "length".into(),
@@ -77,7 +77,7 @@ impl Analyzer<'_, '_> {
                 };
                 let symbol = identifier.symbol_id.get()?;
                 if mapped.insert(symbol) && index < values.len() {
-                    data.define_mapped(index.to_string(), self.cell_id(symbol)?);
+                    data.define_mapped(index.to_string().into(), self.cell_id(symbol)?);
                 }
             }
         } else {

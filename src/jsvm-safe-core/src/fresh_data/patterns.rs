@@ -7,6 +7,7 @@ use super::{
     iterators::{IteratorPath, IteratorRecord},
 };
 use crate::value_eval::literal_property_key;
+use ecma_semantics::JsString;
 use oxc_ast::ast::{
     ArrayAssignmentTarget, ArrayAssignmentTargetElement, AssignmentExpression, AssignmentTarget,
     AssignmentTargetMaybeDefault, AssignmentTargetProperty, Expression, ObjectAssignmentTarget,
@@ -16,7 +17,7 @@ use std::collections::HashSet;
 
 pub(super) struct ObjectPatternSource<'a> {
     value: Option<&'a Fact>,
-    excluded: Option<HashSet<String>>,
+    excluded: Option<HashSet<JsString>>,
 }
 
 impl<'a> ObjectPatternSource<'a> {
@@ -46,8 +47,8 @@ impl<'a> ObjectPatternSource<'a> {
         key: &Evaluation,
     ) -> Option<()> {
         if let Some(excluded) = &mut self.excluded {
-            if let Some(key) = key.primitive_value().and_then(Value::js_utf8) {
-                analyzer.heap_result(charge(analyzer.budget, key.len()))?;
+            if let Some(key) = key.primitive_value().map(Value::js_string) {
+                analyzer.heap_result(charge(analyzer.budget, key.len_bytes()))?;
                 excluded.insert(key);
             } else {
                 self.excluded = None;
@@ -115,7 +116,7 @@ impl Analyzer<'_, '_> {
             key
         } else {
             literal_property_key(key)
-                .map_or_default(|key| Evaluation::primitive(Value::String(key.into()), true))
+                .map_or_default(|key| Evaluation::primitive(Value::String(key), true))
         }
     }
 
