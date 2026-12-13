@@ -35,18 +35,48 @@ pub struct ProvenOriginRegistryReadCall {
     pub exact_key: Option<i64>,
 }
 
+/// A registry install with an independently established receiver and exact key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProvenOriginRegistryHandlerInstall {
-    pub install: ProvenRegistryForwardingCall,
+pub struct ProvenOriginRegistryInstall<T> {
+    pub install: T,
     pub origin: ProvenRegistryObjectOrigin,
     pub exact_key: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProvenOriginRegistryValueInstall {
-    pub install: ProvenRegistryForwardingValueCall,
-    pub origin: ProvenRegistryObjectOrigin,
-    pub exact_key: i64,
+pub type ProvenOriginRegistryHandlerInstall =
+    ProvenOriginRegistryInstall<ProvenRegistryForwardingCall>;
+pub type ProvenOriginRegistryValueInstall =
+    ProvenOriginRegistryInstall<ProvenRegistryForwardingValueCall>;
+
+trait RegistryInstallCall: Clone + Eq {
+    fn argument_spans(&self) -> [Span; 3];
+    fn value_start(&self) -> u32;
+}
+
+impl RegistryInstallCall for ProvenRegistryForwardingCall {
+    fn argument_spans(&self) -> [Span; 3] {
+        [
+            Span::new(self.call_start, self.call_end),
+            Span::new(self.receiver_start, self.receiver_end),
+            Span::new(self.key_start, self.key_end),
+        ]
+    }
+    fn value_start(&self) -> u32 {
+        self.handler_start
+    }
+}
+
+impl RegistryInstallCall for ProvenRegistryForwardingValueCall {
+    fn argument_spans(&self) -> [Span; 3] {
+        [
+            Span::new(self.call_start, self.call_end),
+            Span::new(self.receiver_start, self.receiver_end),
+            Span::new(self.key_start, self.key_end),
+        ]
+    }
+    fn value_start(&self) -> u32 {
+        self.value_start
+    }
 }
 
 impl From<&ProvenOriginRegistryHandlerInstall> for ProvenOriginRegistryValueInstall {
@@ -174,7 +204,7 @@ impl RegistryOriginIndex<'_> {
                 Some(ProvenOriginRegistryReadCall {
                     read: call.clone(),
                     origin,
-                    exact_key: exact_key,
+                    exact_key,
                 })
             },
             |proof| (proof.read.call_start, proof.read.call_end, proof.exact_key),
@@ -193,42 +223,7 @@ pub fn proven_origin_registry_value_installs(
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOriginRegistryValueInstall>, BudgetExceeded> {
     RegistryOriginIndex::new(flow, budget)?
-        .join_forwarding_value_calls(&registry.forwarding_value_calls()?, budget)
-}
-
-impl RegistryOriginIndex<'_> {
-    pub fn join_forwarding_value_calls(
-        &self,
-        calls: &[ProvenRegistryForwardingValueCall],
-        budget: &WorkBudget,
-    ) -> Result<Vec<ProvenOriginRegistryValueInstall>, BudgetExceeded> {
-        self.join(
-            calls,
-            budget,
-            |call| {
-                [
-                    Span::new(call.call_start, call.call_end),
-                    Span::new(call.receiver_start, call.receiver_end),
-                    Span::new(call.key_start, call.key_end),
-                ]
-            },
-            |call, origin, exact_key| {
-                Some(ProvenOriginRegistryValueInstall {
-                    install: call.clone(),
-                    origin,
-                    exact_key: exact_key?,
-                })
-            },
-            |proof| {
-                (
-                    proof.install.call_start,
-                    proof.install.call_end,
-                    proof.exact_key,
-                    proof.install.value_start,
-                )
-            },
-        )
-    }
+        .join_installs(&registry.forwarding_value_calls()?, budget)
 }
 
 /// Find registry handler installs with proven receiver origins.
@@ -246,37 +241,40 @@ pub fn proven_origin_registry_handler_installs(
 }
 
 impl RegistryOriginIndex<'_> {
-    pub fn join_forwarding_calls(
+    fn join_installs<T: RegistryInstallCall>(
         &self,
-        calls: &[ProvenRegistryForwardingCall],
+        calls: &[T],
         budget: &WorkBudget,
-    ) -> Result<Vec<ProvenOriginRegistryHandlerInstall>, BudgetExceeded> {
+    ) -> Result<Vec<ProvenOriginRegistryInstall<T>>, BudgetExceeded> {
         self.join(
             calls,
             budget,
-            |call| {
-                [
-                    Span::new(call.call_start, call.call_end),
-                    Span::new(call.receiver_start, call.receiver_end),
-                    Span::new(call.key_start, call.key_end),
-                ]
-            },
+            T::argument_spans,
             |call, origin, exact_key| {
-                Some(ProvenOriginRegistryHandlerInstall {
+                Some(ProvenOriginRegistryInstall {
                     install: call.clone(),
                     origin,
                     exact_key: exact_key?,
                 })
             },
             |proof| {
+                let [span, ..] = proof.install.argument_spans();
                 (
-                    proof.install.call_start,
-                    proof.install.call_end,
+                    span.start,
+                    span.end,
                     proof.exact_key,
-                    proof.install.handler_start,
+                    proof.install.value_start(),
                 )
             },
         )
+    }
+
+    pub fn join_forwarding_calls(
+        &self,
+        calls: &[ProvenRegistryForwardingCall],
+        budget: &WorkBudget,
+    ) -> Result<Vec<ProvenOriginRegistryHandlerInstall>, BudgetExceeded> {
+        self.join_installs(calls, budget)
     }
 }
 
