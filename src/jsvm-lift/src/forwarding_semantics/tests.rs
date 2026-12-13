@@ -11,13 +11,15 @@ fn test_budget() -> WorkBudget {
 }
 
 #[test]
-fn registry_inventory_preserves_function_bindings() -> TestResult {
+fn registry_inventory_preserves_called_function_bindings() -> TestResult {
     let allocator = Allocator::default();
     let source = r"
         function declared() {}
         const assigned = function() {};
-        const named = function internal() {};
+        const named = function internal() { internal(); };
         const arrow = () => 1;
+        function unused() {}
+        declared(); assigned(); named(); arrow();
     ";
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
@@ -787,6 +789,78 @@ fn proves_registry_forwarding_through_delegate_fixed_point() -> TestResult {
     assert_eq!(calls[0].registry_path, vec!["handlers"]);
     assert_eq!(calls[0].handler_params, 1);
 
+    Ok(())
+}
+
+#[test]
+fn delegate_frontier_preserves_simultaneous_conflicts_and_lexical_ownership() -> TestResult {
+    let calls = registry_calls(
+        r"
+            function first(s, k, v) { s.A[k] = v; }
+            function second(s, k, v) { s.B[k] = v; }
+            const left = function named(s, k, v) { (0, first)(s, k, v); };
+            function right(s, k, v) { second(s, k, v); }
+            function conflict(s, k, v) { left(s, k, v); right(s, k, v); }
+            function nested(s, k, v) {
+                const f = () => first(s, k, v);
+                function g() { first(s, k, v); }
+            }
+            function valid(s, k, v) { left(s, k, v); }
+            conflict(state, 1, function nope() {});
+            nested(state, 2, function nope() {});
+            valid(state, 3, function yes() {});
+        ",
+    )?;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].registry_path, ["A"]);
+    Ok(())
+}
+
+#[test]
+fn deep_delegate_chain_does_not_rescan_unrelated_callable_bodies() -> TestResult {
+    use std::fmt::Write as _;
+
+    fn work(chain: usize, noise: usize) -> Result<u64, TestFailure> {
+        let mut source = String::from("function f0(s,k,v){s.T[k]=v;}\n");
+        for index in 1..=chain {
+            writeln!(source, "function f{index}(s,k,v){{f{}(s,k,v);}}", index - 1)
+                .test_value("build delegate chain")?;
+        }
+        for index in 0..noise {
+            writeln!(
+                source,
+                "function n{index}(a,b,c){{return a+b+c;}} n{index}(1,2,3);"
+            )
+            .test_value("build unrelated functions")?;
+        }
+        writeln!(source, "f{chain}(state,7,function handler(){{}});")
+            .test_value("build final install")?;
+
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, &source, SourceType::cjs());
+        assert!(parsed.is_clean());
+        let semantic = SemanticBuilder::new().build(&parsed.program);
+        assert!(semantic.diagnostics.is_empty());
+        let limit = 10_000_000;
+        let budget = WorkBudget::new("delegate-scaling", BudgetLimits::work(limit));
+        let registry = RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &budget);
+        let calls = registry
+            .forwarding_calls()
+            .test_value("deep forwarding proof")?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].registry_path, ["T"]);
+        Ok(limit - budget.remaining_work().test_value("remaining work")?)
+    }
+
+    // Work on independent callable bodies and on a long delegate chain
+    // should be additive, not multiplied by the number of discovery rounds.
+    let chain = work(128, 0)?;
+    let noise = work(0, 512)?;
+    let combined = work(128, 512)?;
+    assert!(
+        combined <= 2 * (chain + noise),
+        "combined work {combined}, chain {chain}, unrelated {noise}"
+    );
     Ok(())
 }
 
