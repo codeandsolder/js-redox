@@ -17,8 +17,10 @@ pub fn safe_integer_from_number(value: f64) -> Option<i64> {
     safe_integer(exact_i64(value)?)
 }
 
-/// Low 32 bits of a mathematical integer. For interval endpoints and masks,
-/// the caller has independently established exact safe-integer semantics.
+/// Low 32 bits of a mathematical integer.
+///
+/// For interval endpoints and masks, the caller has independently
+/// established exact safe-integer semantics.
 /// This is not a conversion of an arbitrary i64 to a JavaScript Number.
 #[must_use = "Use the integer residue modulo 2^32"]
 pub const fn integer_low_u32(value: i64) -> u32 {
@@ -43,8 +45,9 @@ pub fn eval_js_bitwise_i64(op: &str, lhs: i64, rhs: i64) -> Option<i64> {
     exact_i64(value)
 }
 
-/// Exact safe mathematical-integer arithmetic for addresses and proof
-/// obligations. Every operand and result must be in the safe domain.
+/// Exact safe mathematical-integer arithmetic for proofs.
+///
+/// Every operand and result must be in the safe domain.
 /// Zero sign is abstracted; division must be an exact mathematical integer,
 /// not a fraction rounded to an integral Number.
 #[must_use = "Use the result only when exact safe-integer arithmetic is established"]
