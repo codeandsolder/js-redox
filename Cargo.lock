@@ -459,7 +459,7 @@ dependencies = [
 [[package]]
 name = "ecma-semantics"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=8a849a04c3b82f4edfd56fb181d0ca9c341b2406#8a849a04c3b82f4edfd56fb181d0ca9c341b2406"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=5efdffd91d3c525aebc4587f24db96671f2d3823#5efdffd91d3c525aebc4587f24db96671f2d3823"
 dependencies = [
  "ecma-string",
  "num-bigint",
@@ -470,7 +470,7 @@ dependencies = [
 [[package]]
 name = "ecma-string"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=8a849a04c3b82f4edfd56fb181d0ca9c341b2406#8a849a04c3b82f4edfd56fb181d0ca9c341b2406"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=5efdffd91d3c525aebc4587f24db96671f2d3823#5efdffd91d3c525aebc4587f24db96671f2d3823"
 
 [[package]]
 name = "either"
@@ -966,8 +966,8 @@ dependencies = [
 name = "jsvm-safe-core"
 version = "0.1.0"
 dependencies = [
- "ecma-semantics",
  "base64",
+ "ecma-semantics",
  "foldhash",
  "oxc_allocator",
  "oxc_ast",
