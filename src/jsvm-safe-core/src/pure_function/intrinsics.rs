@@ -164,10 +164,9 @@ impl Intrinsic {
                 if matches!(self, Self::CharCodeAt) {
                     Value::Number(unit.map_or(f64::NAN, f64::from))
                 } else {
-                    Value::String(match unit {
-                        Some(unit) => JsString::from_utf16([unit]),
-                        None => JsString::new(),
-                    })
+                    Value::String(
+                        unit.map_or_else(JsString::new, |unit| JsString::from_utf16([unit])),
+                    )
                 }
             }
             Self::IndexOf => {
