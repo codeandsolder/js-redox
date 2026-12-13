@@ -1,11 +1,11 @@
 use super::{
     helper_recognition::{SemanticCallNames, memory_grow_base_slot},
     ir::i32_const,
-    value_flow::unique_transparent_origin,
+    value_flow::ValueFlow,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
-use waffle::{Func, FunctionBody, Operator, Value, ValueDef, entity::EntityRef};
+use waffle::{Func, Operator, Value, ValueDef, entity::EntityRef};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct OpaqueHostEffectMemoryReadReport {
@@ -25,7 +25,8 @@ pub struct OpaqueHostEffectMemoryReadReport {
     pub runtime_binding: Option<String>,
 }
 
-fn base_and_constant_offset(body: &FunctionBody, address: Value) -> Option<(Value, u32)> {
+fn base_and_constant_offset(flow: &ValueFlow<'_>, address: Value) -> Option<(Value, u32)> {
+    let body = flow.body;
     let address = body.resolve_alias(address);
     let ValueDef::Operator(Operator::I32Or, args, _) = &body.values[address] else {
         return None;
@@ -34,16 +35,17 @@ fn base_and_constant_offset(body: &FunctionBody, address: Value) -> Option<(Valu
         return None;
     };
     if let Some(offset) = i32_const(body, *left) {
-        return Some((unique_transparent_origin(body, *right, 8), offset));
+        return Some((flow.transparent_origin(*right, 8), offset));
     }
-    i32_const(body, *right).map(|offset| (unique_transparent_origin(body, *left, 8), offset))
+    i32_const(body, *right).map(|offset| (flow.transparent_origin(*left, 8), offset))
 }
 
 pub(super) fn opaque_host_effect_memory_reads(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     names: &SemanticCallNames,
     runtime_names: &BTreeMap<Value, String>,
 ) -> Vec<OpaqueHostEffectMemoryReadReport> {
+    let body = flow.body;
     let mut reports = Vec::new();
     for (block, block_def) in body.blocks.entries() {
         let mut earlier_host_effects: BTreeMap<(Value, u32), (Value, Func, Func)> = BTreeMap::new();
@@ -57,12 +59,12 @@ pub(super) fn opaque_host_effect_memory_reads(
             let call_args = &body.arg_pool[*args];
             if let Some(imported) = names.opaque_host_effect_import(*function_index) {
                 if let [slot, base, offset] = call_args {
-                    let slot = unique_transparent_origin(body, *slot, 8);
-                    if memory_grow_base_slot(body, *base, names) == Some(slot)
+                    let slot = flow.transparent_origin(*slot, 8);
+                    if memory_grow_base_slot(flow, *base, names) == Some(slot)
                         && let Some(offset) = i32_const(body, *offset)
                     {
                         earlier_host_effects.insert(
-                            (unique_transparent_origin(body, *base, 8), offset),
+                            (flow.transparent_origin(*base, 8), offset),
                             (value, *function_index, imported),
                         );
                     }
@@ -75,7 +77,7 @@ pub(super) fn opaque_host_effect_memory_reads(
             let [address] = call_args else {
                 continue;
             };
-            let Some((base, offset)) = base_and_constant_offset(body, *address) else {
+            let Some((base, offset)) = base_and_constant_offset(flow, *address) else {
                 continue;
             };
             let Some((host_effect_value, host_wrapper, host_import)) =

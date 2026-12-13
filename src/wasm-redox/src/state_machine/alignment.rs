@@ -1,5 +1,5 @@
 //! Demand-driven guaranteed alignment facts over immutable WASM SSA.
-use super::ir::i32_const;
+use super::{ir::i32_const, value_flow::ModuleFlows};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use waffle::{Func, FunctionBody, Module, Operator, Terminator, Type, Value, ValueDef};
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
@@ -76,46 +76,11 @@ struct Fact {
     users: Vec<Key>,
 }
 
-type PhiInputs = BTreeMap<Value, Vec<Value>>;
-
-/// A snapshot-scoped alignment analysis. Facts describe all normal executions
-/// of an SSA value, not one particular input or call path. The finite domain
-/// starts at the most precise bound and monotonically weakens it until every
-/// dependency constraint is satisfied, including loop-carried values and
-/// mutually recursive return summaries.
-pub(super) struct AlignmentAnalysis<'m, 'a, 'b> {
-    pub(super) module: &'m Module<'a>,
+/// Demand-driven alignment constraints over shared immutable SSA indexes.
+pub(super) struct AlignmentAnalysis<'f, 'm, 'a, 'b> {
+    flows: &'f ModuleFlows<'m, 'a, 'b>,
     root: Func,
-    budget: &'b WorkBudget,
     facts: BTreeMap<Key, Fact>,
-    phis: BTreeMap<Func, PhiInputs>,
-}
-
-fn index_phis(body: &FunctionBody, poller: &mut BudgetPoller) -> Result<PhiInputs, BudgetExceeded> {
-    let mut inputs = PhiInputs::new();
-    for (_, block) in body.blocks.entries() {
-        if !poller.poll(1) {
-            break;
-        }
-        block.terminator.visit_targets(|target| {
-            for ((_, parameter), argument) in
-                body.blocks[target.block].params.iter().zip(&target.args)
-            {
-                if !poller.poll(1) {
-                    break;
-                }
-                let parameter = body.resolve_alias(*parameter);
-                let argument = body.resolve_alias(*argument);
-                inputs.entry(parameter).or_default().push(argument);
-            }
-        });
-    }
-    poller.finish()?;
-    for values in inputs.values_mut() {
-        values.sort_unstable();
-        values.dedup();
-    }
-    Ok(inputs)
 }
 
 fn single_i32_return(module: &Module<'_>, function: Func) -> bool {
@@ -192,14 +157,12 @@ fn operator_rule(function: Func, body: &FunctionBody, operator: &Operator, args:
     Rule::from_inputs(transfer, vec![key(*left), key(*right)])
 }
 
-impl<'m, 'a, 'b> AlignmentAnalysis<'m, 'a, 'b> {
-    pub(super) const fn new(module: &'m Module<'a>, root: Func, budget: &'b WorkBudget) -> Self {
+impl<'f, 'm, 'a, 'b> AlignmentAnalysis<'f, 'm, 'a, 'b> {
+    pub(super) const fn new(flows: &'f ModuleFlows<'m, 'a, 'b>, root: Func) -> Self {
         Self {
-            module,
+            flows,
             root,
-            budget,
             facts: BTreeMap::new(),
-            phis: BTreeMap::new(),
         }
     }
 
@@ -209,24 +172,19 @@ impl<'m, 'a, 'b> AlignmentAnalysis<'m, 'a, 'b> {
         value: Value,
         poller: &mut BudgetPoller,
     ) -> Result<Rule, BudgetExceeded> {
-        let Some(body) = self.module.funcs[function].body() else {
+        let Some(flow) = self.flows.get(function)? else {
             return Ok(Rule::constant(0));
         };
+        let body = flow.body;
         let key = |value| Key::Value(function, value);
         let rule = match &body.values[value] {
             ValueDef::Alias(alias) => Rule::unary(Transfer::Minimum, key(*alias)),
             ValueDef::BlockParam(block, _, Type::I32) if *block != body.entry => {
-                if let std::collections::btree_map::Entry::Vacant(entry) = self.phis.entry(function)
-                {
-                    entry.insert(index_phis(body, poller)?);
+                let incoming = flow.all_incoming_values(value);
+                if !poller.poll(incoming.len() as u64) {
+                    poller.finish()?;
                 }
-                let inputs = self.phis[&function]
-                    .get(&value)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .map(key)
-                    .collect();
+                let inputs = incoming.iter().copied().map(key).collect();
                 Rule::from_inputs(Transfer::Minimum, inputs)
             }
             ValueDef::Operator(operator, args, types) if body.type_pool[*types] == [Type::I32] => {
@@ -263,7 +221,7 @@ impl<'m, 'a, 'b> AlignmentAnalysis<'m, 'a, 'b> {
             }
             let rule = match key {
                 Key::Value(function, value) => self.value_rule(function, value, poller)?,
-                Key::Return(function) => return_rule(self.module, function, poller)?,
+                Key::Return(function) => return_rule(self.flows.module, function, poller)?,
             };
             pending.extend(rule.inputs.iter().copied());
             self.facts.insert(
@@ -298,7 +256,7 @@ impl<'m, 'a, 'b> AlignmentAnalysis<'m, 'a, 'b> {
     }
 
     fn solve(&mut self, root: Key) -> Result<u32, BudgetExceeded> {
-        let mut poller = BudgetPoller::new(self.budget, 128);
+        let mut poller = BudgetPoller::new(self.flows.budget, 128);
         let new = self.discover(root, &mut poller)?;
         let mut queued = new.iter().copied().collect::<BTreeSet<_>>();
         let mut work = VecDeque::from(new);
@@ -342,7 +300,8 @@ mod tests {
         let mut module = Module::from_wasm_bytes(&bytes, &FrontendOptions::default())?;
         module.expand_all_funcs()?;
         let budget = WorkBudget::unlimited("alignment-test");
-        let mut analysis = AlignmentAnalysis::new(&module, Func::new(0), &budget);
+        let flows = ModuleFlows::new(&module, &budget);
+        let mut analysis = AlignmentAnalysis::new(&flows, Func::new(0));
         for &(function, bits) in expected {
             assert_eq!(
                 analysis.solve(Key::Return(Func::new(function)))?,

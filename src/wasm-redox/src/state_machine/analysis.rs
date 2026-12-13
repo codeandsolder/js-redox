@@ -1,3 +1,4 @@
+use super::value_flow::ModuleFlows;
 use super::{
     copied_input::{ExternrefBulkCopyCandidateReport, externref_bulk_copy_candidates},
     helper_recognition::build_semantic_call_names,
@@ -223,10 +224,12 @@ fn analyze_inner(
         .context("body")?
         .optimize(&OptOptions::default());
     budget.checkpoint()?;
-    let call_names = build_semantic_call_names(&mut module, func);
-    let body = module.funcs[func].body().context("body")?;
+    let flows = ModuleFlows::new(&module, budget);
+    let call_names = build_semantic_call_names(&flows, func)?;
+    let flow = flows.get(func)?.context("body")?;
+    let body = flow.body;
     let externref_bulk_copy_candidates =
-        externref_bulk_copy_candidates(&module, func, body, &call_names, budget)?;
+        externref_bulk_copy_candidates(&flows, func, &flow, &call_names)?;
 
     let (mut machines, metadata) = discover_state_machines(body, budget)?;
     budget.checkpoint()?;
@@ -243,10 +246,10 @@ fn analyze_inner(
     let (bindings, terminal_bindings) = terminal_bindings(body, &machines, &metadata);
     budget.checkpoint()?;
     let (returns, runtime_bindings, runtime_names) =
-        render_return_semantics(body, &bindings, &call_names);
+        render_return_semantics(&flow, &bindings, &call_names);
     budget.checkpoint()?;
     let opaque_host_effect_memory_reads =
-        opaque_host_effect_memory_reads(body, &call_names, &runtime_names);
+        opaque_host_effect_memory_reads(&flow, &call_names, &runtime_names);
     budget.checkpoint()?;
     Ok(ExportSemanticAnalysis {
         state_machine_roots,

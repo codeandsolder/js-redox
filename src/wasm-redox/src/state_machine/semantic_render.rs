@@ -3,11 +3,11 @@ use super::{
     ir::{i32_const, operator_family},
     scalar::{is_inlineable_scalar, render_scalar_family, reverse_bits_source},
     semantic_normalize::normalize_semantic_expression,
-    value_flow::{conditional_phi_inputs, incoming_block_param_edges},
+    value_flow::ValueFlow,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use waffle::{Block, FunctionBody, Operator, Terminator, Value, ValueDef, entity::EntityRef};
+use waffle::{Block, Operator, Terminator, Value, ValueDef, entity::EntityRef};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -108,11 +108,12 @@ fn semantic_binding_leaf(binding: &str) -> SemanticExpression {
 }
 
 fn build_semantic_expression(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     value: Value,
     depth: usize,
     context: &mut SemanticExpressionContext<'_>,
 ) -> SemanticExpression {
+    let body = flow.body;
     let value = body.resolve_alias(value);
     if let Some(binding) = context.bindings.get(&value) {
         return semantic_binding_leaf(binding);
@@ -136,7 +137,7 @@ fn build_semantic_expression(
 
     match &body.values[value] {
         ValueDef::BlockParam(block, index, _) => {
-            semantic_block_param_expression(body, value, *block, *index, depth, context)
+            semantic_block_param_expression(flow, value, *block, *index, depth, context)
         }
         ValueDef::Operator(op, arg_ref, _) => {
             if !context.expanded.insert(value) || !context.visiting.insert(value) {
@@ -146,13 +147,13 @@ fn build_semantic_expression(
             }
             let expression = if let Some(source) = reverse_bits_source(body, value) {
                 if source == value {
-                    semantic_operator_expression(body, value, op, *arg_ref, depth, context)
+                    semantic_operator_expression(flow, value, op, *arg_ref, depth, context)
                 } else {
                     SemanticExpression::Operation {
                         value: value.index(),
                         operator: "reverse_bits32".to_owned(),
                         arguments: vec![build_semantic_expression(
-                            body,
+                            flow,
                             source,
                             depth.saturating_sub(1),
                             context,
@@ -160,7 +161,7 @@ fn build_semantic_expression(
                     }
                 }
             } else {
-                semantic_operator_expression(body, value, op, *arg_ref, depth, context)
+                semantic_operator_expression(flow, value, op, *arg_ref, depth, context)
             };
             context.visiting.remove(&value);
             expression
@@ -175,7 +176,7 @@ fn build_semantic_expression(
                 value: value.index(),
                 operator: format!("pick{index}"),
                 arguments: vec![build_semantic_expression(
-                    body,
+                    flow,
                     *source,
                     depth.saturating_sub(1),
                     context,
@@ -185,7 +186,7 @@ fn build_semantic_expression(
             expression
         }
         ValueDef::Alias(source) => {
-            build_semantic_expression(body, *source, depth.saturating_sub(1), context)
+            build_semantic_expression(flow, *source, depth.saturating_sub(1), context)
         }
         ValueDef::Placeholder(_) | ValueDef::None => SemanticExpression::SsaValue {
             value: value.index(),
@@ -194,30 +195,27 @@ fn build_semantic_expression(
 }
 
 fn semantic_block_param_expression(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     value: Value,
     block: Block,
     index: u32,
     depth: usize,
     context: &mut SemanticExpressionContext<'_>,
 ) -> SemanticExpression {
+    let body = flow.body;
     if block == body.entry && usize::try_from(index).is_ok_and(|index| index < body.n_params) {
         return SemanticExpression::Argument {
             index: usize::try_from(index).unwrap_or_default(),
         };
     }
-    let incoming_edges = incoming_block_param_edges(body, block, value);
-    let incoming_values = incoming_edges
-        .iter()
-        .map(|(_, incoming)| *incoming)
-        .collect::<BTreeSet<_>>();
+    let incoming_values = flow.origins(value).collect::<Vec<_>>();
     match incoming_values.len() {
         0 => SemanticExpression::Symbol {
             name: format!("$block{}p{index}", block.index()),
         },
         1 => {
             let incoming = incoming_values.into_iter().next().unwrap_or(value);
-            build_semantic_expression(body, incoming, depth.saturating_sub(1), context)
+            build_semantic_expression(flow, incoming, depth.saturating_sub(1), context)
         }
         _ => {
             if !context.expanded.insert(value) || !context.visiting.insert(value) {
@@ -225,19 +223,19 @@ fn semantic_block_param_expression(
                     value: value.index(),
                 };
             }
-            let conditional = conditional_phi_inputs(body, &incoming_edges);
+            let conditional = flow.conditional_phi_inputs(value);
             let arguments = if let Some((condition, if_true, if_false)) = conditional {
                 <[Value; 3]>::from((condition, if_true, if_false))
                     .into_iter()
                     .map(|input| {
-                        build_semantic_expression(body, input, depth.saturating_sub(1), context)
+                        build_semantic_expression(flow, input, depth.saturating_sub(1), context)
                     })
                     .collect()
             } else {
                 incoming_values
                     .into_iter()
                     .map(|incoming| {
-                        build_semantic_expression(body, incoming, depth.saturating_sub(1), context)
+                        build_semantic_expression(flow, incoming, depth.saturating_sub(1), context)
                     })
                     .collect()
             };
@@ -257,18 +255,19 @@ fn semantic_block_param_expression(
 }
 
 fn semantic_operator_expression(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     value: Value,
     op: &Operator,
     arg_ref: waffle::pool::ListRef<Value>,
     depth: usize,
     context: &mut SemanticExpressionContext<'_>,
 ) -> SemanticExpression {
+    let body = flow.body;
     let raw_args = &body.arg_pool[arg_ref];
     let (operator, arguments) = if let Operator::Call { function_index } = op {
         if context.call_names.is_memory_grow_import(*function_index) {
             if let [receiver, delta] = raw_args {
-                if let Some(slot) = memory_slot_from_table_get(body, *receiver, context.call_names)
+                if let Some(slot) = memory_slot_from_table_get(flow, *receiver, context.call_names)
                 {
                     ("wasm.memory_grow".to_owned(), vec![*delta, slot])
                 } else {
@@ -314,7 +313,7 @@ fn semantic_operator_expression(
         arguments: arguments
             .into_iter()
             .map(|argument| {
-                build_semantic_expression(body, argument, depth.saturating_sub(1), context)
+                build_semantic_expression(flow, argument, depth.saturating_sub(1), context)
             })
             .collect(),
     }
@@ -352,13 +351,14 @@ fn render_semantic_expression(expression: &SemanticExpression) -> String {
 }
 
 fn discover_runtime_roots(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     value: Value,
     bindings: &BTreeMap<Value, String>,
     discovery: &mut RuntimeDiscovery,
     depth: usize,
     visiting: &mut BTreeSet<Value>,
 ) -> BTreeSet<Value> {
+    let body = flow.body;
     let value = body.resolve_alias(value);
     if bindings.contains_key(&value) || i32_const(body, value).is_some() {
         return BTreeSet::new();
@@ -370,7 +370,7 @@ fn discover_runtime_roots(
         && source != value
     {
         return discover_runtime_roots(
-            body,
+            flow,
             source,
             bindings,
             discovery,
@@ -389,15 +389,11 @@ fn discover_runtime_roots(
             {
                 BTreeSet::new()
             } else {
-                let incoming_edges = incoming_block_param_edges(body, *block, value);
-                let incoming_values = incoming_edges
-                    .iter()
-                    .map(|(_, incoming)| *incoming)
-                    .collect::<BTreeSet<_>>();
+                let incoming_values = flow.origins(value).collect::<Vec<_>>();
                 match incoming_values.len() {
                     0 => BTreeSet::new(),
                     1 => discover_runtime_roots(
-                        body,
+                        flow,
                         incoming_values.into_iter().next().unwrap_or(value),
                         bindings,
                         discovery,
@@ -405,14 +401,14 @@ fn discover_runtime_roots(
                         visiting,
                     ),
                     _ => {
-                        let ordered = conditional_phi_inputs(body, &incoming_edges).map_or_else(
-                            || incoming_values.into_iter().collect::<Vec<_>>(),
+                        let ordered = flow.conditional_phi_inputs(value).map_or_else(
+                            || incoming_values,
                             |(condition, if_true, if_false)| vec![condition, if_true, if_false],
                         );
                         let mut roots = BTreeSet::new();
                         for incoming in ordered {
                             roots.extend(discover_runtime_roots(
-                                body,
+                                flow,
                                 incoming,
                                 bindings,
                                 discovery,
@@ -429,7 +425,7 @@ fn discover_runtime_roots(
             let mut dependencies = BTreeSet::new();
             for argument in &body.arg_pool[*arg_ref] {
                 dependencies.extend(discover_runtime_roots(
-                    body,
+                    flow,
                     *argument,
                     bindings,
                     discovery,
@@ -448,7 +444,7 @@ fn discover_runtime_roots(
             }
         }
         ValueDef::PickOutput(source, _, _) | ValueDef::Alias(source) => discover_runtime_roots(
-            body,
+            flow,
             *source,
             bindings,
             discovery,
@@ -485,7 +481,7 @@ fn semantic_runtime_dependencies(expression: &SemanticExpression) -> Vec<usize> 
 }
 
 fn semantic_expression_for(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     value: Value,
     bindings: &BTreeMap<Value, String>,
     call_names: &SemanticCallNames,
@@ -500,11 +496,11 @@ fn semantic_expression_for(
         visiting: BTreeSet::new(),
         expanded: BTreeSet::new(),
     };
-    build_semantic_expression(body, value, 48, &mut context)
+    build_semantic_expression(flow, value, 48, &mut context)
 }
 
 pub(super) fn render_return_semantics(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     bindings: &BTreeMap<Value, String>,
     call_names: &SemanticCallNames,
 ) -> (
@@ -512,6 +508,7 @@ pub(super) fn render_return_semantics(
     Vec<SemanticRuntimeBindingReport>,
     BTreeMap<Value, String>,
 ) {
+    let body = flow.body;
     let mut discovery = RuntimeDiscovery::default();
     let mut discovered_returns = Vec::new();
     for (_, block) in body.blocks.entries() {
@@ -521,7 +518,7 @@ pub(super) fn render_return_semantics(
         for value in values {
             let resolved = body.resolve_alias(*value);
             let dependencies = discover_runtime_roots(
-                body,
+                flow,
                 resolved,
                 bindings,
                 &mut discovery,
@@ -547,7 +544,7 @@ pub(super) fn render_return_semantics(
             })
             .collect::<BTreeMap<_, _>>();
         let semantic_ir = semantic_expression_for(
-            body,
+            flow,
             *value,
             bindings,
             call_names,
@@ -569,7 +566,7 @@ pub(super) fn render_return_semantics(
     let mut returns = Vec::new();
     for (resolved, _) in discovered_returns {
         let semantic_ir =
-            semantic_expression_for(body, resolved, bindings, call_names, &discovery.names, None);
+            semantic_expression_for(flow, resolved, bindings, call_names, &discovery.names, None);
         let normalized_semantic_ir = normalize_semantic_expression(&semantic_ir);
         let runtime_dependencies = semantic_runtime_dependencies(&semantic_ir);
         let report = SemanticReturnReport {
