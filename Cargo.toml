@@ -27,7 +27,7 @@ cast_possible_wrap = "deny"
 cast_precision_loss = "deny"
 
 [workspace.dependencies]
-ecma-semantics = { git = "https://github.com/codeandsolder/ecma-semantics.git", rev = "d53f100b8e7d072957688b0fc309c4a4c092e981" }
+ecma-semantics = { git = "https://github.com/codeandsolder/ecma-semantics.git", rev = "5dd5d15b3bbc636919791c0c883bac7c76233d5e" }
 anyhow = "1"
 base64 = "0.23"
 foldhash = "0.2"

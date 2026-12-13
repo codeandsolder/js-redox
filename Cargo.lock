@@ -459,7 +459,7 @@ dependencies = [
 [[package]]
 name = "ecma-semantics"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=d53f100b8e7d072957688b0fc309c4a4c092e981#d53f100b8e7d072957688b0fc309c4a4c092e981"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=5dd5d15b3bbc636919791c0c883bac7c76233d5e#5dd5d15b3bbc636919791c0c883bac7c76233d5e"
 dependencies = [
  "ecma-string",
  "num-bigint",
@@ -470,7 +470,7 @@ dependencies = [
 [[package]]
 name = "ecma-string"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=d53f100b8e7d072957688b0fc309c4a4c092e981#d53f100b8e7d072957688b0fc309c4a4c092e981"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=5dd5d15b3bbc636919791c0c883bac7c76233d5e#5dd5d15b3bbc636919791c0c883bac7c76233d5e"
 
 [[package]]
 name = "either"
