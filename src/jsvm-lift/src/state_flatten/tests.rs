@@ -1594,7 +1594,7 @@ fn proves_selector_specialization_by_parameter_index() -> TestResult {
     Ok(())
 }
 
-fn protected_call_proof(source: &str, provided: usize) -> Result<bool, TestFailure> {
+fn protected_call_proof(source: &str, provided: Option<usize>) -> Result<bool, TestFailure> {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     let semantic = oxc_semantic::SemanticBuilder::new().build(&parsed.program);
@@ -1636,7 +1636,8 @@ fn protected_ladder_proves_omitted_plain_parameter_exception_terminal() -> TestR
                 }
             };
         "#;
-    assert!(protected_call_proof(source, 4)?);
+    assert!(protected_call_proof(source, Some(4))?);
+    assert!(!protected_call_proof(source, None)?);
 
     Ok(())
 }
@@ -1661,7 +1662,7 @@ fn protected_ladder_fails_closed_for_supplied_unknown_parameter() -> TestResult 
                 }
             };
         ";
-    assert!(!protected_call_proof(source, 7)?);
+    assert!(!protected_call_proof(source, Some(7))?);
 
     Ok(())
 }
@@ -1680,7 +1681,7 @@ fn protected_ladder_rejects_nested_state_capture() -> TestResult {
                 } catch (m) { throw m; }
             };
         ";
-    assert!(!protected_call_proof(source, 4)?);
+    assert!(!protected_call_proof(source, Some(4))?);
 
     Ok(())
 }
@@ -1704,7 +1705,7 @@ fn protected_ladder_rejects_recoverable_exception_path_to_event() -> TestResult 
                 }
             };
         ";
-    assert!(!protected_call_proof(source, 4)?);
+    assert!(!protected_call_proof(source, Some(4))?);
 
     Ok(())
 }
