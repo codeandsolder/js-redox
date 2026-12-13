@@ -1812,6 +1812,41 @@ impl<'a> RegistryFunctionFacts<'a> {
     }
 }
 
+/// All forwarded argument roles must remain stable in the current body.
+/// Registry confinement additionally depends on every delegated callee.
+fn validate_registry_forwarder(
+    scoping: &Scoping,
+    facts: &RegistryFunctionFacts<'_>,
+    mut proof: RegistryForwarderProof,
+    delegates_confined: bool,
+    budget: &WorkBudget,
+) -> Result<Option<RegistryForwarderProof>, BudgetExceeded> {
+    proof.registry_key_confined = delegates_confined
+        && registry_key_confined_in_body(
+            scoping,
+            facts.body,
+            &facts.parameters,
+            &facts.boxes.symbols,
+            &proof,
+            budget,
+        )?;
+    if !selected_argument_roles_are_stable_budgeted(
+        scoping,
+        facts.body,
+        &facts.parameters,
+        &facts.boxes,
+        &[
+            proof.receiver_argument,
+            proof.key_argument,
+            proof.value_argument,
+        ],
+        budget,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(proof))
+}
+
 fn registry_forwarder_proof(
     scoping: &Scoping,
     facts: &RegistryFunctionFacts<'_>,
@@ -1839,29 +1874,13 @@ fn registry_forwarder_proof(
     if let Some(error) = collector.budget_error.take() {
         return Err(error);
     }
-    let Some(mut first) = collector.proofs.first().cloned() else {
+    let Some(first) = collector.proofs.first().cloned() else {
         return Ok(None);
     };
     if !collector.proofs.iter().all(|proof| proof == &first) {
         return Ok(None);
     }
-    first.registry_key_confined =
-        registry_key_confined_in_body(scoping, body, parameters, &boxes.symbols, &first, budget)?;
-    if !selected_argument_roles_are_stable_budgeted(
-        scoping,
-        body,
-        parameters,
-        boxes,
-        &[
-            first.receiver_argument,
-            first.key_argument,
-            first.value_argument,
-        ],
-        budget,
-    )? {
-        return Ok(None);
-    }
-    Ok(Some(first))
+    validate_registry_forwarder(scoping, facts, first, true, budget)
 }
 
 // A registry proof snapshot shares function binding discovery and call sites
@@ -2172,7 +2191,7 @@ fn registry_delegate_proof(
     };
     probe.visit_function_body(body);
     probe.poller.finish()?;
-    let Some(mut first) = probe.proofs.first().cloned() else {
+    let Some(first) = probe.proofs.first().cloned() else {
         return Ok(None);
     };
     if !probe.proofs.iter().all(|proof| {
@@ -2183,30 +2202,8 @@ fn registry_delegate_proof(
     }) {
         return Ok(None);
     }
-    first.registry_key_confined = probe.proofs.iter().all(|proof| proof.registry_key_confined)
-        && registry_key_confined_in_body(
-            scoping,
-            body,
-            parameters,
-            &boxes.symbols,
-            &first,
-            budget,
-        )?;
-    if !selected_argument_roles_are_stable_budgeted(
-        scoping,
-        body,
-        parameters,
-        boxes,
-        &[
-            first.receiver_argument,
-            first.key_argument,
-            first.value_argument,
-        ],
-        budget,
-    )? {
-        return Ok(None);
-    }
-    Ok(Some(first))
+    let delegates_confined = probe.proofs.iter().all(|proof| proof.registry_key_confined);
+    validate_registry_forwarder(scoping, facts, first, delegates_confined, budget)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

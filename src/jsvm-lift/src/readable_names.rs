@@ -4,6 +4,7 @@
 //! This is ONLY a presentation transform for `src/_readable/`.
 //! `src/_deobfuscated/` keeps the semantics-preserving original names.
 use super::source_edits::{SourceEdit, apply_owned};
+use crate::ast_utils::module_export_name;
 use jsvm_safe_core::{
     eval_static_primitive, exact_computed_property_key_utf8, statically_resolved_symbol,
 };
@@ -114,14 +115,6 @@ fn name_from_path(path: &[String]) -> Option<String> {
 
 fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
     name_from_path(&member_path(expression)?)
-}
-
-fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
-    match name {
-        ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
-        ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
-        ModuleExportName::StringLiteral(id) => id.value.as_str(),
-    }
 }
 
 fn assignment_property_name(target: &AssignmentTarget<'_>) -> Option<String> {

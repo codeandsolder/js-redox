@@ -832,16 +832,12 @@ fn empty_statement(statement: &Statement<'_>) -> bool {
 }
 
 fn single_expression<'a>(statement: &'a Statement<'a>) -> Option<&'a Expression<'a>> {
-    match statement {
-        Statement::ExpressionStatement(statement) => Some(&statement.expression),
-        Statement::BlockStatement(block) => {
-            let [statement] = block.body.as_slice() else {
-                return None;
-            };
-            single_expression(statement)
-        }
-        _ => None,
-    }
+    let Statement::ExpressionStatement(statement) =
+        crate::ast_utils::single_nested_statement(statement)?
+    else {
+        return None;
+    };
+    Some(&statement.expression)
 }
 
 /// Only a pure length comparison against the proven input and cursor

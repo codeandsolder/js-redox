@@ -1,7 +1,7 @@
 use crate::ast_utils::assignment_target_symbol;
 use crate::ast_utils::enclosing_function_span;
 use crate::ast_utils::fixed_parameter_symbols;
-use crate::ast_utils::parameter_symbol;
+use crate::ast_utils::{parameter_symbol, symbol_has_no_reference_writes};
 use crate::numeric::scalar::{Scalar, eval_scalar_binary, eval_scalar_unary};
 use crate::probe_result::ProbeResult;
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
         prove_function_if_ladder_states_before_event_with_integer_parameters,
     },
 };
-use jsvm_safe_core::ast_utils::last_sequence_expression;
+use jsvm_safe_core::ast_utils::{flatten_sequence_operands, last_sequence_expression};
 use oxc_ast::{
     AstKind,
     ast::{
@@ -1538,20 +1538,6 @@ fn slow_sequence<'a>(
     Some(sequence)
 }
 
-fn flatten_top_level_sequence<'a>(
-    expression: &'a Expression<'a>,
-    out: &mut Vec<&'a Expression<'a>>,
-) {
-    match expression.without_parentheses() {
-        Expression::SequenceExpression(sequence) => {
-            for expression in &sequence.expressions {
-                flatten_top_level_sequence(expression, out);
-            }
-        }
-        expression => out.push(expression),
-    }
-}
-
 /// Concrete Number evaluation of the update arithmetic. The one admitted
 /// opaque value is the selector copied into its already-proven capture.
 #[derive(Clone, Copy)]
@@ -1817,7 +1803,7 @@ fn analyze_slow_lazy_cell_update_state(
         return None;
     };
     let mut items = Vec::new();
-    flatten_top_level_sequence(&statement.expression, &mut items);
+    flatten_sequence_operands(&statement.expression, &mut items);
     let [first_expression, second_expression] = items.as_slice() else {
         return None;
     };
@@ -2880,40 +2866,14 @@ fn binding_stable_after_capture(
     symbol: SymbolId,
     capture: Span,
 ) -> bool {
-    let factory_span = Span::new(
-        factory_call.shape.function_start,
-        factory_call.shape.function_end,
-    );
-    for reference_id in semantic.scoping().get_resolved_reference_ids(symbol) {
-        let reference = semantic.scoping().get_reference(*reference_id);
-        if !reference.is_write() {
-            continue;
-        }
-        let Some(write) = enclosing_write_event_span(semantic, reference.node_id()) else {
-            return false;
-        };
-        if write == capture {
-            continue;
-        }
-        let Some(enclosing) = enclosing_function_span(semantic, reference.node_id()) else {
-            return false;
-        };
-        if enclosing != factory_span {
-            return false;
-        }
-        if write.start > capture.start
-            && !proven_origin_direct_call_event_unreachable(
-                source,
-                program,
-                semantic.scoping(),
-                &factory_call.call,
-                write,
-            )
-        {
-            return false;
-        }
-    }
-    true
+    binding_stable_since(
+        source,
+        program,
+        semantic,
+        factory_call,
+        symbol,
+        Some(capture),
+    )
 }
 
 fn binding_stable_from_factory_entry(
@@ -2923,34 +2883,53 @@ fn binding_stable_from_factory_entry(
     factory_call: &ProvenSlowLazyCellFactoryCall,
     symbol: SymbolId,
 ) -> bool {
+    binding_stable_since(source, program, semantic, factory_call, symbol, None)
+}
+
+/// Check every syntactic write, including writes through nested closures.
+/// A proven capture exempts exactly that event and earlier writes in the
+/// factory; without a capture every write must be unreachable.
+fn binding_stable_since(
+    source: &str,
+    program: &Program<'_>,
+    semantic: &Semantic<'_>,
+    factory_call: &ProvenSlowLazyCellFactoryCall,
+    symbol: SymbolId,
+    capture: Option<Span>,
+) -> bool {
     let factory_span = Span::new(
         factory_call.shape.function_start,
         factory_call.shape.function_end,
     );
-    semantic
-        .scoping()
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|reference_id| {
-            let reference = semantic.scoping().get_reference(*reference_id);
-            if !reference.is_write() {
-                return true;
-            }
-            let Some(write) = enclosing_write_event_span(semantic, reference.node_id()) else {
-                return false;
-            };
-            let Some(enclosing) = enclosing_function_span(semantic, reference.node_id()) else {
-                return false;
-            };
-            enclosing == factory_span
-                && proven_origin_direct_call_event_unreachable(
-                    source,
-                    program,
-                    semantic.scoping(),
-                    &factory_call.call,
-                    write,
-                )
-        })
+    let scoping = semantic.scoping();
+    for reference_id in scoping.get_resolved_reference_ids(symbol) {
+        let reference = scoping.get_reference(*reference_id);
+        if !reference.is_write() {
+            continue;
+        }
+        let Some(write) = enclosing_write_event_span(semantic, reference.node_id()) else {
+            return false;
+        };
+        if capture == Some(write) {
+            continue;
+        }
+        if enclosing_function_span(semantic, reference.node_id()) != Some(factory_span) {
+            return false;
+        }
+        if capture.is_some_and(|capture| write.start <= capture.start) {
+            continue;
+        }
+        if !proven_origin_direct_call_event_unreachable(
+            source,
+            program,
+            scoping,
+            &factory_call.call,
+            write,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 fn exact_static_safe_integer(expression: &Expression<'_>) -> Option<i64> {
@@ -3118,9 +3097,9 @@ impl<'a> Visit<'a> for ResolverIndexAssignmentProbe<'_, 'a, 'a, '_> {
                 reference_symbol(self.semantic.scoping(), &member.expression)
         {
             let mut object_items = Vec::new();
-            flatten_top_level_sequence(&member.object, &mut object_items);
+            flatten_sequence_operands(&member.object, &mut object_items);
             let mut assignments = object_items.into_iter().filter_map(|expression| {
-                let assignment = assignment_expression(expression)?;
+                let assignment = assignment_expression(expression.without_parentheses())?;
                 (assignment_target_symbol(self.semantic.scoping(), &assignment.left)
                     == Some(index_symbol))
                 .then_some(assignment)
@@ -3602,13 +3581,6 @@ struct CarrierHelperShape {
     descriptor_parameter_index: usize,
 }
 
-fn symbol_binding_has_no_writes(scoping: &Scoping, symbol: SymbolId) -> bool {
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|reference_id| !scoping.get_reference(*reference_id).is_write())
-}
-
 fn expression_is_empty_ordinary_object(expression: &Expression<'_>) -> bool {
     matches!(last_sequence_expression(expression), Expression::ObjectExpression(object) if object.properties.is_empty())
 }
@@ -3642,7 +3614,7 @@ fn variable_initializer_is_empty_ordinary_object(
     scoping: &Scoping,
     symbol: SymbolId,
 ) -> bool {
-    if !symbol_binding_has_no_writes(scoping, symbol) {
+    if !symbol_has_no_reference_writes(scoping, symbol) {
         return false;
     }
     let mut probe = OrdinaryObjectInitializerProbe {
@@ -3695,7 +3667,7 @@ fn symbol_is_ordinary_object_constructor_alias(
     scoping: &Scoping,
     symbol: SymbolId,
 ) -> bool {
-    if !symbol_binding_has_no_writes(scoping, symbol) {
+    if !symbol_has_no_reference_writes(scoping, symbol) {
         return false;
     }
     let mut probe = ObjectConstructorAliasProbe {
@@ -4212,7 +4184,7 @@ fn carrier_helper_shape(
     helper_symbol: SymbolId,
     projection_property: &str,
 ) -> Option<CarrierHelperShape> {
-    if !symbol_binding_has_no_writes(scoping, helper_symbol) {
+    if !symbol_has_no_reference_writes(scoping, helper_symbol) {
         return None;
     }
     let mut probe = CarrierHelperFactoryProbe {
@@ -4336,13 +4308,13 @@ pub fn proven_slow_lazy_cell_prototype_carrier(
         )?;
         if initializer.method_key_argument_index != helper.method_key_parameter_index
             || initializer.getter_argument_index != helper.descriptor_parameter_index
-            || !symbol_binding_has_no_writes(
+            || !symbol_has_no_reference_writes(
                 scoping,
                 parameter_symbols_for_span(program, helper.function)?
                     .get(helper.method_key_parameter_index)
                     .copied()?,
             )
-            || !symbol_binding_has_no_writes(
+            || !symbol_has_no_reference_writes(
                 scoping,
                 parameter_symbols_for_span(program, helper.function)?
                     .get(helper.descriptor_parameter_index)
