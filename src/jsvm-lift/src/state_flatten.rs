@@ -1414,17 +1414,9 @@ pub fn prove_function_protected_if_ladder_event_unreachable_with_call_arguments(
 }
 
 impl ScalarInvocation<'_, '_> {
-    fn protected_event_unreachable(
-        &self,
-        source: &str,
-        scoping: &Scoping,
-        facts: CallArgumentEvent<'_>,
-    ) -> bool {
-        let Some(mut env) = self.call_env(
-            scoping,
-            facts.parameter_bindings,
-            facts.provided_argument_count,
-        ) else {
+    fn protected_event_unreachable(&self, source: &str, facts: CallArgumentEvent<'_>) -> bool {
+        let Some(mut env) = self.call_env(facts.parameter_bindings, facts.provided_argument_count)
+        else {
             return false;
         };
         let Some(loop_span) = unique_protected_while_span(self.body, facts.event) else {
