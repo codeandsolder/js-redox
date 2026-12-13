@@ -682,6 +682,7 @@ fn prove_machine_states_before_event(
     })
 }
 
+#[derive(Clone, Copy)]
 enum MachineEventGoal<'a> {
     Before(&'a [u64]),
     Unreachable,
