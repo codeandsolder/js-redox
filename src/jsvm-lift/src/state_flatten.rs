@@ -875,7 +875,7 @@ pub fn prove_detected_if_ladder_event_unreachable_with_integer_bindings(
 /// Exact scalar facts for a single immutable function invocation. The
 /// structured proofs can use partial stable parameter facts, whereas the
 /// flattened-state theorem requires every supplied binding to be stable.
-struct ScalarInvocation<'f, 'a> {
+pub(crate) struct ScalarInvocation<'f, 'a> {
     function: &'f Function<'a>,
     body: &'f FunctionBody<'a>,
     integers: BTreeMap<String, i64>,
@@ -885,7 +885,7 @@ struct ScalarInvocation<'f, 'a> {
 }
 
 impl<'f, 'a> ScalarInvocation<'f, 'a> {
-    fn new(
+    pub(crate) fn new(
         function: &'f Function<'a>,
         scoping: &Scoping,
         parameter_bindings: &BTreeMap<usize, i64>,
@@ -1414,6 +1414,11 @@ pub fn prove_function_protected_if_ladder_event_unreachable_with_call_arguments(
 }
 
 impl ScalarInvocation<'_, '_> {
+    pub(crate) fn excludes_event(&self, source: &str, facts: CallArgumentEvent<'_>) -> bool {
+        self.integer_event_unreachable(source, facts.event)
+            || self.protected_event_unreachable(source, facts)
+    }
+
     fn protected_event_unreachable(&self, source: &str, facts: CallArgumentEvent<'_>) -> bool {
         let Some(mut env) = self.call_env(facts.parameter_bindings, facts.provided_argument_count)
         else {
@@ -1453,10 +1458,7 @@ pub fn prove_function_event_unreachable_with_call_arguments(
         scoping,
         facts.function,
         facts.parameter_bindings,
-        |invocation| {
-            invocation.integer_event_unreachable(source, facts.event)
-                || invocation.protected_event_unreachable(source, facts)
-        },
+        |invocation| invocation.excludes_event(source, facts),
     )
     .unwrap_or(false)
 }

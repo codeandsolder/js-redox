@@ -7,7 +7,7 @@ use crate::{
     cfg_order::CfgOrder,
     numeric::exact_i64,
     state_flatten::{
-        CallArgumentEvent, ProvenIfLadderIdentifierEquality,
+        CallArgumentEvent, ProvenIfLadderIdentifierEquality, ScalarInvocation,
         prove_function_event_unreachable_with_call_arguments,
         prove_function_if_ladder_event_before_barriers,
         structurally_proven_if_ladder_identifier_equalities_at_event,
@@ -84,7 +84,7 @@ impl ProvenOriginContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProvenOriginDirectCall {
     pub call_start: u32,
     pub call_end: u32,
@@ -254,7 +254,7 @@ fn has_dynamic_scope(body: &FunctionBody<'_>) -> bool {
 /// Shared immutable receiver facts. Every propagated context resolves its
 /// body directly, and prototype proofs reuse the same lexical/key inventory.
 struct ReceiverInventory<'a> {
-    bodies: HashMap<FunctionKey, &'a FunctionBody<'a>>,
+    functions: Rc<HashMap<FunctionKey, &'a Function<'a>>>,
     by_key: HashMap<FunctionKey, FunctionInfo<'a>>,
     by_symbol: HashMap<SymbolId, FunctionKey>,
     property_keys: HashMap<SymbolId, String>,
@@ -267,7 +267,7 @@ impl<'a> ReceiverInventory<'a> {
         budget: &WorkBudget,
     ) -> Result<Self, BudgetExceeded> {
         let inventory = FunctionInventory::collect(program, budget)?;
-        let mut bodies = HashMap::new();
+        let mut functions = HashMap::new();
         let mut by_key = HashMap::new();
         let mut poller = BudgetPoller::new(budget, 256);
         for function in inventory.functions {
@@ -277,7 +277,7 @@ impl<'a> ReceiverInventory<'a> {
             let Some(body) = function.body.as_deref() else {
                 continue;
             };
-            bodies.insert(FunctionKey::of(function), body);
+            functions.insert(FunctionKey::of(function), function);
             if function.r#async || function.generator {
                 continue;
             }
@@ -300,7 +300,7 @@ impl<'a> ReceiverInventory<'a> {
                 break;
             }
             let key = FunctionKey::of(function);
-            if bodies.contains_key(&key)
+            if functions.contains_key(&key)
                 && !function.r#async
                 && !function.generator
                 && scoping.symbol_redeclarations(symbol).is_empty()
@@ -311,7 +311,7 @@ impl<'a> ReceiverInventory<'a> {
         poller.finish()?;
         let property_keys = collect_property_key_bindings(program, scoping, budget)?;
         Ok(Self {
-            bodies,
+            functions: Rc::new(functions),
             by_key,
             by_symbol,
             property_keys,
@@ -1693,103 +1693,6 @@ fn member_write_preserves_field(
     !preserve_exact_value && write.operation != "delete"
 }
 
-type PreservationKey = (
-    u32,
-    u32,
-    ProvenOriginContext,
-    ProvenOriginContext,
-    String,
-    bool,
-);
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Direct-call preservation proof threads explicit flow, call, prototype, and memoization state"
-)]
-fn direct_call_preserves_field(
-    source: &str,
-    program: &Program<'_>,
-    scoping: &Scoping,
-    flow: &IndexedOriginFlow,
-    call: &ProvenOriginDirectCall,
-    property: &str,
-    stable_prototypes: &HashSet<(u32, u32)>,
-    preserve_exact_value: bool,
-    memo: &mut HashMap<PreservationKey, bool>,
-    visiting: &mut HashSet<PreservationKey>,
-) -> bool {
-    let key = (
-        call.call_start,
-        call.call_end,
-        call.caller.clone(),
-        call.callee.clone(),
-        property.to_string(),
-        preserve_exact_value,
-    );
-    if let Some(result) = memo.get(&key) {
-        return *result;
-    }
-    if !visiting.insert(key.clone()) {
-        return false;
-    }
-
-    let unreachable = |start: u32, end: u32| {
-        proven_origin_direct_call_event_unreachable(
-            source,
-            program,
-            scoping,
-            call,
-            Span::new(start, end),
-        )
-    };
-
-    let mut result = flow
-        .exposures(&call.callee)
-        .all(|event| unreachable(event.exposure_start, event.exposure_end))
-        && flow.member_reads(&call.callee).all(|read| {
-            unreachable(read.read_start, read.read_end)
-                || static_member_read_is_getter_free(read, stable_prototypes)
-        })
-        && flow.member_writes(&call.callee).all(|write| {
-            unreachable(write.write_start, write.write_end)
-                || member_write_preserves_field(
-                    write,
-                    property,
-                    stable_prototypes,
-                    preserve_exact_value,
-                )
-        })
-        && flow
-            .member_calls(&call.callee)
-            .all(|event| unreachable(event.call_start, event.call_end));
-    if result {
-        for nested in flow.outgoing(&call.callee) {
-            if unreachable(nested.call_start, nested.call_end) {
-                continue;
-            }
-            if !direct_call_preserves_field(
-                source,
-                program,
-                scoping,
-                flow,
-                nested,
-                property,
-                stable_prototypes,
-                preserve_exact_value,
-                memo,
-                visiting,
-            ) {
-                result = false;
-                break;
-            }
-        }
-    }
-
-    visiting.remove(&key);
-    memo.insert(key, result);
-    result
-}
-
 /// Required preservation strength for a tracked receiver property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldPreservation {
@@ -1797,7 +1700,321 @@ pub enum FieldPreservation {
     ExactValue,
 }
 
-impl ReceiverAnalysis<'_, '_> {
+/// Open interval of effects. Missing bounds mean the entire invocation or
+/// its prefix; events at either boundary are not intervening effects.
+#[derive(Clone, Copy, Default)]
+struct EffectWindow {
+    after: Option<u64>,
+    before: Option<u64>,
+}
+
+impl EffectWindow {
+    const fn prefix(before: u64) -> Self {
+        Self {
+            after: None,
+            before: Some(before),
+        }
+    }
+
+    const fn between(after: u64, before: u64) -> Self {
+        Self {
+            after: Some(after),
+            before: Some(before),
+        }
+    }
+
+    fn contains(self, order: u64) -> bool {
+        self.after.is_none_or(|after| after < order)
+            && self.before.is_none_or(|before| order < before)
+    }
+}
+
+/// A field-invalidating noncall event with its original evaluation order.
+#[derive(Clone, Copy)]
+struct FieldBarrier {
+    span: Span,
+    order: u64,
+}
+
+fn field_barriers<'f>(
+    flow: &'f IndexedOriginFlow,
+    context: &ProvenOriginContext,
+    property: &'f str,
+    stable: &'f HashSet<(u32, u32)>,
+    mode: FieldPreservation,
+) -> impl Iterator<Item = FieldBarrier> + use<'f> {
+    flow.exposures(context)
+        .map(|event| FieldBarrier {
+            span: Span::new(event.exposure_start, event.exposure_end),
+            order: event.evaluation_order,
+        })
+        .chain(
+            flow.member_reads(context)
+                .filter(move |read| !static_member_read_is_getter_free(read, stable))
+                .map(|read| FieldBarrier {
+                    span: Span::new(read.read_start, read.read_end),
+                    order: read.evaluation_order,
+                }),
+        )
+        .chain(
+            flow.member_writes(context)
+                .filter(move |write| {
+                    !member_write_preserves_field(
+                        write,
+                        property,
+                        stable,
+                        mode == FieldPreservation::ExactValue,
+                    )
+                })
+                .map(|write| FieldBarrier {
+                    span: Span::new(write.write_start, write.write_end),
+                    order: write.evaluation_order,
+                }),
+        )
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ScalarCallKey {
+    function: FunctionKey,
+    arguments: Vec<Option<i64>>,
+    provided_count: Option<usize>,
+}
+
+struct PreparedScalarCall<'a> {
+    invocation: Option<ScalarInvocation<'a, 'a>>,
+    bindings: BTreeMap<usize, i64>,
+    unreachable: HashMap<Span, bool>,
+}
+
+impl ScalarCallKey {
+    fn of(call: &ProvenOriginDirectCall) -> Self {
+        Self {
+            function: FunctionKey {
+                start: call.callee.function_start,
+                end: call.callee.function_end,
+            },
+            arguments: call.exact_integer_arguments.clone(),
+            provided_count: call.provided_argument_count,
+        }
+    }
+
+    fn prepare<'a>(
+        &self,
+        functions: &HashMap<FunctionKey, &'a Function<'a>>,
+        scoping: &Scoping,
+    ) -> PreparedScalarCall<'a> {
+        let bindings = self
+            .arguments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &value)| value.map(|value| (index, value)))
+            .collect();
+        let invocation = functions
+            .get(&self.function)
+            .and_then(|&function| ScalarInvocation::new(function, scoping, &bindings));
+        PreparedScalarCall {
+            invocation,
+            bindings,
+            unreachable: HashMap::new(),
+        }
+    }
+}
+
+struct FieldProof<'f, 'a> {
+    source: &'f str,
+    program: &'f Program<'a>,
+    scoping: &'f Scoping,
+    functions: &'f HashMap<FunctionKey, &'a Function<'a>>,
+    flow: &'f IndexedOriginFlow,
+    stable: &'f HashSet<(u32, u32)>,
+    property: &'f str,
+    mode: FieldPreservation,
+    budget: &'f WorkBudget,
+    memo: HashMap<&'f ProvenOriginDirectCall, bool>,
+    visiting: HashSet<&'f ProvenOriginDirectCall>,
+    invocations: HashMap<ScalarCallKey, PreparedScalarCall<'a>>,
+}
+
+impl<'f, 'a> FieldProof<'f, 'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The field theorem is specific to one scoped source, flow, property and mode"
+    )]
+    fn new(
+        source: &'f str,
+        program: &'f Program<'a>,
+        scoping: &'f Scoping,
+        functions: &'f HashMap<FunctionKey, &'a Function<'a>>,
+        flow: &'f IndexedOriginFlow,
+        stable: &'f HashSet<(u32, u32)>,
+        property: &'f str,
+        mode: FieldPreservation,
+        budget: &'f WorkBudget,
+    ) -> Self {
+        Self {
+            source,
+            program,
+            scoping,
+            functions,
+            flow,
+            stable,
+            property,
+            mode,
+            budget,
+            memo: HashMap::new(),
+            visiting: HashSet::new(),
+            invocations: HashMap::new(),
+        }
+    }
+
+    fn canonical(&self, call: &ProvenOriginDirectCall) -> Option<&'f ProvenOriginDirectCall> {
+        self.flow
+            .outgoing(&call.caller)
+            .find(|candidate| *candidate == call)
+    }
+
+    fn event_unreachable(
+        &mut self,
+        entry: Option<&'f ProvenOriginDirectCall>,
+        span: Span,
+    ) -> Result<bool, BudgetExceeded> {
+        self.budget.consume(1)?;
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        let key = ScalarCallKey::of(entry);
+        let prepared = self
+            .invocations
+            .entry(key.clone())
+            .or_insert_with(|| key.prepare(self.functions, self.scoping));
+        let Some(invocation) = &prepared.invocation else {
+            return Ok(false);
+        };
+        Ok(*prepared.unreachable.entry(span).or_insert_with(|| {
+            invocation.excludes_event(
+                self.source,
+                CallArgumentEvent {
+                    function: Span::new(key.function.start, key.function.end),
+                    event: span,
+                    provided_argument_count: key.provided_count,
+                    parameter_bindings: &prepared.bindings,
+                },
+            )
+        }))
+    }
+
+    fn segment_dependencies(
+        &mut self,
+        context: &ProvenOriginContext,
+        window: EffectWindow,
+        entry: Option<&'f ProvenOriginDirectCall>,
+    ) -> Result<Option<Vec<&'f ProvenOriginDirectCall>>, BudgetExceeded> {
+        let flow = self.flow;
+        for barrier in field_barriers(flow, context, self.property, self.stable, self.mode).chain(
+            flow.member_calls(context).map(|call| FieldBarrier {
+                span: Span::new(call.call_start, call.call_end),
+                order: call.evaluation_order,
+            }),
+        ) {
+            if window.contains(barrier.order) && !self.event_unreachable(entry, barrier.span)? {
+                return Ok(None);
+            }
+        }
+        let mut dependencies = Vec::new();
+        for call in flow.outgoing(context) {
+            if window.contains(call.evaluation_order)
+                && !self.event_unreachable(entry, Span::new(call.call_start, call.call_end))?
+            {
+                dependencies.push(call);
+            }
+        }
+        self.budget.checkpoint()?;
+        Ok(Some(dependencies))
+    }
+
+    fn reject_active(&mut self) -> bool {
+        for active in self.visiting.drain() {
+            self.memo.insert(active, false);
+        }
+        false
+    }
+
+    /// Summarize nested direct calls using explicit postorder traversal, so
+    /// deep acyclic call graphs do not consume the native call stack.
+    /// Recursion remains unproven, as in the prefix theorem.
+    fn full(&mut self, call: &ProvenOriginDirectCall) -> Result<bool, BudgetExceeded> {
+        let Some(root) = self.canonical(call) else {
+            return Ok(false);
+        };
+        if let Some(&known) = self.memo.get(root) {
+            return Ok(known);
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((current, expanded)) = stack.pop() {
+            self.budget.consume(1)?;
+            if let Some(&known) = self.memo.get(current) {
+                if known {
+                    continue;
+                }
+                return Ok(self.reject_active());
+            }
+            if expanded {
+                self.visiting.remove(current);
+                self.memo.insert(current, true);
+                continue;
+            }
+            if !self.visiting.insert(current) {
+                return Ok(self.reject_active());
+            }
+            let Some(dependencies) =
+                self.segment_dependencies(&current.callee, EffectWindow::default(), Some(current))?
+            else {
+                return Ok(self.reject_active());
+            };
+            if dependencies
+                .iter()
+                .any(|dependency| self.memo.get(dependency) == Some(&false))
+            {
+                return Ok(self.reject_active());
+            }
+            stack.push((current, true));
+            stack.extend(
+                dependencies
+                    .into_iter()
+                    .rev()
+                    .map(|dependency| (dependency, false)),
+            );
+        }
+        Ok(self.memo.get(root).copied().unwrap_or(false))
+    }
+
+    fn segment(
+        &mut self,
+        context: &ProvenOriginContext,
+        window: EffectWindow,
+        entry: Option<&ProvenOriginDirectCall>,
+    ) -> Result<bool, BudgetExceeded> {
+        let entry = if let Some(entry) = entry {
+            let Some(canonical) = self.canonical(entry) else {
+                return Ok(false);
+            };
+            Some(canonical)
+        } else {
+            None
+        };
+        let Some(dependencies) = self.segment_dependencies(context, window, entry)? else {
+            return Ok(false);
+        };
+        for call in dependencies {
+            if !self.full(call)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
     /// Prove preservation of an ordinary own-data field or its exact value.
     ///
     /// # Errors
@@ -1808,24 +2025,7 @@ impl ReceiverAnalysis<'_, '_> {
         property: &str,
         mode: FieldPreservation,
     ) -> Result<bool, BudgetExceeded> {
-        let flow = self.cached_flow()?.as_ref();
-        if !flow.contains_call(call) {
-            return Ok(false);
-        }
-        let result = direct_call_preserves_field(
-            self.source,
-            self.program,
-            self.order.semantic().scoping(),
-            flow,
-            call,
-            property,
-            &self.prototypes.stable,
-            mode == FieldPreservation::ExactValue,
-            &mut HashMap::new(),
-            &mut HashSet::new(),
-        );
-        self.budget.checkpoint()?;
-        Ok(result)
+        self.field_proof(property, mode)?.full(call)
     }
 
     /// Prove exact value preservation from one direct-call entry up to another
@@ -1839,201 +2039,34 @@ impl ReceiverAnalysis<'_, '_> {
         before: &ProvenOriginDirectCall,
         property: &str,
     ) -> Result<bool, BudgetExceeded> {
-        let flow = self.cached_flow()?.as_ref();
-        if !flow.contains_call(entry)
-            || !flow.contains_call(before)
-            || before.caller != entry.callee
-        {
+        let mut proof = self.field_proof(property, FieldPreservation::ExactValue)?;
+        if !proof.flow.contains_call(before) || before.caller != entry.callee {
             return Ok(false);
         }
-        let result = direct_call_prefix_preserves_field(
+        proof.segment(
+            &entry.callee,
+            EffectWindow::prefix(before.evaluation_order),
+            Some(entry),
+        )
+    }
+
+    fn field_proof<'f>(
+        &'f self,
+        property: &'f str,
+        mode: FieldPreservation,
+    ) -> Result<FieldProof<'f, 'a>, BudgetExceeded> {
+        Ok(FieldProof::new(
             self.source,
             self.program,
             self.order.semantic().scoping(),
-            flow,
-            entry,
-            before.evaluation_order,
-            property,
+            &self.inventory.functions,
+            self.cached_flow()?.as_ref(),
             &self.prototypes.stable,
-            true,
-            &mut HashMap::new(),
-            &mut HashSet::new(),
-        );
-        self.budget.checkpoint()?;
-        Ok(result)
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Interval preservation proof requires ordered bounds and independent provenance state"
-)]
-fn root_context_segment_preserves_field(
-    source: &str,
-    program: &Program<'_>,
-    scoping: &Scoping,
-    flow: &IndexedOriginFlow,
-    context: &ProvenOriginContext,
-    after_order: Option<u64>,
-    before_order: u64,
-    property: &str,
-    stable_prototypes: &HashSet<(u32, u32)>,
-    preserve_exact_value: bool,
-    memo: &mut HashMap<PreservationKey, bool>,
-    visiting: &mut HashSet<PreservationKey>,
-) -> bool {
-    if flow.exposures(context).any(|event| {
-        after_order.is_none_or(|after| after < event.evaluation_order)
-            && event.evaluation_order < before_order
-    }) || flow.member_calls(context).any(|event| {
-        after_order.is_none_or(|after| after < event.evaluation_order)
-            && event.evaluation_order < before_order
-    }) || flow.member_reads(context).any(|event| {
-        after_order.is_none_or(|after| after < event.evaluation_order)
-            && event.evaluation_order < before_order
-            && !static_member_read_is_getter_free(event, stable_prototypes)
-    }) || flow.member_writes(context).any(|event| {
-        after_order.is_none_or(|after| after < event.evaluation_order)
-            && event.evaluation_order < before_order
-            && !member_write_preserves_field(
-                event,
-                property,
-                stable_prototypes,
-                preserve_exact_value,
-            )
-    }) {
-        return false;
-    }
-
-    flow.outgoing(context)
-        .filter(|nested| {
-            after_order.is_none_or(|after| after < nested.evaluation_order)
-                && nested.evaluation_order < before_order
-        })
-        .all(|nested| {
-            direct_call_preserves_field(
-                source,
-                program,
-                scoping,
-                flow,
-                nested,
-                property,
-                stable_prototypes,
-                preserve_exact_value,
-                memo,
-                visiting,
-            )
-        })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Call-prefix proof tracks separate target, order, field, and recursion state"
-)]
-fn direct_call_prefix_preserves_field(
-    source: &str,
-    program: &Program<'_>,
-    scoping: &Scoping,
-    flow: &IndexedOriginFlow,
-    entry: &ProvenOriginDirectCall,
-    before_order: u64,
-    property: &str,
-    stable_prototypes: &HashSet<(u32, u32)>,
-    preserve_exact_value: bool,
-    memo: &mut HashMap<PreservationKey, bool>,
-    visiting: &mut HashSet<PreservationKey>,
-) -> bool {
-    for exposure in flow
-        .exposures(&entry.callee)
-        .filter(|event| event.evaluation_order < before_order)
-    {
-        if !proven_origin_direct_call_event_unreachable(
-            source,
-            program,
-            scoping,
-            entry,
-            Span::new(exposure.exposure_start, exposure.exposure_end),
-        ) {
-            return false;
-        }
-    }
-    for read in flow
-        .member_reads(&entry.callee)
-        .filter(|event| event.evaluation_order < before_order)
-    {
-        if !proven_origin_direct_call_event_unreachable(
-            source,
-            program,
-            scoping,
-            entry,
-            Span::new(read.read_start, read.read_end),
-        ) && !static_member_read_is_getter_free(read, stable_prototypes)
-        {
-            return false;
-        }
-    }
-    for write in flow
-        .member_writes(&entry.callee)
-        .filter(|event| event.evaluation_order < before_order)
-    {
-        if !proven_origin_direct_call_event_unreachable(
-            source,
-            program,
-            scoping,
-            entry,
-            Span::new(write.write_start, write.write_end),
-        ) && !member_write_preserves_field(
-            write,
             property,
-            stable_prototypes,
-            preserve_exact_value,
-        ) {
-            return false;
-        }
+            mode,
+            self.budget,
+        ))
     }
-    for member_call in flow
-        .member_calls(&entry.callee)
-        .filter(|event| event.evaluation_order < before_order)
-    {
-        if !proven_origin_direct_call_event_unreachable(
-            source,
-            program,
-            scoping,
-            entry,
-            Span::new(member_call.call_start, member_call.call_end),
-        ) {
-            return false;
-        }
-    }
-    for nested in flow
-        .outgoing(&entry.callee)
-        .filter(|nested| nested.evaluation_order < before_order)
-    {
-        if proven_origin_direct_call_event_unreachable(
-            source,
-            program,
-            scoping,
-            entry,
-            Span::new(nested.call_start, nested.call_end),
-        ) {
-            continue;
-        }
-        if !direct_call_preserves_field(
-            source,
-            program,
-            scoping,
-            flow,
-            nested,
-            property,
-            stable_prototypes,
-            preserve_exact_value,
-            memo,
-            visiting,
-        ) {
-            return false;
-        }
-    }
-    true
 }
 
 /// Prove that a freshly initialized ordinary own-data field survives from its
@@ -2054,16 +2087,26 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOwnDataFieldAtMemberCall>, BudgetExceeded> {
     let scoping = semantic.scoping();
-    let facts = ReceiverFacts::collect(program, scoping, budget)?;
+    let inventory = ReceiverInventory::collect(program, scoping, budget)?;
+    let facts = ReceiverFacts::from_inventory(&inventory, program, scoping, budget)?;
     let flow = &facts.flow;
     let initializations = facts.initializations(budget)?;
     let stable_prototypes = &facts.prototypes.stable;
-    let mut memo = HashMap::new();
-    let mut visiting = HashSet::new();
     let mut proven = Vec::new();
 
     let order = CfgOrder::new(semantic, budget);
     for initialization in &initializations {
+        let mut proof = FieldProof::new(
+            source,
+            program,
+            scoping,
+            &inventory.functions,
+            flow,
+            stable_prototypes,
+            &initialization.property,
+            FieldPreservation::OwnData,
+            budget,
+        );
         let initialization_context = &initialization.context;
         for entry in flow
             .outgoing(initialization_context)
@@ -2075,36 +2118,19 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
             )? {
                 continue;
             }
-            if !root_context_segment_preserves_field(
-                source,
-                program,
-                scoping,
-                flow,
+            if !proof.segment(
                 &initialization.context,
-                Some(initialization.evaluation_order),
-                entry.evaluation_order,
-                &initialization.property,
-                stable_prototypes,
-                false,
-                &mut memo,
-                &mut visiting,
-            ) {
+                EffectWindow::between(initialization.evaluation_order, entry.evaluation_order),
+                None,
+            )? {
                 continue;
             }
             for member_call in flow.member_calls(&entry.callee) {
-                if direct_call_prefix_preserves_field(
-                    source,
-                    program,
-                    scoping,
-                    flow,
-                    entry,
-                    member_call.evaluation_order,
-                    &initialization.property,
-                    stable_prototypes,
-                    false,
-                    &mut memo,
-                    &mut visiting,
-                ) {
+                if proof.segment(
+                    &entry.callee,
+                    EffectWindow::prefix(member_call.evaluation_order),
+                    Some(entry),
+                )? {
                     proven.push(ProvenOwnDataFieldAtMemberCall {
                         initialization: initialization.clone(),
                         entry_call: entry.clone(),
@@ -2127,15 +2153,9 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
     Ok(proven)
 }
 
-struct ExactFieldProof<'a, 's, 'ast> {
-    source: &'s str,
-    program: &'s Program<'ast>,
-    order: &'a CfgOrder<'s, 'ast>,
-    budget: &'a WorkBudget,
-    flow: &'a IndexedOriginFlow,
-    stable_prototypes: &'a HashSet<(u32, u32)>,
-    memo: HashMap<PreservationKey, bool>,
-    visiting: HashSet<PreservationKey>,
+struct ExactFieldProof<'f, 's, 'ast> {
+    order: &'f CfgOrder<'s, 'ast>,
+    effects: FieldProof<'f, 'ast>,
 }
 
 impl ExactFieldProof<'_, '_, '_> {
@@ -2147,34 +2167,26 @@ impl ExactFieldProof<'_, '_, '_> {
     ) -> Result<(), BudgetExceeded> {
         if target.caller == initialization.context
             && context_entry_has_no_prior_property_write(
-                self.source,
-                self.program,
+                self.effects.source,
+                self.effects.program,
                 self.order.semantic().scoping(),
-                self.flow,
+                self.effects.functions,
+                self.effects.flow,
                 &initialization.context,
                 &initialization.property,
-                self.stable_prototypes,
-                self.budget,
+                self.effects.stable,
+                self.effects.budget,
             )?
             && initialization.evaluation_order < target.evaluation_order
             && self.order.completion_before_event(
                 Span::new(initialization.write_start, initialization.write_end),
                 Span::new(target.call_start, target.call_end),
             )?
-            && root_context_segment_preserves_field(
-                self.source,
-                self.program,
-                self.order.semantic().scoping(),
-                self.flow,
+            && self.effects.segment(
                 &initialization.context,
-                Some(initialization.evaluation_order),
-                target.evaluation_order,
-                &initialization.property,
-                self.stable_prototypes,
-                true,
-                &mut self.memo,
-                &mut self.visiting,
-            )
+                EffectWindow::between(initialization.evaluation_order, target.evaluation_order),
+                None,
+            )?
         {
             proven.push(ProvenExactOwnDataFieldAtDirectCall {
                 initialization: initialization.clone(),
@@ -2184,44 +2196,33 @@ impl ExactFieldProof<'_, '_, '_> {
         }
 
         let target_caller = &target.caller;
-        for entry in self.flow.outgoing(&initialization.context).filter(|call| {
-            &call.callee == target_caller && initialization.evaluation_order < call.evaluation_order
-        }) {
+        for entry in self
+            .effects
+            .flow
+            .outgoing(&initialization.context)
+            .filter(|call| {
+                &call.callee == target_caller
+                    && initialization.evaluation_order < call.evaluation_order
+            })
+        {
             if !self.order.completion_before_event(
                 Span::new(initialization.write_start, initialization.write_end),
                 Span::new(entry.call_start, entry.call_end),
             )? {
                 continue;
             }
-            if !root_context_segment_preserves_field(
-                self.source,
-                self.program,
-                self.order.semantic().scoping(),
-                self.flow,
+            if !self.effects.segment(
                 &initialization.context,
-                Some(initialization.evaluation_order),
-                entry.evaluation_order,
-                &initialization.property,
-                self.stable_prototypes,
-                true,
-                &mut self.memo,
-                &mut self.visiting,
-            ) {
+                EffectWindow::between(initialization.evaluation_order, entry.evaluation_order),
+                None,
+            )? {
                 continue;
             }
-            if direct_call_prefix_preserves_field(
-                self.source,
-                self.program,
-                self.order.semantic().scoping(),
-                self.flow,
-                entry,
-                target.evaluation_order,
-                &initialization.property,
-                self.stable_prototypes,
-                true,
-                &mut self.memo,
-                &mut self.visiting,
-            ) {
+            if self.effects.segment(
+                &entry.callee,
+                EffectWindow::prefix(target.evaluation_order),
+                Some(entry),
+            )? {
                 proven.push(ProvenExactOwnDataFieldAtDirectCall {
                     initialization: initialization.clone(),
                     entry_call: entry.clone(),
@@ -2259,16 +2260,9 @@ impl ReceiverAnalysis<'_, '_> {
             return Ok(Vec::new());
         }
         let initializations = self.initializations()?;
-        let stable_prototypes = &self.prototypes.stable;
         let mut proof = ExactFieldProof {
-            source: self.source,
-            program: self.program,
             order: &self.order,
-            budget: self.budget,
-            flow,
-            stable_prototypes,
-            memo: HashMap::new(),
-            visiting: HashSet::new(),
+            effects: self.field_proof(property, FieldPreservation::ExactValue)?,
         };
         let mut proven = Vec::new();
         for initialization in initializations
@@ -2449,47 +2443,13 @@ impl RuntimeTargetIndex {
     }
 }
 
-fn noncall_field_barriers(
-    flow: &IndexedOriginFlow,
-    context: &ProvenOriginContext,
-    property: &str,
-    stable_prototypes: &HashSet<(u32, u32)>,
-    unreachable: impl Fn(u32, u32) -> bool,
-) -> Vec<Span> {
-    let mut barriers = Vec::new();
-
-    for exposure in flow.exposures(context) {
-        if !unreachable(exposure.exposure_start, exposure.exposure_end) {
-            barriers.push(Span::new(exposure.exposure_start, exposure.exposure_end));
-        }
-    }
-    for read in flow.member_reads(context) {
-        if !unreachable(read.read_start, read.read_end)
-            && !static_member_read_is_getter_free(read, stable_prototypes)
-        {
-            barriers.push(Span::new(read.read_start, read.read_end));
-        }
-    }
-    for write in flow.member_writes(context) {
-        if !unreachable(write.write_start, write.write_end)
-            && !member_write_preserves_field(write, property, stable_prototypes, false)
-        {
-            barriers.push(Span::new(write.write_start, write.write_end));
-        }
-    }
-
-    barriers
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Event proof uses distinct call graph, runtime targets, and proof obligations"
 )]
 fn context_field_prefix_before_event(
     analysis: &mut ReceiverAnalysis<'_, '_>,
-    flow: &IndexedOriginFlow,
-    stable_prototypes: &HashSet<(u32, u32)>,
-    runtime_calls: &RuntimeTargetIndex,
+    facts: &RuntimeFieldFacts<'_>,
     context: &ProvenOriginContext,
     entry: &ProvenOriginDirectCall,
     event: Span,
@@ -2499,35 +2459,50 @@ fn context_field_prefix_before_event(
     discharged_preserving_method_calls: &mut Vec<ProvenMemberReceiverOrigin>,
     standard_function_call_semantics_required: &mut bool,
 ) -> Result<bool, BudgetExceeded> {
+    let flow = facts.flow.as_ref();
+    let stable_prototypes = &facts.stable_prototypes;
+    let runtime_calls = &facts.runtime_calls;
     let source = analysis.source;
     let program = analysis.program;
     let semantic = analysis.order.semantic();
     let budget = analysis.budget;
-    if proven_origin_direct_call_event_unreachable(
+    let mut effects = FieldProof::new(
         source,
         program,
         semantic.scoping(),
-        entry,
-        event,
-    ) {
+        &facts.functions,
+        flow,
+        stable_prototypes,
+        property,
+        FieldPreservation::OwnData,
+        budget,
+    );
+    let Some(canonical_entry) = effects.canonical(entry) else {
+        return Ok(false);
+    };
+    let canonical_entry = Some(canonical_entry);
+    if effects.event_unreachable(canonical_entry, event)? {
         return Ok(false);
     }
-    budget.checkpoint()?;
-    let unreachable = |start, end| {
-        proven_origin_direct_call_event_unreachable(
-            source,
-            program,
-            semantic.scoping(),
-            entry,
-            Span::new(start, end),
-        )
-    };
-    let mut barriers =
-        noncall_field_barriers(flow, context, property, stable_prototypes, unreachable);
+    let mut barriers = Vec::new();
+    for barrier in field_barriers(
+        flow,
+        context,
+        property,
+        stable_prototypes,
+        FieldPreservation::OwnData,
+    ) {
+        if !effects.event_unreachable(canonical_entry, barrier.span)? {
+            barriers.push(barrier.span);
+        }
+    }
 
     for member_call in flow.member_calls(context) {
         if event_member_call.is_some_and(|target| target == member_call)
-            || unreachable(member_call.call_start, member_call.call_end)
+            || effects.event_unreachable(
+                canonical_entry,
+                Span::new(member_call.call_start, member_call.call_end),
+            )?
         {
             continue;
         }
@@ -2554,22 +2529,14 @@ fn context_field_prefix_before_event(
 
     for direct in flow.outgoing(context) {
         if event_direct_call.is_some_and(|target| target == direct)
-            || unreachable(direct.call_start, direct.call_end)
+            || effects.event_unreachable(
+                canonical_entry,
+                Span::new(direct.call_start, direct.call_end),
+            )?
         {
             continue;
         }
-        if direct_call_preserves_field(
-            source,
-            program,
-            semantic.scoping(),
-            flow,
-            direct,
-            property,
-            stable_prototypes,
-            false,
-            &mut HashMap::new(),
-            &mut HashSet::new(),
-        ) {
+        if effects.full(direct)? {
             *standard_function_call_semantics_required |=
                 direct.standard_function_call_semantics_required;
         } else {
@@ -2620,7 +2587,7 @@ fn root_field_event(
 
 fn prove_own_data_field_at_runtime_method_call_with_facts(
     analysis: &mut ReceiverAnalysis<'_, '_>,
-    facts: &RuntimeFieldFacts,
+    facts: &RuntimeFieldFacts<'_>,
     initialization: &ProvenOwnDataFieldInitialization,
     target: &ProvenPrototypeMethodCallTarget,
 ) -> Result<Option<ProvenOwnDataFieldAtRuntimeMethodCall>, BudgetExceeded> {
@@ -2649,23 +2616,25 @@ fn prove_own_data_field_at_runtime_method_call_with_facts(
     let Some((root_event, root_order)) = root_field_event(initialization, call, &path) else {
         return Ok(None);
     };
-    if !analysis.order.completion_before_event(
-        Span::new(initialization.write_start, initialization.write_end),
-        root_event,
-    )? || !root_context_segment_preserves_field(
+    let mut effects = FieldProof::new(
         source,
         program,
         scoping,
+        &facts.functions,
         flow,
-        &initialization.context,
-        Some(initialization.evaluation_order),
-        root_order,
-        &initialization.property,
         stable_prototypes,
-        false,
-        &mut HashMap::new(),
-        &mut HashSet::new(),
-    ) {
+        &initialization.property,
+        FieldPreservation::OwnData,
+        budget,
+    );
+    if !analysis.order.completion_before_event(
+        Span::new(initialization.write_start, initialization.write_end),
+        root_event,
+    )? || !effects.segment(
+        &initialization.context,
+        EffectWindow::between(initialization.evaluation_order, root_order),
+        None,
+    )? {
         return Ok(None);
     }
     if let Some(first) = path.first() {
@@ -2688,9 +2657,7 @@ fn prove_own_data_field_at_runtime_method_call_with_facts(
                 };
             if !context_field_prefix_before_event(
                 analysis,
-                flow,
-                stable_prototypes,
-                &facts.runtime_calls,
+                facts,
                 context,
                 entry,
                 event,
@@ -2747,7 +2714,7 @@ pub fn proven_own_data_field_at_runtime_method_call(
 
 fn prove_field_at_target(
     analysis: &mut ReceiverAnalysis<'_, '_>,
-    facts: &RuntimeFieldFacts,
+    facts: &RuntimeFieldFacts<'_>,
     target: &ProvenPrototypeMethodCallTarget,
     property: &str,
 ) -> Result<Option<ProvenOwnDataFieldAtRuntimeMethodCall>, BudgetExceeded> {
@@ -2768,7 +2735,8 @@ fn prove_field_at_target(
     prove_own_data_field_at_runtime_method_call_with_facts(analysis, facts, initialization, target)
 }
 
-struct RuntimeFieldFacts {
+struct RuntimeFieldFacts<'a> {
+    functions: Rc<HashMap<FunctionKey, &'a Function<'a>>>,
     flow: Rc<IndexedOriginFlow>,
     initializations: Rc<Vec<ProvenOwnDataFieldInitialization>>,
     runtime_calls: RuntimeTargetIndex,
@@ -2828,10 +2796,11 @@ pub fn structurally_proven_own_data_fields_at_runtime_method_calls(
     clippy::too_many_arguments,
     reason = "The property theorem requires its source snapshot and receiver proof context"
 )]
-fn context_entry_has_no_prior_property_write(
+fn context_entry_has_no_prior_property_write<'a>(
     source: &str,
-    program: &Program<'_>,
+    program: &Program<'a>,
     scoping: &Scoping,
+    functions: &HashMap<FunctionKey, &'a Function<'a>>,
     flow: &IndexedOriginFlow,
     target: &ProvenOriginContext,
     property: &str,
@@ -2842,6 +2811,7 @@ fn context_entry_has_no_prior_property_write(
         source,
         program,
         scoping,
+        functions,
         flow,
         target.object_origin(),
         property,
@@ -2862,10 +2832,11 @@ struct ProvenOriginPropertyReachability {
     clippy::too_many_arguments,
     reason = "Exact property reachability combines an immutable flow and source proof facts"
 )]
-fn exact_origin_property_reachability(
+fn exact_origin_property_reachability<'a>(
     source: &str,
-    program: &Program<'_>,
+    program: &Program<'a>,
     scoping: &Scoping,
+    functions: &HashMap<FunctionKey, &'a Function<'a>>,
     flow: &IndexedOriginFlow,
     origin: ObjectOrigin,
     property: &str,
@@ -2908,8 +2879,17 @@ fn exact_origin_property_reachability(
     let mut valid_contexts = roots;
     frontier.extend(valid_contexts.iter().cloned());
     let mut valid_positions = Vec::new();
-    let mut memo = HashMap::new();
-    let mut visiting = HashSet::new();
+    let mut proof = FieldProof::new(
+        source,
+        program,
+        scoping,
+        functions,
+        flow,
+        stable_prototypes,
+        property,
+        FieldPreservation::ExactValue,
+        budget,
+    );
     while let Some(context) = frontier.pop_front() {
         let Some(events) = flow.contexts.get(&context) else {
             continue;
@@ -2922,20 +2902,7 @@ fn exact_origin_property_reachability(
             if call.callee.object_origin() != origin {
                 continue;
             }
-            if !root_context_segment_preserves_field(
-                source,
-                program,
-                scoping,
-                flow,
-                &context,
-                None,
-                call.evaluation_order,
-                property,
-                stable_prototypes,
-                true,
-                &mut memo,
-                &mut visiting,
-            ) {
+            if !proof.segment(&context, EffectWindow::prefix(call.evaluation_order), None)? {
                 continue;
             }
             valid_positions.push(position);
@@ -2990,6 +2957,7 @@ impl ReceiverAnalysis<'_, '_> {
             self.source,
             self.program,
             scoping,
+            &self.inventory.functions,
             flow,
             origin,
             &string.assignment.property,
@@ -5246,7 +5214,11 @@ fn receiver_effects(
     let mut effects = HashMap::new();
     for key in targets {
         budget.consume(1)?;
-        let Some(body) = inventory.bodies.get(&key) else {
+        let Some(body) = inventory
+            .functions
+            .get(&key)
+            .and_then(|function| function.body.as_deref())
+        else {
             continue;
         };
         let mut effect = ReceiverEffectProbe::new(budget);
@@ -5790,12 +5762,13 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
         )
     }
 
-    fn field_facts(&self) -> Result<RuntimeFieldFacts, BudgetExceeded> {
+    fn field_facts(&self) -> Result<RuntimeFieldFacts<'a>, BudgetExceeded> {
         let flow = Rc::clone(self.cached_flow()?);
         let initializations = Rc::clone(self.initializations()?);
         let runtime_calls =
             RuntimeTargetIndex::new(self.runtime_targets(&flow.flow)?, self.budget)?;
         Ok(RuntimeFieldFacts {
+            functions: Rc::clone(&self.inventory.functions),
             flow,
             initializations,
             runtime_calls,
@@ -6068,7 +6041,7 @@ pub fn proven_receiver_preserving_prototype_method_call(
 
 fn prove_preserving_call(
     analysis: &mut ReceiverAnalysis<'_, '_>,
-    facts: &RuntimeFieldFacts,
+    facts: &RuntimeFieldFacts<'_>,
     summary: ProvenPrototypeMethodReceiverPreservationSummary,
 ) -> Result<Option<ProvenReceiverPreservingPrototypeMethodCall>, BudgetExceeded> {
     let mut reads = Vec::new();

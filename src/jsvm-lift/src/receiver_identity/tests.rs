@@ -2793,3 +2793,118 @@ fn freshness_stays_separate_for_distinct_allocations_and_first_writes() -> TestR
     }
     Ok(())
 }
+
+#[test]
+fn shared_field_preservation_distinguishes_prefix_and_full_invocation() -> TestResult {
+    let source = r"
+        const C = function() { helper(this, 1); helper(this, 0); };
+        function helper(state, mode) {
+            if (mode === 0) state.token = 7;
+            pass(state);
+            state.token = 9;
+        }
+        function pass(state) { state.other = 3; }
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    let budget = test_budget();
+    let analysis = ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &budget)
+        .test_value("receiver analysis")?;
+    let flow = analysis.origin_flow().test_value("origin flow")?;
+    let before = flow
+        .direct_calls
+        .iter()
+        .find(|call| {
+            source_slice(source, call.call_start, call.call_end, "call span")
+                .is_ok_and(|text| text == "pass(state)")
+        })
+        .test_value("forwarding call")?;
+    let mut prefixes = Vec::new();
+    for entry in flow
+        .direct_calls
+        .iter()
+        .filter(|call| call.callee == before.caller)
+    {
+        let exact = analysis
+            .preserves_field(entry, "token", FieldPreservation::ExactValue)
+            .test_value("full exact preservation")?;
+        assert!(!exact);
+        assert!(
+            analysis
+                .preserves_field(entry, "token", FieldPreservation::OwnData)
+                .test_value("full own-data preservation")?
+        );
+        prefixes.push((
+            entry.exact_integer_arguments.get(1).copied().flatten(),
+            analysis
+                .prefix_preserves_exact_property(entry, before, "token")
+                .test_value("specialized prefix")?,
+        ));
+    }
+    prefixes.sort_unstable();
+    assert_eq!(prefixes, [(Some(0), false), (Some(1), true)]);
+    Ok(())
+}
+
+#[test]
+fn shared_field_preservation_handles_shared_descendants_and_cycles() -> TestResult {
+    let cases = [
+        (
+            r"
+            const C = function() { first(this); };
+            function first(s) { left(s); right(s); }
+            function left(s) { join(s); }
+            function right(s) { join(s); }
+            function join(s) { s.other = 1; }
+            new C();
+        ",
+            true,
+        ),
+        (
+            r"
+            const C = function() { first(this); };
+            function first(s) { second(s); }
+            function second(s) { first(s); }
+            new C();
+        ",
+            false,
+        ),
+        (
+            r"
+            const C = function() { first(this); };
+            function first(s) { left(s); right(s); }
+            function left(s) { join(s); }
+            function right(s) { join(s); }
+            function join(s) { delete s.token; }
+            new C();
+        ",
+            false,
+        ),
+    ];
+    for (source, expected) in cases {
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        assert!(parsed.is_clean());
+        let semantic = SemanticBuilder::new().build(&parsed.program);
+        let budget = test_budget();
+        let analysis = ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &budget)
+            .test_value("receiver analysis")?;
+        let root = analysis
+            .origin_flow()
+            .test_value("origin flow")?
+            .direct_calls
+            .iter()
+            .find(|call| call.caller.is_constructor_entry())
+            .test_value("constructor entry edge")?;
+        assert_eq!(
+            analysis
+                .preserves_field(root, "token", FieldPreservation::OwnData)
+                .test_value("recursive field preservation")?,
+            expected
+        );
+    }
+    Ok(())
+}
