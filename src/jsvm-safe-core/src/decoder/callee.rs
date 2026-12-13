@@ -208,10 +208,10 @@ impl ArgumentValue<'_> {
         }
     }
 
-    pub(super) fn property_key(self) -> String {
+    pub(super) fn property_key(self) -> ecma_semantics::JsString {
         match self {
             Self::Primitive(value) => value.js_string(),
-            Self::BigInt(value) => value.to_owned(),
+            Self::BigInt(value) => value.into(),
         }
     }
 }

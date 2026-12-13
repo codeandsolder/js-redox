@@ -50,6 +50,7 @@ pub use decoder_recovery::{
     StaticDecoderRecoveryResult, StringRecoveryStages, recover_static_decoders,
     recover_static_decoders_with_source_mode, recover_string_stages,
 };
+pub use ecma_semantics::{JsStr, JsString};
 use iteration_history::run_validated_rewrites;
 pub use iteration_history::{IterationCycle, RewriteCompletion};
 pub use numeric::{exact_i64, exact_u32, exact_u64, exact_usize, js_number_equal};
@@ -84,15 +85,13 @@ pub use string_exposure::{
     StaticStringExposureResult, expose_static_strings, expose_static_strings_with_source_mode,
 };
 use string_exposure::{static_array_lookup_text, static_readonly_arrays};
-use value_eval::{
-    Value, eval, eval_binary_expression, eval_logical, eval_unary, js_to_uint32, known_bool,
-};
+use value_eval::{Value, eval, eval_binary_expression, eval_logical, eval_unary, known_bool};
 pub use value_eval::{
     Value as StaticPrimitiveValue, eval as eval_static_primitive,
     eval_with_resolver as eval_static_primitive_with_resolver, exact_computed_property_key,
     exact_property_key, inert_literal_value as is_inert_static_literal, is_prototype_setter,
-    known_bool_with_resolver as known_static_bool_with_resolver, string_literal_value,
-    template_element_value,
+    known_bool_with_resolver as known_static_bool_with_resolver, string_literal_utf8,
+    string_literal_value, template_element_value,
 };
 use work_budget::{BudgetExceeded, WorkBudget};
 
@@ -1142,17 +1141,12 @@ impl Collector<'_, '_> {
         {
             return None;
         }
-        let units = call
+        let numbers = call
             .arguments
             .iter()
-            .map(|argument| {
-                let number = eval_static_argument(argument)?.number();
-                Some((js_to_uint32(number) & 0xffff) as u16)
-            })
+            .map(|argument| Some(eval_static_argument(argument)?.number()))
             .collect::<Option<Vec<_>>>()?;
-        // Rust strings cannot represent an unpaired UTF-16 surrogate. Fail
-        // closed in that uncommon case; paired surrogates round-trip exactly.
-        let value = String::from_utf16(&units).ok()?;
+        let value = ecma_semantics::string::from_char_code(numbers);
         let text = Value::String(value).render()?;
         self.push(call.span, text, "from_char_code_alias");
         Some(())
@@ -1679,7 +1673,9 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
 
     fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
         if !it.optional {
-            if let Some(Value::String(property)) = eval(&it.expression) {
+            if let Some(Value::String(property)) = eval(&it.expression)
+                && let Some(property) = property.as_utf8()
+            {
                 if let Some(symbol) = self
                     .constants
                     .initialization
@@ -1687,13 +1683,13 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
                     && let Some(ProxyProperty::Literal(value)) = self
                         .proxies
                         .get(&symbol)
-                        .and_then(|object| object.get(&property))
+                        .and_then(|object| object.get(property))
                     && let Some(text) = value.render_expression()
                 {
                     self.push(it.span, text, proxy_literal_kind(value));
                     return;
                 }
-                if valid_property(&property) {
+                if valid_property(property) {
                     let object = fragment(self.source, it.object.span());
                     let text = if matches!(&it.object, Expression::NumericLiteral(_)) {
                         // `1["x"]` cannot become `1.x`: the dot is consumed as

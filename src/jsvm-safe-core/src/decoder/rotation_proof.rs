@@ -26,7 +26,7 @@ pub(super) enum ChecksumExpression {
     ParseInt {
         decoder: SymbolId,
         raw: i64,
-        key: Option<String>,
+        key: Option<ecma_semantics::JsString>,
         radix: u32,
     },
 }
@@ -87,9 +87,9 @@ impl ChecksumExpression {
                 let value = decoder.value_for_raw_rotated_with_key(
                     js_number_from_i64(*raw),
                     rotation,
-                    key.as_deref(),
+                    key.as_ref().map(ecma_semantics::JsString::view),
                 )?;
-                js_parse_int(&value.js_string(), *radix)
+                js_parse_int(&value.js_utf8()?, *radix)
             }
         }
     }

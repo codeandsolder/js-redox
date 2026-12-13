@@ -265,7 +265,7 @@ impl Analyzer<'_, '_> {
         for key in &plan.keys {
             self.consume_iteration()?;
             self.heap_result(super::heap::charge(self.budget, key.len()))?;
-            let value = Fact::Primitive(Value::String(key.to_owned()));
+            let value = Fact::Primitive(Value::String(key.clone().into()));
             let body = self.iteration_body(
                 &node.left,
                 &node.body,

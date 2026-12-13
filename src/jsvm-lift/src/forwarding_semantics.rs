@@ -3,7 +3,7 @@ use crate::ast_utils::symbol_has_no_reference_writes;
 use crate::ast_utils::{FunctionInventory, argument_expression, fixed_parameter_symbols};
 use crate::symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial};
 use jsvm_safe_core::ast_utils::last_sequence_expression;
-use jsvm_safe_core::{exact_u32, string_literal_value};
+use jsvm_safe_core::{exact_u32, string_literal_utf8};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
     Function, FunctionBody, IfStatement, Program, Statement, SwitchStatement, VariableDeclaration,
@@ -955,7 +955,7 @@ struct HelperProbe<'c> {
 impl HelperProbe<'_> {
     fn string_value(&self, expression: &Expression<'_>) -> Option<String> {
         match expression {
-            Expression::StringLiteral(value) => string_literal_value(value),
+            Expression::StringLiteral(value) => string_literal_utf8(value),
             _ => self
                 .strings
                 .get(&expr_key(self.scoping, expression)?)
@@ -1518,7 +1518,7 @@ fn parameter_member_path(
             };
             let (argument, mut path) =
                 parameter_member_path(scoping, &member.object, parameters, boxes)?;
-            path.push(string_literal_value(property)?);
+            path.push(string_literal_utf8(property)?);
             Some((argument, path))
         }
         _ => None,
@@ -1739,7 +1739,7 @@ impl<'a> Visit<'a> for RegistryKeyUsageWalker<'_, '_, '_> {
             }
         }
         let property = match &member.expression {
-            Expression::StringLiteral(value) => string_literal_value(value),
+            Expression::StringLiteral(value) => string_literal_utf8(value),
             _ => None,
         };
         self.record_extended_path(&member.object, property, member.span);

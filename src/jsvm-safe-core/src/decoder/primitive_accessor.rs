@@ -343,6 +343,7 @@ fn cache_suffixes<'a>(
         let Value::String(text) = value else {
             return None;
         };
+        let text = text.as_utf8()?;
         budget
             .consume(u64::try_from(text.len().saturating_add(1)).ok()?)
             .ok()?;
@@ -365,6 +366,7 @@ fn cache_entries<'a>(
         let Value::String(first) = table.get(rotation)? else {
             return None;
         };
+        let first = first.as_utf8()?;
         for index in 0..table.len() {
             let key = format!("{index}{first}");
             budget
@@ -373,6 +375,7 @@ fn cache_entries<'a>(
             let Value::String(encoded) = table.get((rotation + index) % table.len())? else {
                 return None;
             };
+            let encoded = encoded.as_utf8()?;
             visit(key, encoded);
         }
     }
@@ -418,7 +421,7 @@ fn invalid_index_collisions<'a>(
     let firsts = table
         .iter()
         .map(|value| match value {
-            Value::String(text) => Some(text.as_str()),
+            Value::String(text) => text.as_utf8(),
             _ => None,
         })
         .collect::<Option<HashSet<_>>>()?;
@@ -426,6 +429,7 @@ fn invalid_index_collisions<'a>(
         let Value::String(first) = value else {
             return None;
         };
+        let first = first.as_utf8()?;
         // Any canonical number beginning with a valid index's decimal
         // spelling can extend it only with these ASCII characters.
         for (end, _) in first
@@ -455,6 +459,7 @@ fn invalid_index_collisions<'a>(
                 let Value::String(encoded) = table.get((rotation + index) % table.len())? else {
                     return None;
                 };
+                let encoded = encoded.as_utf8()?;
                 if values.get(encoded).is_some_and(Value::truthy) {
                     conflicts.insert(encoded);
                 }
@@ -479,12 +484,13 @@ impl PrimitiveAccessor {
             let Value::String(text) = value else {
                 return None;
             };
-            if attempted.insert(text.as_str()) {
+            let text = text.as_utf8()?;
+            if attempted.insert(text) {
                 // A failed activation has no output certificate. It need
                 // not invalidate unrelated cache keys. The parent budget
                 // must still be live before publishing any partial table.
                 if let Some(decoded) = self.helper.evaluate([Some(value)], budget) {
-                    values.insert(text.clone(), decoded);
+                    values.insert(text.to_owned(), decoded);
                 }
                 budget.checkpoint().ok()?;
             }

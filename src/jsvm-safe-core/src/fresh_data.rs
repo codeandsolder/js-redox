@@ -910,7 +910,7 @@ impl Analyzer<'_, '_> {
 
     fn key(&mut self, expression: &Expression<'_>, environment: &mut Environment) -> Evaluation {
         if let Expression::BigIntLiteral(literal) = expression.without_parentheses() {
-            return Evaluation::primitive(Value::String(literal.value.to_string()), true);
+            return Evaluation::primitive(Value::String(literal.value.to_string().into()), true);
         }
         self.expression(expression, environment)
     }
@@ -1072,7 +1072,7 @@ impl Analyzer<'_, '_> {
             // key. Nullish receivers fail without invoking ToPropertyKey.
             return self.intrinsic_failure(environment);
         }
-        let Some(name) = key.primitive_value().map(Value::js_string) else {
+        let Some(name) = key.primitive_value().and_then(Value::js_utf8) else {
             return self.opaque_effect(environment);
         };
         let Some(receiver) = object.fact else {
@@ -1110,7 +1110,7 @@ impl Analyzer<'_, '_> {
     ) -> Option<Evaluation> {
         match member {
             MemberExpression::StaticMemberExpression(member) => Some(Evaluation::primitive(
-                Value::String(member.property.name.to_string()),
+                Value::String(member.property.name.as_str().into()),
                 true,
             )),
             MemberExpression::ComputedMemberExpression(member) => {
@@ -1133,10 +1133,13 @@ impl Analyzer<'_, '_> {
             return Some(Reference::NullishMember);
         }
         Some(match (object.fact, key.primitive_value()) {
-            (Some(receiver), Some(key)) => Reference::Member {
-                receiver,
-                key: key.js_string(),
-            },
+            (Some(receiver), Some(key)) => {
+                key.js_utf8()
+                    .map_or(Reference::External, |key| Reference::Member {
+                        receiver,
+                        key,
+                    })
+            }
             _ => Reference::External,
         })
     }
@@ -1470,7 +1473,7 @@ impl Analyzer<'_, '_> {
         if object.fact.as_ref().is_some_and(Fact::is_nullish) {
             return Some(self.intrinsic_failure(environment));
         }
-        let Some(name) = key.primitive_value().map(Value::js_string) else {
+        let Some(name) = key.primitive_value().and_then(Value::js_utf8) else {
             return Some(self.opaque_effect(environment));
         };
         let Some(receiver) = object.fact else {
@@ -1622,11 +1625,12 @@ impl Analyzer<'_, '_> {
             if !self.charge_values([key]) {
                 return self.barrier(environment);
             }
-            let Some(access) = self.heap_result(environment.has_property(
-                locations,
-                &key.js_string(),
-                self.budget,
-            )) else {
+            let Some(key) = key.js_utf8() else {
+                return self.opaque_effect(environment);
+            };
+            let Some(access) =
+                self.heap_result(environment.has_property(locations, &key, self.budget))
+            else {
                 return self.barrier(environment);
             };
             return match access {
@@ -1791,7 +1795,7 @@ impl Analyzer<'_, '_> {
                     let key = self.pattern_key(&property.key, environment);
                     let value = self.expression(&property.value, environment);
                     inert &= key.inert && value.inert;
-                    if let Some(key) = key.primitive_value().map(Value::js_string) {
+                    if let Some(key) = key.primitive_value().and_then(Value::js_utf8) {
                         if is_prototype_setter(property, &key) {
                             data.set_literal_prototype(value.fact);
                         } else {
@@ -1808,7 +1812,7 @@ impl Analyzer<'_, '_> {
                     let key = self.pattern_key(&method.key, environment);
                     let value = self.allocate_callable(method.value.scope_id.get(), environment);
                     inert &= key.inert && value.inert;
-                    let key = key.primitive_value().map(Value::js_string);
+                    let key = key.primitive_value().and_then(Value::js_utf8);
                     if method.kind != ObjectMethodKind::Method {
                         if self
                             .heap_result(data.define_literal_accessor(
@@ -4886,7 +4890,14 @@ mod tests {
                 "let s='é😀z';s.length;s[0];s[3];",
                 vec![("s.length", "4"), ("s[0]", "\"é\""), ("s[3]", "\"z\"")],
             ),
-            ("let s='😀',a=[7];s[0];s[1];a[0];", vec![("a[0]", "7")]),
+            (
+                "let s='😀',a=[7];s[0];s[1];a[0];",
+                vec![
+                    ("s[0]", "\"\\ud83d\""),
+                    ("s[1]", "\"\\ude00\""),
+                    ("a[0]", "7"),
+                ],
+            ),
             ("let s='abc',a=[7];s['01'];a[0];", vec![]),
             ("let s='abc',a=[7];s['-0'];a[0];", vec![]),
             ("let s='abc',a=[7];s[3];a[0];", vec![]),

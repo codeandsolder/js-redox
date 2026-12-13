@@ -1,6 +1,6 @@
 //! Proof-domain constant evaluation for the safe deobfuscator.
 //!
-//! ECMAScript coercion primitives are delegated to `oxc_ecmascript`; the AST
+//! ECMAScript primitive operations are delegated to `ecma_semantics`; the AST
 //! subset remains deliberately narrower than Oxc's full constant evaluator.
 //! Knowing an expression's result is not sufficient proof that replacing the
 //! expression preserves its effects (for example `void sideEffect()`).  Callers
@@ -9,7 +9,7 @@
 
 mod literal_class;
 
-use ecma_semantics::{BinaryOp, JsStr, Limits, Portable, Primitive, UnaryOp, number};
+use ecma_semantics::{BinaryOp, JsStr, JsString, Limits, Portable, Primitive, UnaryOp, number};
 use oxc_ast::ast::{
     ArrayExpressionElement, BinaryExpression, ChainElement, ChainExpression, Expression,
     IdentifierReference, LogicalExpression, ObjectPropertyKind, PropertyKey, StringLiteral,
@@ -22,19 +22,24 @@ use oxc_ast::ast::{
 /// Signed numeric zero becomes "0"; the string "-0" remains distinct.
 #[must_use = "Use the returned index only when the property key is canonical"]
 pub fn canonical_array_index(value: &Value) -> Option<u32> {
-    canonical_array_index_key(&value.js_string())
+    canonical_array_index_key(value.js_string().view())
 }
 
-pub fn canonical_array_index_key(key: &str) -> Option<u32> {
-    number::canonical_array_index(JsStr::from_utf8(key))
+pub fn canonical_array_index_key<'a>(key: impl Into<JsStr<'a>>) -> Option<u32> {
+    number::canonical_array_index(key.into())
 }
 
-/// Convert an Oxc JavaScript string literal into Rust UTF-8.
-///
-/// Oxc preserves lone UTF-16 surrogates in `JSStr`; js-redox's proof domain
-/// uses Rust `String`, so those values are deliberately not approximated.
-#[must_use = "Use the returned string only when it can be represented losslessly"]
-pub fn string_literal_value(literal: &StringLiteral<'_>) -> Option<String> {
+/// Recover every cooked ECMAScript code unit, including lone surrogates.
+#[must_use = "Use the lossless cooked string"]
+pub fn string_literal_value(literal: &StringLiteral<'_>) -> Option<JsString> {
+    JsStr::from_wtf8(literal.value.as_bytes())
+        .ok()
+        .map(JsStr::to_owned)
+}
+
+/// Explicit UTF-8 boundary for textual consumers such as URLs and paths.
+#[must_use = "Use the literal only when it is representable as UTF-8"]
+pub fn string_literal_utf8(literal: &StringLiteral<'_>) -> Option<String> {
     literal.value.as_str().map(str::to_owned)
 }
 
@@ -44,7 +49,7 @@ pub fn string_literal_value(literal: &StringLiteral<'_>) -> Option<String> {
 pub fn literal_property_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
-        PropertyKey::StaticStringLiteral(literal) => string_literal_value(literal),
+        PropertyKey::StaticStringLiteral(literal) => string_literal_utf8(literal),
         PropertyKey::StaticNumericLiteral(literal) => Some(number::number_to_string(literal.value)),
         PropertyKey::StaticBigIntLiteral(literal) => Some(literal.value.to_string()),
         _ => None,
@@ -63,7 +68,7 @@ pub fn exact_computed_property_key(
     if let Expression::BigIntLiteral(literal) = expression {
         return Some(literal.value.to_string());
     }
-    Some(primitive(expression)?.js_string())
+    primitive(expression)?.js_utf8()
 }
 
 /// A nonoptional member access with an exact inert property key.
@@ -108,19 +113,18 @@ pub fn is_prototype_setter(property: &oxc_ast::ast::ObjectProperty<'_>, name: &s
     name == "__proto__" && !property.key.is_computed() && !property.shorthand
 }
 
-/// Recover the cooked value of a template quasi.
-///
-/// A tagged template with an invalid escape has an undefined cooked slot,
-/// not its raw spelling. A cooked lone surrogate cannot be represented in
-/// the UTF-8 string proof domain either.
-#[must_use = "Use the returned template value only when decoding succeeds"]
-pub fn template_element_value(quasi: &TemplateElement<'_>) -> Option<String> {
-    quasi.value.cooked.as_ref()?.as_str().map(str::to_owned)
+/// Recover the cooked value of a template quasi. Invalid tagged-template
+/// escapes have no cooked value; lone surrogates are valid cooked values.
+#[must_use = "Use the returned template value only when cooking succeeds"]
+pub fn template_element_value(quasi: &TemplateElement<'_>) -> Option<JsString> {
+    JsStr::from_wtf8(quasi.value.cooked.as_ref()?.as_bytes())
+        .ok()
+        .map(JsStr::to_owned)
 }
 
 #[derive(Debug, Clone)]
 pub enum Value {
-    String(String),
+    String(JsString),
     Number(f64),
     Bool(bool),
     Null,
@@ -128,12 +132,11 @@ pub enum Value {
 }
 
 impl Value {
-    /// The proof domain currently admits only UTF-8 strings and non-BigInt,
-    /// non-Symbol primitives. Preserve its explicit boundary until the
-    /// string/property-key migration removes that restriction.
+    /// Borrow the known primitive without copying. Object and Symbol
+    /// identity remain separate proof domains.
     fn primitive(&self) -> Primitive<'_> {
         match self {
-            Self::String(value) => Primitive::String(JsStr::from_utf8(value)),
+            Self::String(value) => Primitive::String(value.view()),
             Self::Number(value) => Primitive::Number(*value),
             Self::Bool(value) => Primitive::Boolean(*value),
             Self::Null => Primitive::Null,
@@ -143,7 +146,7 @@ impl Value {
 
     fn from_primitive(value: ecma_semantics::Value) -> Option<Self> {
         match value {
-            ecma_semantics::Value::String(value) => value.into_utf8().ok().map(Self::String),
+            ecma_semantics::Value::String(value) => Some(Self::String(value)),
             ecma_semantics::Value::Number(value) => Some(Self::Number(value)),
             ecma_semantics::Value::Boolean(value) => Some(Self::Bool(value)),
             ecma_semantics::Value::Null => Some(Self::Null),
@@ -154,12 +157,7 @@ impl Value {
 
     #[must_use = "Use the returned ECMAScript truthiness result"]
     pub fn truthy(&self) -> bool {
-        match self {
-            Self::String(s) => !s.is_empty(),
-            Self::Number(n) => *n != 0.0 && !n.is_nan(),
-            Self::Bool(v) => *v,
-            Self::Null | Self::Undefined => false,
-        }
+        self.primitive().truthy()
     }
 
     #[must_use = "Use the converted ECMAScript number, including NaN"]
@@ -169,25 +167,32 @@ impl Value {
             Self::Bool(v) => f64::from(u8::from(*v)),
             Self::Null => 0.0,
             Self::Undefined => f64::NAN,
-            Self::String(s) => number::string_to_number(JsStr::from_utf8(s)),
+            Self::String(s) => number::string_to_number(s.view()),
         }
     }
 
     #[must_use = "Use the converted ECMAScript string"]
-    pub fn js_string(&self) -> String {
+    pub fn js_string(&self) -> JsString {
         match self {
             Self::String(s) => s.clone(),
-            Self::Number(n) => number::number_to_string(*n),
-            Self::Bool(v) => (if *v { "true" } else { "false" }).to_string(),
+            Self::Number(n) => number::number_to_string(*n).into(),
+            Self::Bool(v) => (if *v { "true" } else { "false" }).into(),
             Self::Null => "null".into(),
             Self::Undefined => "undefined".into(),
         }
     }
 
+    /// Convert to a textual consumer's UTF-8 domain, never lossy-replace
+    /// a JavaScript surrogate or confuse it with the replacement character.
+    #[must_use = "Use the string only when the UTF-8 projection succeeds"]
+    pub fn js_utf8(&self) -> Option<String> {
+        self.js_string().into_utf8().ok()
+    }
+
     #[must_use = "Use the returned rendering only when the value is representable"]
     pub fn render(&self) -> Option<String> {
         match self {
-            Self::String(s) => serde_json::to_string(s).ok(),
+            Self::String(s) => Some(ecma_semantics::string::quote_json(s.view())),
             Self::Number(n) if n.is_finite() => Some(render_number(*n)),
             Self::Bool(v) => Some(v.to_string()),
             Self::Null => Some("null".into()),
@@ -330,8 +335,8 @@ where
             let mut quasis = v.quasis.iter();
             let mut text = template_element_value(quasis.next()?)?;
             for expression in &v.expressions {
-                text.push_str(&eval_with_resolver(expression, resolve)?.js_string());
-                text.push_str(&template_element_value(quasis.next()?)?);
+                text.append(eval_with_resolver(expression, resolve)?.js_string().view());
+                text.append(template_element_value(quasis.next()?)?.view());
             }
             Some(Value::String(text))
         }
@@ -693,7 +698,7 @@ impl ResultFacts {
             ResultTypes::NULL => Some(Value::Null),
             ResultTypes::UNDEFINED => Some(Value::Undefined),
             ResultTypes::STRING if self.truthiness == Some(false) => {
-                Some(Value::String(String::new()))
+                Some(Value::String(JsString::new()))
             }
             _ => None,
         }
@@ -1137,11 +1142,6 @@ where
     }
     let value = eval_with_resolver(&v.argument, resolve)?;
     eval_unary_value(op, &value)
-}
-
-#[inline]
-pub fn js_to_uint32(n: f64) -> u32 {
-    number::to_uint32(n)
 }
 
 #[inline]
@@ -1683,6 +1683,31 @@ mod tests {
     }
 
     #[test]
+    fn exact_string_evaluation_preserves_utf16_units() {
+        use oxc_allocator::Allocator;
+        use oxc_ast::ast::Statement;
+        use oxc_span::SourceType;
+
+        for (expression, expected) in [
+            (r"'\ud800'", r#""\ud800""#),
+            (r"'\ud800' + '\udc00'", r#""𐀀""#),
+            (r"'\ud800' === '\ufffd'", "false"),
+            (r"'\ud800' === '\ud800'", "true"),
+            (r"`\ud800${'\udc00'}`", r#""𐀀""#),
+        ] {
+            let allocator = Allocator::default();
+            let source = format!("({expression});");
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
+                .unwrap_or_else(|| unreachable!("{source}"));
+            let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
+                unreachable!("one expression");
+            };
+            let actual = super::eval(&statement.expression).and_then(|value| value.render());
+            assert_eq!(actual.as_deref(), Some(expected), "{expression}");
+        }
+    }
+
+    #[test]
     fn invalid_tagged_escape_is_not_the_raw_template_value() {
         use oxc_allocator::Allocator;
         use oxc_ast::ast::{Expression, Statement};
@@ -1713,7 +1738,14 @@ mod tests {
                 super::template_element_value(quasi)
             })
             .collect::<Vec<_>>();
-        assert_eq!(values, [None, Some("\n".into()), None]);
+        assert_eq!(
+            values,
+            [
+                None,
+                Some("\n".into()),
+                Some(ecma_semantics::JsString::from_utf16([0xd800]))
+            ]
+        );
     }
 
     #[test]

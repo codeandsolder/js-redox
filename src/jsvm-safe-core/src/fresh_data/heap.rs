@@ -218,29 +218,24 @@ impl Fact {
 
 pub(super) const fn value_weight(value: &Value) -> usize {
     match value {
-        Value::String(value) => value.len().saturating_add(1),
+        Value::String(value) => value.len_bytes().saturating_add(1),
         _ => 1,
     }
 }
 
-/// Strings are indexed by UTF-16 code units, not Unicode scalar values.
-/// A surrogate is still an own data property, even though its value is
-/// outside the current UTF-8 proof domain.
-fn string_code_unit(unit: u16) -> Option<Fact> {
-    char::from_u32(u32::from(unit))
-        .map(|character| Fact::Primitive(Value::String(character.to_string())))
+/// Strings are indexed by UTF-16 code units, including lone surrogates.
+fn string_code_unit(unit: u16) -> Fact {
+    Fact::Primitive(Value::String(ecma_semantics::JsString::from_utf16([unit])))
 }
 
-/// Mandatory string exotic own descriptors are non-writable and
-/// non-configurable. Keep their existence separate from rendering the
-/// value (an unpaired UTF-16 surrogate is not representable in Value).
+/// Mandatory string exotic own descriptors are non-writable and non-configurable.
 enum StringOwnProperty {
     Length,
     Index(u16),
 }
 
 fn string_own_property(
-    text: &str,
+    text: &ecma_semantics::JsString,
     key: &str,
     budget: &WorkBudget,
 ) -> Result<Option<StringOwnProperty>, BudgetExceeded> {
@@ -253,23 +248,27 @@ fn string_own_property(
     };
     // Unlike array indexes, string exotic indexes have no uint32 bound.
     // A canonical nonnegative decimal below the actual UTF-16 length suffices.
-    if index.to_string() != key || index >= text.len() {
+    if index.to_string() != key || index >= text.len_utf16() {
         return Ok(None);
     }
     charge(
         budget,
-        text.len().min(index.saturating_add(1).saturating_mul(3)),
+        text.len_bytes()
+            .min(index.saturating_add(1).saturating_mul(3)),
     )?;
-    Ok(text.encode_utf16().nth(index).map(StringOwnProperty::Index))
+    Ok(text.view().unit_at(index).map(StringOwnProperty::Index))
 }
 
 /// Prove only the mandatory own properties of a primitive string wrapper.
 /// All other lookups can reach a modified String.prototype.
-fn read_string_own(text: &str, key: &str, budget: &WorkBudget) -> Result<Lookup, BudgetExceeded> {
+fn read_string_own(
+    text: &ecma_semantics::JsString,
+    key: &str,
+    budget: &WorkBudget,
+) -> Result<Lookup, BudgetExceeded> {
     match string_own_property(text, key, budget)? {
         Some(StringOwnProperty::Length) => {
-            charge(budget, text.len())?;
-            let length = text.encode_utf16().count();
+            let length = text.len_utf16();
             // ECMAScript string lengths are bounded by the largest safe integer.
             let Ok(length) = u64::try_from(length) else {
                 return Ok(Access::Opaque);
@@ -281,7 +280,7 @@ fn read_string_own(text: &str, key: &str, budget: &WorkBudget) -> Result<Lookup,
                 js_number_from_u64(length),
             )))))
         }
-        Some(StringOwnProperty::Index(unit)) => Ok(Access::Normal(string_code_unit(unit))),
+        Some(StringOwnProperty::Index(unit)) => Ok(Access::Normal(Some(string_code_unit(unit)))),
         None => Ok(Access::Opaque),
     }
 }
@@ -2621,15 +2620,13 @@ impl Environment {
                 // CopyDataProperties skips null/undefined, and primitive
                 // wrappers other than String have no enumerable own keys.
                 if let Value::String(value) = value {
-                    budget.consume(u64::try_from(value.len()).unwrap_or(u64::MAX))?;
-                    for (index, unit) in value.encode_utf16().enumerate() {
+                    budget.consume(u64::try_from(value.len_bytes()).unwrap_or(u64::MAX))?;
+                    for (index, unit) in value.units().enumerate() {
                         if index % 256 == 0 {
                             budget.checkpoint()?;
                         }
-                        // A supplementary character is two indexed UTF-16
-                        // code units. Preserve unrepresentable surrogate
-                        // values as unknown data rather than replacing them.
-                        let fact = string_code_unit(unit);
+                        // Each UTF-16 code unit is an independent own property.
+                        let fact = Some(string_code_unit(unit));
                         let key = index.to_string();
                         if !excluded.contains(&key) {
                             properties.insert(key, Property::data(fact));
@@ -3422,7 +3419,7 @@ mod tests {
         let null = Fact::Primitive(Value::Null);
         assert!(heap.definitely_empty_enumeration(&null, &budget)?);
         assert!(!heap.definitely_empty_enumeration(
-            &Fact::Primitive(Value::String(String::new())),
+            &Fact::Primitive(Value::String(ecma_semantics::JsString::new())),
             &budget
         )?);
 
@@ -3899,7 +3896,7 @@ mod tests {
         let symbol = cell(0);
         heap.insert(
             symbol,
-            Fact::Primitive(Value::String("x".repeat(8192))),
+            Fact::Primitive(Value::String("x".repeat(8192).into())),
             &unlimited,
         )?;
         let bounded = WorkBudget::new("binding-read", work_budget::BudgetLimits::work(32));
@@ -3960,7 +3957,7 @@ mod tests {
             let mut data = OwnData::new(AllocationKind::Ordinary);
             data.define_data(
                 "x".into(),
-                Some(Fact::Primitive(Value::String("a".repeat(8192)))),
+                Some(Fact::Primitive(Value::String("a".repeat(8192).into()))),
             );
             let parent = heap.allocate(id * 2, data, &unlimited)?;
             let mut child = OwnData::new(AllocationKind::Ordinary);

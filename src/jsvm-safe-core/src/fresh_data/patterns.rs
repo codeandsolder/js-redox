@@ -46,7 +46,7 @@ impl<'a> ObjectPatternSource<'a> {
         key: &Evaluation,
     ) -> Option<()> {
         if let Some(excluded) = &mut self.excluded {
-            if let Some(key) = key.primitive_value().map(Value::js_string) {
+            if let Some(key) = key.primitive_value().and_then(Value::js_utf8) {
                 analyzer.heap_result(charge(analyzer.budget, key.len()))?;
                 excluded.insert(key);
             } else {
@@ -115,7 +115,7 @@ impl Analyzer<'_, '_> {
             key
         } else {
             literal_property_key(key)
-                .map_or_default(|key| Evaluation::primitive(Value::String(key), true))
+                .map_or_default(|key| Evaluation::primitive(Value::String(key.into()), true))
         }
     }
 
@@ -220,8 +220,10 @@ impl Analyzer<'_, '_> {
     )> {
         match property {
             AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(property) => {
-                let key =
-                    Evaluation::primitive(Value::String(property.binding.name.to_string()), true);
+                let key = Evaluation::primitive(
+                    Value::String(property.binding.name.as_str().into()),
+                    true,
+                );
                 let destination = Destination::Reference(
                     self.identifier_reference(&property.binding, environment)?,
                 );

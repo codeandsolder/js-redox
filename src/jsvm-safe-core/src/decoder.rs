@@ -14,7 +14,7 @@ use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
     ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, identical_primitive_values,
-    inert_facts_with_resolver, js_to_uint32, literal_property_key, render_value_array,
+    inert_facts_with_resolver, literal_property_key, render_value_array,
 };
 use crate::{
     array_element, expression_integer, fragment, statically_resolved_symbol,
@@ -150,15 +150,10 @@ fn static_string_split(expression: &Expression<'_>) -> Option<LocalStaticArrayIn
     let Value::String(separator) = eval(call.arguments[0].as_expression()?)? else {
         return None;
     };
-    // Empty-separator split is defined in UTF-16 code units; js-redox's static
-    // string proof domain is UTF-8, so do not approximate that case.
-    if separator.is_empty() {
-        return None;
-    }
-    let values = value
-        .split(&separator)
-        .map(|part| Value::String(part.to_string()))
-        .collect::<Vec<_>>();
+    let values = ecma_semantics::split(value.view(), separator.view(), u32::MAX)
+        .into_iter()
+        .map(Value::String)
+        .collect();
     Some(LocalStaticArrayInfo {
         values,
         span: call.span,
@@ -931,7 +926,7 @@ fn eval_from_char_code_concat(
     expression: &Expression<'_>,
     scoping: &Scoping,
     aliases: &HashMap<SymbolId, u32>,
-) -> Option<String> {
+) -> Option<ecma_semantics::JsString> {
     match expression {
         Expression::StringLiteral(literal) => string_literal_value(literal),
         Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
@@ -943,7 +938,7 @@ fn eval_from_char_code_concat(
         Expression::BinaryExpression(binary) if binary.operator.as_str() == "+" => {
             let left = eval_from_char_code_concat(&binary.left, scoping, aliases)?;
             let right = eval_from_char_code_concat(&binary.right, scoping, aliases)?;
-            Some(format!("{left}{right}"))
+            Some(left.concat(right.view()))
         }
         Expression::CallExpression(call) if !call.optional && !call.arguments.is_empty() => {
             let Expression::Identifier(callee) = &call.callee else {
@@ -952,17 +947,12 @@ fn eval_from_char_code_concat(
             let reference = scoping.get_reference(callee.reference_id.get()?);
             let symbol = reference.symbol_id()?;
             aliases.get(&symbol)?;
-            let units = call
+            let numbers = call
                 .arguments
                 .iter()
-                .map(|argument| {
-                    let expression = argument.as_expression()?;
-                    let number = eval(expression)?.number();
-                    Some((js_to_uint32(number) & 0xffff) as u16)
-                })
+                .map(|argument| Some(eval(argument.as_expression()?)?.number()))
                 .collect::<Option<Vec<_>>>()?;
-            let value = String::from_utf16(&units).ok()?;
-            Some(value)
+            Some(ecma_semantics::string::from_char_code(numbers))
         }
         _ => None,
     }
@@ -1374,22 +1364,42 @@ pub struct Decoder {
 }
 
 impl DecoderTransform {
-    fn transform_value(&self, value: Value, key: Option<&str>) -> Option<Value> {
+    fn transform_value(
+        &self,
+        value: Value,
+        key: Option<ecma_semantics::JsStr<'_>>,
+    ) -> Option<Value> {
         match (self, value) {
             (Self::ReverseCodePoints, Value::String(encoded)) => {
-                Some(Value::String(encoded.chars().rev().collect()))
+                let mut builder = ecma_semantics::Builder::new();
+                for point in encoded
+                    .view()
+                    .code_points()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    if let Some(ch) = char::from_u32(point) {
+                        builder.extend(ch.encode_utf16(&mut [0; 2]).iter().copied());
+                    } else {
+                        builder.push_unit(u16::try_from(point).ok()?);
+                    }
+                }
+                Some(Value::String(builder.finish()))
             }
             (Self::LowerAlphabetBase64Uri, Value::String(encoded)) => {
-                decode_lower_alphabet_base64_uri(&encoded).map(Value::String)
+                decode_lower_alphabet_base64_uri(encoded.as_utf8()?)
+                    .map(|text| Value::String(text.into()))
             }
             (Self::LowerAlphabetBase64Rc4, Value::String(encoded)) => {
-                decode_lower_alphabet_base64_rc4(&encoded, key?).map(Value::String)
+                decode_lower_alphabet_base64_rc4(encoded.as_utf8()?, key?).map(Value::String)
             }
             (Self::EvaluatedPrimitive(values), Value::String(encoded)) => {
-                values.get(&encoded).cloned()
+                values.get(encoded.as_utf8()?).cloned()
             }
             (Self::StandardBase64, Value::String(encoded)) => {
-                decode_standard_base64_latin1(&encoded).map(Value::String)
+                decode_standard_base64_latin1(encoded.as_utf8()?)
+                    .map(|text| Value::String(text.into()))
             }
             (
                 Self::FixedBase64 {
@@ -1397,7 +1407,7 @@ impl DecoderTransform {
                     sanitized,
                 },
                 Value::String(encoded),
-            ) => decode_fixed_base64_utf16(&encoded, alphabet, *sanitized).map(Value::String),
+            ) => decode_fixed_base64_utf16(encoded.view(), alphabet, *sanitized).map(Value::String),
             (
                 Self::ReverseCodePoints
                 | Self::LowerAlphabetBase64Uri
@@ -1422,7 +1432,7 @@ impl Decoder {
         &self,
         raw: f64,
         rotation: usize,
-        key: Option<&str>,
+        key: Option<ecma_semantics::JsStr<'_>>,
     ) -> Option<Value> {
         // Both operands inhabit the ECMAScript Number domain before the
         // subtraction. Only an exact nonnegative integral result indexes
@@ -1438,7 +1448,11 @@ impl Decoder {
             .transform_value(self.values.get(index)?.clone(), key)
     }
 
-    pub(super) fn value_for_call(&self, raw: f64, key: Option<&str>) -> Option<Value> {
+    pub(super) fn value_for_call(
+        &self,
+        raw: f64,
+        key: Option<ecma_semantics::JsStr<'_>>,
+    ) -> Option<Value> {
         self.value_for_raw_rotated_with_key(raw, 0, key)
     }
 }
@@ -1477,7 +1491,10 @@ fn decoder_call_rewrite(
     let argument = call.arguments.first()?.as_expression()?;
     plan.render(source, &mut |decoder| {
         callee::rewrite_argument(source, argument, &|expression| {
-            decoder.value_for_call(expression.number()?, key.as_deref())
+            decoder.value_for_call(
+                expression.number()?,
+                key.as_ref().map(ecma_semantics::JsString::view),
+            )
         })
     })
 }

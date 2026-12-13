@@ -240,7 +240,7 @@ impl ProvenConstantEnvironment {
     #[must_use = "Use the returned string only when its value is proven"]
     pub fn exact_string(&self, expr: &Expression<'_>, scoping: &Scoping) -> Option<String> {
         match self.exact_primitive(expr, scoping)? {
-            Value::String(value) => Some(value),
+            Value::String(value) => value.into_utf8().ok(),
             _ => None,
         }
     }
@@ -268,7 +268,7 @@ mod tests {
                         self.constants
                             .exact_primitive(arg.as_expression()?, self.scoping)
                     });
-                    self.values.push(value.map(|value| value.js_string()));
+                    self.values.push(value.and_then(|value| value.js_utf8()));
                 }
                 walk::walk_call_expression(self, call);
             }

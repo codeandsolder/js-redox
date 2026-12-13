@@ -3,7 +3,7 @@ use crate::ast_utils::parenthesized_expression_symbol;
 use jsvm_safe_core::ast_utils::clipped_source_text;
 use jsvm_safe_core::{
     StaticPrimitiveValue, eval_static_primitive, exact_computed_property_key, exact_property_key,
-    exact_u32, is_prototype_setter, string_literal_value,
+    exact_u32, is_prototype_setter, string_literal_utf8,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::{
@@ -83,8 +83,8 @@ fn computed_key(expr: &Expression<'_>) -> Option<String> {
 /// number spelling rather than manufacturing a decimal integer string.
 fn module_id(expr: &Expression<'_>) -> Option<String> {
     match eval_static_primitive(expr)? {
-        StaticPrimitiveValue::String(value) => Some(value),
-        value @ StaticPrimitiveValue::Number(_) => Some(value.js_string()),
+        StaticPrimitiveValue::String(value) => value.into_utf8().ok(),
+        value @ StaticPrimitiveValue::Number(_) => value.js_utf8(),
         _ => None,
     }
 }
@@ -479,7 +479,7 @@ impl Collector<'_, '_> {
             .filter(|dep| !matches!(dep.as_str(), "require" | "exports" | "module"))
             .collect();
         Some(ModuleRecord {
-            id: string_literal_value(name)?,
+            id: string_literal_utf8(name)?,
             property_start: call.span.start,
             property_end: call.span.end,
             value_start: span.start,

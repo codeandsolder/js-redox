@@ -134,9 +134,11 @@ impl<'e, 'a> ForwardedValue<'e, 'a> {
     ) -> FetchInitMethod {
         match self {
             Self::Primitive { value, span } => match value.as_ref() {
-                StaticPrimitiveValue::String(literal) => {
-                    literal_method_evidence(source, literal, *span)
-                }
+                StaticPrimitiveValue::String(literal) => literal
+                    .as_utf8()
+                    .map_or(FetchInitMethod::Unknown, |literal| {
+                        literal_method_evidence(source, literal, *span)
+                    }),
                 _ => FetchInitMethod::Unknown,
             },
             Self::Expression(expr) => method_value_evidence(source, expr, scoping, constants),
@@ -286,7 +288,7 @@ impl ApiArguments {
                 ForwardedValue::Primitive { value, span } => {
                     self.prefix.push(Rc::new(ArgumentEvidence {
                         string: match value.as_ref() {
-                            StaticPrimitiveValue::String(text) => Some(text.clone()),
+                            StaticPrimitiveValue::String(text) => text.as_utf8().map(str::to_owned),
                             _ => None,
                         },
                         expression: Some(owned_source_text(source, span)),

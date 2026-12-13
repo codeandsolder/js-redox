@@ -1,6 +1,6 @@
 use crate::ast_utils::function_expression;
 use jsvm_safe_core::{
-    StaticPrimitiveValue as Value, eval_static_primitive as eval_static, string_literal_value,
+    StaticPrimitiveValue as Value, eval_static_primitive as eval_static, string_literal_utf8,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -20,7 +20,7 @@ pub struct EmbeddedCodeCandidate {
 }
 
 fn static_string_expression(expression: &Expression<'_>) -> Option<String> {
-    Some(eval_static(expression)?.js_string())
+    eval_static(expression)?.js_utf8()
 }
 
 fn static_join_element(element: &ArrayExpressionElement<'_>) -> Option<String> {
@@ -29,7 +29,7 @@ fn static_join_element(element: &ArrayExpressionElement<'_>) -> Option<String> {
     };
     match eval_static(expression)? {
         Value::Null | Value::Undefined => Some(String::new()),
-        value => Some(value.js_string()),
+        value => value.js_utf8(),
     }
 }
 
@@ -39,7 +39,7 @@ fn static_join_separator(argument: Option<&Argument<'_>>) -> Option<String> {
     };
     match eval_static(argument.as_expression()?)? {
         Value::Undefined => Some(",".to_string()),
-        value => Some(value.js_string()),
+        value => value.js_utf8(),
     }
 }
 
@@ -282,7 +282,7 @@ pub fn detect_packer_eval(call: &CallExpression<'_>) -> Option<EmbeddedCodeCandi
         return None;
     }
 
-    let mut body = string_literal_value(payload)?;
+    let mut body = string_literal_utf8(payload)?;
     for index in (0..count).rev() {
         let token = packer_token(u64::try_from(index).ok()?, radix)?;
         let replacement = keywords

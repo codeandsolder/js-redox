@@ -23,7 +23,7 @@ impl OwnProperty<'_, '_> {
         let StaticPrimitiveValue::String(value) = eval_static_primitive(value)? else {
             return None;
         };
-        Some(value)
+        value.into_utf8().ok()
     }
 }
 
@@ -53,6 +53,7 @@ fn own_property<'e, 'a>(object: &'e ObjectExpression<'a>, wanted: &str) -> OwnPr
 }
 
 fn component_name(name: String) -> Option<String> {
+    let name = name.into_utf8().ok()?;
     (name.len() >= 3
         && name.as_bytes()[0].is_ascii_uppercase()
         && identifier::is_identifier_name(&name))
@@ -262,7 +263,7 @@ fn identity_display_name(call: &CallExpression<'_>, scoping: &Scoping) -> Option
             "__proto__" => return None,
             "displayName" => {
                 name = match eval_static_primitive(&assignment.right) {
-                    Some(StaticPrimitiveValue::String(value)) => Some(value),
+                    Some(StaticPrimitiveValue::String(value)) => value.into_utf8().ok(),
                     _ => None,
                 };
             }
