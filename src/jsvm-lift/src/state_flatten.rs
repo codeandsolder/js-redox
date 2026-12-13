@@ -943,20 +943,25 @@ fn exact_call_parameter_env(
     function: &Function<'_>,
     scoping: &Scoping,
     parameter_bindings: &BTreeMap<usize, i64>,
-    provided_argument_count: usize,
+    provided_argument_count: Option<usize>,
 ) -> Option<HashMap<String, Scalar>> {
     if function.params.rest.is_some() {
         return None;
     }
     let mut env = exact_integer_parameter_env(function, scoping, parameter_bindings)?;
     for (index, parameter) in function.params.items.iter().enumerate() {
-        if index < provided_argument_count || parameter_bindings.contains_key(&index) {
+        if provided_argument_count.is_none_or(|count| index < count)
+            || parameter_bindings.contains_key(&index)
+        {
             continue;
         }
         let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
             // A missing argument can trigger defaults/destructuring semantics.
             return None;
         };
+        if parameter.initializer.is_some() {
+            return None;
+        }
         env.insert(identifier.name.to_string(), Scalar::Undefined);
     }
     Some(env)
@@ -1108,7 +1113,7 @@ fn execute_scalar_prefix_to_while(
 pub struct CallArgumentEvent<'a> {
     pub function: Span,
     pub event: Span,
-    pub provided_argument_count: usize,
+    pub provided_argument_count: Option<usize>,
     pub parameter_bindings: &'a BTreeMap<usize, i64>,
 }
 
@@ -1353,7 +1358,7 @@ pub fn prove_function_protected_if_ladder_event_unreachable_with_call_arguments(
         function_start: u32,
         function_end: u32,
         event: Span,
-        provided_argument_count: usize,
+        provided_argument_count: Option<usize>,
         parameter_bindings: &'b BTreeMap<usize, i64>,
         result: Option<bool>,
     }
