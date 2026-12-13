@@ -1,9 +1,7 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
     cfg_order::CfgOrder,
-    forwarding_semantics::{
-        ProvenLazyRegistryReadCall, structurally_proven_lazy_registry_read_calls,
-    },
+    forwarding_semantics::{ProvenLazyRegistryReadCall, RegistryAnalysis},
     lazy_cell::{
         ProvenSlowLazyCellCapturedHandlerInstall, ProvenSlowLazyCellExactRegistryAssignment,
         ProvenSlowLazyCellUpdateState, SlowLazyCellFactoryShape, SlowLazyCellResolverIndexFacts,
@@ -287,9 +285,9 @@ fn main() -> Result<()> {
     let phase_closures =
         structurally_proven_prototype_method_phase_closures(&parsed.program, scoping, &budget)?;
     let phase_binding_mutation_audits = audit_phases(semantic, &phase_closures, &budget)?;
-    let reads = structurally_proven_lazy_registry_read_calls(&parsed.program, scoping, &budget)?;
-    let installs =
-        proven_origin_registry_handler_installs(&parsed.program, scoping, &flow, &budget)?;
+    let registry = RegistryAnalysis::new(&parsed.program, scoping, &budget);
+    let reads = registry.lazy_read_calls()?;
+    let installs = proven_origin_registry_handler_installs(&registry, &flow, &budget)?;
     let mut seen_accessors = HashSet::new();
     let unique_reads = reads
         .iter()

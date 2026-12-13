@@ -1,8 +1,4 @@
-use super::{
-    ExprKey, merge_strings, structurally_proven_forwarding_installers,
-    structurally_proven_registry_forwarding_calls,
-    structurally_proven_registry_forwarding_value_calls, structurally_proven_registry_read_calls,
-};
+use super::{ExprKey, RegistryAnalysis, merge_strings, structurally_proven_forwarding_installers};
 use crate::test_support::{TestFailure, TestResult, TestValue, source_slice};
 use oxc_allocator::Allocator;
 use oxc_semantic::SemanticBuilder;
@@ -14,55 +10,97 @@ fn test_budget() -> WorkBudget {
     WorkBudget::unlimited("forwarding-test")
 }
 
-struct BindingDiscoveryProof;
-
-impl super::RegistryFunctionProofResolver for BindingDiscoveryProof {
-    type Proof = u32;
-    const CHECKPOINT_PER_FUNCTION: bool = false;
-
-    fn prove(
-        &self,
-        _scoping: &oxc_semantic::Scoping,
-        _symbol: oxc_syntax::symbol::SymbolId,
-        function: &oxc_ast::ast::Function<'_>,
-        _budget: &WorkBudget,
-    ) -> Result<Option<Self::Proof>, work_budget::BudgetExceeded> {
-        Ok(Some(function.span.start))
-    }
-}
-
 #[test]
-fn registry_function_collector_preserves_binding_discovery() -> TestResult {
-    use oxc_ast_visit::Visit as _;
+fn registry_inventory_preserves_function_bindings() -> TestResult {
     let allocator = Allocator::default();
     let source = r"
-            function declared() {}
-            const assigned = function() {};
-            const named = function internal() {};
-            const arrow = () => 1;
-        ";
+        function declared() {}
+        const assigned = function() {};
+        const named = function internal() {};
+        const arrow = () => 1;
+    ";
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
     let semantic = SemanticBuilder::new().build(&parsed.program);
     assert!(semantic.diagnostics.is_empty());
     let scoping = semantic.semantic.scoping();
-    let mut collector =
-        super::RegistryFunctionCollector::new(scoping, &test_budget(), BindingDiscoveryProof);
-    collector.visit_program(&parsed.program);
-    collector
-        .poller
-        .finish()
-        .test_value("registry collector traversal budget")?;
-    assert!(collector.budget_error.is_none());
-    let bindings = collector
-        .proofs
-        .keys()
-        .map(|symbol| scoping.symbol_name(*symbol))
+    let budget = test_budget();
+    let registry = RegistryAnalysis::new(&parsed.program, scoping, &budget);
+    let bindings = registry
+        .inventory()
+        .test_value("registry discovery")?
+        .bindings
+        .iter()
+        .map(|(symbol, _)| scoping.symbol_name(*symbol))
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(
         bindings,
         std::collections::HashSet::from(["declared", "assigned", "named", "internal"])
     );
+    Ok(())
+}
+
+#[test]
+fn reused_registry_analysis_resolves_delegates_and_ignores_redefined_bindings() -> TestResult {
+    let allocator = Allocator::default();
+    let source = r"
+        function write(s, k, v) { s.T[k] = v; }
+        function wrap(v, s, k) { write(s, k, v); }
+        function read(s, k) { return s.T[k]; }
+        function redefined(s, k, v) { s.T[k] = v; }
+        function redefined(s, k, v) { return v; }
+        const target = {T: {}};
+        wrap(function handler(){}, target, 7);
+        wrap(123, target, 8);
+        read(target, 7);
+        redefined(target, 9, function nope(){});
+        write(...prefix, target, 10, function shifted(){});
+        write(target, 11, function trailing(){}, ...suffix);
+    ";
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    let budget = test_budget();
+    let registry = RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &budget);
+    let handlers = registry.forwarding_calls().test_value("handler proofs")?;
+    let values = registry
+        .forwarding_value_calls()
+        .test_value("value proofs")?;
+    let reads = registry.read_calls().test_value("read proofs")?;
+    let handler_sites = handlers
+        .iter()
+        .map(|proof| source_slice(source, proof.call_start, proof.call_end, "handler call"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        handler_sites,
+        [
+            "wrap(function handler(){}, target, 7)",
+            "write(target, 11, function trailing(){}, ...suffix)",
+        ]
+    );
+    let value_sites = values
+        .iter()
+        .map(|proof| source_slice(source, proof.call_start, proof.call_end, "value call"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        value_sites,
+        [
+            "write(s, k, v)",
+            "wrap(function handler(){}, target, 7)",
+            "wrap(123, target, 8)",
+            "write(target, 11, function trailing(){}, ...suffix)",
+        ]
+    );
+    assert_eq!(reads.len(), 1);
+    assert!(handlers.iter().all(|proof| proof.registry_path == ["T"]));
+    assert_eq!(
+        registry
+            .forwarding_calls()
+            .test_value("repeated handler proof")?,
+        handlers
+    );
+    budget.cancel();
+    assert!(registry.read_calls().is_err());
     Ok(())
 }
 
@@ -116,11 +154,12 @@ fn registry_calls(source: &str) -> Result<Vec<super::ProvenRegistryForwardingCal
         .with_check_syntax_error(true)
         .build(&parsed.program);
     assert!(semantic_ret.diagnostics.is_empty());
-    structurally_proven_registry_forwarding_calls(
+    RegistryAnalysis::new(
         &parsed.program,
         semantic_ret.semantic.scoping(),
         &test_budget(),
     )
+    .forwarding_calls()
     .test_value("registry forwarding proof")
 }
 
@@ -139,12 +178,10 @@ fn proves_non_function_registry_value_forwarding() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
     let semantic = SemanticBuilder::new().build(&parsed.program);
-    let proven = structurally_proven_registry_forwarding_value_calls(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    )
-    .test_value("registry value forwarding proof")?;
+    let proven =
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget())
+            .forwarding_value_calls()
+            .test_value("registry value forwarding proof")?;
     assert_eq!(proven.len(), 2);
     let root = proven
         .iter()
@@ -161,13 +198,10 @@ fn proves_non_function_registry_value_forwarding() -> TestResult {
     assert_eq!(root.registry_path, vec!["handlers"]);
     assert!(root.registry_key_confined);
     assert_eq!(
-        structurally_proven_registry_forwarding_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("registry function forwarding proof")?
-        .len(),
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget(),)
+            .forwarding_calls()
+            .test_value("registry function forwarding proof")?
+            .len(),
         0
     );
 
@@ -415,11 +449,12 @@ fn registry_reads(source: &str) -> Result<Vec<super::ProvenRegistryReadCall>, Te
         .with_check_syntax_error(true)
         .build(&parsed.program);
     assert!(semantic_ret.diagnostics.is_empty());
-    structurally_proven_registry_read_calls(
+    RegistryAnalysis::new(
         &parsed.program,
         semantic_ret.semantic.scoping(),
         &test_budget(),
     )
+    .read_calls()
     .test_value("registry read proof")
 }
 
@@ -456,12 +491,10 @@ fn proves_lazy_registry_accessor_shape() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
     let semantic = SemanticBuilder::new().build(&parsed.program);
-    let proven = super::structurally_proven_lazy_registry_read_calls(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    )
-    .test_value("lazy registry proof")?;
+    let proven =
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget())
+            .lazy_read_calls()
+            .test_value("lazy registry proof")?;
     assert_eq!(proven.len(), 1);
     assert_eq!(proven[0].read.registry_path, vec!["handlers"]);
     assert_eq!(proven[0].probe_property, "value");
@@ -501,12 +534,10 @@ fn proves_switch_negated_truthiness_lazy_accessor() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
     let semantic = SemanticBuilder::new().build(&parsed.program);
-    let proven = super::structurally_proven_lazy_registry_read_calls(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    )
-    .test_value("switch lazy registry proof")?;
+    let proven =
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget())
+            .lazy_read_calls()
+            .test_value("switch lazy registry proof")?;
     assert_eq!(proven.len(), 1);
     assert_eq!(proven[0].read.registry_path, ["handlers"]);
     assert_eq!(proven[0].probe_property, "value");
@@ -542,12 +573,10 @@ fn switch_fast_probe_requires_boolean_coercion_and_matching_case() -> TestResult
         let parsed = parse_program(&allocator, &source, SourceType::cjs());
         assert!(parsed.is_clean(), "source: {source}");
         let semantic = SemanticBuilder::new().build(&parsed.program);
-        let proven = super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("negative switch lazy registry proof")?;
+        let proven =
+            RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget())
+                .lazy_read_calls()
+                .test_value("negative switch lazy registry proof")?;
         assert!(proven.is_empty(), "source: {source}");
     }
     Ok(())
@@ -570,12 +599,10 @@ fn proves_double_negated_switch_truthiness() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
     let semantic = SemanticBuilder::new().build(&parsed.program);
-    let proven = super::structurally_proven_lazy_registry_read_calls(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    )
-    .test_value("double-not switch lazy registry proof")?;
+    let proven =
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget())
+            .lazy_read_calls()
+            .test_value("double-not switch lazy registry proof")?;
     assert_eq!(proven.len(), 1);
     assert_eq!(proven[0].probe_property, "ready");
     assert_eq!(proven[0].update_property, "update");
@@ -597,13 +624,10 @@ fn lazy_registry_accessor_rejects_selector_with_extra_symbol() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     let semantic = SemanticBuilder::new().build(&parsed.program);
     assert_eq!(
-        super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("lazy registry proof")?
-        .len(),
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget(),)
+            .lazy_read_calls()
+            .test_value("lazy registry proof")?
+            .len(),
         0
     );
 
@@ -625,13 +649,10 @@ fn lazy_registry_accessor_rejects_multiple_slow_projections() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     let semantic = SemanticBuilder::new().build(&parsed.program);
     assert_eq!(
-        super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("lazy registry proof")?
-        .len(),
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget(),)
+            .lazy_read_calls()
+            .test_value("lazy registry proof")?
+            .len(),
         0
     );
 
@@ -653,13 +674,10 @@ fn lazy_registry_accessor_rejects_dynamic_scope() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     let semantic = SemanticBuilder::new().build(&parsed.program);
     assert_eq!(
-        super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("lazy registry proof")?
-        .len(),
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget(),)
+            .lazy_read_calls()
+            .test_value("lazy registry proof")?
+            .len(),
         0
     );
 
@@ -680,13 +698,10 @@ fn lazy_registry_accessor_rejects_mismatched_update_method() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     let semantic = SemanticBuilder::new().build(&parsed.program);
     assert_eq!(
-        super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("lazy registry proof")?
-        .len(),
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget(),)
+            .lazy_read_calls()
+            .test_value("lazy registry proof")?
+            .len(),
         0
     );
 
@@ -708,13 +723,10 @@ fn lazy_registry_accessor_rejects_cell_reassignment() -> TestResult {
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     let semantic = SemanticBuilder::new().build(&parsed.program);
     assert_eq!(
-        super::structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        )
-        .test_value("lazy registry proof")?
-        .len(),
+        RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &test_budget(),)
+            .lazy_read_calls()
+            .test_value("lazy registry proof")?
+            .len(),
         0
     );
 
@@ -1050,11 +1062,11 @@ fn registry_forwarding_propagates_work_budget_exhaustion() {
     assert!(semantic.diagnostics.is_empty());
     let budget = WorkBudget::new("forwarding-fuel", BudgetLimits::work(0));
     assert!(matches!(
-        structurally_proven_registry_forwarding_calls(
+        RegistryAnalysis::new(
             &parsed.program,
             semantic.semantic.scoping(),
             &budget,
-        ),
+        ).forwarding_calls(),
         Err(ref error)
             if error.kind() == BudgetExceededKind::Work
                 && error.scope() == "forwarding-fuel"
