@@ -1,8 +1,5 @@
 use anyhow::{Context, Result};
-use jsvm_lift::forwarding_semantics::{
-    structurally_proven_lazy_registry_read_calls,
-    structurally_proven_registry_forwarding_value_calls,
-};
+use jsvm_lift::forwarding_semantics::RegistryAnalysis;
 use oxc_allocator::Allocator;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
@@ -36,46 +33,41 @@ fn main() -> Result<()> {
         .build(&parsed.program);
     anyhow::ensure!(semantic.diagnostics.is_empty(), "semantic diagnostics");
 
-    let reads = structurally_proven_lazy_registry_read_calls(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &budget,
-    )?
-    .into_iter()
-    .map(|proof| {
-        json!({
-            "call": [proof.read.call_start, proof.read.call_end],
-            "call_source": snippet(&source, proof.read.call_start, proof.read.call_end),
-            "registry_path": proof.read.registry_path,
-            "accessor_function": [proof.accessor_function_start, proof.accessor_function_end],
-            "cell_assignment": [proof.cell_assignment_start, proof.cell_assignment_end],
-            "probe_property": proof.probe_property,
-            "update_property": proof.update_property,
-            "projection_property": proof.projection_property,
-            "selector": [proof.selector_start, proof.selector_end],
-            "selector_source": snippet(&source, proof.selector_start, proof.selector_end),
+    let registry = RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &budget);
+    let reads = registry
+        .lazy_read_calls()?
+        .into_iter()
+        .map(|proof| {
+            json!({
+                "call": [proof.read.call_start, proof.read.call_end],
+                "call_source": snippet(&source, proof.read.call_start, proof.read.call_end),
+                "registry_path": proof.read.registry_path,
+                "accessor_function": [proof.accessor_function_start, proof.accessor_function_end],
+                "cell_assignment": [proof.cell_assignment_start, proof.cell_assignment_end],
+                "probe_property": proof.probe_property,
+                "update_property": proof.update_property,
+                "projection_property": proof.projection_property,
+                "selector": [proof.selector_start, proof.selector_end],
+                "selector_source": snippet(&source, proof.selector_start, proof.selector_end),
+            })
         })
-    })
-    .collect::<Vec<_>>();
-    let forwarding_values = structurally_proven_registry_forwarding_value_calls(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &budget,
-    )?
-    .into_iter()
-    .map(|proof| {
-        json!({
-            "call": [proof.call_start, proof.call_end],
-            "call_source": snippet(&source, proof.call_start, proof.call_end),
-            "registry_path": proof.registry_path,
-            "registry_key_confined": proof.registry_key_confined,
-            "receiver": [proof.receiver_start, proof.receiver_end],
-            "key": [proof.key_start, proof.key_end],
-            "value": [proof.value_start, proof.value_end],
-            "value_source": snippet(&source, proof.value_start, proof.value_end),
+        .collect::<Vec<_>>();
+    let forwarding_values = registry
+        .forwarding_value_calls()?
+        .into_iter()
+        .map(|proof| {
+            json!({
+                "call": [proof.call_start, proof.call_end],
+                "call_source": snippet(&source, proof.call_start, proof.call_end),
+                "registry_path": proof.registry_path,
+                "registry_key_confined": proof.registry_key_confined,
+                "receiver": [proof.receiver_start, proof.receiver_end],
+                "key": [proof.key_start, proof.key_end],
+                "value": [proof.value_start, proof.value_end],
+                "value_source": snippet(&source, proof.value_start, proof.value_end),
+            })
         })
-    })
-    .collect::<Vec<_>>();
+        .collect::<Vec<_>>();
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use jsvm_lift::{
     cfg_order::CfgOrder,
-    forwarding_semantics::structurally_proven_lazy_registry_read_calls,
+    forwarding_semantics::RegistryAnalysis,
     function_surface::{FunctionSourceSurface, analyze_function_source_surfaces},
     lazy_cell::{
         SlowLazyCellFactoryShape, proven_slow_lazy_cell_captured_handler_install,
@@ -515,9 +515,9 @@ fn main() -> Result<()> {
     let shapes = structurally_proven_slow_lazy_cell_factory_shapes(&parsed.program, scoping);
     let mut phase_mutation_audits =
         audit_phase_mutations(&parsed.program, semantic, &shapes, &budget)?;
-    let reads = structurally_proven_lazy_registry_read_calls(&parsed.program, scoping, &budget)?;
-    let installs =
-        proven_origin_registry_handler_installs(&parsed.program, scoping, &flow, &budget)?;
+    let registry = RegistryAnalysis::new(&parsed.program, scoping, &budget);
+    let reads = registry.lazy_read_calls()?;
+    let installs = proven_origin_registry_handler_installs(&registry, &flow, &budget)?;
     eprintln!(
         "shapes={} direct_calls={} lazy_reads={} installs={}",
         shapes.len(),

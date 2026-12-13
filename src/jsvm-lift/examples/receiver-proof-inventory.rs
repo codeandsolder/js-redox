@@ -1,10 +1,7 @@
 use anyhow::{Context, Result};
 use jsvm_lift::cfg_order::CfgOrder;
 use jsvm_lift::{
-    forwarding_semantics::{
-        structurally_proven_lazy_registry_read_calls,
-        structurally_proven_registry_forwarding_calls, structurally_proven_registry_read_calls,
-    },
+    forwarding_semantics::RegistryAnalysis,
     lexical_mutation::audit_lexical_binding_mutation,
     receiver_identity::{
         PrototypeMethodCallCandidate, ProvenOriginFlow, ProvenPrototypeMethodCallTarget,
@@ -316,40 +313,20 @@ impl Inventory<'_, '_> {
             runtime.direct_calls.len(),
             runtime.member_reads.len()
         );
-        let structural_installs = structurally_proven_registry_forwarding_calls(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
-        let structural_reads = structurally_proven_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
+        let registry = RegistryAnalysis::new(self.program, self.semantic.scoping(), self.budget);
+        let structural_installs = registry.forwarding_calls()?;
+        let structural_reads = registry.read_calls()?;
         let accessor_result_calls =
             jsvm_lift::registry_call_value::analyze(self.semantic, &structural_reads, self.budget)?;
-        let lazy_reads = structurally_proven_lazy_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
+        let lazy_reads = registry.lazy_read_calls()?;
         let lazy_result_calls = jsvm_lift::registry_call_value::join_lazy_accessor_results(
             &accessor_result_calls,
             &lazy_reads,
             self.budget,
         )?;
-        let origin_installs = proven_origin_registry_handler_installs(
-            self.program,
-            self.semantic.scoping(),
-            &runtime,
-            self.budget,
-        )?;
-        let origin_reads = proven_origin_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
-            &runtime,
-            self.budget,
-        )?;
+        let origin_installs =
+            proven_origin_registry_handler_installs(&registry, &runtime, self.budget)?;
+        let origin_reads = proven_origin_registry_read_calls(&registry, &runtime, self.budget)?;
         let exact_origin_lazy_results =
             jsvm_lift::registry_call_value::join_exact_origin_lazy_accessor_results(
                 &lazy_result_calls,
@@ -618,8 +595,7 @@ impl Inventory<'_, '_> {
         target_origin: (u32, u32, u32, u32),
     ) -> Result<Vec<jsvm_lift::registry_identity::ProvenOriginRegistryHandlerInstall>> {
         Ok(proven_origin_registry_handler_installs(
-            self.program,
-            self.semantic.scoping(),
+            &RegistryAnalysis::new(self.program, self.semantic.scoping(), self.budget),
             flow,
             self.budget,
         )?
@@ -698,8 +674,7 @@ impl Inventory<'_, '_> {
         let (prototype_strings_at_allocation, prototype_string_direct_calls) =
             self.prototype_strings(target_origin)?;
         let reads = proven_origin_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
+            &RegistryAnalysis::new(self.program, self.semantic.scoping(), self.budget),
             &seeded,
             self.budget,
         )?

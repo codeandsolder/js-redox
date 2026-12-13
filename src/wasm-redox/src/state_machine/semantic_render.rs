@@ -401,10 +401,11 @@ fn discover_runtime_roots(
                         visiting,
                     ),
                     _ => {
-                        let ordered = flow.conditional_phi_inputs(value).map_or_else(
-                            || incoming_values,
-                            |(condition, if_true, if_false)| vec![condition, if_true, if_false],
-                        );
+                        let ordered = flow
+                            .conditional_phi_inputs(value)
+                            .map_or(incoming_values, |(condition, if_true, if_false)| {
+                                vec![condition, if_true, if_false]
+                            });
                         let mut roots = BTreeSet::new();
                         for incoming in ordered {
                             roots.extend(discover_runtime_roots(

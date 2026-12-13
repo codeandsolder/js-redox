@@ -13,7 +13,7 @@ use crate::test_support::{
     TestFailure, TestResult, TestValue, source_offset, source_rfind, source_slice, source_span,
 };
 use crate::{
-    forwarding_semantics::structurally_proven_lazy_registry_read_calls,
+    forwarding_semantics::RegistryAnalysis,
     receiver_identity::structurally_proven_origin_flow,
     registry_identity::{
         proven_origin_registry_handler_installs, proven_origin_registry_value_installs,
@@ -350,8 +350,7 @@ fn proves_state_fields_along_concrete_forwarding_chain() -> TestResult {
             "base"
         );
         let values = proven_origin_registry_value_installs(
-            program,
-            semantic.scoping(),
+            &RegistryAnalysis::new(program, semantic.scoping(), &test_budget()),
             flow,
             &test_budget(),
         )
@@ -621,12 +620,15 @@ fn capture_exact_handler(
     ),
     TestFailure,
 > {
-    let install =
-        proven_origin_registry_handler_installs(program, semantic.scoping(), flow, &test_budget())
-            .test_value("proven_origin_registry_handler_installs")?
-            .into_iter()
-            .find(|install| install.exact_key == exact.exact_key_value)
-            .test_value("logical handler install")?;
+    let install = proven_origin_registry_handler_installs(
+        &RegistryAnalysis::new(program, semantic.scoping(), &test_budget()),
+        flow,
+        &test_budget(),
+    )
+    .test_value("proven_origin_registry_handler_installs")?
+    .into_iter()
+    .find(|install| install.exact_key == exact.exact_key_value)
+    .test_value("logical handler install")?;
     let captured = proven_slow_lazy_cell_captured_handler_install(
         source,
         program,
@@ -649,8 +651,12 @@ fn assert_generic_handler_capture(
     captured: &super::ProvenSlowLazyCellCapturedHandlerInstall,
 ) -> TestResult {
     let scoping = semantic.scoping();
-    let values = proven_origin_registry_value_installs(program, scoping, flow, &test_budget())
-        .test_value("proven_origin_registry_value_installs")?;
+    let values = proven_origin_registry_value_installs(
+        &RegistryAnalysis::new(program, scoping, &test_budget()),
+        flow,
+        &test_budget(),
+    )
+    .test_value("proven_origin_registry_value_installs")?;
     let value = values
         .iter()
         .find(|value| {
@@ -697,7 +703,8 @@ fn proves_object_create_carrier_getter_delegation() -> TestResult {
         )
         .test_value("path state fields budget")?
         .test_value("path state fields")?;
-        let reads = structurally_proven_lazy_registry_read_calls(program, scoping, &test_budget())
+        let reads = RegistryAnalysis::new(program, scoping, &test_budget())
+            .lazy_read_calls()
             .test_value("lazy registry proof")?;
         let accessor = reads.first().test_value("lazy accessor")?;
         let carrier = proven_slow_lazy_cell_prototype_carrier(

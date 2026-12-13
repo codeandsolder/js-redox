@@ -1027,16 +1027,53 @@ fn destination_loads_dominated_by_set(
     loads
 }
 
-fn candidate_for_set_call(
-    alignment: &mut AlignmentAnalysis<'_, '_, '_, '_>,
+fn cleanup_recipe_for_candidate(
     flows: &ModuleFlows<'_, '_, '_>,
     flow: &ValueFlow<'_>,
-    names: &SemanticCallNames,
-    cfg: &CFGInfo,
-    imported: &BTreeSet<Func>,
+    copy: CopySite,
+    context: FreshCleanupContext,
+    destination_loads: &[StructuralInputCopyLoadReport],
+) -> Result<Option<FreshCleanupDisjointnessRecipeReport>, BudgetExceeded> {
+    let Some((provider, argument)) = context.slot_provider.zip(context.provider_argument) else {
+        return Ok(None);
+    };
+    let (Some(provider_flow), Some(argument_flow)) = (
+        flows.get(Func::new(provider))?,
+        flows.get(Func::new(argument))?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(fresh_cleanup_disjointness_recipe(
+        flows.module,
+        (&provider_flow, &argument_flow),
+        flow,
+        copy,
+        context,
+        destination_loads,
+    ))
+}
+
+struct CopyCandidateContext<'s, 'f, 'a, 'b> {
+    flows: &'s ModuleFlows<'f, 'a, 'b>,
+    flow: &'s ValueFlow<'f>,
+    names: &'s SemanticCallNames,
+    cfg: &'s CFGInfo,
+    imported: &'s BTreeSet<Func>,
+}
+
+fn candidate_for_set_call(
+    alignment: &mut AlignmentAnalysis<'_, '_, '_, '_>,
+    context: &CopyCandidateContext<'_, '_, '_, '_>,
     location: (Block, usize),
     instruction: Value,
 ) -> Option<Result<ExternrefBulkCopyCandidateReport, BudgetExceeded>> {
+    let CopyCandidateContext {
+        flows,
+        flow,
+        names,
+        cfg,
+        imported,
+    } = *context;
     let body = flow.body;
     let module = flows.module;
     let (block, position) = location;
@@ -1077,33 +1114,19 @@ fn candidate_for_set_call(
     };
     let destination_loads = destination_loads_dominated_by_set(module, names, flow, cfg, copy);
     Some((|| {
-        let fresh_cleanup_disjointness_recipe = match slot_provider.zip(provider_argument) {
-            Some((provider, argument)) => {
-                match (
-                    flows.get(Func::new(provider))?,
-                    flows.get(Func::new(argument))?,
-                ) {
-                    (Some(provider_flow), Some(argument_flow)) => {
-                        fresh_cleanup_disjointness_recipe(
-                            module,
-                            (&provider_flow, &argument_flow),
-                            flow,
-                            copy,
-                            FreshCleanupContext {
-                                receiver_store,
-                                receiver_slot,
-                                constructor_input_slot,
-                                slot_provider,
-                                provider_argument,
-                            },
-                            &destination_loads,
-                        )
-                    }
-                    _ => None,
-                }
-            }
-            None => None,
-        };
+        let fresh_cleanup_disjointness_recipe = cleanup_recipe_for_candidate(
+            flows,
+            flow,
+            copy,
+            FreshCleanupContext {
+                receiver_store,
+                receiver_slot,
+                constructor_input_slot,
+                slot_provider,
+                provider_argument,
+            },
+            &destination_loads,
+        )?;
         let bits = alignment.guaranteed_bits(destination_base)?;
         Ok(ExternrefBulkCopyCandidateReport {
             block: block.index(),
@@ -1159,20 +1182,19 @@ pub(super) fn externref_bulk_copy_candidates(
         .collect::<BTreeSet<_>>();
 
     let mut alignment = AlignmentAnalysis::new(flows, function);
+    let context = CopyCandidateContext {
+        flows,
+        flow,
+        names,
+        cfg: &cfg,
+        imported: &imported,
+    };
     let mut reports = Vec::new();
     for (block, block_definition) in body.blocks.entries() {
         for (position, instruction) in block_definition.insts.iter().enumerate() {
-            if let Some(report) = candidate_for_set_call(
-                &mut alignment,
-                flows,
-                flow,
-                names,
-                &cfg,
-                &imported,
-                (block, position),
-                *instruction,
-            )
-            .transpose()?
+            if let Some(report) =
+                candidate_for_set_call(&mut alignment, &context, (block, position), *instruction)
+                    .transpose()?
             {
                 reports.push(report);
             }

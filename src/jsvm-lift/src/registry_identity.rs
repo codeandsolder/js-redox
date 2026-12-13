@@ -1,15 +1,13 @@
 use crate::{
     forwarding_semantics::{
         ProvenRegistryForwardingCall, ProvenRegistryForwardingValueCall, ProvenRegistryReadCall,
-        structurally_proven_registry_forwarding_calls,
-        structurally_proven_registry_forwarding_value_calls,
-        structurally_proven_registry_read_calls,
+        RegistryAnalysis,
     },
-    receiver_identity::{ProvenOriginContext, ProvenOriginFlow},
+    receiver_identity::{ProvenOriginContext, ProvenOriginDirectCall, ProvenOriginFlow},
 };
-use oxc_ast::ast::Program;
-use oxc_semantic::Scoping;
-use work_budget::{BudgetExceeded, WorkBudget};
+use oxc_span::Span;
+use std::collections::HashMap;
+use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProvenRegistryObjectOrigin {
@@ -73,36 +71,48 @@ impl From<&ProvenOriginRegistryHandlerInstall> for ProvenOriginRegistryValueInst
     }
 }
 
-fn joined_origin_and_key(
-    flow: &ProvenOriginFlow,
-    call_start: u32,
-    call_end: u32,
-    receiver_start: u32,
-    receiver_end: u32,
-    key_start: u32,
-    key_end: u32,
-) -> Option<(ProvenRegistryObjectOrigin, Option<i64>)> {
-    let mut calls = flow
-        .direct_calls
-        .iter()
-        .filter(|call| call.call_start == call_start && call.call_end == call_end);
-    let call = calls.next()?;
-    if calls.next().is_some() {
-        return None;
+/// Exact call-site identity index over one receiver-origin flow. Multiple
+/// origins at the same source span are ambiguous, not interchangeable.
+pub(crate) struct RegistryOriginIndex<'a> {
+    calls: HashMap<Span, Option<&'a ProvenOriginDirectCall>>,
+}
+
+impl<'a> RegistryOriginIndex<'a> {
+    pub fn new(flow: &'a ProvenOriginFlow, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        let mut calls = HashMap::with_capacity(flow.direct_calls.len());
+        let mut poller = BudgetPoller::new(budget, 256);
+        for call in &flow.direct_calls {
+            if !poller.poll(1) {
+                break;
+            }
+            calls
+                .entry(Span::new(call.call_start, call.call_end))
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(call));
+        }
+        poller.finish()?;
+        Ok(Self { calls })
     }
 
-    let receiver_index =
-        call.argument_containing(oxc_span::Span::new(receiver_start, receiver_end))?;
-    if !call.callee.parameter_indices.contains(&receiver_index) {
-        return None;
+    fn joined_origin_and_key(
+        &self,
+        call_span: Span,
+        receiver: Span,
+        key: Span,
+    ) -> Option<(ProvenRegistryObjectOrigin, Option<i64>)> {
+        let call = self.calls.get(&call_span).copied().flatten()?;
+        let receiver_index = call.argument_containing(receiver)?;
+        if !call.callee.parameter_indices.contains(&receiver_index) {
+            return None;
+        }
+        let key_index = call.argument_containing(key)?;
+        let exact_key = call
+            .exact_integer_arguments
+            .get(key_index)
+            .copied()
+            .flatten();
+        Some((ProvenRegistryObjectOrigin::from(&call.callee), exact_key))
     }
-    let key_index = call.argument_containing(oxc_span::Span::new(key_start, key_end))?;
-    let exact_key = call
-        .exact_integer_arguments
-        .get(key_index)
-        .copied()
-        .flatten();
-    Some((ProvenRegistryObjectOrigin::from(&call.callee), exact_key))
 }
 
 /// Join registry reads with independently proven receiver origins.
@@ -111,33 +121,43 @@ fn joined_origin_and_key(
 ///
 /// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
 pub fn proven_origin_registry_read_calls(
-    program: &Program<'_>,
-    scoping: &Scoping,
+    registry: &RegistryAnalysis<'_, '_>,
     flow: &ProvenOriginFlow,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOriginRegistryReadCall>, BudgetExceeded> {
-    let mut proven = structurally_proven_registry_read_calls(program, scoping, budget)?
-        .into_iter()
-        .filter_map(|read| {
-            let (origin, exact_key) = joined_origin_and_key(
-                flow,
-                read.call_start,
-                read.call_end,
-                read.receiver_start,
-                read.receiver_end,
-                read.key_start,
-                read.key_end,
-            )?;
-            Some(ProvenOriginRegistryReadCall {
-                read,
+    RegistryOriginIndex::new(flow, budget)?.join_read_calls(&registry.read_calls()?, budget)
+}
+
+impl RegistryOriginIndex<'_> {
+    pub fn join_read_calls(
+        &self,
+        calls: &[ProvenRegistryReadCall],
+        budget: &WorkBudget,
+    ) -> Result<Vec<ProvenOriginRegistryReadCall>, BudgetExceeded> {
+        let mut proven = Vec::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        for read in calls {
+            if !poller.poll(1) {
+                break;
+            }
+            let Some((origin, exact_key)) = self.joined_origin_and_key(
+                Span::new(read.call_start, read.call_end),
+                Span::new(read.receiver_start, read.receiver_end),
+                Span::new(read.key_start, read.key_end),
+            ) else {
+                continue;
+            };
+            proven.push(ProvenOriginRegistryReadCall {
+                read: read.clone(),
                 origin,
                 exact_key,
-            })
-        })
-        .collect::<Vec<_>>();
-    proven.sort_by_key(|proof| (proof.read.call_start, proof.read.call_end, proof.exact_key));
-    proven.dedup();
-    Ok(proven)
+            });
+        }
+        poller.finish()?;
+        proven.sort_by_key(|proof| (proof.read.call_start, proof.read.call_end, proof.exact_key));
+        proven.dedup();
+        Ok(proven)
+    }
 }
 
 /// Join registry value installs with proven receiver origins.
@@ -146,40 +166,54 @@ pub fn proven_origin_registry_read_calls(
 ///
 /// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
 pub fn proven_origin_registry_value_installs(
-    program: &Program<'_>,
-    scoping: &Scoping,
+    registry: &RegistryAnalysis<'_, '_>,
     flow: &ProvenOriginFlow,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOriginRegistryValueInstall>, BudgetExceeded> {
-    let mut proven = structurally_proven_registry_forwarding_value_calls(program, scoping, budget)?
-        .into_iter()
-        .filter_map(|install| {
-            let (origin, exact_key) = joined_origin_and_key(
-                flow,
-                install.call_start,
-                install.call_end,
-                install.receiver_start,
-                install.receiver_end,
-                install.key_start,
-                install.key_end,
-            )?;
-            Some(ProvenOriginRegistryValueInstall {
-                install,
+    RegistryOriginIndex::new(flow, budget)?
+        .join_forwarding_value_calls(&registry.forwarding_value_calls()?, budget)
+}
+
+impl RegistryOriginIndex<'_> {
+    pub fn join_forwarding_value_calls(
+        &self,
+        calls: &[ProvenRegistryForwardingValueCall],
+        budget: &WorkBudget,
+    ) -> Result<Vec<ProvenOriginRegistryValueInstall>, BudgetExceeded> {
+        let mut proven = Vec::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        for install in calls {
+            if !poller.poll(1) {
+                break;
+            }
+            let Some((origin, exact_key)) = self.joined_origin_and_key(
+                Span::new(install.call_start, install.call_end),
+                Span::new(install.receiver_start, install.receiver_end),
+                Span::new(install.key_start, install.key_end),
+            ) else {
+                continue;
+            };
+            let Some(exact_key) = exact_key else {
+                continue;
+            };
+            proven.push(ProvenOriginRegistryValueInstall {
+                install: install.clone(),
                 origin,
-                exact_key: exact_key?,
-            })
-        })
-        .collect::<Vec<_>>();
-    proven.sort_by_key(|proof| {
-        (
-            proof.install.call_start,
-            proof.install.call_end,
-            proof.exact_key,
-            proof.install.value_start,
-        )
-    });
-    proven.dedup();
-    Ok(proven)
+                exact_key,
+            });
+        }
+        poller.finish()?;
+        proven.sort_by_key(|proof| {
+            (
+                proof.install.call_start,
+                proof.install.call_end,
+                proof.exact_key,
+                proof.install.value_start,
+            )
+        });
+        proven.dedup();
+        Ok(proven)
+    }
 }
 
 /// Find registry handler installs with proven receiver origins.
@@ -188,47 +222,61 @@ pub fn proven_origin_registry_value_installs(
 ///
 /// Returns `BudgetExceeded` if the supplied analysis budget is exhausted.
 pub fn proven_origin_registry_handler_installs(
-    program: &Program<'_>,
-    scoping: &Scoping,
+    registry: &RegistryAnalysis<'_, '_>,
     flow: &ProvenOriginFlow,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOriginRegistryHandlerInstall>, BudgetExceeded> {
-    let mut proven = structurally_proven_registry_forwarding_calls(program, scoping, budget)?
-        .into_iter()
-        .filter_map(|install| {
-            let (origin, exact_key) = joined_origin_and_key(
-                flow,
-                install.call_start,
-                install.call_end,
-                install.receiver_start,
-                install.receiver_end,
-                install.key_start,
-                install.key_end,
-            )?;
-            Some(ProvenOriginRegistryHandlerInstall {
-                install,
+    RegistryOriginIndex::new(flow, budget)?
+        .join_forwarding_calls(&registry.forwarding_calls()?, budget)
+}
+
+impl RegistryOriginIndex<'_> {
+    pub fn join_forwarding_calls(
+        &self,
+        calls: &[ProvenRegistryForwardingCall],
+        budget: &WorkBudget,
+    ) -> Result<Vec<ProvenOriginRegistryHandlerInstall>, BudgetExceeded> {
+        let mut proven = Vec::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        for install in calls {
+            if !poller.poll(1) {
+                break;
+            }
+            let Some((origin, exact_key)) = self.joined_origin_and_key(
+                Span::new(install.call_start, install.call_end),
+                Span::new(install.receiver_start, install.receiver_end),
+                Span::new(install.key_start, install.key_end),
+            ) else {
+                continue;
+            };
+            let Some(exact_key) = exact_key else {
+                continue;
+            };
+            proven.push(ProvenOriginRegistryHandlerInstall {
+                install: install.clone(),
                 origin,
-                exact_key: exact_key?,
-            })
-        })
-        .collect::<Vec<_>>();
-    proven.sort_by_key(|proof| {
-        (
-            proof.install.call_start,
-            proof.install.call_end,
-            proof.exact_key,
-            proof.install.handler_start,
-        )
-    });
-    proven.dedup();
-    Ok(proven)
+                exact_key,
+            });
+        }
+        poller.finish()?;
+        proven.sort_by_key(|proof| {
+            (
+                proof.install.call_start,
+                proof.install.call_end,
+                proof.exact_key,
+                proof.install.handler_start,
+            )
+        });
+        proven.dedup();
+        Ok(proven)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
-        proven_origin_registry_value_installs,
+        RegistryAnalysis, proven_origin_registry_handler_installs,
+        proven_origin_registry_read_calls, proven_origin_registry_value_installs,
     };
     use crate::{
         receiver_identity::structurally_proven_origin_flow,
@@ -265,15 +313,17 @@ mod tests {
         let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
             .test_value("origin flow")?;
         let installs = proven_origin_registry_handler_installs(
-            &parsed.program,
-            scoping,
+            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
             &flow,
             &test_budget(),
         )
         .test_value("proven_origin_registry_handler_installs")?;
-        let reads =
-            proven_origin_registry_read_calls(&parsed.program, scoping, &flow, &test_budget())
-                .test_value("proven_origin_registry_read_calls")?;
+        let reads = proven_origin_registry_read_calls(
+            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
+            &flow,
+            &test_budget(),
+        )
+        .test_value("proven_origin_registry_read_calls")?;
         assert_eq!(installs.len(), 1);
         assert_eq!(reads.len(), 1);
         assert_eq!(installs[0].exact_key, 7);
@@ -304,12 +354,14 @@ mod tests {
         let scoping = semantic.semantic.scoping();
         let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
             .test_value("origin flow")?;
-        let values =
-            proven_origin_registry_value_installs(&parsed.program, scoping, &flow, &test_budget())
-                .test_value("proven_origin_registry_value_installs")?;
+        let values = proven_origin_registry_value_installs(
+            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
+            &flow,
+            &test_budget(),
+        )
+        .test_value("proven_origin_registry_value_installs")?;
         let handlers = proven_origin_registry_handler_installs(
-            &parsed.program,
-            scoping,
+            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
             &flow,
             &test_budget(),
         )
@@ -349,9 +401,12 @@ mod tests {
         let scoping = semantic.semantic.scoping();
         let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
             .test_value("origin flow")?;
-        let reads =
-            proven_origin_registry_read_calls(&parsed.program, scoping, &flow, &test_budget())
-                .test_value("proven_origin_registry_read_calls")?;
+        let reads = proven_origin_registry_read_calls(
+            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
+            &flow,
+            &test_budget(),
+        )
+        .test_value("proven_origin_registry_read_calls")?;
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].exact_key, None);
         assert_eq!(reads[0].read.registry_path, vec!["T"]);
@@ -379,15 +434,17 @@ mod tests {
         let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
             .test_value("origin flow")?;
         let installs = proven_origin_registry_handler_installs(
-            &parsed.program,
-            scoping,
+            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
             &flow,
             &test_budget(),
         )
         .test_value("proven_origin_registry_handler_installs")?;
-        let reads =
-            proven_origin_registry_read_calls(&parsed.program, scoping, &flow, &test_budget())
-                .test_value("proven_origin_registry_read_calls")?;
+        let reads = proven_origin_registry_read_calls(
+            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
+            &flow,
+            &test_budget(),
+        )
+        .test_value("proven_origin_registry_read_calls")?;
         assert_eq!(installs.len(), 1);
         assert_eq!(reads.len(), 0);
         Ok(())

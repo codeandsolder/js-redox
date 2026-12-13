@@ -399,7 +399,7 @@ pub fn analyze(
 #[cfg(test)]
 mod tests {
     use super::analyze;
-    use crate::forwarding_semantics::structurally_proven_registry_read_calls;
+    use crate::forwarding_semantics::RegistryAnalysis;
     use crate::test_support::{TestFailure, TestResult, TestValue};
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
@@ -419,9 +419,9 @@ mod tests {
             .build(&parsed.program);
         assert!(ret.diagnostics.is_empty());
         let b = WorkBudget::unlimited("call-value-tests");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, ret.semantic.scoping(), &b)
-                .test_value("reads")?;
+        let reads = RegistryAnalysis::new(&parsed.program, ret.semantic.scoping(), &b)
+            .read_calls()
+            .test_value("reads")?;
         assert_ne!(reads.len(), 0);
         analyze(&ret.semantic, &reads, &b).test_value("edges")
     }
@@ -606,7 +606,6 @@ mod tests {
     #[test]
     fn joins_lazy_shape_without_inventing_handler_identity() -> TestResult {
         use super::join_lazy_accessor_results;
-        use crate::forwarding_semantics::structurally_proven_lazy_registry_read_calls;
         let source = r"
             function get(state, index, cell) {
                 if (cell = state.T[index], cell === undefined) throw Error();
@@ -628,15 +627,9 @@ mod tests {
             .build(&parsed.program);
         assert!(built.diagnostics.is_empty());
         let b = WorkBudget::unlimited("lazy-result-join");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, built.semantic.scoping(), &b)
-                .test_value("structural reads")?;
-        let lazy = structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            built.semantic.scoping(),
-            &b,
-        )
-        .test_value("lazy reads")?;
+        let registry = RegistryAnalysis::new(&parsed.program, built.semantic.scoping(), &b);
+        let reads = registry.read_calls().test_value("structural reads")?;
+        let lazy = registry.lazy_read_calls().test_value("lazy reads")?;
         assert_eq!(lazy.len(), 1);
         let uses = analyze(&built.semantic, &reads, &b).test_value("result uses")?;
         assert_eq!(uses.len(), 1);
@@ -655,7 +648,6 @@ mod tests {
     #[test]
     fn unrelated_accessor_does_not_inherit_lazy_shape() -> TestResult {
         use super::join_lazy_accessor_results;
-        use crate::forwarding_semantics::structurally_proven_lazy_registry_read_calls;
         let source = r"
             function get(state, index, cell) {
                 if (cell = state.T[index], cell === undefined) throw Error();
@@ -674,15 +666,9 @@ mod tests {
             .build(&parsed.program);
         assert!(built.diagnostics.is_empty());
         let b = WorkBudget::unlimited("lazy-result-mismatch");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, built.semantic.scoping(), &b)
-                .test_value("structural reads")?;
-        let lazy = structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            built.semantic.scoping(),
-            &b,
-        )
-        .test_value("lazy reads")?;
+        let registry = RegistryAnalysis::new(&parsed.program, built.semantic.scoping(), &b);
+        let reads = registry.read_calls().test_value("structural reads")?;
+        let lazy = registry.lazy_read_calls().test_value("lazy reads")?;
         assert_eq!(lazy.len(), 1);
         let uses = analyze(&built.semantic, &reads, &b).test_value("result uses")?;
         assert_eq!(uses.len(), 2);

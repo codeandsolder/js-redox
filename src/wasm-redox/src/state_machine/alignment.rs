@@ -2,7 +2,7 @@
 use super::{ir::i32_const, value_flow::ModuleFlows};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use waffle::{Func, FunctionBody, Module, Operator, Terminator, Type, Value, ValueDef};
-use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
+use work_budget::{BudgetExceeded, BudgetPoller};
 
 const BITS: u32 = u32::BITS;
 
@@ -167,7 +167,7 @@ impl<'f, 'm, 'a, 'b> AlignmentAnalysis<'f, 'm, 'a, 'b> {
     }
 
     fn value_rule(
-        &mut self,
+        &self,
         function: Func,
         value: Value,
         poller: &mut BudgetPoller,
@@ -294,6 +294,7 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use waffle::{FrontendOptions, entity::EntityRef};
+    use work_budget::WorkBudget;
 
     fn assert_return_bits(source: &str, expected: &[(usize, u32)]) -> Result<()> {
         let bytes = wat::parse_str(source)?;

@@ -1,8 +1,6 @@
 use crate::ast_utils::target_ident;
 use crate::forwarding_semantics::{
-    ProvenRegistryForwardingCall, ProvenRegistryReadCall,
-    structurally_proven_lazy_registry_read_calls, structurally_proven_registry_forwarding_calls,
-    structurally_proven_registry_read_calls,
+    ProvenRegistryForwardingCall, ProvenRegistryReadCall, RegistryAnalysis,
 };
 use crate::numeric::exact_u64;
 use crate::receiver_identity::{ProvenOriginFlow, structurally_proven_runtime_origin_flow};
@@ -11,8 +9,7 @@ use crate::registry_call_value::{
     join_lazy_accessor_results,
 };
 use crate::registry_identity::{
-    ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin,
-    proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
+    ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin, RegistryOriginIndex,
 };
 use crate::source_text::collapsed_source_text;
 use jsvm_safe_core::string_literal_value;
@@ -272,7 +269,7 @@ fn append_registry_path(mut binding: String, registry_path: &[String]) -> String
 /// Compose existing independent proofs only after the concrete handler table
 /// has been materialized. Never promote these edges to `table_vms`.
 fn collect_lazy_registry_indirect_calls(
-    program: &oxc_ast::ast::Program<'_>,
+    registry: &RegistryAnalysis<'_, '_>,
     semantic: &oxc_semantic::Semantic<'_>,
     reads: &[ProvenRegistryReadCall],
     origins: &[ProvenOriginRegistryReadCall],
@@ -286,8 +283,7 @@ fn collect_lazy_registry_indirect_calls(
     if uses.is_empty() {
         return Ok(Vec::new());
     }
-    let lazy_reads =
-        structurally_proven_lazy_registry_read_calls(program, semantic.scoping(), budget)?;
+    let lazy_reads = registry.lazy_read_calls()?;
     let lazy_uses = join_lazy_accessor_results(&uses, &lazy_reads, budget)?;
     let exact_uses = join_exact_origin_lazy_accessor_results(&lazy_uses, origins, budget)?;
     let mut candidates = Vec::new();
@@ -1469,6 +1465,7 @@ fn analyze_impl(
         .with_check_syntax_error(true)
         .build(program);
     budget.checkpoint()?;
+    let registry = RegistryAnalysis::new(program, semantic_ret.semantic.scoping(), budget);
     let (
         forwarded_calls,
         read_calls,
@@ -1476,10 +1473,8 @@ fn analyze_impl(
         registry_read_origins,
         origin_read_proofs,
     ) = if semantic_ret.diagnostics.is_empty() {
-        let scoping = semantic_ret.semantic.scoping();
-        let forwarded_calls =
-            structurally_proven_registry_forwarding_calls(program, scoping, budget)?;
-        let read_calls = structurally_proven_registry_read_calls(program, scoping, budget)?;
+        let forwarded_calls = registry.forwarding_calls()?;
+        let read_calls = registry.read_calls()?;
         let inferred;
         let (install_flow, read_flow) = match origins {
             RegistryOrigins::Infer => {
@@ -1492,18 +1487,22 @@ fn analyze_impl(
             }
             RegistryOrigins::Supplied { installs, reads } => (installs, reads),
         };
-        let forwarded_registry_origins =
-            proven_origin_registry_handler_installs(program, scoping, install_flow, budget)?
-                .into_iter()
-                .map(|proof| {
-                    (
-                        (proof.install.call_start, proof.install.call_end),
-                        proof.origin,
-                    )
-                })
-                .collect();
-        let origin_read_proofs =
-            proven_origin_registry_read_calls(program, scoping, read_flow, budget)?;
+        let install_index = RegistryOriginIndex::new(install_flow, budget)?;
+        let forwarded_registry_origins = install_index
+            .join_forwarding_calls(&forwarded_calls, budget)?
+            .into_iter()
+            .map(|proof| {
+                (
+                    (proof.install.call_start, proof.install.call_end),
+                    proof.origin,
+                )
+            })
+            .collect();
+        let origin_read_proofs = if std::ptr::eq(install_flow, read_flow) {
+            install_index.join_read_calls(&read_calls, budget)?
+        } else {
+            RegistryOriginIndex::new(read_flow, budget)?.join_read_calls(&read_calls, budget)?
+        };
         let registry_read_origins = origin_read_proofs
             .iter()
             .map(|proof| {
@@ -1543,7 +1542,7 @@ fn analyze_impl(
     let mut analysis = analyzer.finish()?;
     if semantic_ret.diagnostics.is_empty() {
         analysis.lazy_registry_indirect_calls = collect_lazy_registry_indirect_calls(
-            program,
+            &registry,
             &semantic_ret.semantic,
             &read_proofs,
             &origin_read_proofs,
