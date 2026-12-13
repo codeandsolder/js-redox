@@ -1451,11 +1451,17 @@ pub fn static_decoder_pass(
     source: &str,
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
-    reference_spans: &HashMap<ReferenceId, Span>,
     budget: &WorkBudget,
 ) -> Result<StaticDecoderPass, BudgetExceeded> {
     let facts = BindingFacts::analyze(program, scoping);
-    let analysis = analyze_decoders(source, program, scoping, &facts, reference_spans, budget)?;
+    let analysis = analyze_decoders(
+        source,
+        program,
+        scoping,
+        &facts,
+        facts.reference_spans(),
+        budget,
+    )?;
     let decoder_count = analysis.decoder_count;
     Ok(StaticDecoderPass {
         replacements: analysis.replacements,
@@ -1632,7 +1638,6 @@ impl DirectTableCallCollector<'_> {
                 for &dependency in &decoder.required_initializers {
                     if !self.facts.proves_initialized_through_observations(
                         self.scoping,
-                        self.reference_spans,
                         dependency,
                         scope,
                         call.span,
@@ -2025,7 +2030,6 @@ fn prove_fixed_decoder_rotation<'a>(
         let scope = scoping.get_reference(reference).scope_id();
         if !facts.proves_execution_region_through_observations(
             scoping,
-            reference_spans,
             execution.owner,
             execution.after,
             (scope, span),
@@ -2717,7 +2721,6 @@ fn prove_rotation_order(
                 let scope = scoping.get_reference(reference).scope_id();
                 if !facts.proves_execution_region_through_invocations(
                     scoping,
-                    reference_spans,
                     last,
                     (scope, span),
                     budget,
@@ -3246,7 +3249,6 @@ impl AliasCandidate {
                 } else if let Some(region) = completed {
                     facts.proves_execution_region_through_observations(
                         scoping,
-                        reference_spans,
                         region.owner,
                         region.after,
                         (info.scope_id(), span),
@@ -3255,7 +3257,6 @@ impl AliasCandidate {
                 } else {
                     facts.proves_initialized_through_observations(
                         scoping,
-                        reference_spans,
                         symbol,
                         info.scope_id(),
                         span,

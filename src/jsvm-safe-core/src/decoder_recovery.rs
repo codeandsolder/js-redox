@@ -3,7 +3,6 @@
 use crate::{
     Base91RecoveryResult, RewriteCompletion, SafeSourceMode,
     base91_recovery::recover_base91_strings,
-    control_flow::collect_reference_spans,
     decoder::static_decoder_pass,
     iteration_history::run_validated_rewrites,
     rewrite::{Counts, apply},
@@ -49,14 +48,7 @@ fn recover_static_decoders_in_mode(
         max_iterations,
         budget,
         |program, scoping, iteration| {
-            let reference_spans = collect_reference_spans(program);
-            let pass = static_decoder_pass(
-                program.source_text,
-                program,
-                scoping,
-                &reference_spans,
-                budget,
-            )?;
+            let pass = static_decoder_pass(program.source_text, program, scoping, budget)?;
             budget.checkpoint()?;
             decoder_candidates = decoder_candidates.max(pass.decoder_count);
             apply(

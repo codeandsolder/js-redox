@@ -14,11 +14,11 @@ use oxc_ast::ast::{
     Statement,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
+use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::symbol::SymbolId;
 use rolldown_redox::ecmascript::parse_program;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use work_budget::WorkBudget;
 
 // Generic property-chain analysis, restricted to standard intrinsic roots:
@@ -155,7 +155,6 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
 }
 #[derive(Default)]
 struct Context {
-    reference_spans: HashMap<ReferenceId, Span>,
     calls: BTreeSet<u32>,
     shorthand: BTreeMap<u32, String>,
     exported: BTreeSet<SymbolId>,
@@ -175,11 +174,6 @@ impl References<'_> {
     }
 }
 impl<'a> Visit<'a> for References<'_> {
-    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        if let Some(reference) = id.reference_id.get() {
-            self.ctx.reference_spans.insert(reference, id.span);
-        }
-    }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Expression::Identifier(id) = call.callee.without_parentheses() {
             if id.name == "eval" {
@@ -279,7 +273,6 @@ fn initialized_alias_uses(
     alias: &Alias,
     scoping: &Scoping,
     facts: &BindingFacts,
-    context: &Context,
     budget: &WorkBudget,
 ) -> Option<Vec<Span>> {
     let mut uses = Vec::new();
@@ -290,13 +283,13 @@ fn initialized_alias_uses(
                 .find_binding(info.scope_id(), alias.root.as_str().into())
                 .is_some()
             || facts
-                .initialized_binding_reference(scoping, &context.reference_spans, reference, budget)
+                .initialized_binding_reference(scoping, reference, budget)
                 .ok()?
                 != Some(alias.symbol)
         {
             return None;
         }
-        uses.push(*context.reference_spans.get(&reference)?);
+        uses.push(*facts.reference_spans().get(&reference)?);
     }
     Some(uses)
 }
@@ -350,7 +343,7 @@ fn plan_alias_edits(
         let Some(uses) = found
             .facts
             .as_ref()
-            .and_then(|facts| initialized_alias_uses(alias, scoping, facts, context, &budget))
+            .and_then(|facts| initialized_alias_uses(alias, scoping, facts, &budget))
         else {
             continue;
         };
