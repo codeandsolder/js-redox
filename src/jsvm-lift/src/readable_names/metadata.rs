@@ -53,7 +53,6 @@ fn own_property<'e, 'a>(object: &'e ObjectExpression<'a>, wanted: &str) -> OwnPr
 }
 
 fn component_name(name: String) -> Option<String> {
-    let name = name.into_utf8().ok()?;
     (name.len() >= 3
         && name.as_bytes()[0].is_ascii_uppercase()
         && identifier::is_identifier_name(&name))
@@ -184,6 +183,7 @@ fn explicit_function_name(call: &CallExpression<'_>, scoping: &Scoping) -> Optio
     let StaticPrimitiveValue::String(name) = eval_static_primitive(value)? else {
         return None;
     };
+    let name = name.into_utf8().ok()?;
     (name.len() >= 3
         && name.len() <= 80
         && name.chars().any(char::is_alphabetic)
