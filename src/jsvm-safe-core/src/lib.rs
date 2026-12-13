@@ -220,64 +220,51 @@ fn collect_shorthand_spans(program: &oxc_ast::ast::Program<'_>) -> HashSet<(u32,
     collector.spans
 }
 
-struct FromCharCodeAliasCollector<'c> {
-    scoping: &'c Scoping,
-    facts: &'c BindingFacts,
-    candidates: HashMap<SymbolId, u32>,
-}
-
-impl<'a> Visit<'a> for FromCharCodeAliasCollector<'_> {
-    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'a>) {
-        for declaration in &it.declarations {
-            let BindingPattern::BindingIdentifier(binding) = &declaration.id else {
-                continue;
-            };
-            let Some(symbol) = binding.symbol_id.get() else {
-                continue;
-            };
-            let Some(Expression::StaticMemberExpression(member)) = &declaration.init else {
-                continue;
-            };
-            if member.optional || member.property.name.as_str() != "fromCharCode" {
-                continue;
-            }
-            let Expression::Identifier(object) = &member.object else {
-                continue;
-            };
-            // Match the ordinary global String builtin only. A locally shadowed
-            // `String` binding is not evidence for builtin fromCharCode semantics.
-            if object.name.as_str() == "String"
-                && object.reference_id.get().is_some_and(|reference| {
-                    self.facts.proves_global_reference(self.scoping, reference)
-                })
-                && self.facts.binding_has_stable_value(self.scoping, symbol)
-            {
-                self.candidates.insert(symbol, declaration.span().end);
-            }
-        }
-        walk::walk_variable_declaration(self, it);
-    }
-}
-
 fn collect_from_char_code_aliases(
-    program: &oxc_ast::ast::Program<'_>,
+    declarations: &[&oxc_ast::ast::VariableDeclaration<'_>],
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> HashMap<SymbolId, u32> {
-    let mut collector = FromCharCodeAliasCollector {
-        scoping,
-        facts,
-        candidates: HashMap::new(),
-    };
-    collector.visit_program(program);
-    collector.candidates.retain(|symbol, _| {
+    let mut candidates = HashMap::new();
+    for declaration in declarations
+        .iter()
+        .flat_map(|declaration| &declaration.declarations)
+    {
+        let BindingPattern::BindingIdentifier(binding) = &declaration.id else {
+            continue;
+        };
+        let Some(symbol) = binding.symbol_id.get() else {
+            continue;
+        };
+        let Some(Expression::StaticMemberExpression(member)) = &declaration.init else {
+            continue;
+        };
+        if member.optional || member.property.name.as_str() != "fromCharCode" {
+            continue;
+        }
+        let Expression::Identifier(object) = &member.object else {
+            continue;
+        };
+        // Match the ordinary global String builtin only. A locally shadowed
+        // `String` binding is not evidence for builtin fromCharCode semantics.
+        if object.name.as_str() == "String"
+            && object
+                .reference_id
+                .get()
+                .is_some_and(|reference| facts.proves_global_reference(scoping, reference))
+            && facts.binding_has_stable_value(scoping, symbol)
+        {
+            candidates.insert(symbol, declaration.span().end);
+        }
+    }
+    candidates.retain(|symbol, _| {
         symbol_has_only_read_references(scoping, *symbol)
             && scoping
                 .get_resolved_reference_ids(*symbol)
                 .iter()
                 .all(|&reference| facts.resolved_symbol(scoping, reference) == Some(*symbol))
     });
-    collector.candidates
+    candidates
 }
 
 /// Dynamic eval and mapped arguments are function-local hazards for
@@ -1902,13 +1889,17 @@ fn transform_once(
     }
     let mut initial_replacements = Vec::new();
     budget.checkpoint()?;
-    let invocation_only_scopes = callable_observation::CallableUses::collect(
-        program,
-        scoping,
-        &constants.initialization,
-        false,
-    )
-    .invocation_only_scopes(budget)?;
+    let invocation_only_scopes = decoder_analysis
+        .callable_uses
+        .unwrap_or_else(|| {
+            callable_observation::CallableUses::collect(
+                program,
+                scoping,
+                &constants.initialization,
+                false,
+            )
+        })
+        .invocation_only_scopes(budget)?;
     let arrays = static_readonly_arrays(program, scoping, &constants.initialization);
     let pure_functions = collect_pure_functions(program, scoping, &constants.initialization);
     let fresh_data = fresh_data::FreshDataReads::analyze(
@@ -1921,9 +1912,6 @@ fn transform_once(
     budget.checkpoint()?;
     let shorthand_spans = collect_shorthand_spans(program);
     let proxies = collect_proxy_objects(program, scoping, &constants.initialization);
-    budget.checkpoint()?;
-    let from_char_code_aliases =
-        collect_from_char_code_aliases(program, scoping, &constants.initialization);
     budget.checkpoint()?;
     let selector_dispatchers = collect_selector_dispatchers(
         program,
@@ -1956,7 +1944,7 @@ fn transform_once(
         shorthand_spans: &shorthand_spans,
         proxies: &proxies,
         pure_functions: &pure_functions,
-        from_char_code_aliases: &from_char_code_aliases,
+        from_char_code_aliases: &decoder_analysis.from_char_code_aliases,
         selector_dispatchers: &selector_dispatchers,
         external_arithmetic_entries: HashMap::new(),
         reference_spans: &constants.reference_spans,
