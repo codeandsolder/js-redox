@@ -419,6 +419,23 @@ impl<'a> Visit<'a> for ArgumentRoleSafety<'_, '_> {
     }
 }
 
+fn stable_argument_boxes(
+    scoping: &Scoping,
+    body: &FunctionBody<'_>,
+    parameters: &[SymbolId],
+    budget: &WorkBudget,
+) -> Result<Option<ArgumentBoxes>, BudgetExceeded> {
+    let boxes = ArgumentBoxes::collect(body, budget)?;
+    Ok(argument_roles_are_stable_budgeted(
+        scoping,
+        body,
+        parameters.iter().copied().collect(),
+        &boxes,
+        budget,
+    )?
+    .then_some(boxes))
+}
+
 fn argument_roles_are_stable_budgeted(
     scoping: &Scoping,
     body: &FunctionBody<'_>,
@@ -1237,30 +1254,17 @@ impl<'a> Visit<'a> for HelperCollector<'_> {
             && parameters.len() == 5
             && let Some(symbol) = identifier.symbol_id.get()
         {
-            let boxes = match ArgumentBoxes::collect(body, &self.budget) {
-                Ok(boxes) => boxes,
+            let boxes = match stable_argument_boxes(self.scoping, body, &parameters, &self.budget) {
+                Ok(Some(boxes)) => boxes,
+                Ok(None) => {
+                    walk::walk_function(self, function, flags);
+                    return;
+                }
                 Err(error) => {
                     self.budget_error = Some(error);
                     return;
                 }
             };
-            let stable = match argument_roles_are_stable_budgeted(
-                self.scoping,
-                body,
-                parameters.iter().copied().collect(),
-                &boxes,
-                &self.budget,
-            ) {
-                Ok(stable) => stable,
-                Err(error) => {
-                    self.budget_error = Some(error);
-                    return;
-                }
-            };
-            if !stable {
-                walk::walk_function(self, function, flags);
-                return;
-            }
             let mut probe = HelperProbe {
                 scoping: self.scoping,
                 parameters,
@@ -1406,29 +1410,16 @@ impl InstallerCollector<'_, '_> {
         if !unconditional {
             return;
         }
-        let boxes = match ArgumentBoxes::collect(body, &self.budget) {
-            Ok(boxes) => boxes,
+        let boxes = match stable_argument_boxes(self.scoping, body, &parameters, &self.budget) {
+            Ok(Some(boxes)) => boxes,
+            Ok(None) => {
+                return;
+            }
             Err(error) => {
                 self.budget_error = Some(error);
                 return;
             }
         };
-        let stable = match argument_roles_are_stable_budgeted(
-            self.scoping,
-            body,
-            parameters.iter().copied().collect(),
-            &boxes,
-            &self.budget,
-        ) {
-            Ok(stable) => stable,
-            Err(error) => {
-                self.budget_error = Some(error);
-                return;
-            }
-        };
-        if !stable {
-            return;
-        }
         let mut probe = DelegateProbe {
             scoping: self.scoping,
             helpers: self.helpers,

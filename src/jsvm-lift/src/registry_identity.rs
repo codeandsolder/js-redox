@@ -113,6 +113,32 @@ impl<'a> RegistryOriginIndex<'a> {
             .flatten();
         Some((ProvenRegistryObjectOrigin::from(&call.callee), exact_key))
     }
+    fn join<T, P: PartialEq, K: Ord>(
+        &self,
+        calls: &[T],
+        budget: &WorkBudget,
+        spans: impl Fn(&T) -> [Span; 3],
+        project: impl Fn(&T, ProvenRegistryObjectOrigin, Option<i64>) -> Option<P>,
+        sort_key: impl FnMut(&P) -> K,
+    ) -> Result<Vec<P>, BudgetExceeded> {
+        let mut proven = Vec::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        for call in calls {
+            if !poller.poll(1) {
+                break;
+            }
+            let [call_span, receiver, key] = spans(call);
+            if let Some((origin, exact_key)) = self.joined_origin_and_key(call_span, receiver, key)
+                && let Some(proof) = project(call, origin, exact_key)
+            {
+                proven.push(proof);
+            }
+        }
+        poller.finish()?;
+        proven.sort_by_key(sort_key);
+        proven.dedup();
+        Ok(proven)
+    }
 }
 
 /// Join registry reads with independently proven receiver origins.
@@ -134,29 +160,25 @@ impl RegistryOriginIndex<'_> {
         calls: &[ProvenRegistryReadCall],
         budget: &WorkBudget,
     ) -> Result<Vec<ProvenOriginRegistryReadCall>, BudgetExceeded> {
-        let mut proven = Vec::new();
-        let mut poller = BudgetPoller::new(budget, 256);
-        for read in calls {
-            if !poller.poll(1) {
-                break;
-            }
-            let Some((origin, exact_key)) = self.joined_origin_and_key(
-                Span::new(read.call_start, read.call_end),
-                Span::new(read.receiver_start, read.receiver_end),
-                Span::new(read.key_start, read.key_end),
-            ) else {
-                continue;
-            };
-            proven.push(ProvenOriginRegistryReadCall {
-                read: read.clone(),
-                origin,
-                exact_key,
-            });
-        }
-        poller.finish()?;
-        proven.sort_by_key(|proof| (proof.read.call_start, proof.read.call_end, proof.exact_key));
-        proven.dedup();
-        Ok(proven)
+        self.join(
+            calls,
+            budget,
+            |call| {
+                [
+                    Span::new(call.call_start, call.call_end),
+                    Span::new(call.receiver_start, call.receiver_end),
+                    Span::new(call.key_start, call.key_end),
+                ]
+            },
+            |call, origin, exact_key| {
+                Some(ProvenOriginRegistryReadCall {
+                    read: call.clone(),
+                    origin,
+                    exact_key: exact_key,
+                })
+            },
+            |proof| (proof.read.call_start, proof.read.call_end, proof.exact_key),
+        )
     }
 }
 
@@ -180,39 +202,32 @@ impl RegistryOriginIndex<'_> {
         calls: &[ProvenRegistryForwardingValueCall],
         budget: &WorkBudget,
     ) -> Result<Vec<ProvenOriginRegistryValueInstall>, BudgetExceeded> {
-        let mut proven = Vec::new();
-        let mut poller = BudgetPoller::new(budget, 256);
-        for install in calls {
-            if !poller.poll(1) {
-                break;
-            }
-            let Some((origin, exact_key)) = self.joined_origin_and_key(
-                Span::new(install.call_start, install.call_end),
-                Span::new(install.receiver_start, install.receiver_end),
-                Span::new(install.key_start, install.key_end),
-            ) else {
-                continue;
-            };
-            let Some(exact_key) = exact_key else {
-                continue;
-            };
-            proven.push(ProvenOriginRegistryValueInstall {
-                install: install.clone(),
-                origin,
-                exact_key,
-            });
-        }
-        poller.finish()?;
-        proven.sort_by_key(|proof| {
-            (
-                proof.install.call_start,
-                proof.install.call_end,
-                proof.exact_key,
-                proof.install.value_start,
-            )
-        });
-        proven.dedup();
-        Ok(proven)
+        self.join(
+            calls,
+            budget,
+            |call| {
+                [
+                    Span::new(call.call_start, call.call_end),
+                    Span::new(call.receiver_start, call.receiver_end),
+                    Span::new(call.key_start, call.key_end),
+                ]
+            },
+            |call, origin, exact_key| {
+                Some(ProvenOriginRegistryValueInstall {
+                    install: call.clone(),
+                    origin,
+                    exact_key: exact_key?,
+                })
+            },
+            |proof| {
+                (
+                    proof.install.call_start,
+                    proof.install.call_end,
+                    proof.exact_key,
+                    proof.install.value_start,
+                )
+            },
+        )
     }
 }
 
@@ -236,39 +251,32 @@ impl RegistryOriginIndex<'_> {
         calls: &[ProvenRegistryForwardingCall],
         budget: &WorkBudget,
     ) -> Result<Vec<ProvenOriginRegistryHandlerInstall>, BudgetExceeded> {
-        let mut proven = Vec::new();
-        let mut poller = BudgetPoller::new(budget, 256);
-        for install in calls {
-            if !poller.poll(1) {
-                break;
-            }
-            let Some((origin, exact_key)) = self.joined_origin_and_key(
-                Span::new(install.call_start, install.call_end),
-                Span::new(install.receiver_start, install.receiver_end),
-                Span::new(install.key_start, install.key_end),
-            ) else {
-                continue;
-            };
-            let Some(exact_key) = exact_key else {
-                continue;
-            };
-            proven.push(ProvenOriginRegistryHandlerInstall {
-                install: install.clone(),
-                origin,
-                exact_key,
-            });
-        }
-        poller.finish()?;
-        proven.sort_by_key(|proof| {
-            (
-                proof.install.call_start,
-                proof.install.call_end,
-                proof.exact_key,
-                proof.install.handler_start,
-            )
-        });
-        proven.dedup();
-        Ok(proven)
+        self.join(
+            calls,
+            budget,
+            |call| {
+                [
+                    Span::new(call.call_start, call.call_end),
+                    Span::new(call.receiver_start, call.receiver_end),
+                    Span::new(call.key_start, call.key_end),
+                ]
+            },
+            |call, origin, exact_key| {
+                Some(ProvenOriginRegistryHandlerInstall {
+                    install: call.clone(),
+                    origin,
+                    exact_key: exact_key?,
+                })
+            },
+            |proof| {
+                (
+                    proof.install.call_start,
+                    proof.install.call_end,
+                    proof.exact_key,
+                    proof.install.handler_start,
+                )
+            },
+        )
     }
 }
 
@@ -292,6 +300,27 @@ mod tests {
         WorkBudget::unlimited("registry-identity-test")
     }
 
+    fn with_origin_fixture(
+        source: &str,
+        check: impl FnOnce(
+            &RegistryAnalysis<'_, '_>,
+            &crate::receiver_identity::ProvenOriginFlow,
+            &WorkBudget,
+        ) -> TestResult,
+    ) -> TestResult {
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        assert!(parsed.is_clean());
+        let semantic = SemanticBuilder::new().build(&parsed.program);
+        assert!(semantic.diagnostics.is_empty());
+        let scoping = semantic.semantic.scoping();
+        let budget = test_budget();
+        let flow = structurally_proven_origin_flow(&parsed.program, scoping, &budget)
+            .test_value("origin flow")?;
+        let registry = RegistryAnalysis::new(&parsed.program, scoping, &budget);
+        check(&registry, &flow, &budget)
+    }
+
     #[test]
     fn joins_registry_reads_and_installs_by_exact_origin_and_key() -> TestResult {
         let source = r"
@@ -304,36 +333,22 @@ mod tests {
             function run(state) { return read(state, 7); }
             new C();
         ";
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let scoping = semantic.semantic.scoping();
-        let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
-            .test_value("origin flow")?;
-        let installs = proven_origin_registry_handler_installs(
-            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
-            &flow,
-            &test_budget(),
-        )
-        .test_value("proven_origin_registry_handler_installs")?;
-        let reads = proven_origin_registry_read_calls(
-            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
-            &flow,
-            &test_budget(),
-        )
-        .test_value("proven_origin_registry_read_calls")?;
-        assert_eq!(installs.len(), 1);
-        assert_eq!(reads.len(), 1);
-        assert_eq!(installs[0].exact_key, 7);
-        assert_eq!(reads[0].exact_key, Some(7));
-        assert_eq!(installs[0].origin, reads[0].origin);
-        assert_eq!(
-            installs[0].install.registry_path,
-            reads[0].read.registry_path
-        );
-        Ok(())
+        with_origin_fixture(source, |registry, flow, budget| {
+            let installs = proven_origin_registry_handler_installs(registry, flow, budget)
+                .test_value("proven_origin_registry_handler_installs")?;
+            let reads = proven_origin_registry_read_calls(registry, flow, budget)
+                .test_value("proven_origin_registry_read_calls")?;
+            assert_eq!(installs.len(), 1);
+            assert_eq!(reads.len(), 1);
+            assert_eq!(installs[0].exact_key, 7);
+            assert_eq!(reads[0].exact_key, Some(7));
+            assert_eq!(installs[0].origin, reads[0].origin);
+            assert_eq!(
+                installs[0].install.registry_path,
+                reads[0].read.registry_path
+            );
+            Ok(())
+        })
     }
 
     #[test]
@@ -346,39 +361,25 @@ mod tests {
             function install(state, key, value) { write(state, key, value); }
             new C();
         "#;
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let scoping = semantic.semantic.scoping();
-        let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
-            .test_value("origin flow")?;
-        let values = proven_origin_registry_value_installs(
-            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
-            &flow,
-            &test_budget(),
-        )
-        .test_value("proven_origin_registry_value_installs")?;
-        let handlers = proven_origin_registry_handler_installs(
-            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
-            &flow,
-            &test_budget(),
-        )
-        .test_value("proven_origin_registry_handler_installs")?;
-        assert_eq!(values.len(), 1);
-        let root = values
-            .iter()
-            .find_map(|proof| {
-                let start = usize::try_from(proof.install.value_start).ok()?;
-                let end = usize::try_from(proof.install.value_end).ok()?;
-                (source.get(start..end) == Some("\"payload\"")).then_some(proof)
-            })
-            .test_value("outer literal value")?;
-        assert_eq!(root.exact_key, 7);
-        assert_eq!(root.install.registry_path, vec!["T"]);
-        assert_eq!(handlers.len(), 0);
-        Ok(())
+        with_origin_fixture(source, |registry, flow, budget| {
+            let values = proven_origin_registry_value_installs(registry, flow, budget)
+                .test_value("proven_origin_registry_value_installs")?;
+            let handlers = proven_origin_registry_handler_installs(registry, flow, budget)
+                .test_value("proven_origin_registry_handler_installs")?;
+            assert_eq!(values.len(), 1);
+            let root = values
+                .iter()
+                .find_map(|proof| {
+                    let start = usize::try_from(proof.install.value_start).ok()?;
+                    let end = usize::try_from(proof.install.value_end).ok()?;
+                    (source.get(start..end) == Some("\"payload\"")).then_some(proof)
+                })
+                .test_value("outer literal value")?;
+            assert_eq!(root.exact_key, 7);
+            assert_eq!(root.install.registry_path, vec!["T"]);
+            assert_eq!(handlers.len(), 0);
+            Ok(())
+        })
     }
 
     #[test]
@@ -393,24 +394,14 @@ mod tests {
             function run(state, key) { return read(state, key); }
             new C(window.dynamicKey);
         ";
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let scoping = semantic.semantic.scoping();
-        let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
-            .test_value("origin flow")?;
-        let reads = proven_origin_registry_read_calls(
-            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
-            &flow,
-            &test_budget(),
-        )
-        .test_value("proven_origin_registry_read_calls")?;
-        assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0].exact_key, None);
-        assert_eq!(reads[0].read.registry_path, vec!["T"]);
-        Ok(())
+        with_origin_fixture(source, |registry, flow, budget| {
+            let reads = proven_origin_registry_read_calls(registry, flow, budget)
+                .test_value("proven_origin_registry_read_calls")?;
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0].exact_key, None);
+            assert_eq!(reads[0].read.registry_path, vec!["T"]);
+            Ok(())
+        })
     }
 
     #[test]
@@ -425,28 +416,14 @@ mod tests {
             function run(state) { return read(state, 7); }
             new C({T: []});
         ";
-        let allocator = Allocator::default();
-        let parsed = parse_program(&allocator, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let semantic = SemanticBuilder::new().build(&parsed.program);
-        assert!(semantic.diagnostics.is_empty());
-        let scoping = semantic.semantic.scoping();
-        let flow = structurally_proven_origin_flow(&parsed.program, scoping, &test_budget())
-            .test_value("origin flow")?;
-        let installs = proven_origin_registry_handler_installs(
-            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
-            &flow,
-            &test_budget(),
-        )
-        .test_value("proven_origin_registry_handler_installs")?;
-        let reads = proven_origin_registry_read_calls(
-            &RegistryAnalysis::new(&parsed.program, scoping, &test_budget()),
-            &flow,
-            &test_budget(),
-        )
-        .test_value("proven_origin_registry_read_calls")?;
-        assert_eq!(installs.len(), 1);
-        assert_eq!(reads.len(), 0);
-        Ok(())
+        with_origin_fixture(source, |registry, flow, budget| {
+            let installs = proven_origin_registry_handler_installs(registry, flow, budget)
+                .test_value("proven_origin_registry_handler_installs")?;
+            let reads = proven_origin_registry_read_calls(registry, flow, budget)
+                .test_value("proven_origin_registry_read_calls")?;
+            assert_eq!(installs.len(), 1);
+            assert_eq!(reads.len(), 0);
+            Ok(())
+        })
     }
 }
