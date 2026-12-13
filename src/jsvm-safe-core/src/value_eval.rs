@@ -172,7 +172,7 @@ impl Value {
         }
     }
 
-    fn from_primitive(value: ecma_semantics::Value) -> Option<Self> {
+    pub(crate) fn from_primitive(value: ecma_semantics::Value) -> Option<Self> {
         match value {
             ecma_semantics::Value::String(value) => Some(Self::String(value)),
             ecma_semantics::Value::Number(value) => Some(Self::Number(value)),
