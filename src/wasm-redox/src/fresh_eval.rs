@@ -296,7 +296,7 @@ impl Execution {
 /// Run an isolated i32-returning WASM call with a fuel and work budget.
 ///
 /// # Errors
-/// Returns \`BudgetExceeded\` if the work budget is exhausted.
+/// Returns `BudgetExceeded` if the work budget is exhausted.
 pub fn evaluate_fresh_i32_call(
     bytes: &[u8],
     function_index: usize,
@@ -345,7 +345,7 @@ pub fn evaluate_fresh_i32_call(
 /// Run a sequence of isolated WASM calls with shared interpreter state.
 ///
 /// # Errors
-/// Returns \`BudgetExceeded\` if the work budget is exhausted.
+/// Returns `BudgetExceeded` if the work budget is exhausted.
 pub fn evaluate_fresh_i32_sequence(
     bytes: &[u8],
     initial_table_grows: &[FreshTableGrowRequest],
@@ -398,12 +398,11 @@ fn execute_program(
             budget,
         )
     }));
-    match result {
-        Ok(execution) => execution,
-        Err(_) => {
-            budget.checkpoint()?;
-            Ok(Execution::failed(FreshEvalOutcome::UnsupportedOrPanicked))
-        }
+    if let Ok(execution) = result {
+        execution
+    } else {
+        budget.checkpoint()?;
+        Ok(Execution::failed(FreshEvalOutcome::UnsupportedOrPanicked))
     }
 }
 

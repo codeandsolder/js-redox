@@ -229,7 +229,7 @@ impl<'m, 'a, 'b> AlignmentAnalysis<'m, 'a, 'b> {
                     .collect();
                 Rule::from_inputs(Transfer::Minimum, inputs)
             }
-            ValueDef::Operator(operator, args, _) => {
+            ValueDef::Operator(operator, args, types) if body.type_pool[*types] == [Type::I32] => {
                 operator_rule(function, body, operator, &body.arg_pool[*args])
             }
             ValueDef::PickOutput(source, 0, Type::I32) => {
@@ -337,9 +337,25 @@ mod tests {
     use anyhow::Result;
     use waffle::{FrontendOptions, entity::EntityRef};
 
+    fn assert_return_bits(source: &str, expected: &[(usize, u32)]) -> Result<()> {
+        let bytes = wat::parse_str(source)?;
+        let mut module = Module::from_wasm_bytes(&bytes, &FrontendOptions::default())?;
+        module.expand_all_funcs()?;
+        let budget = WorkBudget::unlimited("alignment-test");
+        let mut analysis = AlignmentAnalysis::new(&module, Func::new(0), &budget);
+        for &(function, bits) in expected {
+            assert_eq!(
+                analysis.solve(Key::Return(Func::new(function)))?,
+                bits,
+                "function {function}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn loop_alignment_is_a_fixed_point_not_a_recursive_guess() -> Result<()> {
-        let bytes = wat::parse_str(
+        assert_return_bits(
             r"(module
             (func (param $count i32) (param $input i32) (result i32)
                 (local $v i32)
@@ -369,20 +385,13 @@ mod tests {
                 local.get 0 i32.const -8 i32.and
                 local.get 1 i32.const -16 i32.and
                 local.get 2 select))",
-        )?;
-        let mut module = Module::from_wasm_bytes(&bytes, &FrontendOptions::default())?;
-        module.expand_all_funcs()?;
-        let budget = WorkBudget::unlimited("alignment-test");
-        let mut analysis = AlignmentAnalysis::new(&module, Func::new(0), &budget);
-        assert_eq!(analysis.solve(Key::Return(Func::new(0)))?, 3);
-        assert_eq!(analysis.solve(Key::Return(Func::new(1)))?, 0);
-        assert_eq!(analysis.solve(Key::Return(Func::new(2)))?, 3);
-        Ok(())
+            &[(0, 3), (1, 0), (2, 3)],
+        )
     }
 
     #[test]
     fn summaries_join_every_normal_return_including_recursive_calls() -> Result<()> {
-        let bytes = wat::parse_str(
+        assert_return_bits(
             r"(module
             (func $a (param i32) (result i32)
                 local.get 0 i32.eqz
@@ -394,14 +403,23 @@ mod tests {
                 else local.get 0 i32.const 1 i32.sub call $a end)
             (func (param i32) (result i32)
                 local.get 0 call $a i32.const 1 i32.shr_u))",
-        )?;
-        let mut module = Module::from_wasm_bytes(&bytes, &FrontendOptions::default())?;
-        module.expand_all_funcs()?;
-        let budget = WorkBudget::unlimited("alignment-test");
-        let mut analysis = AlignmentAnalysis::new(&module, Func::new(0), &budget);
-        assert_eq!(analysis.solve(Key::Return(Func::new(2)))?, 2);
-        assert_eq!(analysis.solve(Key::Return(Func::new(0)))?, 3);
-        assert_eq!(analysis.solve(Key::Return(Func::new(1)))?, 3);
-        Ok(())
+            &[(2, 2), (0, 3), (1, 3)],
+        )
+    }
+
+    #[test]
+    fn unknown_returns_and_exact_zero_are_not_confused() -> Result<()> {
+        assert_return_bits(
+            r#"(module
+            (import "host" "unknown" (func $unknown (result i32)))
+            (func (result i32) call $unknown i32.const -4 i32.and)
+            (func (result i32) i32.const 0 i32.const 13 i32.shr_s)
+            (func (param i32) (result i32) local.get 0 i32.const 35 i32.shl)
+            (func (param i32) (result i32)
+                local.get 0 i32.const 8 i32.mul i32.const 16 i32.add)
+            (func (param i32) (result i32)
+                local.get 0 i32.const -8 i32.and call $unknown i32.or))"#,
+            &[(1, 2), (2, 32), (3, 3), (4, 3), (5, 0)],
+        )
     }
 }
