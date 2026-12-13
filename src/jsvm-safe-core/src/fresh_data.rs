@@ -324,9 +324,16 @@ impl FreshDataReads {
         pure_functions: &HashMap<SymbolId, PureFunction>,
         budget: &WorkBudget,
     ) -> Result<Self, BudgetExceeded> {
-        let mut analyzer = Analyzer::new(program, scoping, bindings, pure_functions, budget)?;
+        let phase = budget.amortized_charges()?;
+        let mut analyzer = Analyzer::new(program, scoping, bindings, pure_functions, &phase)?;
         analyzer.visit_program(program);
-        analyzer.failure.map_or(Ok(analyzer.reads), Err)
+        if let Some(failure) = analyzer.failure {
+            return Err(failure);
+        }
+        // Never publish facts from a phase that exhausted its budget
+        // since its most recent cooperative poll.
+        phase.checkpoint()?;
+        Ok(analyzer.reads)
     }
 
     pub(crate) fn get(&self, span: Span) -> Option<&Value> {
@@ -582,7 +589,7 @@ impl Analyzer<'_, '_> {
         if self.failure.is_some() {
             return false;
         }
-        if let Err(failure) = self.budget.checkpoint() {
+        if let Err(failure) = self.budget.poll() {
             self.failure = Some(failure);
             false
         } else {
