@@ -2601,7 +2601,7 @@ fn runtime_origin_propagation_reaches_recursive_methods_without_nested_body_leak
 
 #[test]
 fn redeclared_functions_do_not_establish_receiver_identity() {
-    assert!(
+    assert_eq!(
         calls(
             r"
         function C() { helper(this); }
@@ -2610,6 +2610,7 @@ fn redeclared_functions_do_not_establish_receiver_identity() {
         new C();
     "
         )
-        .is_empty()
+        .len(),
+        0
     );
 }
