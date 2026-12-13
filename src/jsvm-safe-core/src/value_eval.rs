@@ -1358,7 +1358,7 @@ mod tests {
                 (Some("undefined".into()), false),
                 (None, false),
                 (None, false),
-                (Some(JsString::from_utf16([0xd800])), false),
+                (Some(ecma_semantics::JsString::from_utf16([0xd800])), false),
                 (Some("__proto__".into()), true),
                 (Some("__proto__".into()), false),
                 (Some("__proto__".into()), false),

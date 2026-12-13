@@ -3431,7 +3431,7 @@ mod tests {
             plan.keys,
             (0..20)
                 .rev()
-                .map(|layer| format!("k{layer}"))
+                .map(|layer| JsString::from(format!("k{layer}")))
                 .collect::<Vec<_>>()
         );
         assert!(plan.unchanged(&heap, &budget)?);
@@ -3475,7 +3475,7 @@ mod tests {
         let mut maybe_shadow = OwnData::new(AllocationKind::Ordinary);
         maybe_shadow.set_literal_prototype(Some(inherited));
         maybe_shadow.define_hidden_data("x".into(), None);
-        maybe_shadow.delete_own("x", Strength::Weak, &budget)?;
+        maybe_shadow.delete_own(JsStr::from_utf8("x"), Strength::Weak, &budget)?;
         let maybe_shadow = heap.allocate(3, maybe_shadow, &budget)?;
         assert!(!heap.definitely_empty_enumeration(&maybe_shadow, &budget)?);
 
@@ -4138,11 +4138,11 @@ mod tests {
                     ("new", None),
                 ] {
                     let mut changed = original.clone();
-                    changed.write(key, value.clone(), Strength::Strong, &budget)?;
+                    changed.write(key.into(), value.clone(), Strength::Strong, &budget)?;
                     let mut expected = original.clone();
                     expected.join(&changed, &budget)?;
                     let mut actual = original.clone();
-                    actual.write(key, value, Strength::Weak, &budget)?;
+                    actual.write(key.into(), value, Strength::Weak, &budget)?;
                     for key in [
                         "0", "1", "3", "9", "length", "x", "new", "getter", "unlisted",
                     ] {
@@ -4155,11 +4155,11 @@ mod tests {
                 }
                 for key in ["0", "3", "x", "getter", "new"] {
                     let mut changed = original.clone();
-                    changed.delete_own(key, Strength::Strong, &budget)?;
+                    changed.delete_own(key.into(), Strength::Strong, &budget)?;
                     let mut expected = original.clone();
                     expected.join(&changed, &budget)?;
                     let mut actual = original.clone();
-                    actual.delete_own(key, Strength::Weak, &budget)?;
+                    actual.delete_own(key.into(), Strength::Weak, &budget)?;
                     for key in ["0", "1", "3", "length", "x", "new", "getter", "unlisted"] {
                         assert_eq!(
                             descriptor_shape(actual.property(key)),
