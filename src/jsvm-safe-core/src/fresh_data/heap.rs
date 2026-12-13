@@ -11,6 +11,7 @@ use crate::value_eval::{
     ResultFacts, ResultTypes, Value, canonical_array_index_key, identical_primitive_value,
     strict_result_equality,
 };
+use ecma_semantics::{JsStr, JsString};
 use foldhash::{HashMap as NumericMap, HashSet as NumericSet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -218,58 +219,60 @@ impl Fact {
 
 pub(super) const fn value_weight(value: &Value) -> usize {
     match value {
-        Value::String(value) => value.len().saturating_add(1),
+        Value::String(value) => value.len_bytes().saturating_add(1),
         _ => 1,
     }
 }
 
-/// Strings are indexed by UTF-16 code units, not Unicode scalar values.
-/// A surrogate is still an own data property, even though its value is
-/// outside the current UTF-8 proof domain.
-fn string_code_unit(unit: u16) -> Option<Fact> {
-    char::from_u32(u32::from(unit))
-        .map(|character| Fact::Primitive(Value::String(character.to_string())))
+/// Strings are indexed by UTF-16 code units, including lone surrogates.
+fn string_code_unit(unit: u16) -> Fact {
+    Fact::Primitive(Value::String(ecma_semantics::JsString::from_utf16([unit])))
 }
 
-/// Mandatory string exotic own descriptors are non-writable and
-/// non-configurable. Keep their existence separate from rendering the
-/// value (an unpaired UTF-16 surrogate is not representable in Value).
+/// Mandatory string exotic own descriptors are non-writable and non-configurable.
 enum StringOwnProperty {
     Length,
     Index(u16),
 }
 
 fn string_own_property(
-    text: &str,
-    key: &str,
+    text: &ecma_semantics::JsString,
+    key: JsStr<'_>,
     budget: &WorkBudget,
 ) -> Result<Option<StringOwnProperty>, BudgetExceeded> {
-    charge(budget, key.len())?;
+    charge(budget, key.as_wtf8().len())?;
     if key == "length" {
         return Ok(Some(StringOwnProperty::Length));
     }
-    let Ok(index) = key.parse::<usize>() else {
+    let Some(key_text) = key.as_utf8() else {
+        return Ok(None);
+    };
+    let Ok(index) = key_text.parse::<usize>() else {
         return Ok(None);
     };
     // Unlike array indexes, string exotic indexes have no uint32 bound.
     // A canonical nonnegative decimal below the actual UTF-16 length suffices.
-    if index.to_string() != key || index >= text.len() {
+    if index.to_string() != key_text || index >= text.len_utf16() {
         return Ok(None);
     }
     charge(
         budget,
-        text.len().min(index.saturating_add(1).saturating_mul(3)),
+        text.len_bytes()
+            .min(index.saturating_add(1).saturating_mul(3)),
     )?;
-    Ok(text.encode_utf16().nth(index).map(StringOwnProperty::Index))
+    Ok(text.view().unit_at(index).map(StringOwnProperty::Index))
 }
 
 /// Prove only the mandatory own properties of a primitive string wrapper.
 /// All other lookups can reach a modified String.prototype.
-fn read_string_own(text: &str, key: &str, budget: &WorkBudget) -> Result<Lookup, BudgetExceeded> {
+fn read_string_own(
+    text: &ecma_semantics::JsString,
+    key: JsStr<'_>,
+    budget: &WorkBudget,
+) -> Result<Lookup, BudgetExceeded> {
     match string_own_property(text, key, budget)? {
         Some(StringOwnProperty::Length) => {
-            charge(budget, text.len())?;
-            let length = text.encode_utf16().count();
+            let length = text.len_utf16();
             // ECMAScript string lengths are bounded by the largest safe integer.
             let Ok(length) = u64::try_from(length) else {
                 return Ok(Access::Opaque);
@@ -281,7 +284,7 @@ fn read_string_own(text: &str, key: &str, budget: &WorkBudget) -> Result<Lookup,
                 js_number_from_u64(length),
             )))))
         }
-        Some(StringOwnProperty::Index(unit)) => Ok(Access::Normal(string_code_unit(unit))),
+        Some(StringOwnProperty::Index(unit)) => Ok(Access::Normal(Some(string_code_unit(unit)))),
         None => Ok(Access::Opaque),
     }
 }
@@ -289,12 +292,13 @@ fn read_string_own(text: &str, key: &str, budget: &WorkBudget) -> Result<Lookup,
 /// Boxing a non-nullish primitive makes a fresh, inaccessible wrapper.
 /// Deletion never resolves inherited properties, so modified prototypes
 /// cannot affect its result. Only string wrappers have mandatory own keys.
-pub(super) fn delete_primitive(
+pub(super) fn delete_primitive<'k>(
     value: &Value,
-    key: &str,
+    key: impl Into<JsStr<'k>>,
     strict: Option<bool>,
     budget: &WorkBudget,
 ) -> Result<Access<bool>, BudgetExceeded> {
+    let key = key.into();
     match value {
         Value::Null | Value::Undefined => Ok(Access::Throw),
         Value::String(text) if string_own_property(text, key, budget)?.is_some() => {
@@ -307,12 +311,13 @@ pub(super) fn delete_primitive(
 /// `PutValue` on a mandatory string own descriptor cannot invoke a setter
 /// or mutate the primitive. Other primitive properties can reach an
 /// arbitrary inherited setter, so their effects remain opaque.
-pub(super) fn plan_primitive_write(
+pub(super) fn plan_primitive_write<'k>(
     value: &Value,
-    key: &str,
+    key: impl Into<JsStr<'k>>,
     strict: Option<bool>,
     budget: &WorkBudget,
 ) -> Result<Access<()>, BudgetExceeded> {
+    let key = key.into();
     match value {
         Value::Null | Value::Undefined => Ok(Access::Throw),
         Value::String(text) if string_own_property(text, key, budget)?.is_some() => {
@@ -785,7 +790,7 @@ impl IndexedProperties {
 /// same sparse descriptor lattice for source joins and destination overlays.
 #[derive(Clone)]
 struct Properties {
-    listed: HashMap<String, Property>,
+    listed: HashMap<JsString, Property>,
     unlisted: Property,
     indexed: IndexedProperties,
     shape: KeyShape,
@@ -816,33 +821,39 @@ impl Property {
 }
 
 impl Properties {
-    fn get(&self, key: &str) -> &Property {
+    fn get<'k>(&self, key: impl Into<JsStr<'k>>) -> &Property {
+        let key = key.into();
         self.listed
-            .get(key)
+            .get(key.as_wtf8())
             .unwrap_or_else(|| self.unlisted_for_key(key))
     }
 
-    fn unlisted_for_key(&self, key: &str) -> &Property {
+    fn unlisted_for_key<'k>(&self, key: impl Into<JsStr<'k>>) -> &Property {
+        let key = key.into();
         canonical_array_index_key(key).map_or(&self.unlisted, |index| self.indexed.get(index))
     }
 
-    fn insert(&mut self, key: String, property: Property) {
+    fn insert(&mut self, key: JsString, property: Property) {
         let previous = self.get(&key);
         let before = previous.own_presence();
         let change = KeyChange::replacement(previous, &property);
         self.shape
-            .insert(&key, before, property.own_presence(), change);
+            .insert(key.view(), before, property.own_presence(), change);
         self.listed.insert(key, property);
     }
 
-    fn replace(
+    fn replace<'k>(
         &mut self,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         next: Property,
         strength: Strength,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        charge(budget, key.len().saturating_add(next.clone_weight()))?;
+        let key = key.into();
+        charge(
+            budget,
+            key.as_wtf8().len().saturating_add(next.clone_weight()),
+        )?;
         let previous = self.get(key);
         let change = KeyChange::replacement(previous, &next);
         let before = previous.own_presence();
@@ -857,7 +868,10 @@ impl Properties {
     fn charge_clone(&self, budget: &WorkBudget) -> Result<(), BudgetExceeded> {
         charge(budget, self.listed.capacity())?;
         for (key, property) in &self.listed {
-            charge(budget, key.len().saturating_add(property.clone_weight()))?;
+            charge(
+                budget,
+                key.len_bytes().saturating_add(property.clone_weight()),
+            )?;
         }
         charge(budget, self.unlisted.clone_weight())?;
         self.indexed.charge_clone(budget)
@@ -907,7 +921,7 @@ impl Properties {
         }
         charge(budget, self.listed.capacity())?;
         for key in self.listed.keys() {
-            charge(budget, key.len())?;
+            charge(budget, key.len_bytes())?;
             if canonical_array_index_key(key).is_some_and(|index| includes(self.indexed.get(index)))
             {
                 remaining -= 1;
@@ -966,13 +980,13 @@ impl Properties {
                 .saturating_add(other.listed.capacity()),
         )?;
         for (key, property) in &mut self.listed {
-            charge(budget, key.len())?;
+            charge(budget, key.len_bytes())?;
             let right = other.get(key);
             property.charge_pair(right, budget)?;
             *property = operation(property, right);
         }
         for (key, property) in &other.listed {
-            charge(budget, key.len())?;
+            charge(budget, key.len_bytes())?;
             if !self.listed.contains_key(key) {
                 let left = self.unlisted_for_key(key);
                 left.charge_pair(property, budget)?;
@@ -1055,7 +1069,7 @@ impl OwnData {
             // Every fresh Array has a mandatory non-enumerable length,
             // even before its elements or unknown spread tail are defined.
             properties.insert(
-                "length".to_owned(),
+                "length".into(),
                 Property::hidden_data(Some(Fact::Primitive(Value::Number(0.0)))),
             );
         }
@@ -1078,7 +1092,7 @@ impl OwnData {
         data
     }
 
-    pub(super) fn define_data(&mut self, key: String, value: Option<Fact>) {
+    pub(super) fn define_data(&mut self, key: JsString, value: Option<Fact>) {
         let property = if self.is_length(&key) {
             Property::hidden_data(value)
         } else {
@@ -1087,28 +1101,28 @@ impl OwnData {
         self.properties.insert(key, property);
     }
 
-    pub(super) fn define_hidden_data(&mut self, key: String, value: Option<Fact>) {
+    pub(super) fn define_hidden_data(&mut self, key: JsString, value: Option<Fact>) {
         self.properties.insert(key, Property::hidden_data(value));
     }
 
-    pub(super) fn define_mapped(&mut self, key: String, cell: CellId) {
+    pub(super) fn define_mapped(&mut self, key: JsString, cell: CellId) {
         self.properties
             .insert(key, Property::Data(DataDescriptor::mapped(cell)));
     }
 
-    pub(super) fn define_restricted(&mut self, key: String) {
+    pub(super) fn define_restricted(&mut self, key: JsString) {
         self.properties.insert(key, Property::Restricted);
     }
 
     #[cfg(test)]
-    pub(super) fn define_accessor(&mut self, key: String) {
+    pub(super) fn define_accessor(&mut self, key: JsString) {
         self.properties
             .insert(key, Property::PresentOpaque(Enumerable::Yes));
     }
 
     pub(super) fn define_literal_accessor(
         &mut self,
-        key: Option<String>,
+        key: Option<JsString>,
         value: Option<Fact>,
         getter: bool,
         budget: &WorkBudget,
@@ -1159,7 +1173,7 @@ impl OwnData {
 
     fn delete_own(
         &mut self,
-        key: &str,
+        key: JsStr<'_>,
         strength: Strength,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
@@ -1186,7 +1200,8 @@ impl OwnData {
         self.properties.indexed = IndexedProperties::tail(start, Property::maybe_data(None));
     }
 
-    fn property(&self, key: &str) -> &Property {
+    fn property<'k>(&self, key: impl Into<JsStr<'k>>) -> &Property {
+        let key = key.into();
         self.properties.get(key)
     }
 
@@ -1199,7 +1214,7 @@ impl OwnData {
     fn enumerable_data(
         &self,
         cells: &CellStore,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<JsString>,
         budget: &WorkBudget,
     ) -> Result<Option<Properties>, BudgetExceeded> {
         self.properties.charge_clone(budget)?;
@@ -1208,7 +1223,7 @@ impl OwnData {
             return Ok(None);
         }
         for key in excluded {
-            charge(budget, key.len())?;
+            charge(budget, key.len_bytes())?;
             properties.listed.insert(key.clone(), Property::Absent);
         }
         for property in properties
@@ -1240,7 +1255,7 @@ impl OwnData {
         &mut self,
         environment: &Environment,
         source: &Fact,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<JsString>,
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
         let Some(properties) = environment.enumerable_data(source, excluded, budget)? else {
@@ -1268,13 +1283,14 @@ impl OwnData {
 
     /// `CopyDataProperties` uses `CreateDataProperty`, never a setter on the
     /// destination. A maybe-present source key may leave the old property.
-    pub(super) fn define_copied_key(
+    pub(super) fn define_copied_key<'k>(
         &mut self,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         value: Option<Fact>,
         present: bool,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
+        let key = key.into();
         self.properties.replace(
             key,
             Property::data(value),
@@ -1287,12 +1303,13 @@ impl OwnData {
         )
     }
 
-    fn is_length(&self, key: &str) -> bool {
+    fn is_length<'k>(&self, key: impl Into<JsStr<'k>>) -> bool {
+        let key = key.into();
         self.kind == AllocationKind::Array && key == "length"
     }
 
     fn length_value(value: Option<&Fact>) -> Option<u32> {
-        exact_u32(value?.primitive()?.number())
+        exact_u32(value?.primitive()?.number()?)
     }
 
     fn exact_length(&self) -> Option<u32> {
@@ -1302,13 +1319,13 @@ impl OwnData {
         Self::length_value(value.fact())
     }
 
-    fn can_write(&self, key: &str, value: Option<&Fact>) -> bool {
+    fn can_write(&self, key: JsStr<'_>, value: Option<&Fact>) -> bool {
         !self.is_length(key) || Self::length_value(value).is_some()
     }
 
     fn write(
         &mut self,
-        key: &str,
+        key: JsStr<'_>,
         value: Option<Fact>,
         strength: Strength,
         budget: &WorkBudget,
@@ -1331,7 +1348,7 @@ impl OwnData {
                 .last()
                 .is_some_and(|range| range.end > length);
             for (key, property) in &mut self.properties.listed {
-                charge(budget, key.len())?;
+                charge(budget, key.len_bytes())?;
                 if canonical_array_index_key(key).is_some_and(|index| index >= length) {
                     changed |= property.key_presence() != KeyPresence::Absent;
                     *property = strength.replace(property, Property::Absent, budget)?;
@@ -1373,7 +1390,7 @@ impl OwnData {
 /// with its description or with a string key.
 #[derive(Clone, Copy)]
 enum LookupKey<'a> {
-    String(&'a str),
+    String(JsStr<'a>),
     UntrackedSymbol,
 }
 
@@ -1387,7 +1404,7 @@ impl LookupKey<'_> {
 
     const fn weight(self) -> usize {
         match self {
-            Self::String(key) => key.len(),
+            Self::String(key) => key.as_wtf8().len(),
             Self::UntrackedSymbol => 1,
         }
     }
@@ -2592,7 +2609,7 @@ impl Environment {
     fn enumerable_data(
         &self,
         source: &Fact,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<JsString>,
         budget: &WorkBudget,
     ) -> Result<Option<Properties>, BudgetExceeded> {
         match source {
@@ -2621,16 +2638,14 @@ impl Environment {
                 // CopyDataProperties skips null/undefined, and primitive
                 // wrappers other than String have no enumerable own keys.
                 if let Value::String(value) = value {
-                    budget.consume(u64::try_from(value.len()).unwrap_or(u64::MAX))?;
-                    for (index, unit) in value.encode_utf16().enumerate() {
+                    budget.consume(u64::try_from(value.len_bytes()).unwrap_or(u64::MAX))?;
+                    for (index, unit) in value.units().enumerate() {
                         if index % 256 == 0 {
                             budget.checkpoint()?;
                         }
-                        // A supplementary character is two indexed UTF-16
-                        // code units. Preserve unrepresentable surrogate
-                        // values as unknown data rather than replacing them.
-                        let fact = string_code_unit(unit);
-                        let key = index.to_string();
+                        // Each UTF-16 code unit is an independent own property.
+                        let fact = Some(string_code_unit(unit));
+                        let key = JsString::from(index.to_string());
                         if !excluded.contains(&key) {
                             properties.insert(key, Property::data(fact));
                         }
@@ -2734,12 +2749,13 @@ impl Environment {
     /// (including an intrinsic throwing accessor) can be known to exist
     /// without being called. Uncertain ordinary presence is still inert;
     /// unknown prototypes or unproved descriptors may run proxy traps.
-    pub(super) fn has_property(
+    pub(super) fn has_property<'k>(
         &self,
         locations: &Locations,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         budget: &WorkBudget,
     ) -> Result<Access<Option<bool>>, BudgetExceeded> {
+        let key = key.into();
         let mut present = false;
         let mut absent = false;
         let complete = self.visit_resolved_descriptors(
@@ -2788,8 +2804,8 @@ impl Environment {
             charge(budget, data.properties.listed.capacity())?;
             for (key, property) in &data.properties.listed {
                 if property.may_enumerate() {
-                    charge(budget, key.len())?;
-                    keys.insert(key.as_str());
+                    charge(budget, key.len_bytes())?;
+                    keys.insert(key.view());
                 }
             }
             Ok(PrototypeVisit::Follow)
@@ -2822,7 +2838,7 @@ impl Environment {
     pub(super) fn method_plan(
         &self,
         source: &Fact,
-        key: Option<&str>,
+        key: Option<JsStr<'_>>,
         budget: &WorkBudget,
     ) -> Result<Access<ReadPlan<MethodCandidates>>, BudgetExceeded> {
         let Fact::Objects(locations) = source else {
@@ -2867,12 +2883,13 @@ impl Environment {
     /// Collect all resolved data and getter alternatives in one traversal.
     /// The evaluator invokes getters on the original receiver and joins
     /// their normal heaps with the data-only alternatives.
-    pub(super) fn read_plan(
+    pub(super) fn read_plan<'k>(
         &self,
         receiver: &Fact,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         budget: &WorkBudget,
     ) -> Result<Access<ReadPlan>, BudgetExceeded> {
+        let key = key.into();
         match receiver {
             Fact::Objects(locations) => {
                 self.object_read_plan::<LookupValues>(locations, LookupKey::String(key), budget)
@@ -2937,13 +2954,14 @@ impl Environment {
         collector.finish(budget)
     }
 
-    pub(super) fn own_copy_plan(
+    pub(super) fn own_copy_plan<'k>(
         &self,
         id: AllocationId,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         budget: &WorkBudget,
     ) -> Result<OwnCopyPlan, BudgetExceeded> {
-        charge(budget, key.len())?;
+        let key = key.into();
+        charge(budget, key.as_wtf8().len())?;
         let Some(source) = self.allocations.get(&id) else {
             return Ok(OwnCopyPlan::Read {
                 access: Access::Opaque,
@@ -2978,12 +2996,13 @@ impl Environment {
 
     // Low-level data lookup tests deliberately do not execute user code.
     #[cfg(test)]
-    pub(super) fn read_value(
+    pub(super) fn read_value<'k>(
         &self,
         receiver: &Fact,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         budget: &WorkBudget,
     ) -> Result<Lookup, BudgetExceeded> {
+        let key = key.into();
         let result = self.read_plan(receiver, key, budget)?;
         Ok(match result {
             Access::Normal(ReadPlan::Value(value)) => Access::Normal(value),
@@ -2994,12 +3013,13 @@ impl Environment {
     }
 
     #[cfg(test)]
-    pub(super) fn read(
+    pub(super) fn read<'k>(
         &self,
         locations: &Locations,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         budget: &WorkBudget,
     ) -> Result<Lookup, BudgetExceeded> {
+        let key = key.into();
         self.read_value(&Fact::Objects(Rc::clone(locations)), key, budget)
     }
 
@@ -3032,7 +3052,7 @@ impl Environment {
     fn write_mapped_cells(
         &mut self,
         targets: &MutationTargets,
-        key: &str,
+        key: JsStr<'_>,
         value: Option<&Fact>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
@@ -3074,7 +3094,7 @@ impl Environment {
     fn resolve_write(
         &self,
         locations: &Locations,
-        key: &str,
+        key: JsStr<'_>,
         strict: Option<bool>,
         budget: &WorkBudget,
     ) -> Result<Option<WriteResolution>, BudgetExceeded> {
@@ -3118,14 +3138,15 @@ impl Environment {
         Ok(Some(result))
     }
 
-    pub(super) fn plan_write(
+    pub(super) fn plan_write<'k>(
         &self,
         locations: &Locations,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         value: Option<&Fact>,
         strict: Option<bool>,
         budget: &WorkBudget,
     ) -> Result<Access<WritePlan>, BudgetExceeded> {
+        let key = key.into();
         let Some(resolution) = self.resolve_write(locations, key, strict, budget)? else {
             return Ok(Access::Opaque);
         };
@@ -3159,7 +3180,7 @@ impl Environment {
     fn plan_alternative_writes(
         &self,
         locations: &Locations,
-        key: &str,
+        key: JsStr<'_>,
         value: Option<&Fact>,
         strict: Option<bool>,
         budget: &WorkBudget,
@@ -3188,8 +3209,12 @@ impl Environment {
             if resolution.data {
                 if data.can_write(key, value) {
                     normal.push(id);
-                } else if matches!(value, Some(Fact::Primitive(_))) {
-                    // Invalid primitive ArraySetLength fails before mutation.
+                } else if value
+                    .and_then(Fact::primitive)
+                    .and_then(Value::number)
+                    .is_some()
+                {
+                    // Only a known invalid primitive ArraySetLength proves a throw.
                     throws = true;
                 } else {
                     return Ok(Access::Opaque);
@@ -3201,13 +3226,14 @@ impl Environment {
         Ok(Access::from_paths(normal, throws))
     }
 
-    pub(super) fn apply_write(
+    pub(super) fn apply_write<'k>(
         &mut self,
         targets: &MutationTargets,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         value: Option<&Fact>,
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
+        let key = key.into();
         self.write_mapped_cells(targets, key, value, budget)?;
         self.update(targets, budget, |data, strength| {
             if let Some(value) = value {
@@ -3221,13 +3247,14 @@ impl Environment {
     /// length and restricted arguments properties are non-configurable.
     /// Strict failure throws before mutation; sloppy failure returns false.
     /// When strictness is unknown, both completions must be retained.
-    pub(super) fn plan_delete(
+    pub(super) fn plan_delete<'k>(
         &self,
         locations: &Locations,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         strict: Option<bool>,
         budget: &WorkBudget,
     ) -> Result<Access<DeletePlan>, BudgetExceeded> {
+        let key = key.into();
         charge(budget, locations.len())?;
         let mut rejected = false;
         for id in locations.iter() {
@@ -3270,12 +3297,13 @@ impl Environment {
         ))
     }
 
-    pub(super) fn apply_delete(
+    pub(super) fn apply_delete<'k>(
         &mut self,
         plan: &DeletePlan,
-        key: &str,
+        key: impl Into<JsStr<'k>>,
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
+        let key = key.into();
         self.update(&plan.targets, budget, |data, strength| {
             data.delete_own(key, strength, budget)
         })
@@ -3382,7 +3410,7 @@ mod tests {
             for id in first..first + 2 {
                 let mut data = OwnData::new(AllocationKind::Ordinary);
                 data.set_literal_prototype(Some(previous.clone()));
-                data.define_data(format!("k{layer}"), None);
+                data.define_data(format!("k{layer}").into(), None);
                 if id == first {
                     data.define_hidden_data("shadow".into(), None);
                 } else {
@@ -3407,7 +3435,7 @@ mod tests {
             plan.keys,
             (0..20)
                 .rev()
-                .map(|layer| format!("k{layer}"))
+                .map(|layer| JsString::from(format!("k{layer}")))
                 .collect::<Vec<_>>()
         );
         assert!(plan.unchanged(&heap, &budget)?);
@@ -3422,7 +3450,7 @@ mod tests {
         let null = Fact::Primitive(Value::Null);
         assert!(heap.definitely_empty_enumeration(&null, &budget)?);
         assert!(!heap.definitely_empty_enumeration(
-            &Fact::Primitive(Value::String(String::new())),
+            &Fact::Primitive(Value::String(ecma_semantics::JsString::new())),
             &budget
         )?);
 
@@ -3451,7 +3479,7 @@ mod tests {
         let mut maybe_shadow = OwnData::new(AllocationKind::Ordinary);
         maybe_shadow.set_literal_prototype(Some(inherited));
         maybe_shadow.define_hidden_data("x".into(), None);
-        maybe_shadow.delete_own("x", Strength::Weak, &budget)?;
+        maybe_shadow.delete_own(JsStr::from_utf8("x"), Strength::Weak, &budget)?;
         let maybe_shadow = heap.allocate(3, maybe_shadow, &budget)?;
         assert!(!heap.definitely_empty_enumeration(&maybe_shadow, &budget)?);
 
@@ -3899,7 +3927,7 @@ mod tests {
         let symbol = cell(0);
         heap.insert(
             symbol,
-            Fact::Primitive(Value::String("x".repeat(8192))),
+            Fact::Primitive(Value::String("x".repeat(8192).into())),
             &unlimited,
         )?;
         let bounded = WorkBudget::new("binding-read", work_budget::BudgetLimits::work(32));
@@ -3960,7 +3988,7 @@ mod tests {
             let mut data = OwnData::new(AllocationKind::Ordinary);
             data.define_data(
                 "x".into(),
-                Some(Fact::Primitive(Value::String("a".repeat(8192)))),
+                Some(Fact::Primitive(Value::String("a".repeat(8192).into()))),
             );
             let parent = heap.allocate(id * 2, data, &unlimited)?;
             let mut child = OwnData::new(AllocationKind::Ordinary);
@@ -4114,11 +4142,11 @@ mod tests {
                     ("new", None),
                 ] {
                     let mut changed = original.clone();
-                    changed.write(key, value.clone(), Strength::Strong, &budget)?;
+                    changed.write(key.into(), value.clone(), Strength::Strong, &budget)?;
                     let mut expected = original.clone();
                     expected.join(&changed, &budget)?;
                     let mut actual = original.clone();
-                    actual.write(key, value, Strength::Weak, &budget)?;
+                    actual.write(key.into(), value, Strength::Weak, &budget)?;
                     for key in [
                         "0", "1", "3", "9", "length", "x", "new", "getter", "unlisted",
                     ] {
@@ -4131,11 +4159,11 @@ mod tests {
                 }
                 for key in ["0", "3", "x", "getter", "new"] {
                     let mut changed = original.clone();
-                    changed.delete_own(key, Strength::Strong, &budget)?;
+                    changed.delete_own(key.into(), Strength::Strong, &budget)?;
                     let mut expected = original.clone();
                     expected.join(&changed, &budget)?;
                     let mut actual = original.clone();
-                    actual.delete_own(key, Strength::Weak, &budget)?;
+                    actual.delete_own(key.into(), Strength::Weak, &budget)?;
                     for key in ["0", "1", "3", "length", "x", "new", "getter", "unlisted"] {
                         assert_eq!(
                             descriptor_shape(actual.property(key)),
@@ -4175,7 +4203,7 @@ mod tests {
         let mut data = OwnData::new(AllocationKind::Ordinary);
         for index in 0..128 {
             data.define_data(
-                format!("key{index}"),
+                format!("key{index}").into(),
                 Some(Fact::Primitive(Value::Number(7.0))),
             );
         }

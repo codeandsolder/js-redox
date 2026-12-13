@@ -178,7 +178,9 @@ fn string_guard<'a>(
         _ => return None,
     };
     for (string, other) in [(&test.left, &test.right), (&test.right, &test.left)] {
-        if eval_from_char_code_concat(string, scoping, aliases).as_deref() != Some("string") {
+        if eval_from_char_code_concat(string, scoping, aliases)
+            .is_none_or(|value| value != "string")
+        {
             continue;
         }
         let Expression::UnaryExpression(unary) = other.without_parentheses() else {
@@ -967,6 +969,7 @@ pub(super) fn prove_fixed_base64_algorithm(
     let SetupValue::Known(Value::String(alphabet)) = setup.values.remove(&alphabet)? else {
         return None;
     };
+    let alphabet = alphabet.into_utf8().ok()?;
     if !is_base64_alphabet(&alphabet)
         || !matches!(setup.values.get(&cursor), Some(SetupValue::Known(Value::Number(value))) if crate::numeric::js_number_equal(*value, 0.0))
         || !matches!(setup.values.get(&output), Some(SetupValue::Known(Value::String(value))) if value.is_empty())

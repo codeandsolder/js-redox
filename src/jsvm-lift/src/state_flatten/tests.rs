@@ -154,7 +154,7 @@ fn detect(source: &str) -> DetectedStateMachines {
     harness.detected
 }
 
-fn eval_integer_expression(source: &str) -> Option<i64> {
+fn eval_scalar_expression(source: &str) -> Option<Scalar> {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     if !parsed.is_clean() {
@@ -163,10 +163,49 @@ fn eval_integer_expression(source: &str) -> Option<i64> {
     let Statement::ExpressionStatement(statement) = parsed.program.body.first()? else {
         return None;
     };
-    let Scalar::Int(value) = eval_expr(&statement.expression, &HashMap::new())? else {
-        return None;
-    };
-    Some(value)
+    eval_expr(&statement.expression, &HashMap::new())
+}
+
+fn eval_integer_expression(source: &str) -> Option<i64> {
+    match eval_scalar_expression(source)? {
+        Scalar::Number(value) => exact_i64(value),
+        _ => None,
+    }
+}
+
+#[test]
+fn scalar_control_preserves_javascript_types_and_number_rounding() {
+    for (source, expected) in [
+        ("1 === true;", Scalar::Boolean(false)),
+        ("1 == true;", Scalar::Boolean(true)),
+        ("(!0) === 1;", Scalar::Boolean(false)),
+        ("null == undefined;", Scalar::Boolean(true)),
+        ("null === undefined;", Scalar::Boolean(false)),
+        (
+            "9007199254740992 + 1;",
+            Scalar::Number(9_007_199_254_740_992.0),
+        ),
+        (
+            "-(-9223372036854775808);",
+            Scalar::Number(9_223_372_036_854_775_808.0),
+        ),
+        ("1 / -0;", Scalar::Number(f64::NEG_INFINITY)),
+        ("-0;", Scalar::Number(-0.0)),
+        ("0 / 0;", Scalar::Number(f64::NAN)),
+        ("(0 / 0) === (0 / 0);", Scalar::Boolean(false)),
+        ("!(0 / 0);", Scalar::Boolean(true)),
+        ("0.25 + 0.5;", Scalar::Number(0.75)),
+        ("null ?? 3;", Scalar::Number(3.0)),
+        ("false ?? 3;", Scalar::Boolean(false)),
+    ] {
+        assert_eq!(eval_scalar_expression(source), Some(expected), "{source}");
+    }
+    assert!(Scalar::Boolean(true).state_id().is_none());
+    assert!(Scalar::from_state_id(9_007_199_254_740_993).is_none());
+    assert_eq!(
+        Scalar::from_state_id(9_007_199_254_740_994).and_then(Scalar::state_id),
+        Some(9_007_199_254_740_994)
+    );
 }
 
 #[test]
@@ -1426,8 +1465,8 @@ fn branch_truthiness_proves_real_m_style_guard_false() -> TestResult {
         })
         .test_value("expression statement")?;
     let env = HashMap::from([
-        (String::from("J"), Scalar::Int(48)),
-        (String::from("Q"), Scalar::Int(19)),
+        (String::from("J"), Scalar::Number(48.0)),
+        (String::from("Q"), Scalar::Number(19.0)),
     ]);
     assert_eq!(branch_truthiness(&statement.expression, &env), Some(false));
 
@@ -1448,7 +1487,7 @@ fn branch_truthiness_proves_false_left_associated_guard() -> TestResult {
             _ => None,
         })
         .test_value("expression statement")?;
-    let env = HashMap::from([(String::from("J"), Scalar::Int(48))]);
+    let env = HashMap::from([(String::from("J"), Scalar::Number(48.0))]);
     assert_eq!(branch_truthiness(&statement.expression, &env), Some(false));
 
     Ok(())
@@ -1869,6 +1908,26 @@ fn while_initializer_does_not_prove_a_value_after_unknown_write() -> TestResult 
 #[test]
 fn shared_scalar_invocation_uses_effective_formals_and_direct_eval_semantics() -> TestResult {
     let cases = [
+        (
+            "function f(x) { if (x === true) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { if (x == true) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { if (x + 1 !== x) target(); }",
+            BTreeMap::from([(0, 9_007_199_254_740_992)]),
+            true,
+        ),
+        (
+            "function f(x) { if (x === (consume(), true)) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
         (
             "function f(x) { { let x = 0; if (x === 0) target(); } }",
             BTreeMap::from([(0, 1)]),

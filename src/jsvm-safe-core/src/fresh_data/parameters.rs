@@ -275,7 +275,7 @@ impl Analyzer<'_, '_> {
             let mut data = OwnData::new(AllocationKind::Array);
             let length = u32::try_from(arguments.len()).ok()?;
             for (index, value) in arguments.enumerate() {
-                data.define_data(index.to_string(), value);
+                data.define_data(index.to_string().into(), value);
             }
             data.define_data(
                 "length".into(),

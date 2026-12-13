@@ -66,12 +66,13 @@ pub(super) fn update(
 ) -> Result<Option<(Fact, Fact)>, BudgetExceeded> {
     if let Some(value) = previous.primitive() {
         charge(budget, previous.clone_weight())?;
-        let old = value.number();
-        let new = if increment { old + 1.0 } else { old - 1.0 };
-        return Ok(Some((
-            Fact::Primitive(Value::Number(old)),
-            Fact::Primitive(Value::Number(new)),
-        )));
+        if let Some(old) = value.number() {
+            let new = if increment { old + 1.0 } else { old - 1.0 };
+            return Ok(Some((
+                Fact::Primitive(Value::Number(old)),
+                Fact::Primitive(Value::Number(new)),
+            )));
+        }
     }
     if previous.is_primitive() {
         let number = Fact::from_primitive_facts(ResultFacts::of_type(ResultTypes::NUMBER));

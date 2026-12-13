@@ -92,7 +92,7 @@ impl SequenceBuilder {
         let mut data = OwnData::new(AllocationKind::Array);
         for (index, element) in elements.into_iter().enumerate() {
             if let Element::Value(value) = element {
-                data.define_data(index.to_string(), value);
+                data.define_data(index.to_string().into(), value);
             }
         }
         if !self.complete {

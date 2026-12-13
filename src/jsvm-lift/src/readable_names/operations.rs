@@ -372,6 +372,7 @@ fn tag_role(arguments: &[Argument<'_>], plural: bool) -> String {
             let StaticPrimitiveValue::String(tag) = eval_static_primitive(expression)? else {
                 return None;
             };
+            let tag = tag.into_utf8().ok()?;
             (!tag.is_empty()
                 && tag.len() <= 24
                 && tag

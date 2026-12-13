@@ -3585,8 +3585,10 @@ fn getter_descriptor_delegate(
 ) -> Option<Span> {
     let mut getter = None;
     for item in &object.properties {
-        let name =
-            jsvm_safe_core::exact_property_key(item.key()?, jsvm_safe_core::eval_static_primitive)?;
+        let name = jsvm_safe_core::exact_property_key_utf8(
+            item.key()?,
+            jsvm_safe_core::eval_static_primitive,
+        )?;
         if name != "get" {
             continue;
         }
@@ -3746,8 +3748,10 @@ fn descriptor_parameter_for_projection(
 ) -> Option<usize> {
     let mut matched = None;
     for item in &object.properties {
-        let name =
-            jsvm_safe_core::exact_property_key(item.key()?, jsvm_safe_core::eval_static_primitive)?;
+        let name = jsvm_safe_core::exact_property_key_utf8(
+            item.key()?,
+            jsvm_safe_core::eval_static_primitive,
+        )?;
         if name != projection_property {
             continue;
         }
