@@ -68,6 +68,25 @@ pub struct ProvenOriginContext {
     pub parameter_indices: Vec<usize>,
 }
 
+impl ProvenOriginContext {
+    const fn object_origin(&self) -> ObjectOrigin {
+        ObjectOrigin {
+            allocation_start: self.allocation_start,
+            allocation_end: self.allocation_end,
+            constructor: FunctionKey {
+                start: self.constructor_start,
+                end: self.constructor_end,
+            },
+        }
+    }
+
+    const fn is_constructor_entry(&self) -> bool {
+        self.this_origin
+            && self.function_start == self.constructor_start
+            && self.function_end == self.constructor_end
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvenOriginDirectCall {
     pub call_start: u32,
@@ -111,7 +130,7 @@ impl ProvenOriginDirectCall {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProvenMemberReceiverOrigin {
     pub context: ProvenOriginContext,
     pub call_start: u32,
@@ -1116,6 +1135,193 @@ pub struct ProvenOriginFlow {
     pub direct_calls: Vec<ProvenOriginDirectCall>,
 }
 
+#[derive(Default)]
+struct ContextEventPositions {
+    member_calls: Vec<usize>,
+    member_reads: Vec<usize>,
+    member_writes: Vec<usize>,
+    exposures: Vec<usize>,
+    outgoing: Vec<usize>,
+    incoming: Vec<usize>,
+}
+
+/// One immutable normalized flow with a compact index of event positions.
+/// Preserve the original event order within each context and retain every
+/// distinct incoming and outgoing edge (including ambiguity).
+struct IndexedOriginFlow {
+    flow: ProvenOriginFlow,
+    contexts: HashMap<ProvenOriginContext, ContextEventPositions>,
+    origin_calls: HashMap<ObjectOrigin, Vec<usize>>,
+}
+
+impl IndexedOriginFlow {
+    fn new(flow: ProvenOriginFlow, budget: &WorkBudget) -> Result<Self, BudgetExceeded> {
+        let mut contexts = HashMap::<ProvenOriginContext, ContextEventPositions>::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        Self::index(
+            &mut contexts,
+            &flow.member_calls,
+            |event| &event.context,
+            |positions| &mut positions.member_calls,
+            &mut poller,
+        );
+        Self::index(
+            &mut contexts,
+            &flow.member_reads,
+            |event| &event.context,
+            |positions| &mut positions.member_reads,
+            &mut poller,
+        );
+        Self::index(
+            &mut contexts,
+            &flow.member_writes,
+            |event| &event.context,
+            |positions| &mut positions.member_writes,
+            &mut poller,
+        );
+        Self::index(
+            &mut contexts,
+            &flow.exposures,
+            |event| &event.context,
+            |positions| &mut positions.exposures,
+            &mut poller,
+        );
+        Self::index(
+            &mut contexts,
+            &flow.direct_calls,
+            |event| &event.caller,
+            |positions| &mut positions.outgoing,
+            &mut poller,
+        );
+        Self::index(
+            &mut contexts,
+            &flow.direct_calls,
+            |event| &event.callee,
+            |positions| &mut positions.incoming,
+            &mut poller,
+        );
+        let mut origin_calls = HashMap::<ObjectOrigin, Vec<usize>>::new();
+        for (index, call) in flow.direct_calls.iter().enumerate() {
+            if !poller.poll(1) {
+                break;
+            }
+            let origin = call.caller.object_origin();
+            if origin == call.callee.object_origin() {
+                origin_calls.entry(origin).or_default().push(index);
+            }
+        }
+        poller.finish()?;
+        Ok(Self {
+            flow,
+            contexts,
+            origin_calls,
+        })
+    }
+
+    fn index<T>(
+        contexts: &mut HashMap<ProvenOriginContext, ContextEventPositions>,
+        events: &[T],
+        context: fn(&T) -> &ProvenOriginContext,
+        positions: fn(&mut ContextEventPositions) -> &mut Vec<usize>,
+        poller: &mut BudgetPoller,
+    ) {
+        for (index, event) in events.iter().enumerate() {
+            if !poller.poll(1) {
+                break;
+            }
+            let key = context(event);
+            if let Some(existing) = contexts.get_mut(key) {
+                positions(existing).push(index);
+            } else {
+                positions(contexts.entry(key.clone()).or_default()).push(index);
+            }
+        }
+    }
+
+    fn events<'s, T>(
+        &'s self,
+        context: &ProvenOriginContext,
+        positions: fn(&ContextEventPositions) -> &[usize],
+        values: &'s [T],
+    ) -> impl Iterator<Item = &'s T> + use<'s, T> {
+        self.contexts
+            .get(context)
+            .map_or(&[] as &[usize], positions)
+            .iter()
+            .map(move |&index| &values[index])
+    }
+
+    fn member_calls(
+        &self,
+        context: &ProvenOriginContext,
+    ) -> impl Iterator<Item = &ProvenMemberReceiverOrigin> + use<'_> {
+        self.events(
+            context,
+            |positions| &positions.member_calls,
+            &self.flow.member_calls,
+        )
+    }
+
+    fn member_reads(
+        &self,
+        context: &ProvenOriginContext,
+    ) -> impl Iterator<Item = &ProvenMemberReadOrigin> + use<'_> {
+        self.events(
+            context,
+            |positions| &positions.member_reads,
+            &self.flow.member_reads,
+        )
+    }
+
+    fn member_writes(
+        &self,
+        context: &ProvenOriginContext,
+    ) -> impl Iterator<Item = &ProvenMemberWriteOrigin> + use<'_> {
+        self.events(
+            context,
+            |positions| &positions.member_writes,
+            &self.flow.member_writes,
+        )
+    }
+
+    fn exposures(
+        &self,
+        context: &ProvenOriginContext,
+    ) -> impl Iterator<Item = &ProvenOriginExposure> + use<'_> {
+        self.events(
+            context,
+            |positions| &positions.exposures,
+            &self.flow.exposures,
+        )
+    }
+
+    fn outgoing(
+        &self,
+        context: &ProvenOriginContext,
+    ) -> impl Iterator<Item = &ProvenOriginDirectCall> + use<'_> {
+        self.events(
+            context,
+            |positions| &positions.outgoing,
+            &self.flow.direct_calls,
+        )
+    }
+
+    fn incoming(
+        &self,
+        context: &ProvenOriginContext,
+    ) -> impl Iterator<Item = &ProvenOriginDirectCall> + use<'_> {
+        self.events(
+            context,
+            |positions| &positions.incoming,
+            &self.flow.direct_calls,
+        )
+    }
+
+    fn contains_call(&self, call: &ProvenOriginDirectCall) -> bool {
+        self.outgoing(&call.caller).any(|event| event == call)
+    }
+}
+
 impl ProvenOriginFlow {
     fn normalize(&mut self) {
         self.member_calls.sort_by_key(|call| {
@@ -1216,7 +1422,7 @@ fn analyze_origin_contexts(
 }
 
 struct ReceiverFacts {
-    flow: ProvenOriginFlow,
+    flow: IndexedOriginFlow,
     prototypes: PrototypeFacts,
 }
 
@@ -1237,7 +1443,7 @@ impl ReceiverFacts {
         budget: &WorkBudget,
     ) -> Result<Self, BudgetExceeded> {
         Ok(Self {
-            flow: inventory.direct_flow(program, scoping, budget)?,
+            flow: IndexedOriginFlow::new(inventory.direct_flow(program, scoping, budget)?, budget)?,
             prototypes: inventory.prototype_facts(program, scoping, budget)?,
         })
     }
@@ -1287,41 +1493,74 @@ pub fn propagate_proven_origin_contexts(
     Ok(flow)
 }
 
-fn origin_prefix_is_fresh(
-    flow: &ProvenOriginFlow,
-    context: &ProvenOriginContext,
-    before_order: u64,
-    stable_prototypes: &HashSet<(u32, u32)>,
-) -> bool {
-    !flow
-        .exposures
-        .iter()
-        .any(|exposure| &exposure.context == context && exposure.evaluation_order < before_order)
-        && !flow.member_reads.iter().any(|read| {
-            &read.context == context
-                && read.evaluation_order < before_order
-                && (!stable_prototypes.contains(&(read.constructor_start, read.constructor_end))
-                    || read
-                        .property
-                        .as_deref()
-                        .is_none_or(|property| property == "__proto__"))
-        })
-        && !flow
-            .member_calls
-            .iter()
-            .any(|call| &call.context == context && call.evaluation_order < before_order)
-        && !flow
-            .direct_calls
-            .iter()
-            .any(|call| &call.caller == context && call.evaluation_order < before_order)
-        && !flow.member_writes.iter().any(|write| {
-            &write.context == context
-                && write.evaluation_order < before_order
-                && write
-                    .property
-                    .as_deref()
-                    .is_none_or(|property| property == "__proto__")
-        })
+/// Earliest event which invalidates freshness and the earliest write to each
+/// known property. Strict inequalities preserve simultaneous-event behavior.
+struct Freshness<'a> {
+    barrier: Option<u64>,
+    first_writes: HashMap<&'a str, u64>,
+}
+
+impl<'a> Freshness<'a> {
+    fn collect(
+        flow: &'a IndexedOriginFlow,
+        context: &ProvenOriginContext,
+        stable: &HashSet<(u32, u32)>,
+        poller: &mut BudgetPoller,
+    ) -> Self {
+        let mut barrier = None::<u64>;
+        let mut first_writes = HashMap::<&str, u64>::new();
+        let mut observe_barrier = |order| {
+            barrier = Some(barrier.map_or(order, |previous| previous.min(order)));
+        };
+        for order in flow
+            .exposures(context)
+            .map(|event| event.evaluation_order)
+            .chain(
+                flow.member_calls(context)
+                    .map(|event| event.evaluation_order),
+            )
+            .chain(flow.outgoing(context).map(|event| event.evaluation_order))
+        {
+            if !poller.poll(1) {
+                break;
+            }
+            observe_barrier(order);
+        }
+        for read in flow.member_reads(context) {
+            if !poller.poll(1) {
+                break;
+            }
+            if !static_member_read_is_getter_free(read, stable) {
+                observe_barrier(read.evaluation_order);
+            }
+        }
+        for write in flow.member_writes(context) {
+            if !poller.poll(1) {
+                break;
+            }
+            if let Some(property) = write.property.as_deref() {
+                first_writes
+                    .entry(property)
+                    .and_modify(|previous| *previous = (*previous).min(write.evaluation_order))
+                    .or_insert(write.evaluation_order);
+            }
+            if write
+                .property
+                .as_deref()
+                .is_none_or(|property| property == "__proto__")
+            {
+                observe_barrier(write.evaluation_order);
+            }
+        }
+        Self {
+            barrier,
+            first_writes,
+        }
+    }
+
+    fn before_barrier(&self, order: u64) -> bool {
+        self.barrier.is_none_or(|barrier| order <= barrier)
+    }
 }
 
 /// Identify exact own-data field initializations for known origins.
@@ -1338,80 +1577,80 @@ pub fn structurally_proven_own_data_field_initializations(
 }
 
 fn own_data_field_initializations(
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     stable: &HashSet<(u32, u32)>,
     budget: &WorkBudget,
 ) -> Result<Vec<ProvenOwnDataFieldInitialization>, BudgetExceeded> {
     let mut fresh_contexts = HashSet::new();
-    for context in flow
-        .member_calls
-        .iter()
-        .map(|call| &call.context)
-        .chain(flow.member_reads.iter().map(|read| &read.context))
-        .chain(flow.member_writes.iter().map(|write| &write.context))
-        .chain(flow.exposures.iter().map(|exposure| &exposure.context))
-        .chain(
-            flow.direct_calls
-                .iter()
-                .flat_map(|call| [&call.caller, &call.callee]),
-        )
-    {
-        if context.this_origin
-            && context.function_start == context.constructor_start
-            && context.function_end == context.constructor_end
-        {
-            fresh_contexts.insert(context.clone());
-        }
-    }
-
-    loop {
-        budget.checkpoint()?;
-        let mut changed = false;
-        for call in &flow.direct_calls {
-            if fresh_contexts.contains(&call.caller)
-                && !fresh_contexts.contains(&call.callee)
-                && origin_prefix_is_fresh(flow, &call.caller, call.evaluation_order, stable)
-            {
-                fresh_contexts.insert(call.callee.clone());
-                changed = true;
-            }
-        }
-        if !changed {
+    let mut frontier = VecDeque::new();
+    let mut poller = BudgetPoller::new(budget, 128);
+    for context in flow.contexts.keys() {
+        if !poller.poll(1) {
             break;
         }
+        if context.is_constructor_entry() {
+            fresh_contexts.insert(context);
+            frontier.push_back(context);
+        }
     }
 
-    let mut proven = flow
-        .member_writes
-        .iter()
-        .filter_map(|write| {
-            let property = write.property.as_ref()?;
+    let mut proven = Vec::new();
+    while let Some(context) = frontier.pop_front() {
+        if !poller.poll(1) {
+            break;
+        }
+        let freshness = Freshness::collect(flow, context, stable, &mut poller);
+        for call in flow.outgoing(context) {
+            if !poller.poll(1) {
+                break;
+            }
+            if freshness.before_barrier(call.evaluation_order)
+                && fresh_contexts.insert(&call.callee)
+            {
+                frontier.push_back(&call.callee);
+            }
+        }
+        let Some(events) = flow.contexts.get(context) else {
+            continue;
+        };
+        for &position in &events.member_writes {
+            let write = &flow.flow.member_writes[position];
+            if !poller.poll(1) {
+                break;
+            }
+            let Some(property) = write.property.as_ref() else {
+                continue;
+            };
             if write.operation != "assignment"
                 || property == "__proto__"
-                || !fresh_contexts.contains(&write.context)
                 || !stable.contains(&(write.constructor_start, write.constructor_end))
-                || !origin_prefix_is_fresh(flow, &write.context, write.evaluation_order, stable)
-                || flow.member_writes.iter().any(|earlier| {
-                    earlier.context == write.context
-                        && earlier.evaluation_order < write.evaluation_order
-                        && earlier.property.as_deref() == Some(property.as_str())
-                })
+                || !freshness.before_barrier(write.evaluation_order)
+                || freshness.first_writes.get(property.as_str()) != Some(&write.evaluation_order)
             {
-                return None;
+                continue;
             }
-            Some(ProvenOwnDataFieldInitialization {
-                context: write.context.clone(),
-                property: property.clone(),
-                write_start: write.write_start,
-                write_end: write.write_end,
-                evaluation_order: write.evaluation_order,
-                allocation_start: write.allocation_start,
-                allocation_end: write.allocation_end,
-                constructor_start: write.constructor_start,
-                constructor_end: write.constructor_end,
-                standard_prototype_semantics_required: true,
-            })
-        })
+            proven.push((
+                position,
+                ProvenOwnDataFieldInitialization {
+                    context: write.context.clone(),
+                    property: property.clone(),
+                    write_start: write.write_start,
+                    write_end: write.write_end,
+                    evaluation_order: write.evaluation_order,
+                    allocation_start: write.allocation_start,
+                    allocation_end: write.allocation_end,
+                    constructor_start: write.constructor_start,
+                    constructor_end: write.constructor_end,
+                    standard_prototype_semantics_required: true,
+                },
+            ));
+        }
+    }
+    poller.finish()?;
+    proven.sort_by_key(|(position, _)| *position);
+    let mut proven = proven
+        .into_iter()
+        .map(|(_, field)| field)
         .collect::<Vec<_>>();
     proven.sort_by_key(|field| {
         (
@@ -1474,7 +1713,7 @@ fn direct_call_preserves_field(
     source: &str,
     program: &Program<'_>,
     scoping: &Scoping,
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     call: &ProvenOriginDirectCall,
     property: &str,
     stable_prototypes: &HashSet<(u32, u32)>,
@@ -1508,42 +1747,26 @@ fn direct_call_preserves_field(
     };
 
     let mut result = flow
-        .exposures
-        .iter()
-        .filter(|event| event.context == call.callee)
+        .exposures(&call.callee)
         .all(|event| unreachable(event.exposure_start, event.exposure_end))
+        && flow.member_reads(&call.callee).all(|read| {
+            unreachable(read.read_start, read.read_end)
+                || static_member_read_is_getter_free(read, stable_prototypes)
+        })
+        && flow.member_writes(&call.callee).all(|write| {
+            unreachable(write.write_start, write.write_end)
+                || member_write_preserves_field(
+                    write,
+                    property,
+                    stable_prototypes,
+                    preserve_exact_value,
+                )
+        })
         && flow
-            .member_reads
-            .iter()
-            .filter(|event| event.context == call.callee)
-            .all(|read| {
-                unreachable(read.read_start, read.read_end)
-                    || static_member_read_is_getter_free(read, stable_prototypes)
-            })
-        && flow
-            .member_writes
-            .iter()
-            .filter(|event| event.context == call.callee)
-            .all(|write| {
-                unreachable(write.write_start, write.write_end)
-                    || member_write_preserves_field(
-                        write,
-                        property,
-                        stable_prototypes,
-                        preserve_exact_value,
-                    )
-            })
-        && flow
-            .member_calls
-            .iter()
-            .filter(|event| event.context == call.callee)
+            .member_calls(&call.callee)
             .all(|event| unreachable(event.call_start, event.call_end));
     if result {
-        for nested in flow
-            .direct_calls
-            .iter()
-            .filter(|nested| nested.caller == call.callee)
-        {
+        for nested in flow.outgoing(&call.callee) {
             if unreachable(nested.call_start, nested.call_end) {
                 continue;
             }
@@ -1588,8 +1811,8 @@ impl ReceiverAnalysis<'_, '_> {
         property: &str,
         mode: FieldPreservation,
     ) -> Result<bool, BudgetExceeded> {
-        let flow = self.origin_flow()?;
-        if !flow.direct_calls.contains(call) {
+        let flow = self.cached_flow()?.as_ref();
+        if !flow.contains_call(call) {
             return Ok(false);
         }
         let result = direct_call_preserves_field(
@@ -1619,9 +1842,9 @@ impl ReceiverAnalysis<'_, '_> {
         before: &ProvenOriginDirectCall,
         property: &str,
     ) -> Result<bool, BudgetExceeded> {
-        let flow = self.origin_flow()?;
-        if !flow.direct_calls.contains(entry)
-            || !flow.direct_calls.contains(before)
+        let flow = self.cached_flow()?.as_ref();
+        if !flow.contains_call(entry)
+            || !flow.contains_call(before)
             || before.caller != entry.callee
         {
             return Ok(false);
@@ -1652,9 +1875,9 @@ fn root_context_segment_preserves_field(
     source: &str,
     program: &Program<'_>,
     scoping: &Scoping,
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     context: &ProvenOriginContext,
-    after_order: u64,
+    after_order: Option<u64>,
     before_order: u64,
     property: &str,
     stable_prototypes: &HashSet<(u32, u32)>,
@@ -1662,22 +1885,18 @@ fn root_context_segment_preserves_field(
     memo: &mut HashMap<PreservationKey, bool>,
     visiting: &mut HashSet<PreservationKey>,
 ) -> bool {
-    if flow.exposures.iter().any(|event| {
-        event.context == *context
-            && after_order < event.evaluation_order
+    if flow.exposures(context).any(|event| {
+        after_order.is_none_or(|after| after < event.evaluation_order)
             && event.evaluation_order < before_order
-    }) || flow.member_calls.iter().any(|event| {
-        event.context == *context
-            && after_order < event.evaluation_order
+    }) || flow.member_calls(context).any(|event| {
+        after_order.is_none_or(|after| after < event.evaluation_order)
             && event.evaluation_order < before_order
-    }) || flow.member_reads.iter().any(|event| {
-        event.context == *context
-            && after_order < event.evaluation_order
+    }) || flow.member_reads(context).any(|event| {
+        after_order.is_none_or(|after| after < event.evaluation_order)
             && event.evaluation_order < before_order
             && !static_member_read_is_getter_free(event, stable_prototypes)
-    }) || flow.member_writes.iter().any(|event| {
-        event.context == *context
-            && after_order < event.evaluation_order
+    }) || flow.member_writes(context).any(|event| {
+        after_order.is_none_or(|after| after < event.evaluation_order)
             && event.evaluation_order < before_order
             && !member_write_preserves_field(
                 event,
@@ -1689,11 +1908,9 @@ fn root_context_segment_preserves_field(
         return false;
     }
 
-    flow.direct_calls
-        .iter()
+    flow.outgoing(context)
         .filter(|nested| {
-            nested.caller == *context
-                && after_order < nested.evaluation_order
+            after_order.is_none_or(|after| after < nested.evaluation_order)
                 && nested.evaluation_order < before_order
         })
         .all(|nested| {
@@ -1720,7 +1937,7 @@ fn direct_call_prefix_preserves_field(
     source: &str,
     program: &Program<'_>,
     scoping: &Scoping,
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     entry: &ProvenOriginDirectCall,
     before_order: u64,
     property: &str,
@@ -1730,9 +1947,8 @@ fn direct_call_prefix_preserves_field(
     visiting: &mut HashSet<PreservationKey>,
 ) -> bool {
     for exposure in flow
-        .exposures
-        .iter()
-        .filter(|event| event.context == entry.callee && event.evaluation_order < before_order)
+        .exposures(&entry.callee)
+        .filter(|event| event.evaluation_order < before_order)
     {
         if !proven_origin_direct_call_event_unreachable(
             source,
@@ -1745,9 +1961,8 @@ fn direct_call_prefix_preserves_field(
         }
     }
     for read in flow
-        .member_reads
-        .iter()
-        .filter(|event| event.context == entry.callee && event.evaluation_order < before_order)
+        .member_reads(&entry.callee)
+        .filter(|event| event.evaluation_order < before_order)
     {
         if !proven_origin_direct_call_event_unreachable(
             source,
@@ -1761,9 +1976,8 @@ fn direct_call_prefix_preserves_field(
         }
     }
     for write in flow
-        .member_writes
-        .iter()
-        .filter(|event| event.context == entry.callee && event.evaluation_order < before_order)
+        .member_writes(&entry.callee)
+        .filter(|event| event.evaluation_order < before_order)
     {
         if !proven_origin_direct_call_event_unreachable(
             source,
@@ -1781,9 +1995,8 @@ fn direct_call_prefix_preserves_field(
         }
     }
     for member_call in flow
-        .member_calls
-        .iter()
-        .filter(|event| event.context == entry.callee && event.evaluation_order < before_order)
+        .member_calls(&entry.callee)
+        .filter(|event| event.evaluation_order < before_order)
     {
         if !proven_origin_direct_call_event_unreachable(
             source,
@@ -1796,9 +2009,8 @@ fn direct_call_prefix_preserves_field(
         }
     }
     for nested in flow
-        .direct_calls
-        .iter()
-        .filter(|nested| nested.caller == entry.callee && nested.evaluation_order < before_order)
+        .outgoing(&entry.callee)
+        .filter(|nested| nested.evaluation_order < before_order)
     {
         if proven_origin_direct_call_event_unreachable(
             source,
@@ -1856,10 +2068,10 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
     let order = CfgOrder::new(semantic, budget);
     for initialization in &initializations {
         let initialization_context = &initialization.context;
-        for entry in flow.direct_calls.iter().filter(|call| {
-            &call.caller == initialization_context
-                && initialization.evaluation_order < call.evaluation_order
-        }) {
+        for entry in flow
+            .outgoing(initialization_context)
+            .filter(|call| initialization.evaluation_order < call.evaluation_order)
+        {
             if !order.completion_before_event(
                 Span::new(initialization.write_start, initialization.write_end),
                 Span::new(entry.call_start, entry.call_end),
@@ -1872,7 +2084,7 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
                 scoping,
                 flow,
                 &initialization.context,
-                initialization.evaluation_order,
+                Some(initialization.evaluation_order),
                 entry.evaluation_order,
                 &initialization.property,
                 stable_prototypes,
@@ -1882,11 +2094,7 @@ pub fn structurally_proven_own_data_fields_at_member_calls(
             ) {
                 continue;
             }
-            for member_call in flow
-                .member_calls
-                .iter()
-                .filter(|member_call| member_call.context == entry.callee)
-            {
+            for member_call in flow.member_calls(&entry.callee) {
                 if direct_call_prefix_preserves_field(
                     source,
                     program,
@@ -1926,7 +2134,8 @@ struct ExactFieldProof<'a, 's, 'ast> {
     source: &'s str,
     program: &'s Program<'ast>,
     order: &'a CfgOrder<'s, 'ast>,
-    flow: &'a ProvenOriginFlow,
+    budget: &'a WorkBudget,
+    flow: &'a IndexedOriginFlow,
     stable_prototypes: &'a HashSet<(u32, u32)>,
     memo: HashMap<PreservationKey, bool>,
     visiting: HashSet<PreservationKey>,
@@ -1948,7 +2157,8 @@ impl ExactFieldProof<'_, '_, '_> {
                 &initialization.context,
                 &initialization.property,
                 self.stable_prototypes,
-            )
+                self.budget,
+            )?
             && initialization.evaluation_order < target.evaluation_order
             && self.order.completion_before_event(
                 Span::new(initialization.write_start, initialization.write_end),
@@ -1960,7 +2170,7 @@ impl ExactFieldProof<'_, '_, '_> {
                 self.order.semantic().scoping(),
                 self.flow,
                 &initialization.context,
-                initialization.evaluation_order,
+                Some(initialization.evaluation_order),
                 target.evaluation_order,
                 &initialization.property,
                 self.stable_prototypes,
@@ -1976,10 +2186,9 @@ impl ExactFieldProof<'_, '_, '_> {
             });
         }
 
-        for entry in self.flow.direct_calls.iter().filter(|call| {
-            call.caller == initialization.context
-                && call.callee == target.caller
-                && initialization.evaluation_order < call.evaluation_order
+        let target_caller = &target.caller;
+        for entry in self.flow.outgoing(&initialization.context).filter(|call| {
+            &call.callee == target_caller && initialization.evaluation_order < call.evaluation_order
         }) {
             if !self.order.completion_before_event(
                 Span::new(initialization.write_start, initialization.write_end),
@@ -1993,7 +2202,7 @@ impl ExactFieldProof<'_, '_, '_> {
                 self.order.semantic().scoping(),
                 self.flow,
                 &initialization.context,
-                initialization.evaluation_order,
+                Some(initialization.evaluation_order),
                 entry.evaluation_order,
                 &initialization.property,
                 self.stable_prototypes,
@@ -2048,8 +2257,8 @@ impl ReceiverAnalysis<'_, '_> {
         property: &str,
         target: &ProvenOriginDirectCall,
     ) -> Result<Vec<ProvenExactOwnDataFieldAtDirectCall>, BudgetExceeded> {
-        let flow = self.origin_flow()?;
-        if !flow.direct_calls.contains(target) {
+        let flow = self.cached_flow()?.as_ref();
+        if !flow.contains_call(target) {
             return Ok(Vec::new());
         }
         let initializations = self.initializations()?;
@@ -2058,6 +2267,7 @@ impl ReceiverAnalysis<'_, '_> {
             source: self.source,
             program: self.program,
             order: &self.order,
+            budget: self.budget,
             flow,
             stable_prototypes,
             memo: HashMap::new(),
@@ -2084,72 +2294,166 @@ impl ReceiverAnalysis<'_, '_> {
     }
 }
 
+/// Find the unique simple direct-call path, if one exists. After finding any
+/// path, an alternative must diverge at some path vertex and rejoin at a
+/// strictly later vertex without meeting the path internally. Reverse
+/// traversal in descending path order labels each off-path vertex with its
+/// greatest reachable rejoin index. This handles cycles without enumerating
+/// exponentially many paths or conflating parallel call edges.
 fn collect_unique_direct_call_path(
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     root: &ProvenOriginContext,
     target: &ProvenOriginContext,
-) -> Option<Vec<ProvenOriginDirectCall>> {
-    fn visit(
-        flow: &ProvenOriginFlow,
-        current: &ProvenOriginContext,
-        target: &ProvenOriginContext,
-        visiting: &mut HashSet<ProvenOriginContext>,
-        path: &mut Vec<ProvenOriginDirectCall>,
-        matches: &mut Vec<Vec<ProvenOriginDirectCall>>,
-    ) {
-        if matches.len() > 1 {
-            return;
+    budget: &WorkBudget,
+) -> Result<Option<Vec<ProvenOriginDirectCall>>, BudgetExceeded> {
+    let mut poller = BudgetPoller::new(budget, 128);
+    let mut predecessor = HashMap::from([(root, None)]);
+    let mut frontier = VecDeque::from([root]);
+    while let Some(context) = frontier.pop_front() {
+        if !poller.poll(1) {
+            poller.finish()?;
         }
-        if current == target {
-            matches.push(path.clone());
-            return;
+        if context == target {
+            break;
         }
-        if !visiting.insert(current.clone()) {
-            return;
-        }
-        for call in flow
-            .direct_calls
-            .iter()
-            .filter(|call| call.caller == *current)
-        {
-            path.push(call.clone());
-            visit(flow, &call.callee, target, visiting, path, matches);
-            path.pop();
-            if matches.len() > 1 {
+        for call in flow.outgoing(context) {
+            if !poller.poll(1) {
                 break;
             }
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                predecessor.entry(&call.callee)
+            {
+                entry.insert(Some(call));
+                frontier.push_back(&call.callee);
+            }
         }
-        visiting.remove(current);
     }
-
-    let mut matches = Vec::new();
-    visit(
-        flow,
-        root,
-        target,
-        &mut HashSet::new(),
-        &mut Vec::new(),
-        &mut matches,
-    );
-    let [path] = matches.as_slice() else {
-        return None;
-    };
-    Some(path.clone())
+    poller.finish()?;
+    if !predecessor.contains_key(target) {
+        return Ok(None);
+    }
+    let mut path = Vec::new();
+    let mut current = target;
+    while let Some(call) = predecessor.get(current).copied().flatten() {
+        path.push(call);
+        current = &call.caller;
+    }
+    path.reverse();
+    let vertices = std::iter::once(root)
+        .chain(path.iter().map(|call| &call.callee))
+        .collect::<Vec<_>>();
+    let on_path = vertices
+        .iter()
+        .enumerate()
+        .map(|(index, &context)| (context, index))
+        .collect::<HashMap<_, _>>();
+    let mut rejoin = HashMap::new();
+    frontier.clear();
+    for (index, &context) in vertices.iter().enumerate().rev() {
+        frontier.push_back(context);
+        while let Some(current) = frontier.pop_front() {
+            if !poller.poll(1) {
+                poller.finish()?;
+            }
+            for call in flow.incoming(current) {
+                if !poller.poll(1) {
+                    break;
+                }
+                let previous = &call.caller;
+                if on_path.contains_key(previous) {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) = rejoin.entry(previous) {
+                    entry.insert(index);
+                    frontier.push_back(previous);
+                }
+            }
+        }
+    }
+    poller.finish()?;
+    for (index, chosen) in path.iter().enumerate() {
+        for edge in flow.outgoing(&chosen.caller) {
+            if !poller.poll(1) {
+                break;
+            }
+            if std::ptr::eq(edge, *chosen) {
+                continue;
+            }
+            if on_path
+                .get(&edge.callee)
+                .or_else(|| rejoin.get(&edge.callee))
+                .is_some_and(|&join| join > index)
+            {
+                poller.finish()?;
+                return Ok(None);
+            }
+        }
+    }
+    poller.finish()?;
+    Ok(Some(path.into_iter().cloned().collect()))
 }
 
-fn unique_runtime_method_target<'a>(
-    runtime_calls: &'a [ProvenPrototypeMethodCallTarget],
-    member_call: &ProvenMemberReceiverOrigin,
-) -> Option<&'a ProvenPrototypeMethodCallTarget> {
-    let mut targets = runtime_calls
-        .iter()
-        .filter(|target| target.candidate.call == *member_call);
-    let target = targets.next()?;
-    targets.next().is_none().then_some(target)
+struct RuntimeTargetIndex {
+    targets: Vec<ProvenPrototypeMethodCallTarget>,
+    by_call: HashMap<ProvenMemberReceiverOrigin, Option<usize>>,
+    by_origin: HashMap<ObjectOrigin, Vec<usize>>,
+}
+
+impl RuntimeTargetIndex {
+    fn new(
+        targets: Vec<ProvenPrototypeMethodCallTarget>,
+        budget: &WorkBudget,
+    ) -> Result<Self, BudgetExceeded> {
+        let mut by_call = HashMap::new();
+        let mut by_origin = HashMap::<ObjectOrigin, Vec<usize>>::new();
+        let mut poller = BudgetPoller::new(budget, 128);
+        for (index, target) in targets.iter().enumerate() {
+            if !poller.poll(1) {
+                break;
+            }
+            let call = &target.candidate.call;
+            by_call
+                .entry(call.clone())
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(index));
+            by_origin
+                .entry(call.context.object_origin())
+                .or_default()
+                .push(index);
+        }
+        poller.finish()?;
+        Ok(Self {
+            targets,
+            by_call,
+            by_origin,
+        })
+    }
+
+    fn unique_target(
+        &self,
+        call: &ProvenMemberReceiverOrigin,
+    ) -> Option<&ProvenPrototypeMethodCallTarget> {
+        self.by_call
+            .get(call)
+            .copied()
+            .flatten()
+            .map(|index| &self.targets[index])
+    }
+
+    fn for_origin(
+        &self,
+        origin: ObjectOrigin,
+    ) -> impl Iterator<Item = &ProvenPrototypeMethodCallTarget> {
+        self.by_origin
+            .get(&origin)
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.targets[index])
+    }
 }
 
 fn noncall_field_barriers(
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     context: &ProvenOriginContext,
     property: &str,
     stable_prototypes: &HashSet<(u32, u32)>,
@@ -2157,31 +2461,19 @@ fn noncall_field_barriers(
 ) -> Vec<Span> {
     let mut barriers = Vec::new();
 
-    for exposure in flow
-        .exposures
-        .iter()
-        .filter(|candidate| candidate.context == *context)
-    {
+    for exposure in flow.exposures(context) {
         if !unreachable(exposure.exposure_start, exposure.exposure_end) {
             barriers.push(Span::new(exposure.exposure_start, exposure.exposure_end));
         }
     }
-    for read in flow
-        .member_reads
-        .iter()
-        .filter(|candidate| candidate.context == *context)
-    {
+    for read in flow.member_reads(context) {
         if !unreachable(read.read_start, read.read_end)
             && !static_member_read_is_getter_free(read, stable_prototypes)
         {
             barriers.push(Span::new(read.read_start, read.read_end));
         }
     }
-    for write in flow
-        .member_writes
-        .iter()
-        .filter(|candidate| candidate.context == *context)
-    {
+    for write in flow.member_writes(context) {
         if !unreachable(write.write_start, write.write_end)
             && !member_write_preserves_field(write, property, stable_prototypes, false)
         {
@@ -2198,9 +2490,9 @@ fn noncall_field_barriers(
 )]
 fn context_field_prefix_before_event(
     analysis: &mut ReceiverAnalysis<'_, '_>,
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     stable_prototypes: &HashSet<(u32, u32)>,
-    runtime_calls: &[ProvenPrototypeMethodCallTarget],
+    runtime_calls: &RuntimeTargetIndex,
     context: &ProvenOriginContext,
     entry: &ProvenOriginDirectCall,
     event: Span,
@@ -2236,17 +2528,13 @@ fn context_field_prefix_before_event(
     let mut barriers =
         noncall_field_barriers(flow, context, property, stable_prototypes, unreachable);
 
-    for member_call in flow
-        .member_calls
-        .iter()
-        .filter(|candidate| candidate.context == *context)
-    {
+    for member_call in flow.member_calls(context) {
         if event_member_call.is_some_and(|target| target == member_call)
             || unreachable(member_call.call_start, member_call.call_end)
         {
             continue;
         }
-        let Some(target) = unique_runtime_method_target(runtime_calls, member_call) else {
+        let Some(target) = runtime_calls.unique_target(member_call) else {
             barriers.push(Span::new(member_call.call_start, member_call.call_end));
             continue;
         };
@@ -2267,11 +2555,7 @@ fn context_field_prefix_before_event(
         }
     }
 
-    for direct in flow
-        .direct_calls
-        .iter()
-        .filter(|candidate| candidate.caller == *context)
-    {
+    for direct in flow.outgoing(context) {
         if event_direct_call.is_some_and(|target| target == direct)
             || unreachable(direct.call_start, direct.call_end)
         {
@@ -2357,7 +2641,8 @@ fn prove_own_data_field_at_runtime_method_call_with_facts(
     {
         return Ok(None);
     }
-    let Some(path) = collect_unique_direct_call_path(flow, &initialization.context, &call.context)
+    let Some(path) =
+        collect_unique_direct_call_path(flow, &initialization.context, &call.context, budget)?
     else {
         return Ok(None);
     };
@@ -2376,7 +2661,7 @@ fn prove_own_data_field_at_runtime_method_call_with_facts(
         scoping,
         flow,
         &initialization.context,
-        initialization.evaluation_order,
+        Some(initialization.evaluation_order),
         root_order,
         &initialization.property,
         stable_prototypes,
@@ -2480,16 +2765,16 @@ fn prove_field_at_target(
     let Some(initialization) = initializations.next() else {
         return Ok(None);
     };
-    if initializations.next().is_some() || !facts.runtime_calls.contains(target) {
+    if initializations.next().is_some() || !facts.runtime_calls.targets.contains(target) {
         return Ok(None);
     }
     prove_own_data_field_at_runtime_method_call_with_facts(analysis, facts, initialization, target)
 }
 
 struct RuntimeFieldFacts {
-    flow: Rc<ProvenOriginFlow>,
+    flow: Rc<IndexedOriginFlow>,
     initializations: Rc<Vec<ProvenOwnDataFieldInitialization>>,
-    runtime_calls: Vec<ProvenPrototypeMethodCallTarget>,
+    runtime_calls: RuntimeTargetIndex,
     stable_prototypes: HashSet<(u32, u32)>,
 }
 
@@ -2516,7 +2801,10 @@ pub fn structurally_proven_own_data_fields_at_runtime_method_calls(
     let mut proven = Vec::new();
 
     for initialization in facts.initializations.iter() {
-        for target in &facts.runtime_calls {
+        for target in facts
+            .runtime_calls
+            .for_origin(initialization.context.object_origin())
+        {
             if let Some(proof) = prove_own_data_field_at_runtime_method_call_with_facts(
                 &mut analysis,
                 &facts,
@@ -2539,219 +2827,137 @@ pub fn structurally_proven_own_data_fields_at_runtime_method_calls(
     Ok(proven)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The property theorem requires its source snapshot and receiver proof context"
+)]
 fn context_entry_has_no_prior_property_write(
     source: &str,
     program: &Program<'_>,
     scoping: &Scoping,
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     target: &ProvenOriginContext,
     property: &str,
     stable_prototypes: &HashSet<(u32, u32)>,
-) -> bool {
-    exact_origin_property_reachability(
+    budget: &WorkBudget,
+) -> Result<bool, BudgetExceeded> {
+    Ok(exact_origin_property_reachability(
         source,
         program,
         scoping,
         flow,
-        target.allocation_start,
-        target.allocation_end,
-        target.constructor_start,
-        target.constructor_end,
+        target.object_origin(),
         property,
         stable_prototypes,
-    )
-    .is_some_and(|reachability| reachability.valid_contexts.contains(target))
+        budget,
+    )?
+    .valid_contexts
+    .contains(target))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Exact-property prefix proof threads separate recursion caches and flow facts"
-)]
-fn context_prefix_preserves_exact_property(
-    source: &str,
-    program: &Program<'_>,
-    scoping: &Scoping,
-    flow: &ProvenOriginFlow,
-    context: &ProvenOriginContext,
-    before_order: u64,
-    property: &str,
-    stable_prototypes: &HashSet<(u32, u32)>,
-    memo: &mut HashMap<PreservationKey, bool>,
-    visiting: &mut HashSet<PreservationKey>,
-) -> bool {
-    if flow
-        .exposures
-        .iter()
-        .any(|event| event.context == *context && event.evaluation_order < before_order)
-        || flow
-            .member_calls
-            .iter()
-            .any(|event| event.context == *context && event.evaluation_order < before_order)
-        || flow.member_reads.iter().any(|event| {
-            event.context == *context
-                && event.evaluation_order < before_order
-                && !static_member_read_is_getter_free(event, stable_prototypes)
-        })
-        || flow.member_writes.iter().any(|event| {
-            event.context == *context
-                && event.evaluation_order < before_order
-                && !member_write_preserves_field(event, property, stable_prototypes, true)
-        })
-    {
-        return false;
-    }
-
-    flow.direct_calls
-        .iter()
-        .filter(|nested| nested.caller == *context && nested.evaluation_order < before_order)
-        .all(|nested| {
-            direct_call_preserves_field(
-                source,
-                program,
-                scoping,
-                flow,
-                nested,
-                property,
-                stable_prototypes,
-                true,
-                memo,
-                visiting,
-            )
-        })
-}
-
-type OriginPropertyEdgeKey = (u32, u32, ProvenOriginContext, ProvenOriginContext);
-
+#[derive(Default)]
 struct ProvenOriginPropertyReachability {
     calls: Vec<ProvenOriginDirectCall>,
     valid_contexts: HashSet<ProvenOriginContext>,
-    valid_edges: HashSet<OriginPropertyEdgeKey>,
-}
-
-fn origin_property_edge_key(call: &ProvenOriginDirectCall) -> OriginPropertyEdgeKey {
-    (
-        call.call_start,
-        call.call_end,
-        call.caller.clone(),
-        call.callee.clone(),
-    )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Origin identity requires all allocation and constructor span boundaries"
+    reason = "Exact property reachability combines an immutable flow and source proof facts"
 )]
 fn exact_origin_property_reachability(
     source: &str,
     program: &Program<'_>,
     scoping: &Scoping,
-    flow: &ProvenOriginFlow,
-    allocation_start: u32,
-    allocation_end: u32,
-    constructor_start: u32,
-    constructor_end: u32,
+    flow: &IndexedOriginFlow,
+    origin: ObjectOrigin,
     property: &str,
     stable_prototypes: &HashSet<(u32, u32)>,
-) -> Option<ProvenOriginPropertyReachability> {
-    let same_origin = |context: &ProvenOriginContext| {
-        context.allocation_start == allocation_start
-            && context.allocation_end == allocation_end
-            && context.constructor_start == constructor_start
-            && context.constructor_end == constructor_end
+    budget: &WorkBudget,
+) -> Result<ProvenOriginPropertyReachability, BudgetExceeded> {
+    let Some(positions) = flow.origin_calls.get(&origin) else {
+        return Ok(ProvenOriginPropertyReachability::default());
     };
-    let roots = flow
-        .direct_calls
+    let roots = positions
         .iter()
-        .flat_map(|call| [&call.caller, &call.callee])
-        .filter(|context| {
-            same_origin(context)
-                && context.this_origin
-                && context.function_start == constructor_start
-                && context.function_end == constructor_end
+        .flat_map(|&position| {
+            let call = &flow.flow.direct_calls[position];
+            [&call.caller, &call.callee]
         })
+        .filter(|context| context.is_constructor_entry())
         .cloned()
         .collect::<HashSet<_>>();
-    if roots.is_empty() {
-        return None;
-    }
-
-    let calls = flow
-        .direct_calls
-        .iter()
-        .filter(|call| same_origin(&call.caller) && same_origin(&call.callee))
-        .cloned()
-        .collect::<Vec<_>>();
     let mut reachable = roots.clone();
-    loop {
-        let mut changed = false;
-        for call in &calls {
-            if reachable.contains(&call.caller) && reachable.insert(call.callee.clone()) {
-                changed = true;
+    let mut frontier = roots.iter().cloned().collect::<VecDeque<_>>();
+    let mut pending = HashMap::<ProvenOriginContext, usize>::new();
+    let mut poller = BudgetPoller::new(budget, 128);
+    // Count every reachable incoming edge, including parallel edges.
+    while let Some(context) = frontier.pop_front() {
+        for call in flow.outgoing(&context) {
+            if !poller.poll(1) {
+                break;
+            }
+            if call.callee.object_origin() != origin {
+                continue;
+            }
+            *pending.entry(call.callee.clone()).or_default() += 1;
+            if reachable.insert(call.callee.clone()) {
+                frontier.push_back(call.callee.clone());
             }
         }
-        if !changed {
-            break;
-        }
     }
+    poller.finish()?;
 
     let mut valid_contexts = roots;
-    let mut valid_edges = HashSet::<OriginPropertyEdgeKey>::new();
+    frontier.extend(valid_contexts.iter().cloned());
+    let mut valid_positions = Vec::new();
     let mut memo = HashMap::new();
     let mut visiting = HashSet::new();
-    loop {
-        let mut changed = false;
-        for call in &calls {
-            if !valid_contexts.contains(&call.caller) {
+    while let Some(context) = frontier.pop_front() {
+        let Some(events) = flow.contexts.get(&context) else {
+            continue;
+        };
+        for &position in &events.outgoing {
+            let call = &flow.flow.direct_calls[position];
+            if !poller.poll(1) {
+                break;
+            }
+            if call.callee.object_origin() != origin {
                 continue;
             }
-            let edge_key = origin_property_edge_key(call);
-            if valid_edges.contains(&edge_key) {
-                continue;
-            }
-            if context_prefix_preserves_exact_property(
+            if !root_context_segment_preserves_field(
                 source,
                 program,
                 scoping,
                 flow,
-                &call.caller,
+                &context,
+                None,
                 call.evaluation_order,
                 property,
                 stable_prototypes,
+                true,
                 &mut memo,
                 &mut visiting,
             ) {
-                valid_edges.insert(edge_key);
-                changed = true;
-            }
-        }
-
-        for context in &reachable {
-            if valid_contexts.contains(context) {
                 continue;
             }
-            let incoming = calls
-                .iter()
-                .filter(|call| call.callee == *context && reachable.contains(&call.caller))
-                .collect::<Vec<_>>();
-            if !incoming.is_empty()
-                && incoming.iter().all(|call| {
-                    valid_contexts.contains(&call.caller)
-                        && valid_edges.contains(&origin_property_edge_key(call))
-                })
-            {
-                valid_contexts.insert(context.clone());
-                changed = true;
+            valid_positions.push(position);
+            if let Some(remaining) = pending.get_mut(&call.callee) {
+                *remaining -= 1;
+                if *remaining == 0 && valid_contexts.insert(call.callee.clone()) {
+                    frontier.push_back(call.callee.clone());
+                }
             }
         }
-        if !changed {
-            break;
-        }
     }
-
-    Some(ProvenOriginPropertyReachability {
-        calls,
+    poller.finish()?;
+    valid_positions.sort_unstable();
+    Ok(ProvenOriginPropertyReachability {
+        calls: valid_positions
+            .into_iter()
+            .map(|position| flow.flow.direct_calls[position].clone())
+            .collect(),
         valid_contexts,
-        valid_edges,
     })
 }
 
@@ -2773,34 +2979,29 @@ impl ReceiverAnalysis<'_, '_> {
         string: &ProvenPrototypeStringAtAllocation,
     ) -> Result<Vec<ProvenPrototypeStringAtDirectCall>, BudgetExceeded> {
         let scoping = self.order.semantic().scoping();
-        let flow = self.origin_flow()?;
+        let flow = self.cached_flow()?.as_ref();
         let stable_prototypes = &self.prototypes.stable;
-        let Some(reachability) = exact_origin_property_reachability(
+        let origin = ObjectOrigin {
+            allocation_start: string.allocation_start,
+            allocation_end: string.allocation_end,
+            constructor: FunctionKey {
+                start: string.assignment.constructor_start,
+                end: string.assignment.constructor_end,
+            },
+        };
+        let reachability = exact_origin_property_reachability(
             self.source,
             self.program,
             scoping,
             flow,
-            string.allocation_start,
-            string.allocation_end,
-            string.assignment.constructor_start,
-            string.assignment.constructor_end,
+            origin,
             &string.assignment.property,
             stable_prototypes,
-        ) else {
-            return Ok(Vec::new());
-        };
-        let ProvenOriginPropertyReachability {
-            calls,
-            valid_contexts,
-            valid_edges,
-        } = reachability;
-
-        let mut proven = calls
+            self.budget,
+        )?;
+        let mut proven = reachability
+            .calls
             .into_iter()
-            .filter(|call| {
-                valid_contexts.contains(&call.caller)
-                    && valid_edges.contains(&origin_property_edge_key(call))
-            })
             .map(|call| ProvenPrototypeStringAtDirectCall {
                 string: string.clone(),
                 call,
@@ -5240,7 +5441,7 @@ pub fn structurally_matched_prototype_method_calls(
     match_prototype_method_calls(
         &inventory,
         &facts.prototypes,
-        facts.flow.member_calls,
+        facts.flow.flow.member_calls,
         budget,
     )
 }
@@ -5461,31 +5662,26 @@ fn direct_call_event_unreachable_if_specialized(
 }
 
 fn receiver_has_reachable_mutation(
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     context: &ProvenOriginContext,
     unreachable: impl Fn(u32, u32) -> bool,
 ) -> bool {
-    flow.exposures.iter().any(|event| {
-        event.context == *context && !unreachable(event.exposure_start, event.exposure_end)
-    }) || flow
-        .member_writes
-        .iter()
-        .any(|event| event.context == *context && !unreachable(event.write_start, event.write_end))
+    flow.exposures(context)
+        .any(|event| !unreachable(event.exposure_start, event.exposure_end))
+        || flow
+            .member_writes(context)
+            .any(|event| !unreachable(event.write_start, event.write_end))
 }
 
 fn receiver_own_data_requirements(
-    flow: &ProvenOriginFlow,
+    flow: &IndexedOriginFlow,
     context: &ProvenOriginContext,
     unreachable: impl Fn(u32, u32) -> bool,
     budget: &WorkBudget,
 ) -> Result<Option<HashSet<String>>, BudgetExceeded> {
     let mut fields = HashSet::new();
     let mut poller = BudgetPoller::new(budget, 128);
-    for read in flow
-        .member_reads
-        .iter()
-        .filter(|event| event.context == *context)
-    {
+    for read in flow.member_reads(context) {
         if !poller.poll(1) {
             break;
         }
@@ -5519,7 +5715,7 @@ pub struct ReceiverAnalysis<'s, 'a> {
     inventory: ReceiverInventory<'a>,
     prototypes: PrototypeFacts,
     methods: OnceCell<Result<PrototypeCallIndex, BudgetExceeded>>,
-    direct_flow: ReceiverCache<ProvenOriginFlow>,
+    direct_flow: ReceiverCache<IndexedOriginFlow>,
     initializations: ReceiverCache<Vec<ProvenOwnDataFieldInitialization>>,
     memo: HashMap<MethodPreservationKey, Option<ReceiverPreservationRequirements>>,
     visiting: HashSet<MethodPreservationKey>,
@@ -5554,12 +5750,13 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
         })
     }
 
-    fn cached_flow(&self) -> Result<&Rc<ProvenOriginFlow>, BudgetExceeded> {
+    fn cached_flow(&self) -> Result<&Rc<IndexedOriginFlow>, BudgetExceeded> {
         self.budget.checkpoint()?;
         self.direct_flow
             .get_or_init(|| {
                 self.inventory
                     .direct_flow(self.program, self.order.semantic().scoping(), self.budget)
+                    .and_then(|flow| IndexedOriginFlow::new(flow, self.budget))
                     .map(Rc::new)
             })
             .as_ref()
@@ -5571,7 +5768,7 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
     /// # Errors
     /// Returns exhaustion or cancellation of the supplied analysis budget.
     pub fn origin_flow(&self) -> Result<&ProvenOriginFlow, BudgetExceeded> {
-        self.cached_flow().map(Rc::as_ref)
+        self.cached_flow().map(|flow| &flow.flow)
     }
 
     fn initializations(
@@ -5581,7 +5778,7 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
         self.initializations
             .get_or_init(|| {
                 own_data_field_initializations(
-                    self.origin_flow()?,
+                    self.cached_flow()?,
                     &self.prototypes.stable,
                     self.budget,
                 )
@@ -5622,7 +5819,8 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
     fn field_facts(&self) -> Result<RuntimeFieldFacts, BudgetExceeded> {
         let flow = Rc::clone(self.cached_flow()?);
         let initializations = Rc::clone(self.initializations()?);
-        let runtime_calls = self.runtime_targets(&flow)?;
+        let runtime_calls =
+            RuntimeTargetIndex::new(self.runtime_targets(&flow.flow)?, self.budget)?;
         Ok(RuntimeFieldFacts {
             flow,
             initializations,
@@ -5633,8 +5831,8 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
 
     fn summarize_context(
         &mut self,
-        flow: &ProvenOriginFlow,
-        runtime_calls: &[ProvenPrototypeMethodCallTarget],
+        flow: &IndexedOriginFlow,
+        runtime_calls: &RuntimeTargetIndex,
         context: &ProvenOriginContext,
         entry: Option<&ProvenOriginDirectCall>,
         context_visiting: &mut HashSet<ContextPreservationKey>,
@@ -5670,18 +5868,14 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
         requirements.own_data_fields = fields;
 
         let mut poller = BudgetPoller::new(self.budget, 128);
-        for member_call in flow
-            .member_calls
-            .iter()
-            .filter(|event| event.context == *context)
-        {
+        for member_call in flow.member_calls(context) {
             if !poller.poll(1) {
                 break;
             }
             if unreachable(member_call.call_start, member_call.call_end) {
                 continue;
             }
-            let Some(nested) = unique_runtime_method_target(runtime_calls, member_call) else {
+            let Some(nested) = runtime_calls.unique_target(member_call) else {
                 context_visiting.remove(&key);
                 poller.finish()?;
                 return Ok(None);
@@ -5696,11 +5890,7 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
         poller.finish()?;
 
         let mut poller = BudgetPoller::new(self.budget, 128);
-        for direct in flow
-            .direct_calls
-            .iter()
-            .filter(|call| call.caller == *context)
-        {
+        for direct in flow.outgoing(context) {
             if !poller.poll(1) {
                 break;
             }
@@ -5754,7 +5944,8 @@ impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
             candidate,
             self.budget,
         )?;
-        let runtime_calls = self.runtime_targets(&flow)?;
+        let runtime_calls = RuntimeTargetIndex::new(self.runtime_targets(&flow)?, self.budget)?;
+        let flow = IndexedOriginFlow::new(flow, self.budget)?;
         let mut requirements = ReceiverPreservationRequirements::default();
         let mut context_visiting = HashSet::new();
         let mut success = true;
@@ -5933,7 +6124,7 @@ pub fn structurally_proven_receiver_preserving_prototype_method_calls(
 ) -> Result<Vec<ProvenReceiverPreservingPrototypeMethodCall>, BudgetExceeded> {
     let mut analysis = ReceiverAnalysis::new(source, program, semantic, budget)?;
     let facts = analysis.field_facts()?;
-    let summaries = analysis.summaries(&facts.runtime_calls)?;
+    let summaries = analysis.summaries(&facts.runtime_calls.targets)?;
     let mut proven = Vec::new();
     for summary in summaries {
         if let Some(proof) = prove_preserving_call(&mut analysis, &facts, summary)? {
