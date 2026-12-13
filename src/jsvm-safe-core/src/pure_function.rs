@@ -1043,6 +1043,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut cases = Vec::new();
         for (helper, arguments) in [
+            ("function f(){return '😀'.charAt(0);}", vec![]),
             (
                 "function f(s){let out='';for(let i=0;i<s['length'];i++){const c=s['charCodeAt'](i);out+=('%'+('00'+c['toString'](16))['slice'](-2));}return decodeURIComponent(out);}",
                 vec![Value::String("hello".into())],
@@ -1126,7 +1127,6 @@ mod tests {
             "function f(){var x='abc';x[0]='d';return x;}",
             "function f(){let x=1;for(let i=0;i<2;i++){if(i===1)return y;let y=x;}return 0;}",
             "function f(){return decodeURIComponent('%FF');}",
-            "function f(){return '😀'.charAt(0);}",
             "function f(){return (1.25).toString(16);}",
             "function f(){for(;;){} }",
             "function f(){let x=1;{const y=0;y=2;}return x;}",
