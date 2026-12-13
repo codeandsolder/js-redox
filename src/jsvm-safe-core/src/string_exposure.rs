@@ -1,5 +1,4 @@
 use crate::binding_facts::BindingFacts;
-use crate::control_flow::collect_reference_spans;
 use crate::fresh_data::FreshDataReads;
 use crate::iteration_history::{RewriteCompletion, run_validated_rewrites};
 #[cfg(test)]
@@ -295,7 +294,7 @@ pub fn confined_array_read_values(
     if snapshot.arrays.is_empty() {
         return Ok(HashMap::new());
     }
-    let reference_spans = collect_reference_spans(program);
+    let reference_spans = facts.reference_spans();
     let mut values = HashMap::new();
     for (&symbol, elements) in &snapshot.arrays {
         for &reference in scoping.get_resolved_reference_ids(symbol) {
@@ -313,12 +312,7 @@ pub fn confined_array_read_values(
                 continue;
             }
             if facts.initialized_reference(scoping, reference, span) == Some(symbol)
-                || facts.initialized_binding_reference(
-                    scoping,
-                    &reference_spans,
-                    reference,
-                    budget,
-                )? == Some(symbol)
+                || facts.initialized_binding_reference(scoping, reference, budget)? == Some(symbol)
             {
                 values.insert(site.member_span, element.clone());
             }

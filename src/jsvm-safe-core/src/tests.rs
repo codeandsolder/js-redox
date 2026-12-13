@@ -7331,6 +7331,32 @@ sink(decode(0));
 }
 
 #[test]
+fn decoder_inventory_preserves_independent_nested_lexical_tables() {
+    let source = r#"
+(function () {
+    const table = ["YQ=="];
+    function decode(index) { return atob(table[index]); }
+    sink(decode(0));
+})();
+(function () {
+    const table = ["Yg=="];
+    function decode(index) { return atob(table[index]); }
+    sink(decode(0));
+})();
+(function (atob) {
+    const table = ["Yw=="];
+    function decode(index) { return atob(table[index]); }
+    sink(decode(0));
+})(identity);
+"#;
+    let recovered = recover_static_decoders(source, 4).unwrap_or_else(|| unreachable!());
+    assert_eq!(recovered.transforms.get("string_array_decode"), Some(&2));
+    assert!(recovered.source.contains("sink(\"a\")"));
+    assert!(recovered.source.contains("sink(\"b\")"));
+    assert!(recovered.source.contains("sink(decode(0))"));
+}
+
+#[test]
 fn fixed_base64_decoder_proves_dataflow_instead_of_operation_counts() {
     let source = r#"
 const table = ["us49uStFKk5Z"];

@@ -51,6 +51,50 @@ fn instance_initializer(kind: AstKind<'_>) -> Option<Span> {
     }
 }
 
+/// Dynamic eval and mapped arguments are function-local hazards for
+/// numeric-state proofs. An unrelated bundled helper must not disable
+/// source reconstruction throughout an entire source file.
+#[derive(Debug, Default)]
+pub(super) struct NumericStateAliasRisks {
+    /// The nearest ordinary function owns the arguments object; arrows share
+    /// it, whereas an ordinary nested function has its own arguments object.
+    stack: Vec<(Span, bool)>,
+    pub(super) unsafe_functions: std::collections::HashSet<(u32, u32)>,
+    pub(super) unsafe_top_level: bool,
+    pub(super) direct_eval_present: bool,
+}
+
+impl NumericStateAliasRisks {
+    fn mark_eval_or_with(&mut self) {
+        if self.stack.is_empty() {
+            self.unsafe_top_level = true;
+        }
+        // Direct eval (or with) in a nested function may mutate lexical
+        // bindings of any enclosing function, so include every ancestor.
+        for (span, _) in &self.stack {
+            self.unsafe_functions.insert((span.start, span.end));
+        }
+    }
+
+    fn mark_arguments(&mut self) {
+        // A reference in an arrow resolves the nearest ordinary function's
+        // arguments object; only that function and the enclosed arrows can
+        // observe or modify the mapped parameters through that object.
+        let start = self.stack.iter().rposition(|(_, ordinary)| *ordinary);
+        if let Some(start) = start {
+            for (span, _) in &self.stack[start..] {
+                self.unsafe_functions.insert((span.start, span.end));
+            }
+        } else if self.stack.is_empty() {
+            self.unsafe_top_level = true;
+        } else {
+            for (span, _) in &self.stack {
+                self.unsafe_functions.insert((span.start, span.end));
+            }
+        }
+    }
+}
+
 /// Binding initialization, dynamic name resolution and eval exposure for
 /// one immutable AST/semantic snapshot.
 #[derive(Debug)]
@@ -68,6 +112,8 @@ pub struct BindingFacts {
     sequence_starts: Vec<u32>,
     instance_initializers: Vec<Span>,
     instance_references: HashMap<ReferenceId, Span>,
+    reference_spans: StdMap<ReferenceId, Span>,
+    pub(super) numeric_state_risks: NumericStateAliasRisks,
     scope_entries: HashMap<ScopeId, u32>,
     hoisted_functions: HashSet<ScopeId>,
     hoisted_function_bindings: HashMap<ScopeId, SymbolId>,
@@ -171,6 +217,8 @@ impl BindingFacts {
             sequence_starts: Vec::new(),
             instance_initializers: Vec::new(),
             instance_references: HashMap::new(),
+            reference_spans: StdMap::new(),
+            numeric_state_risks: NumericStateAliasRisks::default(),
             scope_entries: HashMap::new(),
             hoisted_functions: HashSet::new(),
             hoisted_function_bindings: HashMap::new(),
@@ -250,6 +298,12 @@ impl BindingFacts {
             })
             .collect();
         facts
+    }
+
+    /// All reference source spans from this same immutable semantic snapshot.
+    #[must_use = "Use reference spans from the analyzed snapshot"]
+    pub const fn reference_spans(&self) -> &StdMap<ReferenceId, Span> {
+        &self.reference_spans
     }
 
     /// Structural prefilter for ordered-operand recovery. A sequence
@@ -484,8 +538,8 @@ impl BindingFacts {
     }
 
     /// Identify an initialized lexical read, including captured observations
-    /// through a private hoisted callable. The reference spans must come
-    /// from this same AST/semantic snapshot. Reading a member-write receiver
+    /// through a private hoisted callable in this AST/semantic snapshot.
+    /// Reading a member-write receiver
     /// is permitted; callers that require an unmodified object must separately
     /// exclude such uses.
     ///
@@ -494,7 +548,6 @@ impl BindingFacts {
     pub fn initialized_binding_reference(
         &self,
         scoping: &Scoping,
-        reference_spans: &StdMap<ReferenceId, Span>,
         reference: ReferenceId,
         budget: &work_budget::WorkBudget,
     ) -> Result<Option<SymbolId>, work_budget::BudgetExceeded> {
@@ -505,12 +558,11 @@ impl BindingFacts {
         if !info.is_read() || info.is_write() {
             return Ok(None);
         }
-        let Some(&span) = reference_spans.get(&reference) else {
+        let Some(&span) = self.reference_spans.get(&reference) else {
             return Ok(None);
         };
         let initialized = self.proves_initialized_through_observations(
             scoping,
-            reference_spans,
             symbol,
             info.scope_id(),
             span,
@@ -529,7 +581,6 @@ impl BindingFacts {
     pub(crate) fn proves_initialized_through_observations(
         &self,
         scoping: &Scoping,
-        reference_spans: &StdMap<ReferenceId, Span>,
         symbol: SymbolId,
         scope: ScopeId,
         at: Span,
@@ -537,7 +588,6 @@ impl BindingFacts {
     ) -> Result<bool, work_budget::BudgetExceeded> {
         self.proves_through_callable_observations(
             scoping,
-            reference_spans,
             (scoping.symbol_scope_id(symbol), (scope, at)),
             budget,
             |_| Ok(None),
@@ -548,7 +598,6 @@ impl BindingFacts {
     pub(crate) fn proves_execution_region_through_observations(
         &self,
         scoping: &Scoping,
-        reference_spans: &StdMap<ReferenceId, Span>,
         owner: ScopeId,
         region: Span,
         site: (ScopeId, Span),
@@ -556,7 +605,6 @@ impl BindingFacts {
     ) -> Result<bool, work_budget::BudgetExceeded> {
         self.proves_through_callable_observations(
             scoping,
-            reference_spans,
             (owner, site),
             budget,
             |_| Ok(None),
@@ -570,7 +618,6 @@ impl BindingFacts {
     pub(crate) fn proves_execution_region_through_invocations(
         &self,
         scoping: &Scoping,
-        reference_spans: &StdMap<ReferenceId, Span>,
         region: crate::execution_regions::CompletionRegion,
         site: (ScopeId, Span),
         budget: &work_budget::WorkBudget,
@@ -578,7 +625,6 @@ impl BindingFacts {
     ) -> Result<bool, work_budget::BudgetExceeded> {
         self.proves_through_callable_observations(
             scoping,
-            reference_spans,
             (region.owner, site),
             budget,
             |function| uses.invocation_sites(function, None, budget),
@@ -619,14 +665,14 @@ impl BindingFacts {
     }
 
     fn callable_observation_sites(
+        &self,
         scoping: &Scoping,
-        reference_spans: &StdMap<ReferenceId, Span>,
         references: &[ReferenceId],
     ) -> Option<Vec<(ScopeId, Span)>> {
         let mut sites = Vec::new();
         for reference in references {
             let info = scoping.get_reference(*reference);
-            let span = *reference_spans.get(reference)?;
+            let span = *self.reference_spans.get(reference)?;
             if info.is_read() {
                 // Even an intercepted read may observe the callable. It
                 // can invoke, construct, bind, or escape the value.
@@ -644,7 +690,6 @@ impl BindingFacts {
     fn proves_through_callable_observations(
         &self,
         scoping: &Scoping,
-        reference_spans: &StdMap<ReferenceId, Span>,
         (owner, site): (ScopeId, (ScopeId, Span)),
         budget: &work_budget::WorkBudget,
         invocation_sites: impl Fn(
@@ -698,9 +743,7 @@ impl BindingFacts {
                         .as_deref()
                         .unwrap_or_else(|| scoping.get_resolved_reference_ids(function));
                     budget.consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
-                    let Some(sites) =
-                        Self::callable_observation_sites(scoping, reference_spans, references)
-                    else {
+                    let Some(sites) = self.callable_observation_sites(scoping, references) else {
                         // An empty or unproved lexical observation graph is
                         // not a ground. Bound the enclosing activation instead.
                         continue;
@@ -1271,29 +1314,38 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
-        if let Some(id) = identifier.reference_id.get()
-            && let Some(&region) = self.instance_initializers.iter().rev().find(|region| {
+        if let Some(id) = identifier.reference_id.get() {
+            self.reference_spans.insert(id, identifier.span);
+            if let Some(&region) = self.instance_initializers.iter().rev().find(|region| {
                 region.start <= identifier.span.start && identifier.span.end <= region.end
-            })
-        {
-            self.instance_references.insert(id, region);
+            }) {
+                self.instance_references.insert(id, region);
+            }
         }
         if identifier.name == "arguments" {
+            self.numeric_state_risks.mark_arguments();
             self.arguments_references
                 .extend(identifier.reference_id.get());
         }
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if crate::is_potential_direct_eval(call)
-            && let Some(Some(scope)) = self.scopes.last()
-        {
-            self.eval_sites.push(EvalSite {
-                scope: *scope,
-                span: call.span,
-            });
+        if crate::is_potential_direct_eval(call) {
+            self.numeric_state_risks.direct_eval_present = true;
+            self.numeric_state_risks.mark_eval_or_with();
+            if let Some(Some(scope)) = self.scopes.last() {
+                self.eval_sites.push(EvalSite {
+                    scope: *scope,
+                    span: call.span,
+                });
+            }
         }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_with_statement(&mut self, statement: &oxc_ast::ast::WithStatement<'a>) {
+        self.numeric_state_risks.mark_eval_or_with();
+        walk::walk_with_statement(self, statement);
     }
 
     fn visit_statements(&mut self, statements: &oxc_allocator::Vec<'a, Statement<'a>>) {
@@ -1434,6 +1486,7 @@ impl<'a> Visit<'a> for BindingFacts {
     }
 
     fn visit_function(&mut self, node: &Function<'a>, flags: ScopeFlags) {
+        self.numeric_state_risks.stack.push((node.span, true));
         if node.r#type == FunctionType::FunctionDeclaration
             && let Some(scope) = node.scope_id.get()
         {
@@ -1463,9 +1516,11 @@ impl<'a> Visit<'a> for BindingFacts {
         }
         self.record_parameters(&node.params, node.span.end);
         walk::walk_function(self, node, flags);
+        self.numeric_state_risks.stack.pop();
     }
 
     fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'a>) {
+        self.numeric_state_risks.stack.push((node.span, false));
         if let (Some(scope), Some(Some(parent))) = (node.scope_id.get(), self.scopes.last()) {
             self.closure_creation_sites
                 .insert(scope, (*parent, node.span));
@@ -1475,6 +1530,7 @@ impl<'a> Visit<'a> for BindingFacts {
         }
         self.record_parameters(&node.params, node.span.end);
         walk::walk_arrow_function_expression(self, node);
+        self.numeric_state_risks.stack.pop();
     }
 
     fn visit_for_statement(&mut self, node: &ForStatement<'a>) {
@@ -1508,6 +1564,43 @@ mod tests {
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
     use oxc_span::SourceType;
+
+    #[test]
+    fn initialized_reference_proofs_use_exact_snapshot_sites() {
+        let source = r"
+            function outer() {
+                sink(x);
+                const x = 7;
+                const f = (a = x) => ({x, a});
+                return f;
+            }
+        ";
+        let allocator = Allocator::default();
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
+            .unwrap_or_else(|| unreachable!("{source}"));
+        let semantic = SemanticBuilder::new().build(&program);
+        assert!(semantic.diagnostics.is_empty());
+        let scoping = semantic.semantic.scoping();
+        let facts = BindingFacts::analyze(&program, scoping);
+        let x = scoping
+            .symbol_ids()
+            .find(|&symbol| scoping.symbol_name(symbol) == "x")
+            .unwrap_or_else(|| unreachable!("x binding"));
+        let mut references = scoping.get_resolved_reference_ids(x).to_vec();
+        references.sort_by_key(|reference| facts.reference_spans()[reference].start);
+        let budget = work_budget::WorkBudget::unlimited("reference snapshot");
+        assert_eq!(references.len(), 3);
+        for (index, reference) in references.into_iter().enumerate() {
+            let span = facts.reference_spans()[&reference];
+            assert_eq!(crate::fragment(source, span), "x");
+            assert_eq!(
+                facts
+                    .initialized_binding_reference(scoping, reference, &budget)
+                    .unwrap_or_else(|error| unreachable!("{error}")),
+                (index != 0).then_some(x),
+            );
+        }
+    }
 
     #[test]
     fn execution_local_references_distinguish_deferred_field_values() {

@@ -56,53 +56,33 @@ struct StaticArrayInfo {
     span: Span,
 }
 
-#[derive(Default)]
-struct StaticArrayCollector {
-    candidates: Vec<StaticArrayInfo>,
-}
-
-impl<'a> Visit<'a> for StaticArrayCollector {
-    fn visit_variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'a>) {
-        for declarator in &declaration.declarations {
-            let BindingPattern::BindingIdentifier(id) = &declarator.id else {
-                continue;
-            };
-            let Some(symbol) = id.symbol_id.get() else {
-                continue;
-            };
-            let Some(Expression::ArrayExpression(array)) = &declarator.init else {
-                continue;
-            };
-            let Some(values) = array
-                .elements
-                .iter()
-                .map(|element| {
-                    (!matches!(
-                        element,
-                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(_)
-                    ))
-                    .then(|| array_element(element))
-                })
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            if values.iter().any(Option::is_some) {
-                self.candidates.push(StaticArrayInfo {
-                    symbol,
-                    values,
-                    span: array.span,
-                });
-            }
-        }
-        walk::walk_variable_declaration(self, declaration);
-    }
-}
-
-fn collect_static_arrays(program: &oxc_ast::ast::Program<'_>) -> Vec<StaticArrayInfo> {
-    let mut collector = StaticArrayCollector::default();
-    collector.visit_program(program);
-    collector.candidates
+fn static_array_info(declarator: &oxc_ast::ast::VariableDeclarator<'_>) -> Option<StaticArrayInfo> {
+    let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+        return None;
+    };
+    let symbol = id.symbol_id.get()?;
+    let Expression::ArrayExpression(array) = declarator.init.as_ref()? else {
+        return None;
+    };
+    let values = array
+        .elements
+        .iter()
+        .map(|element| {
+            (!matches!(
+                element,
+                oxc_ast::ast::ArrayExpressionElement::SpreadElement(_)
+            ))
+            .then(|| array_element(element))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    values
+        .iter()
+        .any(Option::is_some)
+        .then_some(StaticArrayInfo {
+            symbol,
+            values,
+            span: array.span,
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -879,39 +859,6 @@ fn function_info(
     })
 }
 
-struct FunctionDeclarationCollector<'s> {
-    scoping: &'s Scoping,
-    facts: &'s BindingFacts,
-    out: Vec<FnInfo>,
-}
-
-impl<'a> Visit<'a> for FunctionDeclarationCollector<'_> {
-    fn visit_function(
-        &mut self,
-        it: &oxc_ast::ast::Function<'a>,
-        flags: oxc_syntax::scope::ScopeFlags,
-    ) {
-        if let Some(info) = function_info(it, self.scoping, self.facts) {
-            self.out.push(info);
-        }
-        walk::walk_function(self, it, flags);
-    }
-}
-
-fn all_function_declarations(
-    program: &oxc_ast::ast::Program<'_>,
-    scoping: &Scoping,
-    facts: &BindingFacts,
-) -> Vec<FnInfo> {
-    let mut collector = FunctionDeclarationCollector {
-        scoping,
-        facts,
-        out: Vec::new(),
-    };
-    collector.visit_program(program);
-    collector.out
-}
-
 fn is_base64_alphabet(value: &str) -> bool {
     if value.chars().count() != 65 {
         return false;
@@ -1125,13 +1072,6 @@ struct DirectFnInfo {
     required_initializers: HashSet<SymbolId>,
 }
 
-struct DirectFnInfoCollector<'c> {
-    scoping: &'c Scoping,
-    facts: &'c BindingFacts,
-    aliases: &'c HashMap<SymbolId, u32>,
-    out: Vec<DirectFnInfo>,
-}
-
 struct ExactBodyReferences<'c> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
@@ -1166,75 +1106,58 @@ impl<'a> Visit<'a> for ExactBodyReferences<'_> {
     }
 }
 
-impl<'a> Visit<'a> for DirectFnInfoCollector<'_> {
-    fn visit_function(&mut self, f: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
-        if let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get())
-            && self.facts.binding_has_stable_value(self.scoping, symbol)
-            && !f.r#async
-            && !f.generator
-            && function_parameters_have_no_runtime_effects(f)
-        {
-            let parameters = f
-                .params
-                .items
-                .iter()
-                .filter_map(|parameter| parameter.pattern.get_binding_identifier()?.symbol_id.get())
-                .collect::<HashSet<_>>();
-            if parameters.len() == f.params.items.len() {
-                let candidate = standard_base64_table_for_function(f, self.scoping)
-                    .map(|table| (table, DecoderTransform::StandardBase64))
-                    .or_else(|| {
-                        prove_fixed_base64_algorithm(f, self.scoping, self.facts, self.aliases).map(
-                            |proof| {
-                                (
-                                    proof.table,
-                                    DecoderTransform::FixedBase64 {
-                                        alphabet: proof.alphabet,
-                                        sanitized: proof.sanitized,
-                                    },
-                                )
-                            },
-                        )
-                    });
-                if let Some((table, transform)) = candidate {
-                    let mut probe = ExactBodyReferences {
-                        scoping: self.scoping,
-                        facts: self.facts,
-                        aliases: self.aliases,
-                        required_initializers: HashSet::new(),
-                        valid: true,
-                    };
-                    probe.visit_function(f, flags);
-                    if probe.valid {
-                        self.out.push(DirectFnInfo {
-                            symbol,
-                            span: f.span,
-                            table,
-                            transform,
-                            required_initializers: probe.required_initializers,
-                        });
-                    }
-                }
-            }
-        }
-        walk::walk_function(self, f, flags);
-    }
-}
-
-fn all_functions(
-    program: &oxc_ast::ast::Program<'_>,
+fn direct_function_info(
+    f: &oxc_ast::ast::Function<'_>,
+    flags: ScopeFlags,
     scoping: &Scoping,
     facts: &BindingFacts,
     aliases: &HashMap<SymbolId, u32>,
-) -> Vec<DirectFnInfo> {
-    let mut collector = DirectFnInfoCollector {
+) -> Option<DirectFnInfo> {
+    let symbol = f.id.as_ref()?.symbol_id.get()?;
+    if !facts.binding_has_stable_value(scoping, symbol)
+        || f.r#async
+        || f.generator
+        || !function_parameters_have_no_runtime_effects(f)
+    {
+        return None;
+    }
+    let parameters = f
+        .params
+        .items
+        .iter()
+        .filter_map(|parameter| parameter.pattern.get_binding_identifier()?.symbol_id.get())
+        .collect::<HashSet<_>>();
+    if parameters.len() != f.params.items.len() {
+        return None;
+    }
+    let (table, transform) = standard_base64_table_for_function(f, scoping)
+        .map(|table| (table, DecoderTransform::StandardBase64))
+        .or_else(|| {
+            prove_fixed_base64_algorithm(f, scoping, facts, aliases).map(|proof| {
+                (
+                    proof.table,
+                    DecoderTransform::FixedBase64 {
+                        alphabet: proof.alphabet,
+                        sanitized: proof.sanitized,
+                    },
+                )
+            })
+        })?;
+    let mut probe = ExactBodyReferences {
         scoping,
         facts,
         aliases,
-        out: Vec::new(),
+        required_initializers: HashSet::new(),
+        valid: true,
     };
-    collector.visit_program(program);
-    collector.out
+    probe.visit_function(f, flags);
+    probe.valid.then_some(DirectFnInfo {
+        symbol,
+        span: f.span,
+        table,
+        transform,
+        required_initializers: probe.required_initializers,
+    })
 }
 
 #[derive(Debug)]
@@ -1301,45 +1224,23 @@ fn fixed_direct_decoder(
     })
 }
 
-struct FixedDirectDecoderCollector<'c> {
-    scoping: &'c Scoping,
-    facts: &'c BindingFacts,
-    out: Vec<FixedDirectDecoder>,
-}
-
-impl<'a> Visit<'a> for FixedDirectDecoderCollector<'_> {
-    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'a>) {
-        if rotation_proof::ordinary_declaration(it) {
-            for declaration in &it.declarations {
-                if let (Some(symbol), Some(Expression::FunctionExpression(function))) = (
-                    declaration
-                        .id
-                        .get_binding_identifier()
-                        .and_then(|id| id.symbol_id.get()),
-                    declaration.init.as_ref(),
-                ) && let Some(proof) =
-                    fixed_direct_decoder(symbol, function, self.scoping, self.facts)
-                {
-                    self.out.push(proof);
-                }
-            }
-        }
-        walk::walk_variable_declaration(self, it);
-    }
-}
-
 fn fixed_direct_decoders(
-    program: &oxc_ast::ast::Program<'_>,
+    declarations: &[&VariableDeclaration<'_>],
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Vec<FixedDirectDecoder> {
-    let mut collector = FixedDirectDecoderCollector {
-        scoping,
-        facts,
-        out: Vec::new(),
-    };
-    collector.visit_program(program);
-    collector.out
+    declarations
+        .iter()
+        .filter(|declaration| rotation_proof::ordinary_declaration(declaration))
+        .flat_map(|declaration| &declaration.declarations)
+        .filter_map(|declaration| {
+            let symbol = declaration.id.get_binding_identifier()?.symbol_id.get()?;
+            let Expression::FunctionExpression(function) = declaration.init.as_ref()? else {
+                return None;
+            };
+            fixed_direct_decoder(symbol, function, scoping, facts)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1550,11 +1451,17 @@ pub fn static_decoder_pass(
     source: &str,
     program: &oxc_ast::ast::Program<'_>,
     scoping: &Scoping,
-    reference_spans: &HashMap<ReferenceId, Span>,
     budget: &WorkBudget,
 ) -> Result<StaticDecoderPass, BudgetExceeded> {
     let facts = BindingFacts::analyze(program, scoping);
-    let analysis = analyze_decoders(source, program, scoping, &facts, reference_spans, budget)?;
+    let analysis = analyze_decoders(
+        source,
+        program,
+        scoping,
+        &facts,
+        facts.reference_spans(),
+        budget,
+    )?;
     let decoder_count = analysis.decoder_count;
     Ok(StaticDecoderPass {
         replacements: analysis.replacements,
@@ -1649,9 +1556,7 @@ fn detect_direct_table_decoders(
         .collect::<HashMap<_, _>>();
     let mut out = HashMap::new();
     for function in functions {
-        if existing.contains_key(&function.symbol)
-            || function_has_external_write(function.span, scoping, reference_spans)
-        {
+        if existing.contains_key(&function.symbol) {
             continue;
         }
         let symbol = function.table;
@@ -1674,6 +1579,7 @@ fn detect_direct_table_decoders(
             || facts.resolved_symbol(scoping, *reference) != Some(symbol)
             || function.span.start > span.start
             || span.end > function.span.end
+            || function_has_external_write(function.span, scoping, reference_spans)
         {
             continue;
         }
@@ -1732,7 +1638,6 @@ impl DirectTableCallCollector<'_> {
                 for &dependency in &decoder.required_initializers {
                     if !self.facts.proves_initialized_through_observations(
                         self.scoping,
-                        self.reference_spans,
                         dependency,
                         scope,
                         call.span,
@@ -1826,14 +1731,57 @@ fn rotation_iife_call<'a>(expr: &'a Expression<'a>) -> Option<&'a CallExpression
     }
 }
 
+/// Borrowed syntax shared by every decoder proof on this source snapshot.
+/// Keep the original visitation order and scope flags for the separate
+/// semantic matchers, without walking unrelated expressions repeatedly.
 #[derive(Default)]
-struct RotationStatementSpanCollector {
+struct DecoderSyntaxInventory<'a> {
+    functions: Vec<(&'a oxc_ast::ast::Function<'a>, ScopeFlags)>,
+    declarations: Vec<&'a VariableDeclaration<'a>>,
+    rotations: Vec<&'a CallExpression<'a>>,
     scopes: Vec<Option<ScopeId>>,
     spans: HashMap<(u32, u32), Span>,
     executions: HashMap<(u32, u32), CompletionRegion>,
 }
 
-impl<'a> Visit<'a> for RotationStatementSpanCollector {
+impl DecoderSyntaxInventory<'_> {
+    fn direct_table_functions(
+        &self,
+        arrays: &[StaticArrayInfo],
+        scoping: &Scoping,
+        facts: &BindingFacts,
+        aliases: &HashMap<SymbolId, u32>,
+    ) -> Vec<DirectFnInfo> {
+        if arrays.is_empty() {
+            return Vec::new();
+        }
+        self.functions
+            .iter()
+            .filter_map(|(function, flags)| {
+                direct_function_info(function, *flags, scoping, facts, aliases)
+            })
+            .collect()
+    }
+}
+
+impl<'a> Visit<'a> for DecoderSyntaxInventory<'a> {
+    fn visit_function(&mut self, function: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
+        self.functions.push((self.alloc(function), flags));
+        walk::walk_function(self, function, flags);
+    }
+
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        self.declarations.push(self.alloc(declaration));
+        walk::walk_variable_declaration(self, declaration);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if !call.optional && rotation_iife_function(&call.callee).is_some() {
+            self.rotations.push(self.alloc(call));
+        }
+        walk::walk_call_expression(self, call);
+    }
+
     fn enter_scope(&mut self, _: ScopeFlags, scope: &std::cell::Cell<Option<ScopeId>>) {
         self.scopes.push(scope.get());
     }
@@ -1891,14 +1839,14 @@ fn numeric_object_values(
     (!values.is_empty()).then_some(values)
 }
 
-struct RotationIifeCollector<'c, 's> {
+struct RotationIifeCollector<'c, 's, 'a> {
     scoping: &'c Scoping,
     facts: &'c BindingFacts,
-    statement_spans: &'s RotationStatementSpanCollector,
+    statement_spans: &'s DecoderSyntaxInventory<'a>,
     out: Vec<RotationIife>,
 }
 
-impl RotationIifeCollector<'_, '_> {
+impl RotationIifeCollector<'_, '_, '_> {
     fn record(
         &mut self,
         call: &CallExpression<'_>,
@@ -1995,27 +1943,20 @@ impl RotationIifeCollector<'_, '_> {
     }
 }
 
-impl<'a> Visit<'a> for RotationIifeCollector<'_, '_> {
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        let _ = self.probe(call);
-        walk::walk_call_expression(self, call);
-    }
-}
-
 fn collect_rotation_iifes(
-    program: &oxc_ast::ast::Program<'_>,
+    syntax: &DecoderSyntaxInventory<'_>,
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Vec<RotationIife> {
-    let mut statement_spans = RotationStatementSpanCollector::default();
-    statement_spans.visit_program(program);
     let mut collector = RotationIifeCollector {
         scoping,
         facts,
-        statement_spans: &statement_spans,
+        statement_spans: syntax,
         out: Vec::new(),
     };
-    collector.visit_program(program);
+    for call in &syntax.rotations {
+        let _ = collector.probe(call);
+    }
     collector.out
 }
 
@@ -2089,7 +2030,6 @@ fn prove_fixed_decoder_rotation<'a>(
         let scope = scoping.get_reference(reference).scope_id();
         if !facts.proves_execution_region_through_observations(
             scoping,
-            reference_spans,
             execution.owner,
             execution.after,
             (scope, span),
@@ -2123,7 +2063,7 @@ fn prove_fixed_decoder_rotation<'a>(
 
 fn detect_fixed_rotated_direct_decoders(
     source: &str,
-    program: &oxc_ast::ast::Program<'_>,
+    declarations: &[&VariableDeclaration<'_>],
     context: &DecoderBindingContext<'_>,
     rotations: &[RotationIife],
     arrays: &[StaticArrayInfo],
@@ -2134,7 +2074,7 @@ fn detect_fixed_rotated_direct_decoders(
         reference_spans,
         ..
     } = *context;
-    let functions = fixed_direct_decoders(program, scoping, facts);
+    let functions = fixed_direct_decoders(declarations, scoping, facts);
     let arrays_by_symbol = arrays
         .iter()
         .filter(|array| array.values.iter().all(Option::is_some))
@@ -2781,7 +2721,6 @@ fn prove_rotation_order(
                 let scope = scoping.get_reference(reference).scope_id();
                 if !facts.proves_execution_region_through_invocations(
                     scoping,
-                    reference_spans,
                     last,
                     (scope, span),
                     budget,
@@ -2931,12 +2870,13 @@ fn retain_confined_providers(
     decoders.retain(|_, decoder| !invalid.contains(&decoder.provider));
 }
 
-fn detect_decoders(
+fn detect_decoders<'c>(
     source: &str,
     functions: &[FnInfo],
     program: &oxc_ast::ast::Program<'_>,
-    context: &DecoderBindingContext<'_>,
+    context: &DecoderBindingContext<'c>,
     rotations: &[RotationIife],
+    callable_uses: &mut Option<CallableUses<'c>>,
 ) -> Result<DecoderDetection, BudgetExceeded> {
     let DecoderBindingContext {
         scoping,
@@ -3023,40 +2963,69 @@ fn detect_decoders(
         replacements: rotation_replacements,
     } = apply_proven_decoder_rotations(&mut decoders, rotations, context.budget)?;
     propagate_decoder_aliases(&mut decoders, program, context)?;
+    *callable_uses = Some(uses);
     Ok((decoders, protected_spans, rotation_replacements))
 }
 
-pub struct DecoderAnalysis {
+pub struct DecoderAnalysis<'c> {
+    pub(super) from_char_code_aliases: HashMap<SymbolId, u32>,
+    pub(super) callable_uses: Option<CallableUses<'c>>,
     pub(super) protected_spans: Vec<(usize, usize)>,
     pub(super) replacements: Vec<Replacement>,
     pub(super) removable_helpers: HashMap<SymbolId, Span>,
     decoder_count: usize,
 }
 
-pub fn analyze_decoders(
+pub fn analyze_decoders<'c>(
     source: &str,
     program: &oxc_ast::ast::Program<'_>,
-    scoping: &Scoping,
-    facts: &BindingFacts,
-    reference_spans: &HashMap<ReferenceId, Span>,
-    budget: &WorkBudget,
-) -> Result<DecoderAnalysis, BudgetExceeded> {
-    let from_char_code_aliases = crate::collect_from_char_code_aliases(program, scoping, facts);
-    let direct_functions = all_functions(program, scoping, facts, &from_char_code_aliases);
-    let functions = all_function_declarations(program, scoping, facts);
-
-    let rotations = collect_rotation_iifes(program, scoping, facts);
+    scoping: &'c Scoping,
+    facts: &'c BindingFacts,
+    reference_spans: &'c HashMap<ReferenceId, Span>,
+    budget: &'c WorkBudget,
+) -> Result<DecoderAnalysis<'c>, BudgetExceeded> {
+    let mut syntax = DecoderSyntaxInventory::default();
+    syntax.visit_program(program);
+    budget.checkpoint()?;
+    let from_char_code_aliases =
+        crate::collect_from_char_code_aliases(&syntax.declarations, scoping, facts);
+    let functions: Vec<_> = syntax
+        .functions
+        .iter()
+        .filter_map(|(function, _)| function_info(function, scoping, facts))
+        .collect();
+    let arrays: Vec<_> = syntax
+        .declarations
+        .iter()
+        .flat_map(|declaration| &declaration.declarations)
+        .filter_map(static_array_info)
+        .collect();
+    let rotations = collect_rotation_iifes(&syntax, scoping, facts);
+    let direct_functions =
+        syntax.direct_table_functions(&arrays, scoping, facts, &from_char_code_aliases);
     let context = DecoderBindingContext {
         scoping,
         facts,
         reference_spans,
         budget,
     };
-    let (mut decoders, mut protected_spans, mut replacements) =
-        detect_decoders(source, &functions, program, &context, &rotations)?;
-    let arrays = collect_static_arrays(program);
+    let mut callable_uses = None;
+    let (mut decoders, mut protected_spans, mut replacements) = detect_decoders(
+        source,
+        &functions,
+        program,
+        &context,
+        &rotations,
+        &mut callable_uses,
+    )?;
     let (fixed_decoders, fixed_protected, fixed_replacements) =
-        detect_fixed_rotated_direct_decoders(source, program, &context, &rotations, &arrays)?;
+        detect_fixed_rotated_direct_decoders(
+            source,
+            &syntax.declarations,
+            &context,
+            &rotations,
+            &arrays,
+        )?;
     for (symbol, decoder) in fixed_decoders {
         decoders.entry(symbol).or_insert(decoder);
     }
@@ -3111,6 +3080,8 @@ pub fn analyze_decoders(
     }
 
     Ok(DecoderAnalysis {
+        from_char_code_aliases,
+        callable_uses,
         protected_spans,
         replacements,
         removable_helpers,
@@ -3278,7 +3249,6 @@ impl AliasCandidate {
                 } else if let Some(region) = completed {
                     facts.proves_execution_region_through_observations(
                         scoping,
-                        reference_spans,
                         region.owner,
                         region.after,
                         (info.scope_id(), span),
@@ -3287,7 +3257,6 @@ impl AliasCandidate {
                 } else {
                     facts.proves_initialized_through_observations(
                         scoping,
-                        reference_spans,
                         symbol,
                         info.scope_id(),
                         span,

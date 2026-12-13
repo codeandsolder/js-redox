@@ -356,7 +356,6 @@ fn prove_views(
         let scope = context.scoping.get_reference(view.reference).scope_id();
         if !context.facts.proves_execution_region_through_invocations(
             context.scoping,
-            context.reference_spans,
             region,
             (scope, span),
             context.budget,
