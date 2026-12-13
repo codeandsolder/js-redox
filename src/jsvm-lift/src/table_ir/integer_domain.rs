@@ -4,10 +4,9 @@
 //! domain. Known-zero/known-one bits preserve disjoint fields through packing,
 //! including signed and unsigned shifts. No independence of read values is
 //! assumed; correlations may tighten an actual result but never widen it.
-use crate::numeric::{js_int32_from_i64, js_uint32_from_i64};
+use crate::numeric::{MAX_SAFE_INTEGER, integer_low_u32};
 use serde::Serialize;
 
-pub(super) const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
 const SIGN: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,8 +31,8 @@ impl Bits {
         if maximum - minimum >= i64::from(u32::MAX) {
             return Self::default();
         }
-        let lower = js_uint32_from_i64(minimum);
-        let upper = js_uint32_from_i64(maximum);
+        let lower = integer_low_u32(minimum);
+        let upper = integer_low_u32(maximum);
         if lower <= upper {
             Self::unsigned_interval(lower, upper)
         } else {
@@ -127,7 +126,7 @@ impl Bits {
 }
 
 fn signed(value: u32) -> i64 {
-    i64::from(js_int32_from_i64(i64::from(value)))
+    i64::from(i32::from_ne_bytes(value.to_ne_bytes()))
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -284,7 +283,7 @@ mod tests {
                                 (result.minimum..=result.maximum).contains(&exact),
                                 "{op}: {left}, {right}, {result:?}, {exact}"
                             );
-                            let bits = js_uint32_from_i64(exact);
+                            let bits = integer_low_u32(exact);
                             assert_eq!(bits & result.bits.zero, 0);
                             assert_eq!(bits & result.bits.one, result.bits.one);
                         }

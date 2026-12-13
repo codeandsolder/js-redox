@@ -120,7 +120,7 @@ impl BytePacking {
     }
 
     pub(super) fn shift_left(self, count: i64) -> Option<Self> {
-        let count = crate::numeric::js_uint32_from_i64(count) & 31;
+        let count = crate::numeric::integer_low_u32(count) & 31;
         if count % 8 != 0 || !self.fits_bitwise() {
             return None;
         }
@@ -129,7 +129,7 @@ impl BytePacking {
     }
 
     pub(super) fn shift_right(self, count: i64, unsigned: bool) -> Option<Self> {
-        let count = crate::numeric::js_uint32_from_i64(count) & 31;
+        let count = crate::numeric::integer_low_u32(count) & 31;
         if count % 8 != 0 || !self.fits_bitwise() {
             return None;
         }
@@ -160,7 +160,7 @@ impl BytePacking {
         for (field, mask) in self
             .fields
             .iter_mut()
-            .zip(crate::numeric::js_uint32_from_i64(mask).to_le_bytes())
+            .zip(crate::numeric::integer_low_u32(mask).to_le_bytes())
         {
             if field.is_none() {
                 continue;

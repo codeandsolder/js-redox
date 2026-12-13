@@ -14,7 +14,10 @@ use super::{
     },
     straight_line::{self, ConditionalDomain, Domain},
 };
-use crate::numeric::{eval_js_bitwise_i64, exact_i64};
+use crate::numeric::{
+    eval_safe_integer_binary, eval_safe_integer_unary, safe_integer as safe,
+    safe_integer_from_number,
+};
 use jsvm_safe_core::{ProvenConstantEnvironment, StaticPrimitiveValue};
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, ComputedMemberExpression, Expression,
@@ -27,12 +30,6 @@ use oxc_syntax::{node::NodeId, scope::ScopeId, symbol::SymbolId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
-
-const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
-
-fn safe(value: i64) -> Option<i64> {
-    (value.unsigned_abs() <= MAX_SAFE_INTEGER).then_some(value)
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Value {
@@ -110,15 +107,7 @@ impl Value {
     fn binary(self, operator: &str, rhs: Self) -> Option<Self> {
         match (self, operator, rhs) {
             (Self::Integer(a), op, Self::Integer(b)) => {
-                let value = match op {
-                    "+" => a.checked_add(b),
-                    "-" => a.checked_sub(b),
-                    "*" => a.checked_mul(b),
-                    "/" if a.checked_rem(b) == Some(0) => a.checked_div(b),
-                    "%" => a.checked_rem(b),
-                    _ => eval_js_bitwise_i64(op, a, b),
-                }?;
-                Some(Self::Integer(safe(value)?))
+                Some(Self::Integer(eval_safe_integer_binary(op, a, b)?))
             }
             (Self::Cursor(a), "+", Self::Integer(b)) | (Self::Integer(b), "+", Self::Cursor(a)) => {
                 Some(Self::Cursor(safe(a.checked_add(b)?)?))
@@ -476,7 +465,7 @@ impl Interpreter<'_> {
             let StaticPrimitiveValue::Number(number) = value else {
                 return None;
             };
-            return Some(Value::Integer(safe(exact_i64(number)?)?));
+            return Some(Value::Integer(safe_integer_from_number(number)?));
         }
         let facts = self.constants.binding_facts();
         if !facts.is_private(self.scoping, symbol)
@@ -756,7 +745,7 @@ impl Interpreter<'_> {
         let expression = expression.without_parentheses();
         match expression {
             Expression::NumericLiteral(number) => {
-                Some(Value::Integer(safe(exact_i64(number.value)?)?))
+                Some(Value::Integer(safe_integer_from_number(number.value)?))
             }
             Expression::Identifier(identifier) => self.identifier(expression, identifier),
             Expression::ComputedMemberExpression(member) => {
@@ -786,12 +775,9 @@ impl Interpreter<'_> {
                         Some(value)
                     }
                     ("void", _) => Some(Value::Undefined),
-                    ("-", Value::Integer(value)) => {
-                        Some(Value::Integer(safe(value.checked_neg()?)?))
+                    (op @ ("-" | "~"), Value::Integer(value)) => {
+                        Some(Value::Integer(eval_safe_integer_unary(op, value)?))
                     }
-                    ("~", Value::Integer(value)) => Some(Value::Integer(i64::from(
-                        !crate::numeric::js_int32_from_i64(value),
-                    ))),
                     _ => None,
                 }
             }
@@ -825,7 +811,7 @@ impl Interpreter<'_> {
                 else {
                     return None;
                 };
-                Some(Value::Integer(safe(exact_i64(number)?)?))
+                Some(Value::Integer(safe_integer_from_number(number)?))
             }
         }
     }

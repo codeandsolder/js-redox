@@ -3,24 +3,26 @@
 //! UTF-16 indices preserve lone surrogate values.
 use super::{Compiler, PureExpr, charge_value};
 use crate::{
-    numeric::{exact_u64, exact_usize, js_number_from_u64},
+    numeric::exact_u64,
     value_eval::{Value, exact_member_expression},
 };
-use ecma_semantics::{JsString, Portable, number, string};
+use ecma_semantics::{
+    EvalError, JsString, Portable, UnitView, formatting::DecimalFormat, math, number, string,
+};
 use oxc_ast::ast::{CallExpression, Expression};
 use work_budget::WorkBudget;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Intrinsic {
-    CharAt,
-    CharCodeAt,
-    IndexOf,
-    Slice,
+    String(string::Method),
+    DecimalFormat(DecimalFormat),
     ToString,
     FromCharCode,
+    FromCodePoint,
     DecodeUriComponent,
     ParseInt,
     ParseFloat,
+    Math(math::Function),
 }
 
 impl Compiler<'_> {
@@ -43,16 +45,24 @@ impl Compiler<'_> {
             (Intrinsic::ParseFloat, None)
         } else {
             let (receiver, name) = exact_member_expression(&call.callee)?;
-            if name == "fromCharCode" && self.global_name(receiver, "String") {
-                (Intrinsic::FromCharCode, None)
-            } else {
+            if self.global_name(receiver, "String") {
                 let operation = match name.as_str() {
-                    "charAt" => Intrinsic::CharAt,
-                    "charCodeAt" => Intrinsic::CharCodeAt,
-                    "indexOf" => Intrinsic::IndexOf,
-                    "slice" => Intrinsic::Slice,
-                    "toString" => Intrinsic::ToString,
+                    "fromCharCode" => Intrinsic::FromCharCode,
+                    "fromCodePoint" => Intrinsic::FromCodePoint,
                     _ => return None,
+                };
+                (operation, None)
+            } else if self.global_name(receiver, "Math") {
+                (Intrinsic::Math(math::Function::from_name(&name)?), None)
+            } else {
+                let operation = if let Some(method) = string::Method::from_name(&name) {
+                    Intrinsic::String(method)
+                } else if let Some(method) = DecimalFormat::from_name(&name) {
+                    Intrinsic::DecimalFormat(method)
+                } else if name == "toString" {
+                    Intrinsic::ToString
+                } else {
+                    return None;
                 };
                 (operation, Some(Box::new(self.compile(receiver)?)))
             }
@@ -71,20 +81,6 @@ impl Compiler<'_> {
 }
 
 use ecma_semantics::number::to_integer_or_infinity as integer;
-
-fn length_number(length: usize) -> f64 {
-    js_number_from_u64(u64::try_from(length).unwrap_or(u64::MAX))
-}
-
-fn slice_index(number: f64, length: usize) -> Option<usize> {
-    let length = length_number(length);
-    let integer = integer(number);
-    exact_usize(if integer < 0.0 {
-        (length + integer).max(0.0)
-    } else {
-        integer.min(length)
-    })
-}
 
 fn integer_radix(number: f64, radix: u32) -> Option<JsString> {
     // Radix conversion of arbitrary fractional Number values is not an
@@ -135,75 +131,34 @@ fn primitive_to_string(receiver: Value, arguments: &[Value]) -> Option<Value> {
     Some(Value::String(text))
 }
 
-fn index_of(haystack: &[u16], needle: &[u16], position: f64) -> Option<Value> {
-    let start = exact_usize(
-        integer(position)
-            .max(0.0)
-            .min(length_number(haystack.len())),
-    )?;
-    let result = ecma_semantics::find_units(haystack, needle, start);
-    Some(Value::Number(result.map_or(-1.0, length_number)))
-}
-
 impl Intrinsic {
     pub(super) const fn uses_string_units(self) -> bool {
-        matches!(
-            self,
-            Self::CharAt | Self::CharCodeAt | Self::IndexOf | Self::Slice
-        )
+        matches!(self, Self::String(_))
     }
 
-    /// The caller owns a snapshot of the receiver's UTF-16 code units.
-    /// Repeated indexed accesses can reuse that snapshot without decoding
-    /// or copying the complete UTF-8 string on every iteration.
-    pub(super) fn evaluate_string_units(
+    /// Cached UTF-16 snapshots and canonical text share the same semantics.
+    pub(super) fn evaluate_string(
         self,
-        units: &[u16],
+        text: UnitView<'_>,
         arguments: &[Value],
         budget: &WorkBudget,
     ) -> Option<Value> {
-        let first = arguments.first().unwrap_or(&Value::Undefined);
-        let result = match self {
-            Self::CharAt | Self::CharCodeAt => {
-                let unit = exact_usize(integer(first.number()?))
-                    .and_then(|index| units.get(index).copied());
-                if matches!(self, Self::CharCodeAt) {
-                    Value::Number(unit.map_or(f64::NAN, f64::from))
-                } else {
-                    Value::String(
-                        unit.map_or_else(JsString::new, |unit| JsString::from_utf16([unit])),
-                    )
-                }
-            }
-            Self::IndexOf => {
-                let needle = first.js_string().units().collect::<Vec<_>>();
-                let work = units.len().saturating_add(needle.len()).saturating_add(1);
-                budget
-                    .consume(u64::try_from(work).unwrap_or(u64::MAX))
-                    .ok()?;
-                index_of(
-                    units,
-                    &needle,
-                    match arguments.get(1) {
-                        Some(value) => value.number()?,
-                        None => 0.0,
-                    },
-                )?
-            }
-            Self::Slice => {
-                let start = slice_index(first.number()?, units.len())?;
-                let end = match arguments.get(1) {
-                    None | Some(Value::Undefined) => units.len(),
-                    Some(end) => slice_index(end.number()?, units.len())?,
-                }
-                .max(start);
-                budget
-                    .consume(u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX))
-                    .ok()?;
-                Value::String(JsString::from_utf16(units.get(start..end)?.iter().copied()))
-            }
-            _ => return None,
+        let Self::String(method) = self else {
+            return None;
         };
+        let value = method
+            .call(
+                text,
+                arguments.iter().map(Value::primitive),
+                &Portable,
+                |work| {
+                    budget
+                        .consume(u64::try_from(work).unwrap_or(u64::MAX))
+                        .map_err(|_| EvalError::ResourceLimit)
+                },
+            )
+            .ok()?;
+        let result = Value::from_primitive(value)?;
         charge_value(&result, budget)?;
         Some(result)
     }
@@ -216,12 +171,28 @@ impl Intrinsic {
     ) -> Option<Value> {
         let first = arguments.first().unwrap_or(&Value::Undefined);
         let result = match self {
-            Self::FromCharCode => Value::String(string::from_char_code(
-                arguments
+            Self::FromCharCode | Self::FromCodePoint => {
+                let numbers = arguments
                     .iter()
                     .map(Value::number)
-                    .collect::<Option<Vec<_>>>()?,
-            )),
+                    .collect::<Option<Vec<_>>>()?;
+                Value::String(if matches!(self, Self::FromCharCode) {
+                    string::from_char_code(numbers)
+                } else {
+                    string::from_code_point(numbers).ok()?
+                })
+            }
+            Self::DecimalFormat(method) => {
+                let Value::Number(number) = receiver? else {
+                    return None;
+                };
+                Value::String(
+                    method
+                        .call(number, first.primitive(), &Portable)
+                        .ok()?
+                        .into(),
+                )
+            }
             Self::DecodeUriComponent => {
                 Value::String(string::decode_uri_component(first.js_string().view()).ok()?)
             }
@@ -235,13 +206,17 @@ impl Intrinsic {
             Self::ParseFloat => {
                 Value::Number(number::parse_float(first.js_string().view(), &Portable).ok()?)
             }
+            Self::Math(function) => Value::Number(
+                function
+                    .call(arguments.iter().map(Value::primitive), &Portable)
+                    .ok()?,
+            ),
             Self::ToString => primitive_to_string(receiver?, arguments)?,
-            Self::CharAt | Self::CharCodeAt | Self::IndexOf | Self::Slice => {
+            Self::String(_) => {
                 let Value::String(text) = receiver? else {
                     return None;
                 };
-                let units = text.units().collect::<Vec<_>>();
-                return self.evaluate_string_units(&units, arguments, budget);
+                return self.evaluate_string(UnitView::Text(text.view()), arguments, budget);
             }
         };
         charge_value(&result, budget)?;

@@ -116,7 +116,14 @@ fn rejects_factory_when_handler_is_not_captured_directly() {
     );
 }
 
-fn specialized_call(source: &str, needle: &str) -> Result<bool, TestFailure> {
+fn with_origin_fixture<T>(
+    source: &str,
+    check: impl FnOnce(
+        &oxc_ast::ast::Program<'_>,
+        &oxc_semantic::Semantic<'_>,
+        &crate::receiver_identity::ProvenOriginFlow,
+    ) -> Result<T, TestFailure>,
+) -> Result<T, TestFailure> {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
@@ -131,18 +138,28 @@ fn specialized_call(source: &str, needle: &str) -> Result<bool, TestFailure> {
         &test_budget(),
     )
     .test_value("origin flow")?;
-    let start = source_offset(source, needle, "call")?;
-    let Some(call) = flow
+    check(&parsed.program, &semantic.semantic, &flow)
+}
+
+fn fixture_factory(
+    source: &str,
+    needle: &str,
+    program: &oxc_ast::ast::Program<'_>,
+    semantic: &oxc_semantic::Semantic<'_>,
+    flow: &crate::receiver_identity::ProvenOriginFlow,
+) -> Result<Option<super::ProvenSlowLazyCellFactoryCall>, TestFailure> {
+    let start = source_offset(source, needle, "factory call")?;
+    Ok(flow
         .direct_calls
         .iter()
         .find(|call| call.call_start == start)
-    else {
-        return Ok(false);
-    };
-    Ok(
-        proven_slow_lazy_cell_factory_call(source, &parsed.program, &semantic.semantic, call)
-            .is_some(),
-    )
+        .and_then(|call| proven_slow_lazy_cell_factory_call(source, program, semantic, call)))
+}
+
+fn specialized_call(source: &str, needle: &str) -> Result<bool, TestFailure> {
+    with_origin_fixture(source, |program, semantic, flow| {
+        Ok(fixture_factory(source, needle, program, semantic, flow)?.is_some())
+    })
 }
 
 #[test]
@@ -197,42 +214,17 @@ fn proves_exact_state_fields_at_slow_cell_factory_call() -> TestResult {
             }
             new C();
         "#;
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    assert!(parsed.is_clean());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    assert!(semantic.diagnostics.is_empty());
-    let flow = structurally_proven_origin_flow(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    )
-    .test_value("origin flow")?;
-    let start = source_offset(source, "make(48", "factory call")?;
-    let call = flow
-        .direct_calls
-        .iter()
-        .find(|call| call.call_start == start)
-        .test_value("origin factory call")?;
-    let factory =
-        proven_slow_lazy_cell_factory_call(source, &parsed.program, &semantic.semantic, call)
+    with_origin_fixture(source, |program, semantic, flow| {
+        let factory = fixture_factory(source, "make(48", program, semantic, flow)?
             .test_value("slow-cell factory")?;
-    let fields = proven_slow_lazy_cell_state_fields(
-        source,
-        &parsed.program,
-        &semantic.semantic,
-        &factory,
-        &test_budget(),
-    )
-    .test_value("state fields budget")?
-    .test_value("state fields")?;
-    assert_eq!(fields.method_key.string.assignment.value, "create");
-    assert_eq!(fields.prototype_field.initialization.property, "base");
-
-    Ok(())
+        let fields =
+            proven_slow_lazy_cell_state_fields(source, program, semantic, &factory, &test_budget())
+                .test_value("state fields budget")?
+                .test_value("state fields")?;
+        assert_eq!(fields.method_key.string.assignment.value, "create");
+        assert_eq!(fields.prototype_field.initialization.property, "base");
+        Ok(())
+    })
 }
 
 fn exact_factory_registry(
@@ -247,14 +239,14 @@ fn exact_factory_registry(
     ),
     TestFailure,
 > {
-    let start = source_offset(source, "make(\n                    48", "factory call")?;
-    let call = flow
-        .direct_calls
-        .iter()
-        .find(|call| call.call_start == start)
-        .test_value("origin factory call")?;
-    let factory = proven_slow_lazy_cell_factory_call(source, program, semantic, call)
-        .test_value("slow-cell factory")?;
+    let factory = fixture_factory(
+        source,
+        "make(\n                    48",
+        program,
+        semantic,
+        flow,
+    )?
+    .test_value("slow-cell factory")?;
     let registry = proven_slow_lazy_cell_registry_assignment(program, semantic, &factory)
         .test_value("registry assignment")?;
     Ok((factory, registry))
@@ -270,29 +262,10 @@ fn with_factory_fixture(
         super::ProvenSlowLazyCellRegistryAssignment,
     ) -> TestResult,
 ) -> TestResult {
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    assert!(parsed.is_clean());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    assert!(semantic.diagnostics.is_empty());
-    let flow = structurally_proven_origin_flow(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    )
-    .test_value("origin flow")?;
-    let (factory, registry) =
-        exact_factory_registry(source, &parsed.program, &semantic.semantic, &flow)?;
-    check(
-        &parsed.program,
-        &semantic.semantic,
-        &flow,
-        factory,
-        registry,
-    )
+    with_origin_fixture(source, |program, semantic, flow| {
+        let (factory, registry) = exact_factory_registry(source, program, semantic, flow)?;
+        check(program, semantic, flow, factory, registry)
+    })
 }
 
 const FORWARDED_VALUE_SOURCE: &str = r#"
@@ -755,7 +728,7 @@ fn proves_object_create_carrier_getter_delegation() -> TestResult {
 
 #[test]
 fn proves_exact_slow_cell_update_state_and_selector_capture() -> TestResult {
-    let source = r"
+    const SOURCE: &str = r"
             let outer_phase;
             const C = function() { enter(this); };
             function enter(state) {
@@ -776,49 +749,63 @@ fn proves_exact_slow_cell_update_state_and_selector_capture() -> TestResult {
             }
             new C();
         ";
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    assert!(parsed.is_clean());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    assert!(semantic.diagnostics.is_empty());
-    let flow = structurally_proven_origin_flow(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    )
-    .test_value("origin flow")?;
-    let start = source_offset(source, "make(48", "call")?;
-    let call = flow
-        .direct_calls
-        .iter()
-        .find(|call| call.call_start == start)
-        .test_value("origin call")?;
-    let factory =
-        proven_slow_lazy_cell_factory_call(source, &parsed.program, &semantic.semantic, call)
-            .test_value("factory proof")?;
-    let update = proven_slow_lazy_cell_update_state(&parsed.program, &semantic.semantic, &factory)
-        .test_value("update proof")?;
-    assert_eq!(update.initial_state_value, 1);
-    assert_eq!(update.post_update_state_value, 6);
-    assert_eq!(
-        semantic
-            .semantic
-            .scoping()
-            .symbol_name(update.selector_capture_symbol),
-        "capture"
-    );
-    assert_eq!(
-        semantic
-            .semantic
-            .scoping()
-            .symbol_name(update.update_parameter_symbol),
-        "value"
-    );
-
+    for (source, initial, post) in [
+        (SOURCE.to_owned(), 1, 6),
+        (
+            SOURCE.replace(
+                "s = -2 * ~(y & 7) + -8 + (y ^ 7) + (~y | 7)",
+                "s = (9007199254740992 + 1) - 9007199254740992",
+            ),
+            0,
+            5,
+        ),
+        (
+            SOURCE.replace(
+                "6 + 7 * (capture = value, y)",
+                "((9007199254740992 + 1) - 9007199254740992) + (capture = value, 0)",
+            ),
+            1,
+            1,
+        ),
+    ] {
+        check_update_state(&source, Some((initial, post)))?;
+    }
+    check_update_state(
+        &SOURCE.replace("6 + 7 * (capture = value, y)", "(capture = value, capture)"),
+        None,
+    )?;
+    check_update_state(&SOURCE.replace("out = cell", "y = key, out = cell"), None)?;
     Ok(())
+}
+
+fn check_update_state(source: &str, expected: Option<(i64, i64)>) -> TestResult {
+    with_origin_fixture(source, |program, semantic, flow| {
+        let factory = fixture_factory(source, "make(48", program, semantic, flow)?
+            .test_value("factory proof")?;
+        let update = proven_slow_lazy_cell_update_state(program, semantic, &factory);
+        assert_eq!(
+            update
+                .as_ref()
+                .map(|value| (value.initial_state_value, value.post_update_state_value)),
+            expected,
+            "{source}"
+        );
+        if let Some(update) = update {
+            assert_eq!(
+                semantic
+                    .scoping()
+                    .symbol_name(update.selector_capture_symbol),
+                "capture"
+            );
+            assert_eq!(
+                semantic
+                    .scoping()
+                    .symbol_name(update.update_parameter_symbol),
+                "value"
+            );
+        }
+        Ok(())
+    })
 }
 
 const RESOLVER_CANCELLATION_SOURCE: &str = r"
@@ -1268,6 +1255,15 @@ fn specialization_rejects_false_slow_guard() -> TestResult {
             new C();
         ";
     assert!(!specialized_call(source, "make(7")?);
+    let rounded = source.replace(
+        "(mode | 48) == mode",
+        "((9007199254740992 + mode) - 9007199254740992) == mode",
+    );
+    assert!(!specialized_call(&rounded, "make(7")?);
+    let accepted = rounded.replace(") == mode &&", ") == 8 &&");
+    assert!(specialized_call(&accepted, "make(7")?);
+    let mutated = source.replace("return (mode | 48) == mode", "mode=48; return mode == 7");
+    assert!(!specialized_call(&mutated, "make(7")?);
 
     Ok(())
 }

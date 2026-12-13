@@ -3,13 +3,16 @@
 //! local lexical cells, stable initialized bounds and monotone integer
 //! recurrences enter the graph contraction; no recovered code is executed.
 use super::{
-    integer_domain::{IntegerDomain, MAX_SAFE_INTEGER},
+    integer_domain::IntegerDomain,
     reader_limit::{self, ExpressionProof, Leaf},
     reader_paths::MatchedCall,
 };
-use crate::cfg_path_cost::{CostRange, CountedRegion};
+use crate::{
+    cfg_path_cost::{CostRange, CountedRegion},
+    numeric::{MAX_SAFE_INTEGER, safe_integer, safe_integer_from_number},
+};
 use anyhow::{Context, Result};
-use jsvm_safe_core::{BindingFacts, StaticPrimitiveValue, eval_static_primitive, exact_i64};
+use jsvm_safe_core::{BindingFacts, StaticPrimitiveValue, eval_static_primitive};
 use oxc_ast::{
     AstKind,
     ast::{
@@ -50,15 +53,11 @@ const fn coordinates(span: Span) -> [u32; 2] {
     [span.start, span.end]
 }
 
-fn safe_integer(value: i64) -> Option<i64> {
-    (value.unsigned_abs() <= MAX_SAFE_INTEGER.unsigned_abs()).then_some(value)
-}
-
 fn integer(expression: &Expression<'_>) -> Option<i64> {
     let StaticPrimitiveValue::Number(value) = eval_static_primitive(expression)? else {
         return None;
     };
-    safe_integer(exact_i64(value)?)
+    safe_integer_from_number(value)
 }
 
 fn identifier<'a, 'b>(expression: &'b Expression<'a>) -> Option<&'b IdentifierReference<'a>> {
