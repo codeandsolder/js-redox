@@ -7,12 +7,9 @@ use crate::{
     cfg_order::CfgOrder,
     numeric::exact_i64,
     state_flatten::{
-        CallArgumentEvent, IntegerParameterEvent, ProvenIfLadderIdentifierEquality,
+        CallArgumentEvent, ProvenIfLadderIdentifierEquality,
+        prove_function_event_unreachable_with_call_arguments,
         prove_function_if_ladder_event_before_barriers,
-        prove_function_if_ladder_event_unreachable_with_integer_parameters,
-        prove_function_protected_if_ladder_event_unreachable_with_call_arguments,
-        prove_function_structured_branch_event_unreachable_with_integer_parameters,
-        prove_function_switch_event_unreachable_with_integer_parameters,
         structurally_proven_if_ladder_identifier_equalities_at_event,
     },
 };
@@ -3106,30 +3103,7 @@ pub fn proven_origin_direct_call_event_unreachable(
         .enumerate()
         .filter_map(|(index, value)| value.map(|value| (index, value)))
         .collect::<BTreeMap<_, _>>();
-    prove_function_if_ladder_event_unreachable_with_integer_parameters(
-        source,
-        program,
-        scoping,
-        IntegerParameterEvent {
-            function: Span::new(call.callee.function_start, call.callee.function_end),
-            event,
-            parameter_bindings: &bindings,
-        },
-    ) || prove_function_switch_event_unreachable_with_integer_parameters(
-        program,
-        scoping,
-        call.callee.function_start,
-        call.callee.function_end,
-        event,
-        &bindings,
-    ) || prove_function_structured_branch_event_unreachable_with_integer_parameters(
-        program,
-        scoping,
-        call.callee.function_start,
-        call.callee.function_end,
-        event,
-        &bindings,
-    ) || prove_function_protected_if_ladder_event_unreachable_with_call_arguments(
+    prove_function_event_unreachable_with_call_arguments(
         source,
         program,
         scoping,
