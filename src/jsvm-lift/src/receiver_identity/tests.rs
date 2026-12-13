@@ -2659,3 +2659,131 @@ fn spread_arguments_preserve_only_exact_positional_prefix_and_expose_shifted_rec
     );
     Ok(())
 }
+
+#[test]
+fn unique_origin_paths_distinguish_parallel_edges_cycles_and_detours() -> TestResult {
+    use super::{
+        IndexedOriginFlow, ProvenOriginContext, ProvenOriginDirectCall, ProvenOriginFlow,
+        collect_unique_direct_call_path,
+    };
+
+    let context = |vertex| ProvenOriginContext {
+        function_start: vertex,
+        function_end: vertex + 1,
+        allocation_start: 100,
+        allocation_end: 101,
+        constructor_start: 0,
+        constructor_end: 1,
+        this_origin: vertex == 0,
+        parameter_indices: if vertex == 0 { Vec::new() } else { vec![0] },
+    };
+    // These are direct graph fixtures, independent of how reachability is
+    // computed. Distinct source sites remain distinct parallel edges.
+    let cases: &[(&str, &[(u32, u32)], u32, Option<&[u32]>)] = &[
+        ("single chain", &[(0, 1), (1, 2)], 2, Some(&[1, 2])),
+        ("no path", &[(0, 1), (2, 1)], 2, None),
+        ("diamond", &[(0, 1), (1, 3), (0, 2), (2, 3)], 3, None),
+        ("parallel sites", &[(0, 1), (0, 1)], 1, None),
+        ("back edge", &[(0, 1), (1, 2), (2, 1)], 2, Some(&[1, 2])),
+        (
+            "off-path cycle with no exit",
+            &[(0, 1), (1, 2), (0, 3), (3, 4), (4, 3)],
+            2,
+            Some(&[1, 2]),
+        ),
+        (
+            "off-path cycle rejoins",
+            &[(0, 1), (1, 2), (1, 3), (3, 4), (4, 3), (4, 2)],
+            2,
+            None,
+        ),
+        (
+            "detour rejoins earlier vertex",
+            &[(0, 1), (1, 2), (2, 3), (2, 4), (4, 1)],
+            3,
+            Some(&[1, 2, 3]),
+        ),
+        ("root is target", &[(0, 1), (1, 0)], 0, Some(&[])),
+    ];
+    let budget = test_budget();
+    for &(name, edges, target, expected) in cases {
+        let direct_calls = edges
+            .iter()
+            .enumerate()
+            .map(|(index, &(caller, callee))| {
+                let start = 1000 + u32::try_from(index).unwrap_or_default();
+                ProvenOriginDirectCall {
+                    call_start: start,
+                    call_end: start + 1,
+                    evaluation_order: u64::from(start),
+                    caller: context(caller),
+                    callee: context(callee),
+                    standard_function_call_semantics_required: false,
+                    argument_spans: Vec::new(),
+                    provided_argument_count: Some(0),
+                    exact_integer_arguments: Vec::new(),
+                }
+            })
+            .collect();
+        let flow = IndexedOriginFlow::new(
+            ProvenOriginFlow {
+                direct_calls,
+                ..ProvenOriginFlow::default()
+            },
+            &budget,
+        )
+        .test_value("graph inventory")?;
+        let path = collect_unique_direct_call_path(&flow, &context(0), &context(target), &budget)
+            .test_value("unique simple path")?
+            .map(|path| {
+                path.iter()
+                    .map(|edge| edge.callee.function_start)
+                    .collect::<Vec<_>>()
+            });
+        assert_eq!(path.as_deref(), expected, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn freshness_stays_separate_for_distinct_allocations_and_first_writes() -> TestResult {
+    let source = r"
+        const C = function() {
+            this.a = 1;
+            this.a = 2;
+            this.b = 3;
+            touch(this);
+            this.c = 4;
+        };
+        function touch(state) { state.d = 5; }
+        new C();
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    let facts = super::structurally_proven_own_data_field_initializations(
+        &parsed.program,
+        semantic.semantic.scoping(),
+        &test_budget(),
+    )
+    .test_value("fresh field initializations")?;
+    let fields = facts
+        .iter()
+        .map(|field| field.property.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(fields, ["a", "b", "d", "a", "b", "d"]);
+    let allocations = facts
+        .iter()
+        .map(|field| field.allocation_start)
+        .collect::<HashSet<_>>();
+    assert_eq!(allocations.len(), 2);
+    for field in facts.iter().filter(|field| field.property == "a") {
+        assert_eq!(
+            source_slice(source, field.write_start, field.write_end, "first write")?,
+            "this.a = 1"
+        );
+    }
+    Ok(())
+}
