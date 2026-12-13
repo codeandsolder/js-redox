@@ -350,14 +350,14 @@ struct IfLadderEvidenceVisitor<'s> {
     evidence: IfLadderEvidence,
 }
 
-struct BranchAssignmentCollector<'s> {
+struct BranchAssignmentCollector<'s, 'out> {
     source: &'s str,
     state_var: &'s str,
     from_state: u64,
-    transitions: Vec<IfLadderTransitionCandidate>,
+    transitions: &'out mut Vec<IfLadderTransitionCandidate>,
 }
 
-impl<'a> Visit<'a> for BranchAssignmentCollector<'_> {
+impl<'a> Visit<'a> for BranchAssignmentCollector<'_, '_> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         let AstKind::AssignmentExpression(assign) = kind else {
             return;
@@ -383,40 +383,6 @@ impl<'a> Visit<'a> for BranchAssignmentCollector<'_> {
     }
 }
 
-fn collect_branch_statement_transitions(
-    source: &str,
-    statement: &Statement<'_>,
-    state_var: &str,
-    from_state: u64,
-    transitions: &mut Vec<IfLadderTransitionCandidate>,
-) {
-    let mut collector = BranchAssignmentCollector {
-        source,
-        state_var,
-        from_state,
-        transitions: Vec::new(),
-    };
-    collector.visit_statement(statement);
-    transitions.extend(collector.transitions);
-}
-
-fn collect_branch_expression_transitions(
-    source: &str,
-    expression: &Expression<'_>,
-    state_var: &str,
-    from_state: u64,
-    transitions: &mut Vec<IfLadderTransitionCandidate>,
-) {
-    let mut collector = BranchAssignmentCollector {
-        source,
-        state_var,
-        from_state,
-        transitions: Vec::new(),
-    };
-    collector.visit_expression(expression);
-    transitions.extend(collector.transitions);
-}
-
 struct BranchTransitionVisitor<'s> {
     source: &'s str,
     state_var: &'s str,
@@ -428,13 +394,13 @@ impl<'a> Visit<'a> for BranchTransitionVisitor<'_> {
         if let Expression::BinaryExpression(binary) = &statement.test
             && let Some(from_state) = binary_state_comparison_literal(binary, self.state_var)
         {
-            collect_branch_statement_transitions(
-                self.source,
-                &statement.consequent,
-                self.state_var,
+            BranchAssignmentCollector {
+                source: self.source,
+                state_var: self.state_var,
                 from_state,
-                &mut self.transitions,
-            );
+                transitions: &mut self.transitions,
+            }
+            .visit_statement(&statement.consequent);
         }
         walk::walk_if_statement(self, statement);
     }
@@ -446,13 +412,13 @@ impl<'a> Visit<'a> for BranchTransitionVisitor<'_> {
         if let Expression::BinaryExpression(binary) = &expression.test
             && let Some(from_state) = binary_state_comparison_literal(binary, self.state_var)
         {
-            collect_branch_expression_transitions(
-                self.source,
-                &expression.consequent,
-                self.state_var,
+            BranchAssignmentCollector {
+                source: self.source,
+                state_var: self.state_var,
                 from_state,
-                &mut self.transitions,
-            );
+                transitions: &mut self.transitions,
+            }
+            .visit_expression(&expression.consequent);
         }
         walk::walk_conditional_expression(self, expression);
     }

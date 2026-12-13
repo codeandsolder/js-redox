@@ -113,14 +113,14 @@ fn u32_argument_matches_symbol(
     argument: &Argument<'_>,
     symbol: SymbolId,
 ) -> bool {
-    let Some(expression) = argument.as_expression() else {
-        return false;
-    };
-    let expression = expression.without_parentheses();
-    if expression_is_symbol(scoping, expression, symbol) {
-        return true;
-    }
-    let Expression::BinaryExpression(binary) = expression else {
+    argument.as_expression().is_some_and(|expression| {
+        expression_is_symbol(scoping, expression, symbol)
+            || u32_coerced_symbol(scoping, expression, symbol)
+    })
+}
+
+fn u32_coerced_symbol(scoping: &Scoping, expression: &Expression<'_>, symbol: SymbolId) -> bool {
+    let Expression::BinaryExpression(binary) = expression.without_parentheses() else {
         return false;
     };
     binary.operator.as_str() == ">>>"

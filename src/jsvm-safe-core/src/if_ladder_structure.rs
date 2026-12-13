@@ -213,23 +213,36 @@ fn comparison_number(expr: &Expression<'_>, strict: bool) -> Option<u64> {
     }
 }
 
-fn state_test(expr: &Expression<'_>, state: &str) -> Option<u64> {
+#[derive(Clone, Copy)]
+enum StateComparison {
+    Equal,
+    NotEqual,
+}
+
+fn state_comparison(
+    expr: &Expression<'_>,
+    state: &str,
+    comparison: StateComparison,
+) -> Option<u64> {
     let Expression::BinaryExpression(test) = expr.without_parentheses() else {
         return None;
     };
-    let strict = match test.operator.as_str() {
-        "==" => false,
-        "===" => true,
+    let strict = match (comparison, test.operator.as_str()) {
+        (StateComparison::Equal, "==") | (StateComparison::NotEqual, "!=") => false,
+        (StateComparison::Equal, "===") | (StateComparison::NotEqual, "!==") => true,
         _ => return None,
     };
-    match (
-        direct_identifier_name(test.left.without_parentheses()),
-        direct_identifier_name(test.right.without_parentheses()),
-    ) {
-        (Some(id), _) if id == state => comparison_number(&test.right, strict),
-        (_, Some(id)) if id == state => comparison_number(&test.left, strict),
-        _ => None,
+    if direct_identifier_name(test.left.without_parentheses()) == Some(state) {
+        comparison_number(&test.right, strict)
+    } else if direct_identifier_name(test.right.without_parentheses()) == Some(state) {
+        comparison_number(&test.left, strict)
+    } else {
+        None
     }
+}
+
+fn state_test(expr: &Expression<'_>, state: &str) -> Option<u64> {
+    state_comparison(expr, state, StateComparison::Equal)
 }
 
 fn parse_target(expr: &Expression<'_>, state: &str, source: &str) -> Option<Route> {
@@ -720,21 +733,7 @@ fn collect_dispatch_statement(
 }
 
 fn exit_state(expr: &Expression<'_>, state: &str) -> Option<u64> {
-    let Expression::BinaryExpression(binary) = expr.without_parentheses() else {
-        return None;
-    };
-    let strict = match binary.operator.as_str() {
-        "!=" => false,
-        "!==" => true,
-        _ => return None,
-    };
-    if direct_identifier_name(binary.left.without_parentheses()) == Some(state) {
-        comparison_number(&binary.right, strict)
-    } else if direct_identifier_name(binary.right.without_parentheses()) == Some(state) {
-        comparison_number(&binary.left, strict)
-    } else {
-        None
-    }
+    state_comparison(expr, state, StateComparison::NotEqual)
 }
 
 #[derive(Debug, Clone)]
@@ -2658,42 +2657,34 @@ fn single_numeric_destination(route: &Route) -> Option<u64> {
     route.common_destination(false)
 }
 
-/// Splice the successor route into every matching conditional arm while
-/// retaining the original prefix effects and branch conditions. This keeps
-/// the modeled graph faithful to the emitted straight-line source region.
-fn splice_unique_successor(route: &mut Route, target: u64, successor: &Route) -> bool {
-    match &mut route.next {
-        Next::State(state) if *state == target => {
-            route.effects.extend(successor.effects.iter().cloned());
-            route.next = successor.next.clone();
-            true
-        }
-        Next::Choose { yes, no, .. } => {
-            let yes_changed = splice_unique_successor(yes, target, successor);
-            let no_changed = splice_unique_successor(no, target, successor);
-            yes_changed && no_changed
-        }
-        Next::State(_) => false,
-    }
+/// Which of the original route's arms entered the spliced successor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpliceCoverage {
+    None,
+    Some,
+    All,
 }
 
-/// A conditional predecessor may enter a source case only along one of its
-/// modeled numeric-state arms. Splice *only* that arm, keeping the original
-/// conditional tests and other destinations. Unlike the all-arm splice above,
-/// the caller must emit a matching state guard around the successor source.
-fn splice_conditional_successor(route: &mut Route, target: u64, successor: &Route) -> bool {
+/// Splice the successor into each matching leaf while retaining the original
+/// effects and conditions. Coverage describes the *original* destinations,
+/// so a successor containing additional branches cannot change the result.
+fn splice_successor(route: &mut Route, target: u64, successor: &Route) -> SpliceCoverage {
     match &mut route.next {
         Next::State(state) if *state == target => {
             route.effects.extend(successor.effects.iter().cloned());
             route.next = successor.next.clone();
-            true
+            SpliceCoverage::All
         }
         Next::Choose { yes, no, .. } => {
-            let yes_changed = splice_conditional_successor(yes, target, successor);
-            let no_changed = splice_conditional_successor(no, target, successor);
-            yes_changed || no_changed
+            let yes = splice_successor(yes, target, successor);
+            let no = splice_successor(no, target, successor);
+            match (yes, no) {
+                (SpliceCoverage::All, SpliceCoverage::All) => SpliceCoverage::All,
+                (SpliceCoverage::None, SpliceCoverage::None) => SpliceCoverage::None,
+                _ => SpliceCoverage::Some,
+            }
         }
-        Next::State(_) => false,
+        Next::State(_) => SpliceCoverage::None,
     }
 }
 
@@ -2841,12 +2832,10 @@ fn single_entry_exception_regions(
                 None => fragment(source, successor.span()).to_owned(),
             };
             let predecessor_route = cases.get_mut(&predecessor)?.as_mut()?;
-            let changed = if unconditional {
-                splice_unique_successor(predecessor_route, target, &successor_route)
-            } else {
-                splice_conditional_successor(predecessor_route, target, &successor_route)
-            };
-            if !changed {
+            let coverage = splice_successor(predecessor_route, target, &successor_route);
+            if coverage == SpliceCoverage::None
+                || (unconditional && coverage != SpliceCoverage::All)
+            {
                 return None;
             }
             let region = if unconditional {
@@ -3640,13 +3629,13 @@ fn exception_diamond_regions(
                     valid = false;
                     break;
                 };
-                if !splice_unique_successor(arm, current, &next_route) {
+                if splice_successor(arm, current, &next_route) != SpliceCoverage::All {
                     valid = false;
                     break;
                 }
             }
         }
-        if !valid || !splice_unique_successor(&mut composed, join, &join_route) {
+        if !valid || splice_successor(&mut composed, join, &join_route) != SpliceCoverage::All {
             continue;
         }
 

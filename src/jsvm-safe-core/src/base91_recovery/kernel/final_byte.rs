@@ -5,7 +5,7 @@
 //! from a direct guarded emission; neither proves complete control flow.
 
 use super::{
-    Constants, EvidenceStrength, ResolvedPlace, StateRole, binary, method, single_statement,
+    Constants, EvidenceStrength, ResolvedPlace, StateRole, binary, method, single_nested_statement,
 };
 use oxc_ast::ast::{
     Argument, CallExpression, Expression, Function, IfStatement, ReturnStatement, Statement,
@@ -124,7 +124,8 @@ fn guarded_push(
     if statement.alternate.is_some() || !pending_guard(&mut constants.clone(), states, statement) {
         return None;
     }
-    let Statement::ExpressionStatement(expression) = single_statement(&statement.consequent)?
+    let Statement::ExpressionStatement(expression) =
+        single_nested_statement(&statement.consequent)?
     else {
         return None;
     };
@@ -145,11 +146,11 @@ fn direct_tail(
     let mut statements = statements
         .iter()
         .filter(|statement| !matches!(statement, Statement::EmptyStatement(_)));
-    let Statement::IfStatement(guard) = single_statement(statements.next()?)? else {
+    let Statement::IfStatement(guard) = single_nested_statement(statements.next()?)? else {
         return None;
     };
     guarded_push(constants, states, guard)?;
-    let Statement::ReturnStatement(returned) = single_statement(statements.next()?)? else {
+    let Statement::ReturnStatement(returned) = single_nested_statement(statements.next()?)? else {
         return None;
     };
     returns_output(&mut constants.clone(), states, returned, false)?;

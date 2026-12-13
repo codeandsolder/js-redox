@@ -160,18 +160,25 @@ fn analyze_proxy_return(
     })
 }
 
+fn analyze_proxy_body(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    body: &oxc_ast::ast::FunctionBody<'_>,
+) -> Option<ProxyProperty> {
+    if !body.directives.is_empty() {
+        return None;
+    }
+    let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
+        return None;
+    };
+    analyze_proxy_return(params, ret.argument.as_ref()?)
+}
+
 fn analyze_proxy_function(function: &oxc_ast::ast::Function<'_>) -> Option<ProxyProperty> {
     if function.generator || function.r#async {
         return None;
     }
     let body = function.body.as_ref()?;
-    if !body.directives.is_empty() || body.statements.len() != 1 {
-        return None;
-    }
-    let Statement::ReturnStatement(ret) = &body.statements[0] else {
-        return None;
-    };
-    analyze_proxy_return(&function.params, ret.argument.as_ref()?)
+    analyze_proxy_body(&function.params, body)
 }
 
 fn analyze_proxy_arrow(
@@ -188,13 +195,7 @@ fn analyze_proxy_arrow(
     let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &function.body else {
         return None;
     };
-    if !body.directives.is_empty() || body.statements.len() != 1 {
-        return None;
-    }
-    let Statement::ReturnStatement(ret) = &body.statements[0] else {
-        return None;
-    };
-    analyze_proxy_return(&function.params, ret.argument.as_ref()?)
+    analyze_proxy_body(&function.params, body)
 }
 
 fn analyze_proxy_object(

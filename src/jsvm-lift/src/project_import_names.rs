@@ -4,6 +4,7 @@
 //! import specifiers, public ESM export names, or exact deobfuscated sources.
 use crate::{
     analysis_artifacts::{DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX, load_optional_artifact},
+    ast_utils::module_export_name,
     readable_names::{ImportedNames, recover_readable_names_with_imports},
     report_markdown::{code_span, link_destination},
     source_text::SourceLineIndex,
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier,
-    ModuleExportName, Statement, VariableDeclaration,
+    Statement, VariableDeclaration,
 };
 use oxc_span::SourceType;
 use oxc_syntax::{identifier, keyword};
@@ -47,14 +48,6 @@ struct SourceModule {
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
-}
-
-fn exported_key(name: &ModuleExportName<'_>) -> Option<String> {
-    match name {
-        ModuleExportName::IdentifierName(id) => Some(id.name.to_string()),
-        ModuleExportName::IdentifierReference(id) => Some(id.name.to_string()),
-        ModuleExportName::StringLiteral(id) => id.value.as_str().map(str::to_owned),
-    }
 }
 
 fn usable_name(name: &str) -> bool {
@@ -127,7 +120,9 @@ fn parse_exports(source: &str) -> Option<ModuleExports> {
                 for specifier in import.specifiers.iter().flatten() {
                     match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                            if let Some(key) = exported_key(&named.imported) {
+                            if let Some(key) =
+                                module_export_name(&named.imported).map(str::to_owned)
+                            {
                                 exports
                                     .imported_bindings
                                     .insert(named.local.name.to_string(), (source.clone(), key));
@@ -146,8 +141,8 @@ fn parse_exports(source: &str) -> Option<ModuleExports> {
             Statement::ExportNamedDeclaration(named) => {
                 for specifier in &named.specifiers {
                     if let (Some(local), Some(public)) = (
-                        exported_key(&specifier.local),
-                        exported_key(&specifier.exported),
+                        module_export_name(&specifier.local).map(str::to_owned),
+                        module_export_name(&specifier.exported).map(str::to_owned),
                     ) {
                         exports.local.push((public, local));
                     }
@@ -157,8 +152,8 @@ fn parse_exports(source: &str) -> Option<ModuleExports> {
                 let source = named.source.value.as_str()?.to_owned();
                 for specifier in &named.specifiers {
                     if let (Some(local), Some(public)) = (
-                        exported_key(&specifier.local),
-                        exported_key(&specifier.exported),
+                        module_export_name(&specifier.local).map(str::to_owned),
+                        module_export_name(&specifier.exported).map(str::to_owned),
                     ) {
                         exports
                             .named_reexports

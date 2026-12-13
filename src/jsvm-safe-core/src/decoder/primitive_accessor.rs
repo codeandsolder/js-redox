@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     BindingFacts,
+    ast_utils::flatten_sequence_operands,
     pure_function::PureFunction,
     value_eval::{
         Value, eval, exact_computed_property_key_utf8, exact_member_expression,
@@ -122,16 +123,6 @@ fn fresh_function_property(name: &str) -> bool {
     )
 }
 
-fn flatten_expression<'a>(expression: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
-    if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
-        for expression in &sequence.expressions {
-            flatten_expression(expression, out);
-        }
-    } else {
-        out.push(expression);
-    }
-}
-
 struct Installation {
     helper: PureFunction,
     method: String,
@@ -181,7 +172,7 @@ fn installation(
         let Statement::ExpressionStatement(statement) = statement else {
             return None;
         };
-        flatten_expression(&statement.expression, &mut effects);
+        flatten_sequence_operands(&statement.expression, &mut effects);
     }
     let mut cache = None;
     let mut method = None;
