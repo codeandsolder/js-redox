@@ -286,6 +286,24 @@ impl PureExpr {
         operation.evaluate(receiver, &arguments, budget)
     }
 
+    fn eval_string_length(&self, cells: &mut [Cell], budget: &WorkBudget) -> Option<Value> {
+        let length = if let Self::Cell(index) = self {
+            budget.consume(1).ok()?;
+            match cells.get(*index)?.value.as_ref()? {
+                Value::String(text) => text.len_utf16(),
+                _ => return None,
+            }
+        } else {
+            let Value::String(text) = self.eval(cells, budget)? else {
+                return None;
+            };
+            text.len_utf16()
+        };
+        Some(Value::Number(crate::numeric::js_number_from_u64(
+            u64::try_from(length).ok()?,
+        )))
+    }
+
     fn eval(&self, cells: &mut [Cell], budget: &WorkBudget) -> Option<Value> {
         budget.consume(1).ok()?;
         match self {
@@ -365,23 +383,7 @@ impl PureExpr {
                 receiver,
                 arguments,
             } => Self::eval_intrinsic(*operation, receiver.as_deref(), arguments, cells, budget),
-            Self::StringLength(receiver) => {
-                let length = if let Self::Cell(index) = receiver.as_ref() {
-                    budget.consume(1).ok()?;
-                    match cells.get(*index)?.value.as_ref()? {
-                        Value::String(text) => text.len_utf16(),
-                        _ => return None,
-                    }
-                } else {
-                    let Value::String(text) = receiver.eval(cells, budget)? else {
-                        return None;
-                    };
-                    text.len_utf16()
-                };
-                Some(Value::Number(crate::numeric::js_number_from_u64(
-                    u64::try_from(length).ok()?,
-                )))
-            }
+            Self::StringLength(receiver) => receiver.eval_string_length(cells, budget),
             Self::Sequence(items) => {
                 let (last, prefix) = items.split_last()?;
                 for item in prefix {
