@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
-    forwarding_semantics::{
-        ProvenLazyRegistryReadCall, structurally_proven_lazy_registry_read_calls,
-    },
+    cfg_order::CfgOrder,
+    forwarding_semantics::{ProvenLazyRegistryReadCall, RegistryAnalysis},
     lazy_cell::{
         ProvenSlowLazyCellCapturedHandlerInstall, ProvenSlowLazyCellExactRegistryAssignment,
         ProvenSlowLazyCellUpdateState, SlowLazyCellFactoryShape, SlowLazyCellResolverIndexFacts,
@@ -218,10 +217,11 @@ impl Probe<'_, '_> {
                     let Some(captured) = proven_slow_lazy_cell_captured_handler_install(
                         self.source,
                         self.program,
-                        self.semantic,
+                        &CfgOrder::new(self.semantic, self.budget),
                         &exact,
                         install,
-                    ) else {
+                    )?
+                    else {
                         continue;
                     };
                     let key = exact.exact_key_value;
@@ -285,9 +285,9 @@ fn main() -> Result<()> {
     let phase_closures =
         structurally_proven_prototype_method_phase_closures(&parsed.program, scoping, &budget)?;
     let phase_binding_mutation_audits = audit_phases(semantic, &phase_closures, &budget)?;
-    let reads = structurally_proven_lazy_registry_read_calls(&parsed.program, scoping, &budget)?;
-    let installs =
-        proven_origin_registry_handler_installs(&parsed.program, scoping, &flow, &budget)?;
+    let registry = RegistryAnalysis::new(&parsed.program, scoping, &budget);
+    let reads = registry.lazy_read_calls()?;
+    let installs = proven_origin_registry_handler_installs(&registry, &flow, &budget)?;
     let mut seen_accessors = HashSet::new();
     let unique_reads = reads
         .iter()

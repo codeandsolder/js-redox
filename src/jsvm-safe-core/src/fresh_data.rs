@@ -9,7 +9,7 @@ use crate::binding_facts::{BindingFacts, ReferenceIdentity};
 use crate::pure_function::PureFunction;
 use crate::value_eval::{
     ResultFacts, ResultTypes, Value, eval, eval_unary_value, identical_primitive_value,
-    is_prototype_setter, logical_evaluates_right,
+    is_prototype_setter, logical_evaluates_right, normal_unary_result,
 };
 use foldhash::{HashMap as NumericMap, HashSet as NumericSet};
 use oxc_ast::ast::{
@@ -1557,18 +1557,16 @@ impl Analyzer<'_, '_> {
             return Evaluation::primitive(value, argument.inert);
         }
         match operator {
-            "!" => Evaluation {
-                fact: Some(Fact::from_primitive_facts(ResultFacts {
-                    types: ResultTypes::BOOLEAN,
-                    truthiness: argument
-                        .fact
-                        .as_ref()
-                        .and_then(Fact::truthy)
-                        .map(|value| !value),
-                })),
+            "!" | "void" => Evaluation {
+                fact: Some(Fact::from_primitive_facts(normal_unary_result(
+                    operator,
+                    ResultFacts {
+                        types: ResultTypes::ANY,
+                        truthiness: argument.fact.as_ref().and_then(Fact::truthy),
+                    },
+                ))),
                 inert: argument.inert,
             },
-            "void" => Evaluation::primitive(Value::Undefined, argument.inert),
             "typeof" => {
                 let kind = match argument.fact {
                     Some(Fact::Objects(locations)) => self
@@ -1581,9 +1579,9 @@ impl Analyzer<'_, '_> {
                 };
                 let fact = Some(kind.map_or_else(
                     || {
-                        Fact::from_primitive_facts(ResultFacts::with_truthiness(
-                            ResultTypes::STRING,
-                            true,
+                        Fact::from_primitive_facts(normal_unary_result(
+                            operator,
+                            ResultFacts::default(),
                         ))
                     },
                     |kind| Fact::Primitive(Value::String(kind.into())),
@@ -1595,9 +1593,13 @@ impl Analyzer<'_, '_> {
             }
             "+" | "-" | "~" if argument.fact.as_ref().is_some_and(Fact::is_primitive) => {
                 Evaluation {
-                    fact: Some(Fact::from_primitive_facts(ResultFacts::of_type(
-                        ResultTypes::NUMBER,
-                    ))),
+                    fact: argument
+                        .fact
+                        .as_ref()
+                        .and_then(Fact::primitive_facts)
+                        .map(|facts| {
+                            Fact::from_primitive_facts(normal_unary_result(operator, facts))
+                        }),
                     inert: argument.inert,
                 }
             }
@@ -2297,7 +2299,7 @@ mod tests {
         ) -> Result<T, BudgetExceeded>,
     ) -> Result<T, BudgetExceeded> {
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("{source}"));
         let semantic = SemanticBuilder::new()
             .with_check_syntax_error(true)
@@ -6106,7 +6108,7 @@ mod tests {
         }
         source.push_str("p0.x;p127.x;");
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!());
         let semantic = SemanticBuilder::new()
             .with_check_syntax_error(true)

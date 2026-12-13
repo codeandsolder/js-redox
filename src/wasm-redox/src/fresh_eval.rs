@@ -1,10 +1,13 @@
 use serde::Serialize;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    collections::BTreeSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 use waffle::{
     ConstVal, FrontendOptions, Func, ImportKind, InterpContext, InterpMemoryAccessKind,
     InterpResult, Module, Operator, Table, ValueDef, entity::EntityRef,
 };
-use work_budget::{BudgetExceeded, WorkBudget};
+use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
 const DEFAULT_FUEL: u64 = 1_000_000;
 const MAX_MEMORY_PAGES: usize = 2048;
@@ -159,6 +162,137 @@ fn failed_report(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvaluationPolicy {
+    Single,
+    Sequence,
+}
+
+impl EvaluationPolicy {
+    const fn allows_operator(self, operator: &Operator) -> bool {
+        match operator {
+            Operator::CallIndirect { .. } => false,
+            Operator::TableGet { .. }
+            | Operator::TableSet { .. }
+            | Operator::TableGrow { .. }
+            | Operator::TableSize { .. }
+            | Operator::TableFill { .. } => matches!(self, Self::Sequence),
+            _ => true,
+        }
+    }
+
+    fn result_kind(
+        self,
+        module: &Module<'_>,
+        function: Func,
+        argument_count: usize,
+    ) -> Option<ReturnKind> {
+        let signature = &module.signatures[module.funcs[function].sig()];
+        if signature.params.len() != argument_count
+            || !signature.params.iter().all(|ty| *ty == waffle::Type::I32)
+        {
+            return None;
+        }
+        match signature.returns.as_slice() {
+            [waffle::Type::I32] => Some(ReturnKind::I32),
+            [] if self == Self::Sequence => Some(ReturnKind::Void),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReturnKind {
+    I32,
+    Void,
+}
+
+struct ClosedCallGraph {
+    policy: EvaluationPolicy,
+    proven: BTreeSet<Func>,
+}
+
+impl ClosedCallGraph {
+    const fn new(policy: EvaluationPolicy) -> Self {
+        Self {
+            policy,
+            proven: BTreeSet::new(),
+        }
+    }
+
+    // Only successful, fully visited subgraphs enter the cache. An explicit
+    // postorder stack avoids recursive graph validation; an active function
+    // denotes a recursive interpreter call, which fuel cannot safely bound.
+    fn proves(
+        &mut self,
+        module: &Module<'_>,
+        root: Func,
+        budget: &WorkBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        let mut active = BTreeSet::new();
+        let mut stack = vec![(root, false)];
+        let mut poller = BudgetPoller::new(budget, 128);
+        'walk: while let Some((function, exiting)) = stack.pop() {
+            if !poller.poll(1) {
+                break;
+            }
+            if exiting {
+                active.remove(&function);
+                self.proven.insert(function);
+                continue;
+            }
+            if self.proven.contains(&function) {
+                continue;
+            }
+            if !active.insert(function) {
+                poller.finish()?;
+                return Ok(false);
+            }
+            let Some(body) = module.funcs[function].body() else {
+                poller.finish()?;
+                return Ok(false);
+            };
+            stack.push((function, true));
+            for (_, value) in body.values.entries() {
+                if !poller.poll(1) {
+                    break 'walk;
+                }
+                let ValueDef::Operator(operator, _, _) = value else {
+                    continue;
+                };
+                if !self.policy.allows_operator(operator) {
+                    poller.finish()?;
+                    return Ok(false);
+                }
+                if let Operator::Call { function_index } = operator {
+                    stack.push((*function_index, false));
+                }
+            }
+        }
+        poller.finish()?;
+        Ok(true)
+    }
+}
+
+struct ExecutedStep {
+    report: FreshI32SequenceStepReport,
+    effective_fuel_limit: u64,
+}
+
+struct Execution {
+    outcome: FreshEvalOutcome,
+    steps: Vec<ExecutedStep>,
+}
+
+impl Execution {
+    const fn failed(outcome: FreshEvalOutcome) -> Self {
+        Self {
+            outcome,
+            steps: Vec::new(),
+        }
+    }
+}
+
 /// Run an isolated i32-returning WASM call with a fuel and work budget.
 ///
 /// # Errors
@@ -170,126 +304,42 @@ pub fn evaluate_fresh_i32_call(
     fuel_limit: Option<u64>,
     budget: &WorkBudget,
 ) -> Result<FreshI32CallReport, BudgetExceeded> {
-    budget.checkpoint()?;
     let fuel_limit = fuel_limit.unwrap_or(DEFAULT_FUEL);
-    if fuel_limit == 0 {
+    let request = FreshI32CallRequest {
+        function_index,
+        i32_args: i32_args
+            .iter()
+            .map(|&value| FreshI32Arg::Literal { value })
+            .collect(),
+    };
+    let execution = execute_program(
+        bytes,
+        &[],
+        &[request],
+        fuel_limit,
+        EvaluationPolicy::Single,
+        budget,
+    )?;
+    let Some(step) = execution.steps.into_iter().next() else {
         return Ok(failed_report(
             function_index,
             i32_args,
             fuel_limit,
-            FreshEvalOutcome::InvalidRequest,
+            execution.outcome,
         ));
-    }
-
-    let (effective_fuel_limit, budget_limited) = budget_capped_fuel(fuel_limit, budget)?;
-    let report = catch_unwind(AssertUnwindSafe(|| {
-        evaluate_inner(bytes, function_index, i32_args, effective_fuel_limit)
-    }))
-    .unwrap_or_else(|_| {
-        failed_report(
-            function_index,
-            i32_args,
-            fuel_limit,
-            FreshEvalOutcome::UnsupportedOrPanicked,
-        )
-    });
-    if let Some(consumed) = report.fuel_consumed {
-        budget.consume(consumed)?;
-        if budget_limited && report.outcome == FreshEvalOutcome::OutOfFuel {
-            budget.consume(1)?;
-        }
-    } else {
-        budget.checkpoint()?;
-    }
-    Ok(report)
-}
-
-fn closed_direct_call_graph(
-    module: &Module<'_>,
-    function: Func,
-    visiting: &mut std::collections::BTreeSet<Func>,
-    proven: &mut std::collections::BTreeSet<Func>,
-) -> bool {
-    if proven.contains(&function) {
-        return true;
-    }
-    if !visiting.insert(function) {
-        return false;
-    }
-    let Some(body) = module.funcs[function].body() else {
-        visiting.remove(&function);
-        return false;
     };
-    for (_, value) in body.values.entries() {
-        let ValueDef::Operator(operator, _, _) = value else {
-            continue;
-        };
-        match operator {
-            Operator::Call { function_index } => {
-                if !closed_direct_call_graph(module, *function_index, visiting, proven) {
-                    visiting.remove(&function);
-                    return false;
-                }
-            }
-            Operator::CallIndirect { .. }
-            | Operator::TableGet { .. }
-            | Operator::TableSet { .. }
-            | Operator::TableGrow { .. }
-            | Operator::TableSize { .. }
-            | Operator::TableFill { .. } => {
-                visiting.remove(&function);
-                return false;
-            }
-            _ => {}
-        }
-    }
-    visiting.remove(&function);
-    proven.insert(function);
-    true
-}
-
-fn closed_sequence_call_graph(
-    module: &Module<'_>,
-    function: Func,
-    visiting: &mut std::collections::BTreeSet<Func>,
-    proven: &mut std::collections::BTreeSet<Func>,
-) -> bool {
-    if proven.contains(&function) {
-        return true;
-    }
-    if !visiting.insert(function) {
-        // Recursive interpreter calls consume the Rust stack before the fuel
-        // budget becomes a useful bound. Keep the proof deliberately acyclic.
-        return false;
-    }
-    let Some(body) = module.funcs[function].body() else {
-        // Imported functions have no body. Waffle currently panics if the
-        // interpreter reaches one; reject them before interpretation instead.
-        visiting.remove(&function);
-        return false;
-    };
-    for (_, value) in body.values.entries() {
-        let ValueDef::Operator(operator, _, _) = value else {
-            continue;
-        };
-        match operator {
-            Operator::Call { function_index } => {
-                if !closed_sequence_call_graph(module, *function_index, visiting, proven) {
-                    visiting.remove(&function);
-                    return false;
-                }
-            }
-            Operator::CallIndirect { .. } => {
-                // We do not prove the complete contents of funcref tables here.
-                visiting.remove(&function);
-                return false;
-            }
-            _ => {}
-        }
-    }
-    visiting.remove(&function);
-    proven.insert(function);
-    true
+    let report = step.report;
+    Ok(FreshI32CallReport {
+        schema: "wasm-redox/fresh-i32-call-v1",
+        function_index,
+        i32_args: report.resolved_i32_args,
+        fuel_limit: step.effective_fuel_limit,
+        fuel_consumed: report.fuel_consumed,
+        initial_memory_pages: report.initial_memory_pages,
+        final_memory_pages: report.final_memory_pages,
+        outcome: report.outcome,
+        i32_result: report.i32_result,
+    })
 }
 
 /// Run a sequence of isolated WASM calls with shared interpreter state.
@@ -303,50 +353,56 @@ pub fn evaluate_fresh_i32_sequence(
     fuel_limit_per_call: Option<u64>,
     budget: &WorkBudget,
 ) -> Result<FreshI32SequenceReport, BudgetExceeded> {
-    budget.checkpoint()?;
     let fuel_limit_per_call = fuel_limit_per_call.unwrap_or(DEFAULT_FUEL);
-    let failed = |outcome| FreshI32SequenceReport {
+    let execution = execute_program(
+        bytes,
+        initial_table_grows,
+        calls,
+        fuel_limit_per_call,
+        EvaluationPolicy::Sequence,
+        budget,
+    )?;
+    Ok(FreshI32SequenceReport {
         schema: "wasm-redox/fresh-i32-sequence-v2",
         initial_table_grows: initial_table_grows.to_vec(),
         calls: calls.to_vec(),
         fuel_limit_per_call,
-        outcome,
-        steps: Vec::new(),
-    };
-    if calls.is_empty() || fuel_limit_per_call == 0 {
-        return Ok(failed(FreshEvalOutcome::InvalidRequest));
+        outcome: execution.outcome,
+        steps: execution
+            .steps
+            .into_iter()
+            .map(|step| step.report)
+            .collect(),
+    })
+}
+
+fn execute_program(
+    bytes: &[u8],
+    initial_table_grows: &[FreshTableGrowRequest],
+    calls: &[FreshI32CallRequest],
+    fuel_limit: u64,
+    policy: EvaluationPolicy,
+    budget: &WorkBudget,
+) -> Result<Execution, BudgetExceeded> {
+    budget.checkpoint()?;
+    if calls.is_empty() || fuel_limit == 0 {
+        return Ok(Execution::failed(FreshEvalOutcome::InvalidRequest));
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        evaluate_sequence_inner(
+        execute_program_inner(
             bytes,
             initial_table_grows,
             calls,
-            fuel_limit_per_call,
+            fuel_limit,
+            policy,
             budget,
         )
     }));
-    if let Ok(report) = result {
-        report
+    if let Ok(execution) = result {
+        execution
     } else {
         budget.checkpoint()?;
-        Ok(failed(FreshEvalOutcome::UnsupportedOrPanicked))
-    }
-}
-
-fn sequence_report(
-    initial_table_grows: &[FreshTableGrowRequest],
-    calls: &[FreshI32CallRequest],
-    fuel_limit_per_call: u64,
-    outcome: FreshEvalOutcome,
-    steps: Vec<FreshI32SequenceStepReport>,
-) -> FreshI32SequenceReport {
-    FreshI32SequenceReport {
-        schema: "wasm-redox/fresh-i32-sequence-v2",
-        initial_table_grows: initial_table_grows.to_vec(),
-        calls: calls.to_vec(),
-        fuel_limit_per_call,
-        outcome,
-        steps,
+        Ok(Execution::failed(FreshEvalOutcome::UnsupportedOrPanicked))
     }
 }
 
@@ -380,269 +436,165 @@ fn apply_initial_table_grows(
     true
 }
 
-fn resolve_sequence_args(
-    args: &[FreshI32Arg],
-    steps: &[FreshI32SequenceStepReport],
-) -> Option<Vec<u32>> {
+fn resolve_sequence_args(args: &[FreshI32Arg], steps: &[ExecutedStep]) -> Option<Vec<u32>> {
     args.iter()
         .map(|arg| match arg {
             FreshI32Arg::Literal { value } => Some(*value),
-            FreshI32Arg::StepResult { step } => steps.get(*step)?.i32_result,
+            FreshI32Arg::StepResult { step } => steps.get(*step)?.report.i32_result,
         })
         .collect()
 }
 
-fn execute_sequence_step(
-    module: &Module<'_>,
-    context: &mut InterpContext,
-    call: &FreshI32CallRequest,
-    resolved_i32_args: Vec<u32>,
-    returns_i32: bool,
-    fuel_limit_per_call: u64,
-    budget: &WorkBudget,
-) -> Result<FreshI32SequenceStepReport, BudgetExceeded> {
-    let function = Func::new(call.function_index);
-    let returns_void = !returns_i32;
-    // Each step gets its own access trace. That makes a caller-selected
-    // semantic boundary (for example, immediately after a proven JS copy)
-    // explicit without mutating or snapshotting linear memory.
-    context.take_memory_accesses();
-    let initial_memory_pages = memory_pages(module, context);
-    let (effective_fuel_limit, budget_limited) = budget_capped_fuel(fuel_limit_per_call, budget)?;
-    context.fuel = effective_fuel_limit;
-    let arguments = resolved_i32_args
-        .iter()
-        .copied()
-        .map(ConstVal::I32)
-        .collect::<Vec<_>>();
-    let result = context.call(module, function, &arguments);
-    let final_memory_pages = memory_pages(module, context);
-    let consumed = effective_fuel_limit.saturating_sub(context.fuel);
-    budget.consume(consumed)?;
-    let fuel_consumed = Some(consumed);
-    let memory_accesses = context
-        .take_memory_accesses()
-        .into_iter()
-        .map(|access| FreshMemoryAccessReport {
-            kind: match access.kind {
-                InterpMemoryAccessKind::Read => FreshMemoryAccessKind::Read,
-                InterpMemoryAccessKind::Write => FreshMemoryAccessKind::Write,
-            },
-            memory: access.memory.index(),
-            addr: access.addr,
-            len: access.len,
-        })
-        .collect::<Vec<_>>();
-
-    let (outcome, i32_result) = match result {
-        InterpResult::Ok(values) if returns_i32 => match values.as_slice() {
-            [ConstVal::I32(value)] => (FreshEvalOutcome::Returned, Some(*value)),
-            _ => (FreshEvalOutcome::InvalidRequest, None),
-        },
-        InterpResult::Ok(values) if returns_void => {
-            if values.is_empty() {
-                (FreshEvalOutcome::Returned, None)
-            } else {
-                (FreshEvalOutcome::InvalidRequest, None)
-            }
-        }
-        InterpResult::Ok(_) => (FreshEvalOutcome::InvalidRequest, None),
-        InterpResult::Trap(..) => (FreshEvalOutcome::Trap, None),
-        InterpResult::OutOfFuel => (FreshEvalOutcome::OutOfFuel, None),
-    };
-    if budget_limited && outcome == FreshEvalOutcome::OutOfFuel {
-        budget.consume(1)?;
-    }
-    Ok(FreshI32SequenceStepReport {
-        function_index: call.function_index,
-        resolved_i32_args,
-        fuel_consumed,
-        initial_memory_pages,
-        final_memory_pages,
-        outcome,
-        i32_result,
-        memory_accesses,
-    })
+struct InterpreterSession<'m, 'a, 'b> {
+    module: &'m Module<'a>,
+    context: InterpContext,
+    call_graph: ClosedCallGraph,
+    budget: &'b WorkBudget,
+    fuel_limit: u64,
 }
 
-fn evaluate_sequence_inner(
+impl InterpreterSession<'_, '_, '_> {
+    fn execute_step(
+        &mut self,
+        function: Func,
+        resolved_i32_args: Vec<u32>,
+        returns: ReturnKind,
+    ) -> Result<ExecutedStep, BudgetExceeded> {
+        // Trace ownership is per call even when interpreter state is shared.
+        self.context.take_memory_accesses();
+        let initial_memory_pages = memory_pages(self.module, &self.context);
+        let (effective_fuel_limit, budget_limited) =
+            budget_capped_fuel(self.fuel_limit, self.budget)?;
+        self.context.fuel = effective_fuel_limit;
+        let arguments = resolved_i32_args
+            .iter()
+            .copied()
+            .map(ConstVal::I32)
+            .collect::<Vec<_>>();
+        let result = self.context.call(self.module, function, &arguments);
+        let consumed = effective_fuel_limit.saturating_sub(self.context.fuel);
+        self.budget.consume(consumed)?;
+        let final_memory_pages = memory_pages(self.module, &self.context);
+        let (outcome, i32_result) = match result {
+            InterpResult::Ok(values) => match (returns, values.as_slice()) {
+                (ReturnKind::I32, [ConstVal::I32(value)]) => {
+                    (FreshEvalOutcome::Returned, Some(*value))
+                }
+                (ReturnKind::Void, []) => (FreshEvalOutcome::Returned, None),
+                _ => (FreshEvalOutcome::InvalidRequest, None),
+            },
+            InterpResult::Trap(..) => (FreshEvalOutcome::Trap, None),
+            InterpResult::OutOfFuel => (FreshEvalOutcome::OutOfFuel, None),
+        };
+        if budget_limited && outcome == FreshEvalOutcome::OutOfFuel {
+            self.budget.consume(1)?;
+        }
+        let memory_accesses = self.context.take_memory_accesses();
+        let memory_accesses = if self.call_graph.policy == EvaluationPolicy::Sequence {
+            memory_accesses
+                .into_iter()
+                .map(|access| FreshMemoryAccessReport {
+                    kind: match access.kind {
+                        InterpMemoryAccessKind::Read => FreshMemoryAccessKind::Read,
+                        InterpMemoryAccessKind::Write => FreshMemoryAccessKind::Write,
+                    },
+                    memory: access.memory.index(),
+                    addr: access.addr,
+                    len: access.len,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(ExecutedStep {
+            effective_fuel_limit,
+            report: FreshI32SequenceStepReport {
+                function_index: function.index(),
+                resolved_i32_args,
+                fuel_consumed: Some(consumed),
+                initial_memory_pages,
+                final_memory_pages,
+                outcome,
+                i32_result,
+                memory_accesses,
+            },
+        })
+    }
+
+    fn run(&mut self, calls: &[FreshI32CallRequest]) -> Result<Execution, BudgetExceeded> {
+        let mut execution = Execution {
+            outcome: FreshEvalOutcome::Returned,
+            steps: Vec::with_capacity(calls.len()),
+        };
+        for call in calls {
+            self.budget.checkpoint()?;
+            let Some(args) = resolve_sequence_args(&call.i32_args, &execution.steps) else {
+                execution.outcome = FreshEvalOutcome::InvalidRequest;
+                break;
+            };
+            if call.function_index >= self.module.funcs.len() {
+                execution.outcome = FreshEvalOutcome::InvalidRequest;
+                break;
+            }
+            let function = Func::new(call.function_index);
+            if self.call_graph.policy == EvaluationPolicy::Sequence
+                && self.module.funcs[function].body().is_none()
+            {
+                execution.outcome = FreshEvalOutcome::InvalidRequest;
+                break;
+            }
+            if !self.call_graph.proves(self.module, function, self.budget)? {
+                execution.outcome = FreshEvalOutcome::UnsupportedOrPanicked;
+                break;
+            }
+            let Some(returns) =
+                self.call_graph
+                    .policy
+                    .result_kind(self.module, function, args.len())
+            else {
+                execution.outcome = FreshEvalOutcome::InvalidRequest;
+                break;
+            };
+            let step = self.execute_step(function, args, returns)?;
+            execution.outcome = step.report.outcome;
+            execution.steps.push(step);
+            if execution.outcome != FreshEvalOutcome::Returned {
+                break;
+            }
+        }
+        Ok(execution)
+    }
+}
+
+fn execute_program_inner(
     bytes: &[u8],
     initial_table_grows: &[FreshTableGrowRequest],
     calls: &[FreshI32CallRequest],
-    fuel_limit_per_call: u64,
+    fuel_limit: u64,
+    policy: EvaluationPolicy,
     budget: &WorkBudget,
-) -> Result<FreshI32SequenceReport, BudgetExceeded> {
-    let failed = |outcome, steps| {
-        sequence_report(
-            initial_table_grows,
-            calls,
-            fuel_limit_per_call,
-            outcome,
-            steps,
-        )
-    };
+) -> Result<Execution, BudgetExceeded> {
     let Ok(mut module) = Module::from_wasm_bytes(bytes, &FrontendOptions::default()) else {
-        return Ok(failed(FreshEvalOutcome::InvalidRequest, Vec::new()));
+        return Ok(Execution::failed(FreshEvalOutcome::InvalidRequest));
     };
     if module.expand_all_funcs().is_err() || !supported_interpreter_module(&module) {
-        return Ok(failed(FreshEvalOutcome::UnsupportedOrPanicked, Vec::new()));
+        return Ok(Execution::failed(FreshEvalOutcome::UnsupportedOrPanicked));
     }
-
+    budget.checkpoint()?;
     let Ok(mut context) = InterpContext::new(&module) else {
-        return Ok(failed(FreshEvalOutcome::InvalidRequest, Vec::new()));
+        return Ok(Execution::failed(FreshEvalOutcome::InvalidRequest));
     };
     if !apply_initial_table_grows(&module, &mut context, initial_table_grows) {
-        return Ok(failed(FreshEvalOutcome::InvalidRequest, Vec::new()));
+        return Ok(Execution::failed(FreshEvalOutcome::InvalidRequest));
     }
-
-    let mut steps = Vec::with_capacity(calls.len());
-    for call in calls {
-        if call.function_index >= module.funcs.len() {
-            return Ok(failed(FreshEvalOutcome::InvalidRequest, steps));
-        }
-        let Some(resolved_i32_args) = resolve_sequence_args(&call.i32_args, &steps) else {
-            return Ok(failed(FreshEvalOutcome::InvalidRequest, steps));
-        };
-        let function = Func::new(call.function_index);
-        if module.funcs[function].body().is_none() {
-            return Ok(failed(FreshEvalOutcome::InvalidRequest, steps));
-        }
-        if !closed_sequence_call_graph(
-            &module,
-            function,
-            &mut std::collections::BTreeSet::new(),
-            &mut std::collections::BTreeSet::new(),
-        ) {
-            return Ok(failed(FreshEvalOutcome::UnsupportedOrPanicked, steps));
-        }
-        let signature = &module.signatures[module.funcs[function].sig()];
-        let returns_i32 = signature.returns.as_slice() == [waffle::Type::I32];
-        let returns_void = signature.returns.is_empty();
-        if signature.params.len() != resolved_i32_args.len()
-            || !signature.params.iter().all(|ty| *ty == waffle::Type::I32)
-            || (!returns_i32 && !returns_void)
-        {
-            return Ok(failed(FreshEvalOutcome::InvalidRequest, steps));
-        }
-
-        let step = execute_sequence_step(
-            &module,
-            &mut context,
-            call,
-            resolved_i32_args,
-            returns_i32,
-            fuel_limit_per_call,
-            budget,
-        )?;
-        let outcome = step.outcome;
-        steps.push(step);
-        if outcome != FreshEvalOutcome::Returned {
-            return Ok(failed(outcome, steps));
-        }
-    }
-
-    Ok(failed(FreshEvalOutcome::Returned, steps))
-}
-
-fn evaluate_inner(
-    bytes: &[u8],
-    function_index: usize,
-    i32_args: &[u32],
-    fuel_limit: u64,
-) -> FreshI32CallReport {
-    let Ok(mut module) = Module::from_wasm_bytes(bytes, &FrontendOptions::default()) else {
-        return failed_report(
-            function_index,
-            i32_args,
-            fuel_limit,
-            FreshEvalOutcome::InvalidRequest,
-        );
-    };
-    if function_index >= module.funcs.len() || module.expand_all_funcs().is_err() {
-        return failed_report(
-            function_index,
-            i32_args,
-            fuel_limit,
-            FreshEvalOutcome::InvalidRequest,
-        );
-    }
-    if !supported_interpreter_module(&module) {
-        return failed_report(
-            function_index,
-            i32_args,
-            fuel_limit,
-            FreshEvalOutcome::UnsupportedOrPanicked,
-        );
-    }
-
-    let function = Func::new(function_index);
-    if !closed_direct_call_graph(
-        &module,
-        function,
-        &mut std::collections::BTreeSet::new(),
-        &mut std::collections::BTreeSet::new(),
-    ) {
-        return failed_report(
-            function_index,
-            i32_args,
-            fuel_limit,
-            FreshEvalOutcome::UnsupportedOrPanicked,
-        );
-    }
-    let signature = module.funcs[function].sig();
-    let signature = &module.signatures[signature];
-    if signature.params.len() != i32_args.len()
-        || !signature.params.iter().all(|ty| *ty == waffle::Type::I32)
-        || signature.returns.as_slice() != [waffle::Type::I32]
-        || module.funcs[function].body().is_none()
-    {
-        return failed_report(
-            function_index,
-            i32_args,
-            fuel_limit,
-            FreshEvalOutcome::InvalidRequest,
-        );
-    }
-
-    let Ok(mut context) = InterpContext::new(&module) else {
-        return failed_report(
-            function_index,
-            i32_args,
-            fuel_limit,
-            FreshEvalOutcome::InvalidRequest,
-        );
-    };
-    let initial_memory_pages = memory_pages(&module, &context);
-    context.fuel = fuel_limit;
-    let arguments = i32_args
-        .iter()
-        .copied()
-        .map(ConstVal::I32)
-        .collect::<Vec<_>>();
-    let result = context.call(&module, function, &arguments);
-    let final_memory_pages = memory_pages(&module, &context);
-    let fuel_consumed = Some(fuel_limit.saturating_sub(context.fuel));
-
-    let (outcome, i32_result) = match result {
-        InterpResult::Ok(values) => match values.as_slice() {
-            [ConstVal::I32(value)] => (FreshEvalOutcome::Returned, Some(*value)),
-            _ => (FreshEvalOutcome::InvalidRequest, None),
-        },
-        InterpResult::Trap(..) => (FreshEvalOutcome::Trap, None),
-        InterpResult::OutOfFuel => (FreshEvalOutcome::OutOfFuel, None),
-    };
-
-    FreshI32CallReport {
-        schema: "wasm-redox/fresh-i32-call-v1",
-        function_index,
-        i32_args: i32_args.to_vec(),
+    let mut session = InterpreterSession {
+        module: &module,
+        context,
+        call_graph: ClosedCallGraph::new(policy),
+        budget,
         fuel_limit,
-        fuel_consumed,
-        initial_memory_pages,
-        final_memory_pages,
-        outcome,
-        i32_result,
-    }
+    };
+    session.run(calls)
 }
 
 #[cfg(test)]
@@ -927,6 +879,87 @@ mod tests {
         let report = evaluate_call(&bytes, 0, &[1], Some(8))?;
         assert_eq!(report.outcome, FreshEvalOutcome::OutOfFuel);
         assert_eq!(report.proven_result(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn both_modes_execute_transitive_shared_callees_and_reject_cycles() -> anyhow::Result<()> {
+        let bytes = wat::parse_str(
+            r"(module
+            (func $leaf (param i32) (result i32) local.get 0 i32.const 2 i32.mul)
+            (func $left (param i32) (result i32) local.get 0 call $leaf)
+            (func $right (param i32) (result i32) local.get 0 call $leaf)
+            (func (param i32) (result i32) local.get 0 call $left local.get 0 call $right i32.add)
+            (func $first (result i32) call $second)
+            (func $second (result i32) call $first))",
+        )?;
+        assert_eq!(
+            evaluate_call(&bytes, 3, &[7], None)?.proven_result(),
+            Some(28)
+        );
+        let sequence = evaluate_sequence(
+            &bytes,
+            &[],
+            &[
+                FreshI32CallRequest {
+                    function_index: 3,
+                    i32_args: vec![FreshI32Arg::Literal { value: 7 }],
+                },
+                FreshI32CallRequest {
+                    function_index: 3,
+                    i32_args: vec![FreshI32Arg::StepResult { step: 0 }],
+                },
+            ],
+            None,
+        )?;
+        assert_eq!(sequence.proven_result(1), Some(112));
+        assert_eq!(
+            evaluate_call(&bytes, 4, &[], None)?.outcome,
+            FreshEvalOutcome::UnsupportedOrPanicked
+        );
+        let interrupted = evaluate_sequence(
+            &bytes,
+            &[],
+            &[
+                FreshI32CallRequest {
+                    function_index: 3,
+                    i32_args: vec![FreshI32Arg::Literal { value: 7 }],
+                },
+                FreshI32CallRequest {
+                    function_index: 4,
+                    i32_args: vec![],
+                },
+            ],
+            None,
+        )?;
+        assert_eq!(interrupted.outcome, FreshEvalOutcome::UnsupportedOrPanicked);
+        assert_eq!(interrupted.steps.len(), 1);
+        assert_eq!(interrupted.proven_result(0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn table_operations_require_sequence_policy_even_in_callees() -> anyhow::Result<()> {
+        let bytes = wat::parse_str(
+            r"(module
+            (table 3 externref)
+            (func $size (result i32) table.size)
+            (func (result i32) call $size))",
+        )?;
+        assert_eq!(
+            evaluate_call(&bytes, 1, &[], None)?.outcome,
+            FreshEvalOutcome::UnsupportedOrPanicked
+        );
+        let sequence = evaluate_sequence(
+            &bytes,
+            &[],
+            &[FreshI32CallRequest {
+                function_index: 1,
+                i32_args: vec![],
+            }],
+            None,
+        )?;
+        assert_eq!(sequence.proven_result(0), Some(3));
         Ok(())
     }
 }

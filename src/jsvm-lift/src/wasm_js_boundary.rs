@@ -1,3 +1,4 @@
+use crate::report_json::{array_field, bool_field, string_field, usize_field};
 use crate::{
     analysis_artifacts::{
         DEOBFUSCATION, WASM_INDEX, WASM_JS_BOUNDARY, load_artifact, write_artifact,
@@ -53,29 +54,6 @@ struct CopiedInputProofContext<'a> {
     budget: &'a WorkBudget,
 }
 
-fn read_json(path: &Path) -> Result<Value> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-}
-
-fn array_field<'a>(value: &'a Value, field: &str) -> &'a [Value] {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
-fn string_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
-    value.get(field).and_then(Value::as_str)
-}
-
-fn usize_field(value: &Value, field: &str) -> Option<usize> {
-    value
-        .get(field)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-}
-
 fn u32_field(value: &Value, field: &str) -> Option<u32> {
     value
         .get(field)
@@ -85,10 +63,6 @@ fn u32_field(value: &Value, field: &str) -> Option<u32> {
 
 fn i64_field(value: &Value, field: &str) -> Option<i64> {
     value.get(field).and_then(Value::as_i64)
-}
-
-fn bool_field(value: &Value, field: &str) -> Option<bool> {
-    value.get(field).and_then(Value::as_bool)
 }
 
 fn object_with(value: &Value, field: &str, replacement: Value) -> Value {
@@ -1928,8 +1902,8 @@ impl BoundaryCorrelation<'_> {
                 project.join(string_field(module, "deep_path").context("missing deep path")?);
             let report_path =
                 project.join(string_field(module, "report_path").context("missing report path")?);
-            let deep = read_json(&deep_path)?;
-            let report = read_json(&report_path)?;
+            let deep: Value = crate::report_file::read_json(&deep_path, "WASM deep report")?;
+            let report: Value = crate::report_file::read_json(&report_path, "WASM report")?;
             let function_imports = array_field(&report, "imports")
                 .iter()
                 .filter(|imported| string_field(imported, "kind") == Some("function"))

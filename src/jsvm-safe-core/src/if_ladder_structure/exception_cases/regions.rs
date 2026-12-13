@@ -7,9 +7,7 @@
 use super::{Ladder, StateDomain, fragment};
 use crate::{
     control_flow::statement_has_loop_control,
-    if_ladder_structure::{
-        Route, RouteCompletion, parse_statement_route, strongly_connected_regions,
-    },
+    if_ladder_structure::{Route, parse_statement_route, strongly_connected_regions},
     statement_hazards::DeclarationHazard,
 };
 use oxc_ast::ast::WhileStatement;
@@ -37,13 +35,7 @@ impl Region {
 /// A normal route must commit the same numeric destination on every
 /// normally completing arm. A return or throw bypasses the fallthrough.
 fn normal_destination(route: &Route) -> Option<u64> {
-    let mut transitions = Vec::new();
-    route.transitions(&mut transitions);
-    let mut targets = transitions
-        .into_iter()
-        .filter(|(_, completion, _)| *completion != RouteCompletion::Abrupt);
-    let (target, _, proven) = targets.next()?;
-    (proven && targets.all(|(other, _, proven)| proven && other == target)).then_some(target)
+    route.common_destination(true)
 }
 
 fn discover_regions(graph: &BTreeMap<u64, Route>, mut nodes: BTreeSet<u64>) -> Vec<Region> {

@@ -5,7 +5,7 @@ mod cache_flow;
 
 use super::{
     adjusted_index_offset, assignment_identifier, local_initializer, replacement_decoder_parts,
-    rotation_proof::simple_parameters, table_index, unparenthesized,
+    rotation_proof::simple_parameters, table_index,
 };
 use crate::{
     BindingFacts,
@@ -15,10 +15,10 @@ use crate::{
         identical_primitive_value, known_bool,
     },
 };
+use ecma_semantics::{JsStr, number::canonical_numeric_index};
 use oxc_ast::ast::{AssignmentTarget, Expression, Function, Statement, VariableDeclarationKind};
-use oxc_ecmascript::StringToNumber;
 use oxc_semantic::Scoping;
-use oxc_syntax::{number::ToJsString, scope::ScopeId, symbol::SymbolId};
+use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetLimits, WorkBudget};
 
@@ -38,7 +38,8 @@ struct Bindings<'c> {
 
 impl Bindings<'_> {
     fn symbol(self, expression: &Expression<'_>) -> Option<SymbolId> {
-        super::exact_identifier(expression, self.scoping, self.facts)
+        self.facts
+            .resolved_expression_symbol(self.scoping, expression)
     }
 
     fn local<'a>(
@@ -68,7 +69,7 @@ impl Bindings<'_> {
 
     fn undefined(self, expression: &Expression<'_>) -> bool {
         matches!(eval(expression), Some(Value::Undefined))
-            || matches!(unparenthesized(expression), Expression::Identifier(identifier)
+            || matches!(expression.without_parentheses(), Expression::Identifier(identifier)
                 if identifier.name == "undefined" && identifier.reference_id.get().is_some_and(|reference|
                     self.facts.proves_global_reference(self.scoping, reference)))
     }
@@ -122,7 +123,7 @@ fn fresh_function_property(name: &str) -> bool {
 }
 
 fn flatten_expression<'a>(expression: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
-    if let Expression::SequenceExpression(sequence) = unparenthesized(expression) {
+    if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
         for expression in &sequence.expressions {
             flatten_expression(expression, out);
         }
@@ -144,7 +145,7 @@ fn installation(
     outer_parameters: &[SymbolId],
     bindings: Bindings<'_>,
 ) -> Option<Installation> {
-    let Expression::BinaryExpression(test) = unparenthesized(&guard.test) else {
+    let Expression::BinaryExpression(test) = guard.test.without_parentheses() else {
         return None;
     };
     if guard.alternate.is_some() || !matches!(test.operator.as_str(), "===" | "==") {
@@ -165,7 +166,7 @@ fn installation(
     };
     let (declaration, tail) = block.body.split_first()?;
     let (helper_symbol, value) = bindings.local(declaration, scope)?;
-    let Expression::FunctionExpression(helper) = unparenthesized(value) else {
+    let Expression::FunctionExpression(helper) = value.without_parentheses() else {
         return None;
     };
     if simple_parameters(helper)?.len() != 1
@@ -211,7 +212,7 @@ fn installation(
             let target = bindings
                 .facts
                 .fixed_assignment_reference(bindings.scoping, target.reference_id.get()?)?;
-            let Expression::Identifier(arguments) = unparenthesized(value) else {
+            let Expression::Identifier(arguments) = value.without_parentheses() else {
                 return None;
             };
             if cache.is_some()
@@ -288,30 +289,6 @@ pub(super) fn prove(
         offset,
         helper: installation.helper,
         forwarded_arguments: outer_parameters.len(),
-    })
-}
-
-pub(super) fn explicit_intrinsic_write(scoping: &Scoping) -> bool {
-    [
-        "Array",
-        "Object",
-        "Function",
-        "String",
-        "Number",
-        "decodeURIComponent",
-        "undefined",
-    ]
-    .into_iter()
-    .any(|name| {
-        scoping
-            .root_unresolved_references()
-            .get(name)
-            .is_some_and(|references| {
-                references.iter().any(|&reference| {
-                    let info = scoping.get_reference(reference);
-                    info.is_write() || info.flags().is_member_write_target()
-                })
-            })
     })
 }
 
@@ -468,7 +445,7 @@ fn invalid_index_collisions<'a>(
                 budget
                     .consume(u64::try_from(key.len().saturating_add(1)).ok()?)
                     .ok()?;
-                if key.as_str().string_to_number().to_js_string() != key
+                if (key == "-0" || canonical_numeric_index(JsStr::from_utf8(&key)).is_none())
                     || crate::value_eval::canonical_array_index_key(&key).is_some_and(|number| {
                         usize::try_from(number).is_ok_and(|number| number < table.len())
                     })

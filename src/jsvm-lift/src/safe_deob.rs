@@ -21,10 +21,11 @@ pub(crate) fn source_mode_name(source_type: SourceType) -> &'static str {
 mod source_structure;
 pub use source_structure::{SourceStructure, SourceStructureComparison};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum SourceMode {
     Auto,
     Module,
+    #[value(name = "commonjs")]
     CommonJs,
 }
 

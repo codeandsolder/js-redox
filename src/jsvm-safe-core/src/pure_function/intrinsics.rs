@@ -63,10 +63,7 @@ impl Compiler<'_> {
     }
 }
 
-/// `ToIntegerOrInfinity`, with the NaN and signed-zero cases collapsed to 0.
-const fn integer(number: f64) -> f64 {
-    if number.is_nan() { 0.0 } else { number.trunc() }
-}
+use ecma_semantics::number::to_integer_or_infinity as integer;
 
 fn length_number(length: usize) -> f64 {
     js_number_from_u64(u64::try_from(length).unwrap_or(u64::MAX))
@@ -83,18 +80,10 @@ fn slice_index(number: f64, length: usize) -> Option<usize> {
 }
 
 fn decode_uri_component(text: &str) -> Option<String> {
-    let mut result = Vec::with_capacity(text.len());
-    let mut bytes = text.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let high = char::from(bytes.next()?).to_digit(16)?;
-            let low = char::from(bytes.next()?).to_digit(16)?;
-            result.push(u8::try_from(high * 16 + low).ok()?);
-        } else {
-            result.push(byte);
-        }
-    }
-    String::from_utf8(result).ok()
+    ecma_semantics::string::decode_uri_component(ecma_semantics::JsStr::from_utf8(text))
+        .ok()?
+        .into_utf8()
+        .ok()
 }
 
 fn integer_radix(number: f64, radix: u32) -> Option<String> {

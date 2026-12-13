@@ -9,13 +9,12 @@
 
 mod literal_class;
 
+use ecma_semantics::{BinaryOp, JsStr, Limits, Portable, Primitive, UnaryOp, number};
 use oxc_ast::ast::{
     ArrayExpressionElement, BinaryExpression, ChainElement, ChainExpression, Expression,
     IdentifierReference, LogicalExpression, ObjectPropertyKind, PropertyKey, StringLiteral,
     TemplateElement, UnaryExpression,
 };
-use oxc_ecmascript::{StringToNumber, ToInt32, ToUint32};
-use oxc_syntax::number::ToJsString;
 
 /// A JavaScript array index is a canonical decimal property key in
 /// [0, 2^32 - 2]. Computed members use `ToPropertyKey`, *not* `ToNumber`:
@@ -27,15 +26,7 @@ pub fn canonical_array_index(value: &Value) -> Option<u32> {
 }
 
 pub fn canonical_array_index_key(key: &str) -> Option<u32> {
-    // Canonical indices use ASCII decimal without signs or leading zeroes.
-    // Avoid allocating a decimal string for each property-key classification.
-    match key.as_bytes() {
-        [b'0'] => Some(0),
-        [b'1'..=b'9', ..] if key.len() <= 10 => {
-            key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
-        }
-        _ => None,
-    }
+    number::canonical_array_index(JsStr::from_utf8(key))
 }
 
 /// Convert an Oxc JavaScript string literal into Rust UTF-8.
@@ -54,7 +45,7 @@ pub fn literal_property_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
         PropertyKey::StaticStringLiteral(literal) => string_literal_value(literal),
-        PropertyKey::StaticNumericLiteral(literal) => Some(literal.value.to_js_string()),
+        PropertyKey::StaticNumericLiteral(literal) => Some(number::number_to_string(literal.value)),
         PropertyKey::StaticBigIntLiteral(literal) => Some(literal.value.to_string()),
         _ => None,
     }
@@ -137,6 +128,30 @@ pub enum Value {
 }
 
 impl Value {
+    /// The proof domain currently admits only UTF-8 strings and non-BigInt,
+    /// non-Symbol primitives. Preserve its explicit boundary until the
+    /// string/property-key migration removes that restriction.
+    fn primitive(&self) -> Primitive<'_> {
+        match self {
+            Self::String(value) => Primitive::String(JsStr::from_utf8(value)),
+            Self::Number(value) => Primitive::Number(*value),
+            Self::Bool(value) => Primitive::Boolean(*value),
+            Self::Null => Primitive::Null,
+            Self::Undefined => Primitive::Undefined,
+        }
+    }
+
+    fn from_primitive(value: ecma_semantics::Value) -> Option<Self> {
+        match value {
+            ecma_semantics::Value::String(value) => value.into_utf8().ok().map(Self::String),
+            ecma_semantics::Value::Number(value) => Some(Self::Number(value)),
+            ecma_semantics::Value::Boolean(value) => Some(Self::Bool(value)),
+            ecma_semantics::Value::Null => Some(Self::Null),
+            ecma_semantics::Value::Undefined => Some(Self::Undefined),
+            ecma_semantics::Value::BigInt(_) | ecma_semantics::Value::Symbol(_) => None,
+        }
+    }
+
     #[must_use = "Use the returned ECMAScript truthiness result"]
     pub fn truthy(&self) -> bool {
         match self {
@@ -154,7 +169,7 @@ impl Value {
             Self::Bool(v) => f64::from(u8::from(*v)),
             Self::Null => 0.0,
             Self::Undefined => f64::NAN,
-            Self::String(s) => s.as_str().string_to_number(),
+            Self::String(s) => number::string_to_number(JsStr::from_utf8(s)),
         }
     }
 
@@ -162,7 +177,7 @@ impl Value {
     pub fn js_string(&self) -> String {
         match self {
             Self::String(s) => s.clone(),
-            Self::Number(n) => n.to_js_string(),
+            Self::Number(n) => number::number_to_string(*n),
             Self::Bool(v) => (if *v { "true" } else { "false" }).to_string(),
             Self::Null => "null".into(),
             Self::Undefined => "undefined".into(),
@@ -204,22 +219,14 @@ fn render_number(n: f64) -> String {
     if n == 0.0 && n.is_sign_negative() {
         "-0".into()
     } else {
-        n.to_js_string()
+        number::number_to_string(n)
     }
 }
 
 /// JavaScript Strict Equality (the `===` operator), not proof-fact identity.
 #[must_use = "Use the JavaScript strict equality result"]
 pub fn strict_primitive_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::String(a), Value::String(b)) => a == b,
-        // JavaScript Strict Equality: NaN is never equal to itself, while
-        // +0 and -0 compare equal.
-        (Value::Number(a), Value::Number(b)) => crate::numeric::js_number_equal(*a, *b),
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => true,
-        _ => false,
-    }
+    ecma_semantics::strict_equal(a.primitive(), b.primitive())
 }
 
 /// Compare two proof facts without conflating opposite signed zeros or
@@ -693,6 +700,62 @@ impl ResultFacts {
     }
 }
 
+/// Strict equality of normal results, independent of evaluation effects.
+pub fn strict_result_equality(
+    left: Option<&Value>,
+    left_facts: ResultFacts,
+    right: Option<&Value>,
+    right_facts: ResultFacts,
+) -> Option<bool> {
+    if let Some((left, right)) = left.zip(right) {
+        return Some(strict_primitive_equal(left, right));
+    }
+    let nan = |value: Option<&Value>| matches!(value, Some(Value::Number(n)) if n.is_nan());
+    if nan(left) || nan(right) || left_facts.disjoint(right_facts) {
+        return Some(false);
+    }
+    let left_unique = left_facts.unique_value();
+    let right_unique = right_facts.unique_value();
+    left.or(left_unique.as_ref())
+        .zip(right.or(right_unique.as_ref()))
+        .map(|(left, right)| strict_primitive_equal(left, right))
+}
+
+/// Facts on normal completion of a unary operation; not an effect or
+/// non-throwing proof. Reference-sensitive deletion is handled by callers.
+pub fn normal_unary_result(op: &str, operand: ResultFacts) -> ResultFacts {
+    match op {
+        "!" => ResultFacts {
+            types: ResultTypes::BOOLEAN,
+            truthiness: operand.truthiness.map(|value| !value),
+        },
+        "void" => ResultFacts::of_type(ResultTypes::UNDEFINED),
+        "delete" => ResultFacts::of_type(ResultTypes::BOOLEAN),
+        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
+        "+" => ResultFacts::of_type(ResultTypes::NUMBER),
+        "-" | "~" => ResultFacts::of_type(operand.types.numeric_result()),
+        _ => ResultFacts::default(),
+    }
+}
+
+/// Normal result type including effectful coercions and operators which
+/// may throw. Callers must independently establish evaluation safety.
+pub fn normal_binary_result(
+    op: &str,
+    left: ResultTypes,
+    right: ResultTypes,
+) -> Option<ResultTypes> {
+    Some(match op {
+        "+" => left.addition(right),
+        ">>>" => ResultTypes::NUMBER,
+        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | "&" | "|" | "^" => left.numeric_pair(right),
+        "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "instanceof" => {
+            ResultTypes::BOOLEAN
+        }
+        _ => return None,
+    })
+}
+
 /// Independent evidence that all reference outcomes are fresh allocations.
 /// An invariant binding read can instead return an existing object.
 #[derive(Clone, Copy)]
@@ -835,12 +898,10 @@ where
     F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
 {
     let facts = inert_evaluation(&unary.argument, resolve)?.facts;
-    let result = match unary.operator.as_str() {
-        "!" => ResultFacts {
-            types: ResultTypes::BOOLEAN,
-            truthiness: facts.truthiness.map(|value| !value),
-        },
-        "void" => ResultFacts::of_type(ResultTypes::UNDEFINED),
+    let op = unary.operator.as_str();
+    match op {
+        "!" | "void" | "typeof" => {}
+        "+" | "-" | "~" if facts.types.ordinary_primitive() => {}
         "delete"
             if crate::trivial_loops::inherently_value(&unary.argument)
                 || matches!(
@@ -849,15 +910,14 @@ where
                 ) =>
         {
             // Inert chain evaluation is admitted only after a proven short circuit.
-            ResultFacts::with_truthiness(ResultTypes::BOOLEAN, true)
-        }
-        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
-        "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
-            ResultFacts::of_type(ResultTypes::NUMBER)
+            return Some(InertResult::literal(ResultFacts::with_truthiness(
+                ResultTypes::BOOLEAN,
+                true,
+            )));
         }
         _ => return None,
-    };
-    Some(InertResult::literal(result))
+    }
+    Some(InertResult::literal(normal_unary_result(op, facts)))
 }
 
 /// Equality of independently evaluated inert operands. Type disjointness
@@ -879,24 +939,23 @@ fn inert_equality(op: &str, left: InertResult, right: InertResult) -> Option<boo
             || (right.fresh_reference && rt.subset_of(ResultTypes::REFERENCE)));
     let reference_types_disjoint =
         lt.union(rt).subset_of(ResultTypes::REFERENCE) && !lt.includes(rt);
-    let equal =
-        if fresh_pair || fresh_strict || reference_types_disjoint || (strict && !lt.includes(rt)) {
-            false
-        } else if !strict
-            && ((lt.subset_of(ResultTypes::NULLISH) && rt.subset_of(nullish_equal))
-                || (rt.subset_of(ResultTypes::NULLISH) && lt.subset_of(nullish_equal)))
-        {
-            true
-        } else if !strict
-            && ((lt.subset_of(ResultTypes::NULLISH) && !rt.includes(nullish_equal))
-                || (rt.subset_of(ResultTypes::NULLISH) && !lt.includes(nullish_equal)))
-        {
-            false
-        } else if lt == ResultTypes::BOOLEAN && rt == ResultTypes::BOOLEAN {
-            left.facts.truthiness? == right.facts.truthiness?
-        } else {
-            return None;
-        };
+    let equal = if fresh_pair || fresh_strict || reference_types_disjoint {
+        false
+    } else if strict {
+        strict_result_equality(None, left.facts, None, right.facts)?
+    } else if (lt.subset_of(ResultTypes::NULLISH) && rt.subset_of(nullish_equal))
+        || (rt.subset_of(ResultTypes::NULLISH) && lt.subset_of(nullish_equal))
+    {
+        true
+    } else if (lt.subset_of(ResultTypes::NULLISH) && !rt.includes(nullish_equal))
+        || (rt.subset_of(ResultTypes::NULLISH) && !lt.includes(nullish_equal))
+    {
+        false
+    } else if lt == ResultTypes::BOOLEAN && rt == ResultTypes::BOOLEAN {
+        left.facts.truthiness? == right.facts.truthiness?
+    } else {
+        return None;
+    };
     Some(equal != negated)
 }
 
@@ -907,15 +966,10 @@ pub fn ordinary_binary_result(
     left: ResultTypes,
     right: ResultTypes,
 ) -> Option<ResultTypes> {
-    if !left.union(right).ordinary_primitive() {
+    if !left.union(right).ordinary_primitive() || matches!(op, "in" | "instanceof") {
         return None;
     }
-    Some(match op {
-        "+" => left.addition(right),
-        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" => ResultTypes::NUMBER,
-        "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" => ResultTypes::BOOLEAN,
-        _ => return None,
-    })
+    normal_binary_result(op, left, right)
 }
 
 fn binary_inert_facts<'a, F>(binary: &BinaryExpression<'a>, resolve: &F) -> Option<InertResult>
@@ -1040,24 +1094,14 @@ pub fn eval_unary(v: &UnaryExpression<'_>) -> Option<Value> {
 }
 
 pub fn eval_unary_value(op: &str, value: &Value) -> Option<Value> {
-    match op {
-        "!" => Some(Value::Bool(!value.truthy())),
-        "+" => Some(Value::Number(value.number())),
-        "-" => Some(Value::Number(-value.number())),
-        "~" => Some(Value::Number(f64::from(!js_to_int32(value.number())))),
-        "void" => Some(Value::Undefined),
-        "typeof" => Some(Value::String(
-            match value {
-                Value::String(_) => "string",
-                Value::Number(_) => "number",
-                Value::Bool(_) => "boolean",
-                Value::Null => "object",
-                Value::Undefined => "undefined",
-            }
-            .into(),
-        )),
-        _ => None,
-    }
+    Value::from_primitive(
+        ecma_semantics::unary(
+            UnaryOp::from_token(op)?,
+            value.primitive(),
+            PRIMITIVE_LIMITS,
+        )
+        .ok()?,
+    )
 }
 
 fn eval_unary_with_resolver<'a, F>(v: &UnaryExpression<'a>, resolve: &F) -> Option<Value>
@@ -1097,34 +1141,16 @@ where
 
 #[inline]
 pub fn js_to_uint32(n: f64) -> u32 {
-    n.to_uint_32()
+    number::to_uint32(n)
 }
 
 #[inline]
 pub fn js_to_int32(n: f64) -> i32 {
-    n.to_int_32()
+    number::to_int32(n)
 }
 
-/// ECMAScript Abstract Equality for the complete primitive domain modeled by
-/// this evaluator. Object, Symbol and `BigInt` equality is deliberately handled
-/// outside this domain, never guessed from source text.
-fn abstract_primitive_equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Null | Value::Undefined, Value::Null | Value::Undefined) => true,
-        (Value::Bool(value), other) => {
-            abstract_primitive_equal(&Value::Number(if *value { 1.0 } else { 0.0 }), other)
-        }
-        (other, Value::Bool(value)) => {
-            abstract_primitive_equal(other, &Value::Number(if *value { 1.0 } else { 0.0 }))
-        }
-        (Value::String(text), Value::Number(number))
-        | (Value::Number(number), Value::String(text)) => {
-            crate::numeric::js_number_equal(text.as_str().string_to_number(), *number)
-        }
-        (Value::Null | Value::Undefined, _) | (_, Value::Null | Value::Undefined) => false,
-        _ => strict_primitive_equal(left, right),
-    }
-}
+// The existing analyzer owns allocation/work budgets and admits no BigInts.
+const PRIMITIVE_LIMITS: Limits = Limits::new(0, usize::MAX);
 
 pub fn eval_binary_expression(binary: &BinaryExpression<'_>) -> Option<Value> {
     eval_binary_with_resolver(binary, &|_| None)
@@ -1150,86 +1176,16 @@ where
 }
 
 pub fn eval_binary(op: &str, left: &Value, right: &Value) -> Option<Value> {
-    match op {
-        "+" => {
-            if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
-                Some(Value::String(format!(
-                    "{}{}",
-                    left.js_string(),
-                    right.js_string()
-                )))
-            } else {
-                Some(Value::Number(left.number() + right.number()))
-            }
-        }
-        "-" => Some(Value::Number(left.number() - right.number())),
-        "*" => Some(Value::Number(left.number() * right.number())),
-        "/" => Some(Value::Number(left.number() / right.number())),
-        "%" => Some(Value::Number(left.number() % right.number())),
-        "**" => {
-            crate::numeric::js_number_exponentiate(left.number(), right.number()).map(Value::Number)
-        }
-        "<<" => {
-            let shift = js_to_uint32(right.number()) & 31;
-            Some(Value::Number(f64::from(
-                js_to_int32(left.number()).wrapping_shl(shift),
-            )))
-        }
-        ">>" => {
-            let shift = js_to_uint32(right.number()) & 31;
-            Some(Value::Number(f64::from(
-                js_to_int32(left.number()) >> shift,
-            )))
-        }
-        ">>>" => {
-            let shift = js_to_uint32(right.number()) & 31;
-            Some(Value::Number(f64::from(
-                js_to_uint32(left.number()) >> shift,
-            )))
-        }
-        "|" => Some(Value::Number(f64::from(
-            js_to_int32(left.number()) | js_to_int32(right.number()),
-        ))),
-        "^" => Some(Value::Number(f64::from(
-            js_to_int32(left.number()) ^ js_to_int32(right.number()),
-        ))),
-        "&" => Some(Value::Number(f64::from(
-            js_to_int32(left.number()) & js_to_int32(right.number()),
-        ))),
-        "===" => Some(Value::Bool(strict_primitive_equal(left, right))),
-        "!==" => Some(Value::Bool(!strict_primitive_equal(left, right))),
-        "==" | "!=" => {
-            let equal = abstract_primitive_equal(left, right);
-            Some(Value::Bool(if op == "==" { equal } else { !equal }))
-        }
-        "<" | "<=" | ">" | ">=" => {
-            let result = if let (Value::String(a), Value::String(b)) = (left, right) {
-                // ECMAScript compares UTF-16 code units, not Unicode
-                // scalar values or UTF-8 bytes. No temporary allocation is
-                // needed; supplementary characters expand to two units.
-                let order = a.encode_utf16().cmp(b.encode_utf16());
-                match op {
-                    "<" => order.is_lt(),
-                    "<=" => order.is_le(),
-                    ">" => order.is_gt(),
-                    ">=" => order.is_ge(),
-                    _ => unreachable!(),
-                }
-            } else {
-                let a = left.number();
-                let b = right.number();
-                match op {
-                    "<" => a < b,
-                    "<=" => a <= b,
-                    ">" => a > b,
-                    ">=" => a >= b,
-                    _ => unreachable!(),
-                }
-            };
-            Some(Value::Bool(result))
-        }
-        _ => None,
-    }
+    Value::from_primitive(
+        ecma_semantics::binary(
+            BinaryOp::from_token(op)?,
+            left.primitive(),
+            right.primitive(),
+            &Portable,
+            PRIMITIVE_LIMITS,
+        )
+        .ok()?,
+    )
 }
 
 pub fn eval_logical(v: &LogicalExpression<'_>) -> Option<Value> {
@@ -1339,7 +1295,7 @@ mod tests {
             ["__proto__"]:14, __proto__(){}, get __proto__(){}
         });"#;
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("literal property fixture"));
         let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
             unreachable!("one expression");
@@ -1434,7 +1390,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1523,7 +1479,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1580,7 +1536,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1628,7 +1584,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1675,7 +1631,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1716,7 +1672,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1733,7 +1689,7 @@ mod tests {
         use oxc_span::SourceType;
 
         let allocator = Allocator::default();
-        let program = crate::parse_as(
+        let program = crate::parse_program_strict(
             &allocator,
             r"tag`\xZ`; tag`\n`; tag`\ud800`;",
             SourceType::cjs(),
@@ -1787,8 +1743,38 @@ mod tests {
 #[cfg(test)]
 mod primitive_equality_tests {
     use super::{
-        Value, identical_primitive_value, identical_primitive_values, strict_primitive_equal,
+        ResultFacts, ResultTypes, Value, identical_primitive_value, identical_primitive_values,
+        strict_primitive_equal, strict_result_equality,
     };
+
+    #[test]
+    fn exact_nan_and_partial_result_domains_have_correct_strict_equality() {
+        let nan = Value::Number(f64::NAN);
+        let zero = Value::Number(-0.0);
+        let number = ResultFacts::of_type(ResultTypes::NUMBER);
+        assert_eq!(
+            strict_result_equality(Some(&nan), ResultFacts::exact(&nan), None, number),
+            Some(false)
+        );
+        assert_eq!(
+            strict_result_equality(Some(&zero), ResultFacts::exact(&zero), None, number),
+            None
+        );
+        let true_value = ResultFacts::with_truthiness(ResultTypes::BOOLEAN, true);
+        let false_value = ResultFacts::with_truthiness(ResultTypes::BOOLEAN, false);
+        assert_eq!(
+            strict_result_equality(None, true_value, None, true_value),
+            Some(true)
+        );
+        assert_eq!(
+            strict_result_equality(None, true_value, None, false_value),
+            Some(false)
+        );
+        assert_eq!(
+            strict_result_equality(None, true_value, None, number),
+            Some(false)
+        );
+    }
 
     #[test]
     fn strict_equality_and_fact_identity_differ_for_signed_zero_and_nan() {

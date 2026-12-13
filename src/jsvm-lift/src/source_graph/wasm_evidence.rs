@@ -3,7 +3,7 @@
 //! Resource and inline-script origins preserve exact capture identity. Unknown
 //! or incomplete origin descriptions remain unlinked rather than guessed.
 
-use super::{GraphBuilder, array_field, bool_field, field, string_field, u64_field};
+use super::{GraphBuilder, array_field, bool_field_or_false, field, string_field, u64_field};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use work_budget::WorkBudget;
@@ -26,7 +26,7 @@ pub(super) fn seed_static_wasm_modules(
                 "sha256":digest,
                 "bytes":field(module,"byte_len"),
                 "binary_path":field(module,"binary_path"),
-                "extracted":bool_field(module,"extracted"),
+                "extracted":bool_field_or_false(module,"extracted"),
                 "status":field(module,"status"),
                 "report_path":field(module,"report_path"),
                 "readable_wat_path":field(module,"wat_path"),

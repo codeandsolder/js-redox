@@ -1,10 +1,9 @@
 use super::{
-    propagate_proven_origin_contexts, proven_origin_direct_call_preserves_exact_property,
-    proven_origin_direct_call_preserves_own_field, proven_prototype_string_at_allocation,
-    proven_prototype_string_at_direct_calls, structurally_matched_prototype_method_calls,
-    structurally_proven_member_receiver_origins, structurally_proven_member_write_origins,
-    structurally_proven_origin_direct_calls, structurally_proven_origin_exposures,
-    structurally_proven_origin_flow, structurally_proven_own_data_fields_at_runtime_method_calls,
+    FieldPreservation, ReceiverAnalysis, propagate_proven_origin_contexts,
+    structurally_matched_prototype_method_calls, structurally_proven_member_receiver_origins,
+    structurally_proven_member_write_origins, structurally_proven_origin_direct_calls,
+    structurally_proven_origin_exposures, structurally_proven_origin_flow,
+    structurally_proven_own_data_fields_at_runtime_method_calls,
     structurally_proven_prototype_method_assignments,
     structurally_proven_prototype_method_calls_at_runtime,
     structurally_proven_prototype_method_calls_at_runtime_in_flow,
@@ -338,15 +337,15 @@ fn proves_prototype_string_before_nested_allocation() -> TestResult {
     let allocation_start = source_offset(source, "new C()", "allocation")?;
     let allocation_end =
         allocation_start + u32::try_from("new C()".len()).test_value("allocation length")?;
-    let proof = test_proof(proven_prototype_string_at_allocation(
-        &parsed.program,
-        &semantic.semantic,
-        assignment.constructor_start,
-        assignment.constructor_end,
-        Span::new(allocation_start, allocation_end),
-        "factory",
-        &test_budget(),
-    ))
+    let proof = test_proof(
+        ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &test_budget())
+            .test_value("receiver analysis")?
+            .prototype_string_at_allocation(
+                Span::new(assignment.constructor_start, assignment.constructor_end),
+                Span::new(allocation_start, allocation_end),
+                "factory",
+            ),
+    )
     .test_value("runtime prototype string")?;
     assert_eq!(proof.assignment.value, "create");
 
@@ -979,6 +978,42 @@ fn proves_own_data_field_survives_known_call_prefix_to_member_call() {
     }));
 }
 
+fn exact_cell_field_proofs(
+    source: &str,
+    call_source: &str,
+) -> Result<
+    (
+        super::ProvenOriginDirectCall,
+        Vec<super::ProvenExactOwnDataFieldAtDirectCall>,
+    ),
+    crate::test_support::TestFailure,
+> {
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_cfg(true)
+        .build(&parsed.program);
+    let budget = test_budget();
+    let analysis = ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &budget)
+        .test_value("receiver analysis")?;
+    let target = analysis
+        .origin_flow()
+        .test_value("origin flow")?
+        .direct_calls
+        .iter()
+        .find(|call| {
+            source_slice(source, call.call_start, call.call_end, "helper call span")
+                .is_ok_and(|text| text == call_source)
+        })
+        .test_value("helper call must be in exact-origin flow")?;
+    let proofs = analysis
+        .exact_own_data_field_at_direct_call("cell", target)
+        .test_value("field proofs")?;
+    Ok((target.clone(), proofs))
+}
+
 #[test]
 fn proves_exact_own_data_field_value_at_nested_direct_call() -> TestResult {
     let source = r"
@@ -993,35 +1028,7 @@ fn proves_exact_own_data_field_value_at_nested_direct_call() -> TestResult {
             function helper(state) {}
             new C();
         ";
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    let proofs = {
-        let flow = test_proof(super::structurally_proven_origin_flow(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        ));
-        let target = flow
-            .direct_calls
-            .iter()
-            .find(|call| {
-                source_slice(source, call.call_start, call.call_end, "helper call span")
-                    .is_ok_and(|call| call == "helper(state)")
-            })
-            .test_value("helper call must be in exact-origin flow")?;
-        test_proof(super::proven_exact_own_data_field_at_direct_call(
-            source,
-            &parsed.program,
-            &semantic.semantic,
-            "cell",
-            target,
-            &test_budget(),
-        ))
-    };
+    let (_, proofs) = exact_cell_field_proofs(source, "helper(state)")?;
     assert!(proofs.iter().any(|proof| {
         proof.initialization.property == "cell"
             && source_slice(
@@ -1046,39 +1053,13 @@ fn exact_own_data_field_value_proves_direct_root_call() -> TestResult {
             function helper(state) { void state.cell; }
             new C();
         ";
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    let flow = test_proof(super::structurally_proven_origin_flow(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
-    ));
-    let target = flow
-        .direct_calls
-        .iter()
-        .find(|call| {
-            source_slice(source, call.call_start, call.call_end, "helper call span")
-                .is_ok_and(|call| call == "helper(this)")
-        })
-        .test_value("helper call must be in exact-origin flow")?;
-    let proofs = test_proof(super::proven_exact_own_data_field_at_direct_call(
-        source,
-        &parsed.program,
-        &semantic.semantic,
-        "cell",
-        target,
-        &test_budget(),
-    ));
+    let (target, proofs) = exact_cell_field_proofs(source, "helper(this)")?;
     let proof = proofs
         .iter()
         .find(|proof| proof.initialization.property == "cell")
         .test_value("direct root proof")?;
-    assert_eq!(proof.entry_call, *target);
-    assert_eq!(proof.direct_call, *target);
+    assert_eq!(proof.entry_call, target);
+    assert_eq!(proof.direct_call, target);
 
     Ok(())
 }
@@ -1098,35 +1079,7 @@ fn exact_own_data_field_value_rejects_nested_prior_write() -> TestResult {
             function helper(state) {}
             new C();
         ";
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    let proofs = {
-        let flow = test_proof(super::structurally_proven_origin_flow(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &test_budget(),
-        ));
-        let target = flow
-            .direct_calls
-            .iter()
-            .find(|call| {
-                source_slice(source, call.call_start, call.call_end, "helper call span")
-                    .is_ok_and(|call| call == "helper(state)")
-            })
-            .test_value("helper call must be in exact-origin flow")?;
-        test_proof(super::proven_exact_own_data_field_at_direct_call(
-            source,
-            &parsed.program,
-            &semantic.semantic,
-            "cell",
-            target,
-            &test_budget(),
-        ))
-    };
+    let (_, proofs) = exact_cell_field_proofs(source, "helper(state)")?;
     assert!(!proofs.iter().any(|proof| {
         proof.initialization.property == "cell"
             && source_slice(
@@ -1504,6 +1457,38 @@ fn rejects_dynamic_scope_hop() {
     assert_eq!(calls(source).len(), 0);
 }
 
+fn prototype_factory_calls(
+    source: &str,
+) -> Result<Vec<super::ProvenPrototypeStringAtDirectCall>, crate::test_support::TestFailure> {
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_cfg(true)
+        .build(&parsed.program);
+    let budget = test_budget();
+    let analysis = ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &budget)
+        .test_value("receiver analysis")?;
+    let assignment = analysis
+        .prototype_strings()
+        .test_value("prototype strings")?
+        .first()
+        .test_value("prototype string")?;
+    let allocation_start = source_offset(source, "new C()", "allocation")?;
+    let string = analysis
+        .prototype_string_at_allocation(
+            Span::new(assignment.constructor_start, assignment.constructor_end),
+            Span::new(allocation_start, allocation_start + 7),
+            "factory",
+        )
+        .test_value("prototype allocation proof")?
+        .test_value("runtime string")?;
+    analysis
+        .prototype_string_at_direct_calls(&string)
+        .test_value("prototype direct calls")
+}
+
 #[test]
 fn propagates_exact_prototype_string_through_all_incoming_edges() -> TestResult {
     let source = r#"
@@ -1515,33 +1500,7 @@ fn propagates_exact_prototype_string_through_all_incoming_edges() -> TestResult 
             function sink(state) { state.other = 1; }
             new C();
         "#;
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    let assignment = prototype_strings(source)
-        .pop()
-        .test_value("prototype string")?;
-    let allocation_start = source_offset(source, "new C()", "allocation")?;
-    let string = test_proof(proven_prototype_string_at_allocation(
-        &parsed.program,
-        &semantic.semantic,
-        assignment.constructor_start,
-        assignment.constructor_end,
-        Span::new(allocation_start, allocation_start + 7),
-        "factory",
-        &test_budget(),
-    ))
-    .test_value("runtime string")?;
-    let calls = test_proof(proven_prototype_string_at_direct_calls(
-        source,
-        &parsed.program,
-        &semantic.semantic,
-        &string,
-        &test_budget(),
-    ));
+    let calls = prototype_factory_calls(source)?;
     assert!(calls.iter().any(|proof| {
         source_slice(
             source,
@@ -1566,33 +1525,7 @@ fn exact_prototype_string_join_rejects_one_mutating_incoming_path() -> TestResul
             function sink(state) {}
             new C();
         "#;
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    let assignment = prototype_strings(source)
-        .pop()
-        .test_value("prototype string")?;
-    let allocation_start = source_offset(source, "new C()", "allocation")?;
-    let string = test_proof(proven_prototype_string_at_allocation(
-        &parsed.program,
-        &semantic.semantic,
-        assignment.constructor_start,
-        assignment.constructor_end,
-        Span::new(allocation_start, allocation_start + 7),
-        "factory",
-        &test_budget(),
-    ))
-    .test_value("runtime string")?;
-    let calls = test_proof(proven_prototype_string_at_direct_calls(
-        source,
-        &parsed.program,
-        &semantic.semantic,
-        &string,
-        &test_budget(),
-    ));
+    let calls = prototype_factory_calls(source)?;
     assert!(!calls.iter().any(|proof| {
         source_slice(
             source,
@@ -1625,14 +1558,9 @@ fn exact_property_preservation_allows_other_static_writes() -> TestResult {
     .next()
     .test_value("direct origin call")?;
     assert!(test_proof(
-        proven_origin_direct_call_preserves_exact_property(
-            source,
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &call,
-            "token",
-            &test_budget()
-        )
+        ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &test_budget())
+            .test_value("receiver analysis")?
+            .preserves_field(&call, "token", FieldPreservation::ExactValue)
     ));
 
     Ok(())
@@ -1656,24 +1584,19 @@ fn exact_property_preservation_rejects_same_property_assignment() -> TestResult 
     .into_iter()
     .next()
     .test_value("direct origin call")?;
-    assert!(test_proof(proven_origin_direct_call_preserves_own_field(
-        source,
-        &parsed.program,
-        semantic.semantic.scoping(),
+    let budget = test_budget();
+    let analysis = ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &budget)
+        .test_value("receiver analysis")?;
+    assert!(test_proof(analysis.preserves_field(
         &call,
         "token",
-        &test_budget()
+        FieldPreservation::OwnData
     )));
-    assert!(!test_proof(
-        proven_origin_direct_call_preserves_exact_property(
-            source,
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &call,
-            "token",
-            &test_budget()
-        )
-    ));
+    assert!(!test_proof(analysis.preserves_field(
+        &call,
+        "token",
+        FieldPreservation::ExactValue
+    )));
 
     Ok(())
 }
@@ -2519,4 +2442,469 @@ fn does_not_descend_into_uninvoked_nested_functions() {
             new C();
         ";
     assert_eq!(calls(source).len(), 0);
+}
+
+#[test]
+fn origin_propagation_scales_with_reachable_bodies_not_unrelated_program_size() -> TestResult {
+    use std::fmt::Write as _;
+    use work_budget::BudgetLimits;
+
+    let mut source =
+        String::from("const C = function() { use(this); }; function use(state) { state.ready(); }");
+    for index in 0..500 {
+        writeln!(
+            source,
+            "function unused{index}(x) {{ x.a(); x.b(); x.c(); x.d(); }}"
+        )
+        .test_value("unrelated source generation")?;
+    }
+    source.push_str(&"new C();\n".repeat(100));
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, &source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    assert!(semantic.diagnostics.is_empty());
+    let budget = WorkBudget::new("many-allocations", BudgetLimits::work(150_000));
+    let flow =
+        structurally_proven_origin_flow(&parsed.program, semantic.semantic.scoping(), &budget)
+            .test_value("bounded reachable receiver analysis")?;
+    assert_eq!(flow.direct_calls.len(), 100);
+    assert_eq!(flow.member_calls.len(), 100);
+    assert!(
+        flow.member_calls
+            .iter()
+            .all(|call| call.property == "ready")
+    );
+    let allocations = flow
+        .member_calls
+        .iter()
+        .map(|call| call.allocation_start)
+        .collect::<HashSet<_>>();
+    assert_eq!(allocations.len(), 100);
+    Ok(())
+}
+
+#[test]
+fn runtime_origin_propagation_reaches_recursive_methods_without_nested_body_leakage() -> TestResult
+{
+    let source = r"
+        function C() { this.first(); }
+        C.prototype.first = function() {
+            const unused = () => this.not_called();
+            function nested() { this.also_not_called(); }
+            bridge(this);
+        };
+        function bridge(receiver) { receiver.second(); }
+        C.prototype.second = function() { this.first(); this.done(); };
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_cfg(true)
+        .build(&parsed.program);
+    assert!(semantic.diagnostics.is_empty());
+    let flow = super::structurally_proven_runtime_origin_flow(
+        &parsed.program,
+        &semantic.semantic,
+        &test_budget(),
+    )
+    .test_value("recursive runtime origin propagation")?;
+    let properties = flow
+        .member_calls
+        .iter()
+        .map(|call| call.property.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(properties, ["first", "second", "first", "done"]);
+    assert_eq!(flow.direct_calls.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn redeclared_functions_do_not_establish_receiver_identity() {
+    assert_eq!(
+        calls(
+            r"
+        function C() { helper(this); }
+        function helper(receiver) { receiver.unsound(); }
+        function helper(receiver) { receiver.changed(); }
+        new C();
+    "
+        )
+        .len(),
+        0
+    );
+}
+
+#[test]
+fn receiver_preservation_requires_every_nested_method_body_to_be_analyzable() -> TestResult {
+    let source = r"
+        const C = function() { use(this); };
+        C.prototype.outer = function() { this.inner(); };
+        C.prototype.inner = function() { eval('this.value = 2'); };
+        function use(state) { state.outer(); }
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_cfg(true)
+        .build(&parsed.program);
+    let targets = structurally_proven_prototype_method_calls_at_runtime(
+        &parsed.program,
+        &semantic.semantic,
+        &test_budget(),
+    )
+    .test_value("runtime targets")?;
+    let target = targets
+        .iter()
+        .find(|target| target.candidate.call.property == "outer")
+        .test_value("outer method")?;
+    let summary = super::proven_prototype_method_receiver_preservation_summary(
+        source,
+        &parsed.program,
+        &semantic.semantic,
+        target,
+        &test_budget(),
+    )
+    .test_value("receiver preservation summary")?;
+    assert_eq!(summary, None);
+    Ok(())
+}
+
+#[test]
+fn nested_preservation_joins_all_required_live_fields() -> TestResult {
+    let source = r"
+        const C = function() { this.a = 1; this.b = 2; use(this); };
+        C.prototype.outer = function() { return this.a + this.inner(); };
+        C.prototype.inner = function() { return this.b; };
+        function use(state) { state.outer(); }
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_cfg(true)
+        .build(&parsed.program);
+    let proven = super::structurally_proven_receiver_preserving_prototype_method_calls(
+        source,
+        &parsed.program,
+        &semantic.semantic,
+        &test_budget(),
+    )
+    .test_value("receiver-preserving calls")?;
+    let call = proven
+        .iter()
+        .find(|proof| proof.candidate.call.property == "outer")
+        .test_value("outer preservation")?;
+    let fields = call
+        .own_data_reads
+        .iter()
+        .map(|proof| proof.initialization.property.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(fields, ["a", "b"]);
+    Ok(())
+}
+
+#[test]
+fn spread_arguments_preserve_only_exact_positional_prefix_and_expose_shifted_receiver() -> TestResult
+{
+    let source = r"
+        function C() {
+            helper(this, 7, ...tail, 9);
+            helper(...prefix, this, 7);
+            helper.call(this, 7, ...[this]);
+            helper.call(...prefix, this, 7);
+        }
+        function helper(receiver, selector, extra) { receiver.ready(); this.ready(); }
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    let flow = structurally_proven_origin_flow(
+        &parsed.program,
+        semantic.semantic.scoping(),
+        &test_budget(),
+    )
+    .test_value("spread origin flow")?;
+    assert_eq!(flow.direct_calls.len(), 2);
+    let positional = &flow.direct_calls[0];
+    assert_eq!(positional.callee.parameter_indices, [0]);
+    assert_eq!(positional.exact_integer_arguments, [None, Some(7)]);
+    assert_eq!(positional.provided_argument_count, None);
+    let method = &flow.direct_calls[1];
+    assert!(method.callee.this_origin);
+    assert_eq!(method.exact_integer_arguments, [Some(7)]);
+    assert_eq!(method.provided_argument_count, None);
+    let exposure = flow
+        .exposures
+        .iter()
+        .find(|exposure| exposure.kind == "spread_argument")
+        .test_value("receiver in spread operand")?;
+    assert!(exposure.evaluation_order < method.evaluation_order);
+    assert_eq!(
+        flow.exposures
+            .iter()
+            .filter(|exposure| exposure.kind == "call_argument")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn unique_origin_paths_distinguish_parallel_edges_cycles_and_detours() -> TestResult {
+    use super::{
+        IndexedOriginFlow, ProvenOriginContext, ProvenOriginDirectCall, ProvenOriginFlow,
+        collect_unique_direct_call_path,
+    };
+
+    type GraphCase = (
+        &'static str,
+        &'static [(u32, u32)],
+        u32,
+        Option<&'static [u32]>,
+    );
+    let context = |vertex| ProvenOriginContext {
+        function_start: vertex,
+        function_end: vertex + 1,
+        allocation_start: 100,
+        allocation_end: 101,
+        constructor_start: 0,
+        constructor_end: 1,
+        this_origin: vertex == 0,
+        parameter_indices: if vertex == 0 { Vec::new() } else { vec![0] },
+    };
+    // These are direct graph fixtures, independent of how reachability is
+    // computed. Distinct source sites remain distinct parallel edges.
+    let cases: &[GraphCase] = &[
+        ("single chain", &[(0, 1), (1, 2)], 2, Some(&[1, 2])),
+        ("no path", &[(0, 1), (2, 1)], 2, None),
+        ("diamond", &[(0, 1), (1, 3), (0, 2), (2, 3)], 3, None),
+        ("parallel sites", &[(0, 1), (0, 1)], 1, None),
+        ("back edge", &[(0, 1), (1, 2), (2, 1)], 2, Some(&[1, 2])),
+        (
+            "off-path cycle with no exit",
+            &[(0, 1), (1, 2), (0, 3), (3, 4), (4, 3)],
+            2,
+            Some(&[1, 2]),
+        ),
+        (
+            "off-path cycle rejoins",
+            &[(0, 1), (1, 2), (1, 3), (3, 4), (4, 3), (4, 2)],
+            2,
+            None,
+        ),
+        (
+            "detour rejoins earlier vertex",
+            &[(0, 1), (1, 2), (2, 3), (2, 4), (4, 1)],
+            3,
+            Some(&[1, 2, 3]),
+        ),
+        ("root is target", &[(0, 1), (1, 0)], 0, Some(&[])),
+    ];
+    let budget = test_budget();
+    for &(name, edges, target, expected) in cases {
+        let direct_calls = edges
+            .iter()
+            .enumerate()
+            .map(|(index, &(caller, callee))| {
+                let start = 1000 + u32::try_from(index).unwrap_or_default();
+                ProvenOriginDirectCall {
+                    call_start: start,
+                    call_end: start + 1,
+                    evaluation_order: u64::from(start),
+                    caller: context(caller),
+                    callee: context(callee),
+                    standard_function_call_semantics_required: false,
+                    argument_spans: Vec::new(),
+                    provided_argument_count: Some(0),
+                    exact_integer_arguments: Vec::new(),
+                }
+            })
+            .collect();
+        let flow = IndexedOriginFlow::new(
+            ProvenOriginFlow {
+                direct_calls,
+                ..ProvenOriginFlow::default()
+            },
+            &budget,
+        )
+        .test_value("graph inventory")?;
+        let path = collect_unique_direct_call_path(&flow, &context(0), &context(target), &budget)
+            .test_value("unique simple path")?
+            .map(|path| {
+                path.iter()
+                    .map(|edge| edge.callee.function_start)
+                    .collect::<Vec<_>>()
+            });
+        assert_eq!(path.as_deref(), expected, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn freshness_stays_separate_for_distinct_allocations_and_first_writes() -> TestResult {
+    let source = r"
+        const C = function() {
+            this.a = 1;
+            this.a = 2;
+            this.b = 3;
+            touch(this);
+            this.c = 4;
+        };
+        function touch(state) { state.d = 5; }
+        new C();
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    let facts = super::structurally_proven_own_data_field_initializations(
+        &parsed.program,
+        semantic.semantic.scoping(),
+        &test_budget(),
+    )
+    .test_value("fresh field initializations")?;
+    let fields = facts
+        .iter()
+        .map(|field| field.property.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(fields, ["a", "b", "d", "a", "b", "d"]);
+    let allocations = facts
+        .iter()
+        .map(|field| field.allocation_start)
+        .collect::<HashSet<_>>();
+    assert_eq!(allocations.len(), 2);
+    for field in facts.iter().filter(|field| field.property == "a") {
+        assert_eq!(
+            source_slice(source, field.write_start, field.write_end, "first write")?,
+            "this.a = 1"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_field_preservation_distinguishes_prefix_and_full_invocation() -> TestResult {
+    let source = r"
+        const C = function() { helper(this, 1); helper(this, 0); };
+        function helper(state, mode) {
+            if (mode === 0) state.token = 7;
+            pass(state);
+            state.token = 9;
+        }
+        function pass(state) { state.other = 3; }
+        new C();
+    ";
+    let allocator = Allocator::default();
+    let parsed = parse_program(&allocator, source, SourceType::cjs());
+    assert!(parsed.is_clean());
+    let semantic = SemanticBuilder::new().build(&parsed.program);
+    let budget = test_budget();
+    let analysis = ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &budget)
+        .test_value("receiver analysis")?;
+    let flow = analysis.origin_flow().test_value("origin flow")?;
+    let before = flow
+        .direct_calls
+        .iter()
+        .find(|call| {
+            source_slice(source, call.call_start, call.call_end, "call span")
+                .is_ok_and(|text| text == "pass(state)")
+        })
+        .test_value("forwarding call")?;
+    let mut prefixes = Vec::new();
+    for entry in flow
+        .direct_calls
+        .iter()
+        .filter(|call| call.callee == before.caller)
+    {
+        let exact = analysis
+            .preserves_field(entry, "token", FieldPreservation::ExactValue)
+            .test_value("full exact preservation")?;
+        assert!(!exact);
+        assert!(
+            analysis
+                .preserves_field(entry, "token", FieldPreservation::OwnData)
+                .test_value("full own-data preservation")?
+        );
+        prefixes.push((
+            entry.exact_integer_arguments.get(1).copied().flatten(),
+            analysis
+                .prefix_preserves_exact_property(entry, before, "token")
+                .test_value("specialized prefix")?,
+        ));
+    }
+    prefixes.sort_unstable();
+    assert_eq!(prefixes, [(Some(0), false), (Some(1), true)]);
+    Ok(())
+}
+
+#[test]
+fn shared_field_preservation_handles_shared_descendants_and_cycles() -> TestResult {
+    let cases = [
+        (
+            r"
+            const C = function() { first(this); };
+            function first(s) { left(s); right(s); }
+            function left(s) { join(s); }
+            function right(s) { join(s); }
+            function join(s) { s.other = 1; }
+            new C();
+        ",
+            true,
+        ),
+        (
+            r"
+            const C = function() { first(this); };
+            function first(s) { second(s); }
+            function second(s) { first(s); }
+            new C();
+        ",
+            false,
+        ),
+        (
+            r"
+            const C = function() { first(this); };
+            function first(s) { left(s); right(s); }
+            function left(s) { join(s); }
+            function right(s) { join(s); }
+            function join(s) { delete s.token; }
+            new C();
+        ",
+            false,
+        ),
+    ];
+    for (source, expected) in cases {
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        assert!(parsed.is_clean());
+        let semantic = SemanticBuilder::new().build(&parsed.program);
+        let budget = test_budget();
+        let analysis = ReceiverAnalysis::new(source, &parsed.program, &semantic.semantic, &budget)
+            .test_value("receiver analysis")?;
+        let root = analysis
+            .origin_flow()
+            .test_value("origin flow")?
+            .direct_calls
+            .iter()
+            .find(|call| call.caller.is_constructor_entry())
+            .test_value("constructor entry edge")?;
+        assert_eq!(
+            analysis
+                .preserves_field(root, "token", FieldPreservation::OwnData)
+                .test_value("recursive field preservation")?,
+            expected
+        );
+    }
+    Ok(())
 }

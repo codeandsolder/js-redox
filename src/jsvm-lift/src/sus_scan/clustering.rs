@@ -2,8 +2,8 @@
 
 use super::{
     RawSignal, RepeatedSubject, SusCluster, SusScanOptions, compact_snippet, materialize_signal,
-    saturating_u32,
 };
+use crate::numeric::saturating_u32;
 use crate::source_text::SourceLineIndex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};

@@ -1,9 +1,10 @@
 use super::{
-    ir::{i32_const, operator_family},
-    value_flow::{incoming_block_param_values, unique_transparent_origin},
+    ir::{entry_parameter_index, i32_const, operator_family, table_get_slot},
+    value_flow::{ModuleFlows, ValueFlow},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use waffle::{Func, FunctionBody, ImportKind, Module, Operator, Terminator, Type, Value, ValueDef};
+use work_budget::BudgetExceeded;
 
 #[derive(Default)]
 pub(super) struct SemanticCallNames {
@@ -91,98 +92,52 @@ fn unique_return_value(body: &FunctionBody) -> Option<Value> {
         .flatten()
 }
 
-fn call_target(body: &FunctionBody, value: Value, depth: usize) -> Option<(Func, Vec<Value>)> {
-    if depth == 0 {
-        return None;
-    }
-    let value = body.resolve_alias(value);
-    match &body.values[value] {
-        ValueDef::Operator(Operator::Call { function_index }, args, _) => {
-            Some((*function_index, body.arg_pool[*args].to_vec()))
-        }
-        ValueDef::PickOutput(source, 0, _) => call_target(body, *source, depth - 1),
-        ValueDef::BlockParam(block, _, _) => {
-            let incoming = incoming_block_param_values(body, *block, value);
-            let [incoming] = incoming.as_slice() else {
-                return None;
-            };
-            call_target(body, *incoming, depth - 1)
-        }
-        _ => None,
-    }
-}
-
-fn call_label<'a>(
-    body: &FunctionBody,
+fn call_label<'a, 'b>(
+    flow: &ValueFlow<'b>,
     value: Value,
     names: &'a SemanticCallNames,
-) -> Option<(&'a str, Vec<Value>)> {
-    let (function, args) = call_target(body, value, 8)?;
+) -> Option<(&'a str, &'b [Value])> {
+    let (function, args) = flow.call_origin(value, 8, true)?;
     Some((names.labels.get(&function)?.as_str(), args))
 }
 
 fn is_entry_parameter(body: &FunctionBody, value: Value) -> bool {
-    matches!(
-        body.values[body.resolve_alias(value)],
-        ValueDef::BlockParam(block, index, _)
-            if block == body.entry
-                && usize::try_from(index).is_ok_and(|index| index < body.n_params)
-    )
-}
-
-fn entry_parameter_index(body: &FunctionBody, value: Value) -> Option<usize> {
-    match body.values[body.resolve_alias(value)] {
-        ValueDef::BlockParam(block, index, _)
-            if block == body.entry
-                && usize::try_from(index).is_ok_and(|index| index < body.n_params) =>
-        {
-            usize::try_from(index).ok()
-        }
-        _ => None,
-    }
-}
-
-fn table_get_slot(body: &FunctionBody, value: Value) -> Option<Value> {
-    let value = body.resolve_alias(value);
-    let ValueDef::Operator(Operator::TableGet { .. }, args, _) = &body.values[value] else {
-        return None;
-    };
-    let [slot] = &body.arg_pool[*args] else {
-        return None;
-    };
-    Some(*slot)
+    entry_parameter_index(body, value).is_some()
 }
 
 fn is_table_get_of_entry_parameter(body: &FunctionBody, value: Value) -> bool {
     table_get_slot(body, value).is_some_and(|index| is_entry_parameter(body, index))
 }
 
-fn helper_returns_import_call(
-    body: &FunctionBody,
+fn helper_returns_import_call<'a>(
+    flow: &ValueFlow<'a>,
     names: &SemanticCallNames,
     import_name: &str,
-) -> Option<Vec<Value>> {
+) -> Option<&'a [Value]> {
+    let body = flow.body;
     let returned = unique_return_value(body)?;
-    let (label, args) = call_label(body, returned, names)?;
+    let (label, args) = call_label(flow, returned, names)?;
     (label == import_name).then_some(args)
 }
 
-fn externref_length_import(body: &FunctionBody, names: &SemanticCallNames) -> Option<Func> {
+fn externref_length_import(flow: &ValueFlow<'_>, names: &SemanticCallNames) -> Option<Func> {
+    let body = flow.body;
     if body.n_params != 1 {
         return None;
     }
     let returned = unique_return_value(body)?;
-    let (function, args) = call_target(body, returned, 8)?;
+    let (function, args) = flow.call_origin(returned, 8, true)?;
     (names.label(function) == Some("wbg.length")
-        && matches!(args.as_slice(), [receiver] if is_table_get_of_entry_parameter(body, *receiver)))
+        && matches!(args, [receiver] if is_table_get_of_entry_parameter(body, *receiver)))
     .then_some(function)
 }
 
-fn memory_slot_import(body: &FunctionBody, names: &SemanticCallNames) -> Option<Func> {
+fn memory_slot_import(flow: &ValueFlow<'_>, names: &SemanticCallNames) -> Option<Func> {
+    let body = flow.body;
     if body.n_params != 0 {
         return None;
     }
-    let returned_slot = unique_transparent_origin(body, unique_return_value(body)?, 8);
+    let returned_slot = flow.transparent_origin(unique_return_value(body)?, 8);
     let imports = body
         .values
         .entries()
@@ -193,10 +148,10 @@ fn memory_slot_import(body: &FunctionBody, names: &SemanticCallNames) -> Option<
             let [slot, stored] = &body.arg_pool[*args] else {
                 return None;
             };
-            if unique_transparent_origin(body, *slot, 8) != returned_slot {
+            if flow.transparent_origin(*slot, 8) != returned_slot {
                 return None;
             }
-            let (function, _) = call_target(body, *stored, 8)?;
+            let (function, _) = flow.call_origin(*stored, 8, true)?;
             (names.label(function) == Some("wbindgen.memory")).then_some(function)
         })
         .collect::<BTreeSet<_>>();
@@ -205,28 +160,30 @@ fn memory_slot_import(body: &FunctionBody, names: &SemanticCallNames) -> Option<
         .flatten()
 }
 
-fn helper_is_memory_slot(body: &FunctionBody, names: &SemanticCallNames) -> bool {
-    memory_slot_import(body, names).is_some()
+fn helper_is_memory_slot(flow: &ValueFlow<'_>, names: &SemanticCallNames) -> bool {
+    memory_slot_import(flow, names).is_some()
 }
 
 pub(super) fn memory_slot_from_table_get(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     value: Value,
     names: &SemanticCallNames,
 ) -> Option<Value> {
+    let body = flow.body;
     let slot = table_get_slot(body, value)?;
-    let (label, call_args) = call_label(body, slot, names)?;
+    let (label, call_args) = call_label(flow, slot, names)?;
     (label == "wbindgen.memory_slot" && call_args.is_empty()).then_some(slot)
 }
 
-fn helper_is_buffer_slot(body: &FunctionBody, names: &SemanticCallNames) -> bool {
+fn helper_is_buffer_slot(flow: &ValueFlow<'_>, names: &SemanticCallNames) -> bool {
+    let body = flow.body;
     if body.n_params != 1 {
         return false;
     }
     let Some(returned_slot) = unique_return_value(body) else {
         return false;
     };
-    let returned_slot = unique_transparent_origin(body, returned_slot, 8);
+    let returned_slot = flow.transparent_origin(returned_slot, 8);
     body.values.entries().any(|(_, value)| {
         let ValueDef::Operator(Operator::TableSet { .. }, args, _) = value else {
             return false;
@@ -234,32 +191,33 @@ fn helper_is_buffer_slot(body: &FunctionBody, names: &SemanticCallNames) -> bool
         let [slot, stored] = &body.arg_pool[*args] else {
             return false;
         };
-        if unique_transparent_origin(body, *slot, 8) != returned_slot {
+        if flow.transparent_origin(*slot, 8) != returned_slot {
             return false;
         }
-        let Some((function, call_args)) = call_target(body, *stored, 8) else {
+        let Some((function, call_args)) = flow.call_origin(*stored, 8, true) else {
             return false;
         };
         names.validated_buffer_imports.contains(&function)
-            && matches!(call_args.as_slice(), [receiver]
+            && matches!(call_args, [receiver]
                 if is_table_get_of_entry_parameter(body, *receiver))
     })
 }
 
-fn helper_is_memory_get_u32(body: &FunctionBody, names: &SemanticCallNames) -> bool {
+fn helper_is_memory_get_u32(flow: &ValueFlow<'_>, names: &SemanticCallNames) -> bool {
+    let body = flow.body;
     if body.n_params != 1 {
         return false;
     }
     let Some(returned) = unique_return_value(body) else {
         return false;
     };
-    let Some((get_function, get_args)) = call_target(body, returned, 8) else {
+    let Some((get_function, get_args)) = flow.call_origin(returned, 8, true) else {
         return false;
     };
     if !names.validated_get_u32_imports.contains(&get_function) {
         return false;
     }
-    let [receiver, offset] = get_args.as_slice() else {
+    let [receiver, offset] = get_args else {
         return false;
     };
     if !is_entry_parameter(body, *offset) {
@@ -268,7 +226,7 @@ fn helper_is_memory_get_u32(body: &FunctionBody, names: &SemanticCallNames) -> b
     let Some(view_slot) = table_get_slot(body, *receiver) else {
         return false;
     };
-    let view_slot_origin = unique_transparent_origin(body, view_slot, 8);
+    let view_slot_origin = flow.transparent_origin(view_slot, 8);
 
     body.values.entries().any(|(_, value)| {
         let ValueDef::Operator(Operator::TableSet { .. }, args, _) = value else {
@@ -277,16 +235,16 @@ fn helper_is_memory_get_u32(body: &FunctionBody, names: &SemanticCallNames) -> b
         let [slot, stored] = &body.arg_pool[*args] else {
             return false;
         };
-        if unique_transparent_origin(body, *slot, 8) != view_slot_origin {
+        if flow.transparent_origin(*slot, 8) != view_slot_origin {
             return false;
         }
-        let Some((view_function, view_args)) = call_target(body, *stored, 8) else {
+        let Some((view_function, view_args)) = flow.call_origin(*stored, 8, true) else {
             return false;
         };
         if !names.validated_view_new_imports.contains(&view_function) {
             return false;
         }
-        let [buffer_ref, start, length] = view_args.as_slice() else {
+        let [buffer_ref, start, length] = view_args else {
             return false;
         };
         if i32_const(body, *start) != Some(0) {
@@ -295,23 +253,23 @@ fn helper_is_memory_get_u32(body: &FunctionBody, names: &SemanticCallNames) -> b
         let Some(buffer_slot) = table_get_slot(body, *buffer_ref) else {
             return false;
         };
-        let buffer_slot_origin = unique_transparent_origin(body, buffer_slot, 8);
-        let Some((buffer_label, buffer_args)) = call_label(body, buffer_slot, names) else {
+        let buffer_slot_origin = flow.transparent_origin(buffer_slot, 8);
+        let Some((buffer_label, buffer_args)) = call_label(flow, buffer_slot, names) else {
             return false;
         };
-        let [memory_slot] = buffer_args.as_slice() else {
+        let [memory_slot] = buffer_args else {
             return false;
         };
         if buffer_label != "wbindgen.buffer_slot" {
             return false;
         }
-        let Some((memory_label, memory_args)) = call_label(body, *memory_slot, names) else {
+        let Some((memory_label, memory_args)) = call_label(flow, *memory_slot, names) else {
             return false;
         };
         if memory_label != "wbindgen.memory_slot" || !memory_args.is_empty() {
             return false;
         }
-        let Some((length_function, length_args)) = call_target(body, *length, 8) else {
+        let Some((length_function, length_args)) = flow.call_origin(*length, 8, true) else {
             return false;
         };
         if !names
@@ -320,20 +278,19 @@ fn helper_is_memory_get_u32(body: &FunctionBody, names: &SemanticCallNames) -> b
         {
             return false;
         }
-        let [length_receiver] = length_args.as_slice() else {
+        let [length_receiver] = length_args else {
             return false;
         };
         table_get_slot(body, *length_receiver).is_some_and(|length_slot| {
-            unique_transparent_origin(body, length_slot, 8) == buffer_slot_origin
+            flow.transparent_origin(length_slot, 8) == buffer_slot_origin
         })
     })
 }
 
-fn helper_is_loose_get_u32(body: &FunctionBody, names: &SemanticCallNames) -> bool {
-    helper_returns_import_call(body, names, "wbg.getUint32").is_some_and(|args| {
-        args.into_iter()
-            .any(|value| is_entry_parameter(body, value))
-    })
+fn helper_is_loose_get_u32(flow: &ValueFlow<'_>, names: &SemanticCallNames) -> bool {
+    let body = flow.body;
+    helper_returns_import_call(flow, names, "wbg.getUint32")
+        .is_some_and(|args| args.iter().any(|value| is_entry_parameter(body, *value)))
 }
 
 fn is_straight_line_void_body(body: &FunctionBody) -> bool {
@@ -394,10 +351,11 @@ fn opaque_host_effect_target(
 }
 
 pub(super) fn memory_grow_base_slot(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     base: Value,
     names: &SemanticCallNames,
 ) -> Option<Value> {
+    let body = flow.body;
     let base = body.resolve_alias(base);
     let ValueDef::Operator(Operator::I32Shl, args, _) = &body.values[base] else {
         return None;
@@ -408,26 +366,26 @@ pub(super) fn memory_grow_base_slot(
     if i32_const(body, *shift) != Some(16) {
         return None;
     }
-    let (grow_function, grow_args) = call_target(body, *grow_result, 8)?;
+    let (grow_function, grow_args) = flow.call_origin(*grow_result, 8, true)?;
     if !names.validated_memory_grow_imports.contains(&grow_function) {
         return None;
     }
-    let [receiver, _delta] = grow_args.as_slice() else {
+    let [receiver, _delta] = grow_args else {
         return None;
     };
-    let memory_slot = memory_slot_from_table_get(body, *receiver, names)?;
-    Some(unique_transparent_origin(body, memory_slot, 8))
+    let memory_slot = memory_slot_from_table_get(flow, *receiver, names)?;
+    Some(flow.transparent_origin(memory_slot, 8))
 }
 
 fn classify_base_wasm_bindgen_helper(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     names: &SemanticCallNames,
 ) -> Option<&'static str> {
-    if externref_length_import(body, names).is_some() {
+    if externref_length_import(flow, names).is_some() {
         Some("wbindgen.externref_length")
-    } else if helper_is_memory_slot(body, names) {
+    } else if helper_is_memory_slot(flow, names) {
         Some("wbindgen.memory_slot")
-    } else if helper_is_buffer_slot(body, names) {
+    } else if helper_is_buffer_slot(flow, names) {
         Some("wbindgen.buffer_slot")
     } else {
         None
@@ -519,7 +477,11 @@ fn imported_semantic_call_names(module: &Module<'_>) -> SemanticCallNames {
     names
 }
 
-pub(super) fn build_semantic_call_names(module: &mut Module<'_>, root: Func) -> SemanticCallNames {
+pub(super) fn build_semantic_call_names(
+    flows: &ModuleFlows<'_, '_, '_>,
+    root: Func,
+) -> Result<SemanticCallNames, BudgetExceeded> {
+    let module = flows.module;
     let mut names = imported_semantic_call_names(module);
     let imported_functions = module
         .imports
@@ -542,7 +504,7 @@ pub(super) fn build_semantic_call_names(module: &mut Module<'_>, root: Func) -> 
     // wrappers such as memory -> buffer -> DataView without turning semantic
     // naming into an unbounded whole-module expansion.
     for callee in direct_callees {
-        if imported_functions.contains(&callee) || module.expand_func(callee).is_err() {
+        if imported_functions.contains(&callee) {
             continue;
         }
         let nested = module.funcs[callee]
@@ -554,9 +516,6 @@ pub(super) fn build_semantic_call_names(module: &mut Module<'_>, root: Func) -> 
                 .filter(|nested| !imported_functions.contains(nested)),
         );
     }
-    for callee in candidates.iter().copied() {
-        let _ = module.expand_func(callee);
-    }
 
     // Helper labels depend on one another (memory_slot -> buffer_slot), so use
     // a tiny bounded fixed point over only the candidate set above.
@@ -566,13 +525,13 @@ pub(super) fn build_semantic_call_names(module: &mut Module<'_>, root: Func) -> 
             if names.labels.contains_key(&callee) {
                 continue;
             }
-            let Some(body) = module.funcs[callee].body() else {
+            let Some(flow) = flows.get(callee)? else {
                 continue;
             };
-            let label = classify_base_wasm_bindgen_helper(body, &names)
+            let label = classify_base_wasm_bindgen_helper(&flow, &names)
                 .map(str::to_owned)
                 .or_else(|| {
-                    helper_is_heap_allocator(module, callee, body, &imported_functions)
+                    helper_is_heap_allocator(module, callee, flow.body, &imported_functions)
                         .then(|| "wasm.heap_alloc".to_owned())
                 });
             if let Some(label) = label {
@@ -586,13 +545,13 @@ pub(super) fn build_semantic_call_names(module: &mut Module<'_>, root: Func) -> 
     }
 
     for callee in candidates.iter().copied() {
-        let Some(body) = module.funcs[callee].body() else {
+        let Some(flow) = flows.get(callee)? else {
             continue;
         };
-        if let Some(imported) = memory_slot_import(body, &names) {
+        if let Some(imported) = memory_slot_import(&flow, &names) {
             names.memory_slot_imports.insert(callee, imported);
         }
-        if let Some(imported) = externref_length_import(body, &names) {
+        if let Some(imported) = externref_length_import(&flow, &names) {
             names.externref_length_imports.insert(callee, imported);
         }
     }
@@ -603,10 +562,10 @@ pub(super) fn build_semantic_call_names(module: &mut Module<'_>, root: Func) -> 
     // writes memory. Call-site analysis below separately proves the slot is the
     // wasm Memory slot that produced the base through Memory.grow.
     for callee in candidates.iter().copied() {
-        let Some(body) = module.funcs[callee].body() else {
+        let Some(flow) = flows.get(callee)? else {
             continue;
         };
-        if let Some(imported) = opaque_host_effect_target(body, &imported_functions) {
+        if let Some(imported) = opaque_host_effect_target(flow.body, &imported_functions) {
             names.opaque_host_effect_helpers.insert(callee, imported);
         }
     }
@@ -618,19 +577,19 @@ pub(super) fn build_semantic_call_names(module: &mut Module<'_>, root: Func) -> 
         if names.labels.contains_key(&callee) {
             continue;
         }
-        let Some(body) = module.funcs[callee].body() else {
+        let Some(flow) = flows.get(callee)? else {
             continue;
         };
-        if helper_is_memory_get_u32(body, &names) {
+        if helper_is_memory_get_u32(&flow, &names) {
             names
                 .labels
                 .insert(callee, "wbindgen.memory_get_u32".to_owned());
             names.validated_memory_get_u32_helpers.insert(callee);
-        } else if helper_is_loose_get_u32(body, &names) {
+        } else if helper_is_loose_get_u32(&flow, &names) {
             names
                 .labels
                 .insert(callee, "wbindgen.getUint32_bridge".to_owned());
         }
     }
-    names
+    Ok(names)
 }

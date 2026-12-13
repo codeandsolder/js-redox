@@ -1,9 +1,13 @@
+use crate::ast_utils::simple_parameter_symbols;
 use crate::global_builtin::GlobalAliases;
 use crate::{
     global_builtin::{collect_global_aliases, global_constructor, namespace_member_name},
     sha256_hex,
 };
-use jsvm_safe_core::{exact_usize as exact_static_usize, statically_resolved_symbol};
+use jsvm_safe_core::{
+    ast_utils::statically_resolved_expression_symbol, exact_usize as exact_static_usize,
+    statically_resolved_symbol,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, Expression, ForStatementInit, Function,
@@ -143,24 +147,6 @@ pub struct SinkRecoveryDiagnostic {
     pub sink_failure: Option<&'static str>,
 }
 
-fn unparenthesized<'a>(mut expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(parenthesized) = expression {
-        expression = &parenthesized.expression;
-    }
-    expression
-}
-
-const fn span_contains(outer: Span, inner: Span) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
-}
-
-fn symbol_of(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
-        return None;
-    };
-    statically_resolved_symbol(scoping, identifier.reference_id.get()?)
-}
-
 fn simple_target_symbol(
     scoping: &Scoping,
     target: &SimpleAssignmentTarget<'_>,
@@ -184,7 +170,7 @@ fn unresolved_global(
     expression: &Expression<'_>,
     expected: &str,
 ) -> bool {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
         return false;
     };
     if identifier.name.as_str() != expected {
@@ -197,13 +183,13 @@ fn unresolved_global(
 }
 
 fn exact_usize(expression: &Expression<'_>) -> Option<usize> {
-    let Expression::NumericLiteral(number) = unparenthesized(expression) else {
+    let Expression::NumericLiteral(number) = expression.without_parentheses() else {
         return None;
     };
     exact_static_usize(number.value)
 }
 fn static_member<'a>(expression: &'a Expression<'a>, property: &str) -> Option<&'a Expression<'a>> {
-    let Expression::StaticMemberExpression(member) = unparenthesized(expression) else {
+    let Expression::StaticMemberExpression(member) = expression.without_parentheses() else {
         return None;
     };
     (!member.optional && member.property.name.as_str() == property).then_some(&member.object)
@@ -214,28 +200,9 @@ fn source_length_of(
     expression: &Expression<'_>,
     source_symbol: SymbolId,
 ) -> bool {
-    static_member(expression, "length").and_then(|object| symbol_of(scoping, object))
+    static_member(expression, "length")
+        .and_then(|object| statically_resolved_expression_symbol(scoping, object))
         == Some(source_symbol)
-}
-
-fn parameter_symbols(function: &Function<'_>) -> Option<Vec<SymbolId>> {
-    if function.params.rest.is_some() {
-        return None;
-    }
-    function
-        .params
-        .items
-        .iter()
-        .map(|parameter| {
-            if parameter.initializer.is_some() {
-                return None;
-            }
-            let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
-                return None;
-            };
-            identifier.symbol_id.get()
-        })
-        .collect()
 }
 
 fn update_symbol(
@@ -244,7 +211,7 @@ fn update_symbol(
     operator: &str,
     require_postfix: bool,
 ) -> Option<SymbolId> {
-    let Expression::UpdateExpression(update) = unparenthesized(expression) else {
+    let Expression::UpdateExpression(update) = expression.without_parentheses() else {
         return None;
     };
     if update.operator.as_str() != operator || (require_postfix && update.prefix) {
@@ -259,7 +226,7 @@ fn update_has_symbols(
     required: &[SymbolId],
 ) -> bool {
     fn one(expression: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
-        let Expression::UpdateExpression(update) = unparenthesized(expression) else {
+        let Expression::UpdateExpression(update) = expression.without_parentheses() else {
             return None;
         };
         if update.operator.as_str() != "++" {
@@ -268,7 +235,7 @@ fn update_has_symbols(
         simple_target_symbol(scoping, &update.argument)
     }
 
-    let seen = match unparenthesized(expression) {
+    let seen = match expression.without_parentheses() {
         Expression::SequenceExpression(sequence) => sequence
             .expressions
             .iter()
@@ -307,21 +274,23 @@ fn copy_assignment(
     let AssignmentTarget::ComputedMemberExpression(target) = &assignment.left else {
         return false;
     };
-    if target.optional || symbol_of(scoping, &target.object) != Some(buffer_symbol) {
+    if target.optional
+        || statically_resolved_expression_symbol(scoping, &target.object) != Some(buffer_symbol)
+    {
         return false;
     }
 
     let index_matches = if offset_incremented {
-        symbol_of(scoping, &target.expression) == Some(offset_symbol)
+        statically_resolved_expression_symbol(scoping, &target.expression) == Some(offset_symbol)
     } else {
-        let Expression::BinaryExpression(index) = unparenthesized(&target.expression) else {
+        let Expression::BinaryExpression(index) = target.expression.without_parentheses() else {
             return false;
         };
         if index.operator.as_str() != "+" {
             return false;
         }
-        let left = symbol_of(scoping, &index.left);
-        let right = symbol_of(scoping, &index.right);
+        let left = statically_resolved_expression_symbol(scoping, &index.left);
+        let right = statically_resolved_expression_symbol(scoping, &index.right);
         (left == Some(offset_symbol) && right == Some(index_symbol))
             || (left == Some(index_symbol) && right == Some(offset_symbol))
     };
@@ -329,7 +298,7 @@ fn copy_assignment(
         return false;
     }
 
-    let Expression::CallExpression(call) = unparenthesized(&assignment.right) else {
+    let Expression::CallExpression(call) = assignment.right.without_parentheses() else {
         return false;
     };
     if call.optional || call.arguments.len() != 1 || call.arguments[0].is_spread() {
@@ -338,12 +307,12 @@ fn copy_assignment(
     let Some(object) = static_member(&call.callee, "charCodeAt") else {
         return false;
     };
-    if symbol_of(scoping, object) != Some(source_symbol) {
+    if statically_resolved_expression_symbol(scoping, object) != Some(source_symbol) {
         return false;
     }
     call.arguments[0]
         .as_expression()
-        .and_then(|argument| symbol_of(scoping, argument))
+        .and_then(|argument| statically_resolved_expression_symbol(scoping, argument))
         == Some(index_symbol)
 }
 
@@ -361,7 +330,7 @@ fn helper_buffer_symbol(statement: &Statement<'_>, scoping: &Scoping) -> Option<
     let AssignmentTarget::ComputedMemberExpression(target) = &assignment.left else {
         return None;
     };
-    symbol_of(scoping, &target.object)
+    statically_resolved_expression_symbol(scoping, &target.object)
 }
 
 fn classify_copy_helper(
@@ -372,7 +341,7 @@ fn classify_copy_helper(
     if function.r#async || function.generator {
         return None;
     }
-    let params = parameter_symbols(function)?;
+    let params = simple_parameter_symbols(function)?;
     if params.len() < 2 {
         return None;
     }
@@ -404,11 +373,12 @@ fn classify_copy_helper(
 
             let forward = exact_usize(init) == Some(0)
                 && for_statement.test.as_ref().is_some_and(|test| {
-                    let Expression::BinaryExpression(test) = unparenthesized(test) else {
+                    let Expression::BinaryExpression(test) = test.without_parentheses() else {
                         return false;
                     };
                     test.operator.as_str() == "<"
-                        && symbol_of(scoping, &test.left) == Some(index_symbol)
+                        && statically_resolved_expression_symbol(scoping, &test.left)
+                            == Some(index_symbol)
                         && source_length_of(scoping, &test.right, source_symbol)
                 });
 
@@ -524,7 +494,7 @@ impl<'a> Visit<'a> for DirectCalleeReferenceCollector {
         if !self.poller.poll(1) {
             return;
         }
-        if let Expression::Identifier(identifier) = unparenthesized(&call.callee)
+        if let Expression::Identifier(identifier) = call.callee.without_parentheses()
             && let Some(reference_id) = identifier.reference_id.get()
         {
             self.references.insert(reference_id);
@@ -861,7 +831,7 @@ impl Evaluator<'_, '_, '_> {
         // the shared WorkBudget and re-surfaced by eval_checked/helper_call_checked
         // at every external evaluator boundary.
         self.budget.consume(1).ok()?;
-        match unparenthesized(expression) {
+        match expression.without_parentheses() {
             Expression::NumericLiteral(_) => exact_usize(expression).map(StaticValue::Number),
             Expression::StringLiteral(literal) => literal
                 .value
@@ -878,7 +848,10 @@ impl Evaluator<'_, '_, '_> {
                 }
                 state
                     .values
-                    .get(&symbol_of(self.scoping, expression)?)
+                    .get(&statically_resolved_expression_symbol(
+                        self.scoping,
+                        expression,
+                    )?)
                     .cloned()
             }
             Expression::CallExpression(call)
@@ -924,7 +897,7 @@ impl Evaluator<'_, '_, '_> {
                     return None;
                 };
                 let argument = argument.as_expression()?;
-                if let Expression::ArrayExpression(array) = unparenthesized(argument) {
+                if let Expression::ArrayExpression(array) = argument.without_parentheses() {
                     return state
                         .allocate_initialized(exact_byte_array(array)?, new_expression.span);
                 }
@@ -960,7 +933,7 @@ impl Evaluator<'_, '_, '_> {
         if call.optional || call.arguments.iter().any(Argument::is_spread) {
             return false;
         }
-        let Some(symbol) = symbol_of(self.scoping, &call.callee) else {
+        let Some(symbol) = statically_resolved_expression_symbol(self.scoping, &call.callee) else {
             return false;
         };
         let Some(helper) = self.helpers.get(&symbol) else {
@@ -1094,7 +1067,7 @@ fn normal_expression(
     evaluator: &Evaluator<'_, '_, '_>,
     state: &mut EvalState,
 ) -> Result<(), BudgetExceeded> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::SequenceExpression(sequence) => {
             for item in &sequence.expressions {
                 normal_expression(item, evaluator, state)?;
@@ -1124,7 +1097,8 @@ fn normal_expression(
             if evaluator.eval_checked(expression, state)?.is_some() {
                 return Ok(());
             }
-            let local_callee = symbol_of(evaluator.scoping, &call.callee).is_some();
+            let local_callee =
+                statically_resolved_expression_symbol(evaluator.scoping, &call.callee).is_some();
             let direct_eval = jsvm_safe_core::is_potential_direct_eval(call);
             if local_callee || direct_eval {
                 state.invalidate_all_buffers("unknown_local_call_or_direct_eval");
@@ -1199,7 +1173,7 @@ fn normal_statement(
 }
 
 fn sink_argument<'a>(expression: &'a Expression<'a>, sink: Sink) -> Option<&'a Expression<'a>> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::CallExpression(call) if call.span == sink.span => {
             call.arguments.first()?.as_expression()
         }
@@ -1268,7 +1242,7 @@ fn call_to_sink(
     evaluator: &Evaluator<'_, '_, '_>,
     state: &mut EvalState,
 ) -> Result<Option<RecoveredByteArtifact>, BudgetExceeded> {
-    if span_contains(call.callee.span(), sink.span) {
+    if Span::contains_inclusive(call.callee.span(), sink.span) {
         return expression_to_sink(&call.callee, sink, evaluator, state);
     }
     normal_expression(&call.callee, evaluator, state)?;
@@ -1277,7 +1251,7 @@ fn call_to_sink(
             state.invalidate_all_buffers("unsupported_binding_pattern");
             continue;
         };
-        if span_contains(argument.span(), sink.span) {
+        if Span::contains_inclusive(argument.span(), sink.span) {
             return expression_to_sink(argument, sink, evaluator, state);
         }
         normal_expression(argument, evaluator, state)?;
@@ -1307,12 +1281,12 @@ fn object_to_sink(
     for item in &object.properties {
         match item {
             ObjectPropertyKind::ObjectProperty(property)
-                if span_contains(property.value.span(), sink.span) =>
+                if Span::contains_inclusive(property.value.span(), sink.span) =>
             {
                 return expression_to_sink(&property.value, sink, evaluator, state);
             }
             ObjectPropertyKind::MethodProperty(method)
-                if span_contains(method.value.span, sink.span) =>
+                if Span::contains_inclusive(method.value.span, sink.span) =>
             {
                 return function_to_sink(&method.value, sink, evaluator, state);
             }
@@ -1332,10 +1306,10 @@ fn expression_to_sink(
         return artifact_at_sink(expression, sink, evaluator, state);
     }
 
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::SequenceExpression(sequence) => {
             for item in &sequence.expressions {
-                if span_contains(item.span(), sink.span) {
+                if Span::contains_inclusive(item.span(), sink.span) {
                     return expression_to_sink(item, sink, evaluator, state);
                 }
                 normal_expression(item, evaluator, state)?;
@@ -1343,7 +1317,7 @@ fn expression_to_sink(
             Ok(None)
         }
         Expression::AssignmentExpression(assignment) => {
-            if span_contains(assignment.right.span(), sink.span) {
+            if Span::contains_inclusive(assignment.right.span(), sink.span) {
                 expression_to_sink(&assignment.right, sink, evaluator, state)
             } else {
                 Ok(None)
@@ -1354,9 +1328,9 @@ fn expression_to_sink(
             expression_to_sink(&member.object, sink, evaluator, state)
         }
         Expression::ComputedMemberExpression(member) => {
-            if span_contains(member.object.span(), sink.span) {
+            if Span::contains_inclusive(member.object.span(), sink.span) {
                 expression_to_sink(&member.object, sink, evaluator, state)
-            } else if span_contains(member.expression.span(), sink.span) {
+            } else if Span::contains_inclusive(member.expression.span(), sink.span) {
                 normal_expression(&member.object, evaluator, state)?;
                 expression_to_sink(&member.expression, sink, evaluator, state)
             } else {
@@ -1365,18 +1339,18 @@ fn expression_to_sink(
         }
         Expression::ConditionalExpression(conditional) => {
             normal_expression(&conditional.test, evaluator, state)?;
-            if span_contains(conditional.consequent.span(), sink.span) {
+            if Span::contains_inclusive(conditional.consequent.span(), sink.span) {
                 expression_to_sink(&conditional.consequent, sink, evaluator, state)
-            } else if span_contains(conditional.alternate.span(), sink.span) {
+            } else if Span::contains_inclusive(conditional.alternate.span(), sink.span) {
                 expression_to_sink(&conditional.alternate, sink, evaluator, state)
             } else {
                 Ok(None)
             }
         }
         Expression::LogicalExpression(logical) => {
-            if span_contains(logical.left.span(), sink.span) {
+            if Span::contains_inclusive(logical.left.span(), sink.span) {
                 expression_to_sink(&logical.left, sink, evaluator, state)
-            } else if span_contains(logical.right.span(), sink.span) {
+            } else if Span::contains_inclusive(logical.right.span(), sink.span) {
                 normal_expression(&logical.left, evaluator, state)?;
                 expression_to_sink(&logical.right, sink, evaluator, state)
             } else {
@@ -1392,7 +1366,7 @@ fn expression_to_sink(
                 .iter()
                 .filter_map(|element| element.as_expression())
             {
-                if span_contains(element.span(), sink.span) {
+                if Span::contains_inclusive(element.span(), sink.span) {
                     return expression_to_sink(element, sink, evaluator, state);
                 }
             }
@@ -1423,12 +1397,12 @@ fn statement_to_sink(
         Statement::BlockStatement(block) => statements_to_sink(&block.body, sink, evaluator, state),
         Statement::IfStatement(branch) => {
             normal_expression(&branch.test, evaluator, state)?;
-            if span_contains(branch.consequent.span(), sink.span) {
+            if Span::contains_inclusive(branch.consequent.span(), sink.span) {
                 statement_to_sink(&branch.consequent, sink, evaluator, state)
             } else if branch
                 .alternate
                 .as_ref()
-                .is_some_and(|alternate| span_contains(alternate.span(), sink.span))
+                .is_some_and(|alternate| Span::contains_inclusive(alternate.span(), sink.span))
             {
                 let Some(alternate) = branch.alternate.as_ref() else {
                     return Ok(None);
@@ -1446,7 +1420,7 @@ fn statement_to_sink(
                 let Some(initializer) = &declarator.init else {
                     continue;
                 };
-                if span_contains(initializer.span(), sink.span) {
+                if Span::contains_inclusive(initializer.span(), sink.span) {
                     return expression_to_sink(initializer, sink, evaluator, state);
                 }
                 let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
@@ -1481,7 +1455,7 @@ fn statement_to_sink(
             let Some(argument) = statement
                 .argument
                 .as_ref()
-                .filter(|argument| span_contains(argument.span(), sink.span))
+                .filter(|argument| Span::contains_inclusive(argument.span(), sink.span))
             else {
                 return Ok(None);
             };
@@ -1498,7 +1472,7 @@ fn statements_to_sink(
     state: &mut EvalState,
 ) -> Result<Option<RecoveredByteArtifact>, BudgetExceeded> {
     for statement in statements {
-        if span_contains(statement.span(), sink.span) {
+        if Span::contains_inclusive(statement.span(), sink.span) {
             return statement_to_sink(statement, sink, evaluator, state);
         }
         if statement.span().end <= sink.span.start {

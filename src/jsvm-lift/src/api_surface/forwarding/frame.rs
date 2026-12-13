@@ -2,8 +2,8 @@
 use super::super::{
     ApiBindingWitness, BTreeSet, Expression, GetSpan, ObjectPropertyKind,
     ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, Visit, WorkBudget,
-    callables::ForwardedValue, expression_symbol, global_path, literal_data_key, static_string,
-    unparenthesized, xhr_binding_is_not_reassigned,
+    callables::ForwardedValue, global_path, literal_data_key, parenthesized_expression_symbol,
+    static_string, symbol_has_no_reference_writes,
 };
 use super::FrameContext;
 use super::values::{ArgumentList, ValueBuilder, ValueFrame, known_array};
@@ -41,7 +41,7 @@ impl Parameters {
                 .get_binding_identifier()?
                 .symbol_id
                 .get()?;
-            if !xhr_binding_is_not_reassigned(scoping, symbol) {
+            if !symbol_has_no_reference_writes(scoping, symbol) {
                 return None;
             }
             // A rest array can be mutated via a member/escape even if its
@@ -166,7 +166,7 @@ impl<'a> Wrapper<'a> {
     }
 
     pub(super) fn expression(expr: &'a Expression<'a>, scoping: &Scoping) -> Option<Self> {
-        match unparenthesized(expr) {
+        match expr.without_parentheses() {
             Expression::FunctionExpression(fun) => Self::function(fun, scoping),
             Expression::ArrowFunctionExpression(fun) => {
                 let (locals, body, returns_value) = match &fun.body {
@@ -190,9 +190,9 @@ impl<'a> Wrapper<'a> {
     pub(super) fn invocation(
         &self,
     ) -> Option<(&'a Expression<'a>, &'a [Argument<'a>], Span, bool)> {
-        let expr = unparenthesized(self.body);
+        let expr = self.body.without_parentheses();
         let expr = if let Expression::AwaitExpression(awaited) = expr {
-            unparenthesized(&awaited.argument)
+            awaited.argument.without_parentheses()
         } else {
             expr
         };
@@ -402,10 +402,10 @@ fn pure_initializer<'a>(
     collector: &FrameContext<'_, '_>,
 ) -> Result<bool> {
     builder.budget.consume(1)?;
-    let expr = unparenthesized(expression);
+    let expr = expression.without_parentheses();
     let scoping = collector.scoping;
     let constants = collector.constants;
-    if let Some(symbol) = expression_symbol(scoping, expr) {
+    if let Some(symbol) = parenthesized_expression_symbol(scoping, expr) {
         if all_locals.contains(&symbol) {
             return Ok(builder
                 .frame

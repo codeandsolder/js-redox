@@ -1,21 +1,16 @@
 use anyhow::{Context, Result};
-use jsvm_lift::cfg_order::prove_event_before_barriers;
+use jsvm_lift::cfg_order::CfgOrder;
 use jsvm_lift::{
-    cfg_order::prove_events_before_event,
-    forwarding_semantics::{
-        structurally_proven_lazy_registry_read_calls,
-        structurally_proven_registry_forwarding_calls, structurally_proven_registry_read_calls,
-    },
+    forwarding_semantics::RegistryAnalysis,
     lexical_mutation::audit_lexical_binding_mutation,
     receiver_identity::{
         PrototypeMethodCallCandidate, ProvenOriginFlow, ProvenPrototypeMethodCallTarget,
-        propagate_matched_prototype_method_call_origins,
-        propagate_proven_prototype_method_call_origins, proven_exact_own_data_field_at_direct_call,
+        ReceiverAnalysis, propagate_matched_prototype_method_call_origins,
+        propagate_proven_prototype_method_call_origins,
         proven_origin_direct_call_event_unreachable,
         proven_original_prototype_phase_return_at_event,
         proven_own_data_field_at_runtime_method_call, proven_prototype_method_phase_at_event,
         proven_prototype_method_receiver_preservation_summary,
-        proven_prototype_string_at_allocation, proven_prototype_string_at_direct_calls,
         proven_receiver_preserving_prototype_method_call,
         structurally_matched_prototype_method_calls, structurally_proven_origin_flow,
         structurally_proven_own_data_field_initializations,
@@ -317,40 +312,20 @@ impl Inventory<'_, '_> {
             runtime.direct_calls.len(),
             runtime.member_reads.len()
         );
-        let structural_installs = structurally_proven_registry_forwarding_calls(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
-        let structural_reads = structurally_proven_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
+        let registry = RegistryAnalysis::new(self.program, self.semantic.scoping(), self.budget);
+        let structural_installs = registry.forwarding_calls()?;
+        let structural_reads = registry.read_calls()?;
         let accessor_result_calls =
             jsvm_lift::registry_call_value::analyze(self.semantic, &structural_reads, self.budget)?;
-        let lazy_reads = structurally_proven_lazy_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
+        let lazy_reads = registry.lazy_read_calls()?;
         let lazy_result_calls = jsvm_lift::registry_call_value::join_lazy_accessor_results(
             &accessor_result_calls,
             &lazy_reads,
             self.budget,
         )?;
-        let origin_installs = proven_origin_registry_handler_installs(
-            self.program,
-            self.semantic.scoping(),
-            &runtime,
-            self.budget,
-        )?;
-        let origin_reads = proven_origin_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
-            &runtime,
-            self.budget,
-        )?;
+        let origin_installs =
+            proven_origin_registry_handler_installs(&registry, &runtime, self.budget)?;
+        let origin_reads = proven_origin_registry_read_calls(&registry, &runtime, self.budget)?;
         let exact_origin_lazy_results =
             jsvm_lift::registry_call_value::join_exact_origin_lazy_accessor_results(
                 &lazy_result_calls,
@@ -502,8 +477,9 @@ impl Inventory<'_, '_> {
 
     fn exact_field_report(&self, call_start: u32, field_property: Option<&str>) -> Result<()> {
         let property = field_property.context("--exact-field-call-start requires --field=NAME")?;
-        let flow =
-            structurally_proven_origin_flow(self.program, self.semantic.scoping(), self.budget)?;
+        let analysis =
+            ReceiverAnalysis::new(self.source, self.program, self.semantic, self.budget)?;
+        let flow = analysis.origin_flow()?;
         let mut targets = flow
             .direct_calls
             .iter()
@@ -512,14 +488,7 @@ impl Inventory<'_, '_> {
             .next()
             .context("no exact-origin direct call at requested start")?;
         anyhow::ensure!(targets.next().is_none(), "ambiguous direct call start");
-        let proofs = proven_exact_own_data_field_at_direct_call(
-            self.source,
-            self.program,
-            self.semantic,
-            property,
-            target,
-            self.budget,
-        )?
+        let proofs = analysis.exact_own_data_field_at_direct_call(property, target)?
         .into_iter()
         .map(|proof| {
             json!({
@@ -562,25 +531,19 @@ impl Inventory<'_, '_> {
         &self,
         target_origin: (u32, u32, u32, u32),
     ) -> Result<(Vec<Value>, Vec<Value>)> {
-        let prototype_string_assignments = structurally_proven_prototype_string_assignments(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
+        let analysis =
+            ReceiverAnalysis::new(self.source, self.program, self.semantic, self.budget)?;
+        let prototype_string_assignments = analysis.prototype_strings()?;
         let mut prototype_strings_at_allocation = Vec::new();
         let mut prototype_string_direct_calls = Vec::new();
         for assignment in prototype_string_assignments.iter().filter(|assignment| {
             assignment.constructor_start == target_origin.2
                 && assignment.constructor_end == target_origin.3
         }) {
-            let Some(string) = proven_prototype_string_at_allocation(
-                self.program,
-                self.semantic,
-                target_origin.2,
-                target_origin.3,
+            let Some(string) = analysis.prototype_string_at_allocation(
+                Span::new(target_origin.2, target_origin.3),
                 Span::new(target_origin.0, target_origin.1),
                 &assignment.property,
-                self.budget,
             )?
             else {
                 continue;
@@ -590,13 +553,7 @@ impl Inventory<'_, '_> {
                 "value": string.assignment.value,
                 "assignment": [string.assignment.assignment_start, string.assignment.assignment_end],
             }));
-            for proof in proven_prototype_string_at_direct_calls(
-                self.source,
-                self.program,
-                self.semantic,
-                &string,
-                self.budget,
-            )? {
+            for proof in analysis.prototype_string_at_direct_calls(&string)? {
                 prototype_string_direct_calls.push(json!({
                     "property": proof.string.assignment.property,
                     "value": proof.string.assignment.value,
@@ -619,8 +576,7 @@ impl Inventory<'_, '_> {
         target_origin: (u32, u32, u32, u32),
     ) -> Result<Vec<jsvm_lift::registry_identity::ProvenOriginRegistryHandlerInstall>> {
         Ok(proven_origin_registry_handler_installs(
-            self.program,
-            self.semantic.scoping(),
+            &RegistryAnalysis::new(self.program, self.semantic.scoping(), self.budget),
             flow,
             self.budget,
         )?
@@ -699,8 +655,7 @@ impl Inventory<'_, '_> {
         let (prototype_strings_at_allocation, prototype_string_direct_calls) =
             self.prototype_strings(target_origin)?;
         let reads = proven_origin_registry_read_calls(
-            self.program,
-            self.semantic.scoping(),
+            &RegistryAnalysis::new(self.program, self.semantic.scoping(), self.budget),
             &seeded,
             self.budget,
         )?
@@ -1009,7 +964,8 @@ impl Inventory<'_, '_> {
         &self,
         flow: &ProvenOriginFlow,
         own_data_fields: &[jsvm_lift::receiver_identity::ProvenOwnDataFieldInitialization],
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>> {
+        let order = CfgOrder::new(self.semantic, self.budget);
         let mut own_data_field_entry_dominance = Vec::new();
         for field in own_data_fields {
             for call in flow
@@ -1022,15 +978,14 @@ impl Inventory<'_, '_> {
                     "initialization": [field.write_start, field.write_end],
                     "entry_call": [call.call_start, call.call_end],
                     "caller_function": [call.caller.function_start, call.caller.function_end],
-                    "dominates": prove_events_before_event(
-                        self.semantic,
+                    "dominates": order.events_before_event(
                         &[Span::new(field.write_start, field.write_end)],
                         Span::new(call.call_start, call.call_end),
-                    ),
+                    )?,
                 }));
             }
         }
-        own_data_field_entry_dominance
+        Ok(own_data_field_entry_dominance)
     }
 
     fn flow_rows(&self, flow: &ProvenOriginFlow) -> FlowRows {
@@ -1287,7 +1242,8 @@ impl Inventory<'_, '_> {
         &self,
         flow: &ProvenOriginFlow,
         matched: &[PrototypeMethodCallCandidate],
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>> {
+        let order = CfgOrder::new(self.semantic, self.budget);
         matched
             .iter()
             .map(|candidate| {
@@ -1333,11 +1289,10 @@ impl Inventory<'_, '_> {
                     .collect::<Vec<_>>();
                 barriers.sort_by_key(|span| (span.start, span.end));
                 barriers.dedup();
-                let local_prefix_clean = prove_event_before_barriers(
-                    self.semantic,
+                let local_prefix_clean = order.event_before_barriers(
                     Span::new(candidate.call.call_start, candidate.call.call_end),
                     &barriers,
-                );
+                )?;
                 let local_barriers = barriers
                     .iter()
                     .map(|span| {
@@ -1348,7 +1303,7 @@ impl Inventory<'_, '_> {
                         })
                     })
                     .collect::<Vec<_>>();
-                json!({
+                Ok(json!({
                     "call_start": candidate.call.call_start,
                     "call_end": candidate.call.call_end,
                     "call": snippet(self.source, candidate.call.call_start, candidate.call.call_end),
@@ -1364,9 +1319,9 @@ impl Inventory<'_, '_> {
                     "dynamic_receiver_access": candidate.receiver_effects.dynamic_receiver_access,
                     "local_prefix_clean": local_prefix_clean,
                     "local_barriers": local_barriers,
-                })
+                }))
             })
-            .collect::<Vec<_>>()
+            .collect()
     }
 
     fn runtime_rows(proofs: &[ProvenPrototypeMethodCallTarget]) -> Vec<Value> {
@@ -1436,7 +1391,8 @@ impl Inventory<'_, '_> {
         };
         let runtime_method_calls = Self::runtime_rows(&runtime_method_calls);
         let matched_method_origin_flows = self.matched_flows(&matched, summary)?;
-        let own_data_field_entry_dominance = self.field_dominance(&flow, &evidence.own_data_fields);
+        let own_data_field_entry_dominance =
+            self.field_dominance(&flow, &evidence.own_data_fields)?;
         let FlowRows {
             direct_calls,
             member_reads,
@@ -1453,7 +1409,7 @@ impl Inventory<'_, '_> {
         } = Self::prototype_rows(&evidence);
         let (direct_call_exposure_checks, direct_call_nested_call_checks) =
             self.direct_call_checks(&flow);
-        let candidates = self.candidate_rows(&flow, &matched);
+        let candidates = self.candidate_rows(&flow, &matched)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({

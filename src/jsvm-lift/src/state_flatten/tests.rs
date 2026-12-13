@@ -1594,7 +1594,7 @@ fn proves_selector_specialization_by_parameter_index() -> TestResult {
     Ok(())
 }
 
-fn protected_call_proof(source: &str, provided: usize) -> Result<bool, TestFailure> {
+fn protected_call_proof(source: &str, provided: Option<usize>) -> Result<bool, TestFailure> {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     let semantic = oxc_semantic::SemanticBuilder::new().build(&parsed.program);
@@ -1636,7 +1636,8 @@ fn protected_ladder_proves_omitted_plain_parameter_exception_terminal() -> TestR
                 }
             };
         "#;
-    assert!(protected_call_proof(source, 4)?);
+    assert!(protected_call_proof(source, Some(4))?);
+    assert!(!protected_call_proof(source, None)?);
 
     Ok(())
 }
@@ -1661,7 +1662,7 @@ fn protected_ladder_fails_closed_for_supplied_unknown_parameter() -> TestResult 
                 }
             };
         ";
-    assert!(!protected_call_proof(source, 7)?);
+    assert!(!protected_call_proof(source, Some(7))?);
 
     Ok(())
 }
@@ -1680,7 +1681,7 @@ fn protected_ladder_rejects_nested_state_capture() -> TestResult {
                 } catch (m) { throw m; }
             };
         ";
-    assert!(!protected_call_proof(source, 4)?);
+    assert!(!protected_call_proof(source, Some(4))?);
 
     Ok(())
 }
@@ -1704,7 +1705,7 @@ fn protected_ladder_rejects_recoverable_exception_path_to_event() -> TestResult 
                 }
             };
         ";
-    assert!(!protected_call_proof(source, 4)?);
+    assert!(!protected_call_proof(source, Some(4))?);
 
     Ok(())
 }
@@ -1800,5 +1801,161 @@ fn state_flatten_propagates_work_budget_exhaustion() -> TestResult {
                 && error.scope() == "state-flatten-fuel"
     ));
 
+    Ok(())
+}
+
+#[test]
+fn initializer_recognition_tracks_the_tested_binding_and_last_write() {
+    for (initializer, expected) in [
+        ("noise = 7, state = 0, noise = 9", Some(0)),
+        ("let noise = 7, state = 0, tail = 9", Some(0)),
+        ("outer = ((state = 0, noise = 9, 0))", Some(0)),
+        ("state = 1, state = 0", Some(0)),
+        ("state = 0, state = runtime", None),
+        ("state = '0'", None),
+        ("state = null", None),
+        ("var state = 0, state", Some(0)),
+        ("state = 0, state++", None),
+        ("state = 0, state += runtime", None),
+        ("state = 0, flag && (state = 1)", None),
+        ("state = 0, ({state} = other)", None),
+        ("state = 0, [state] = other", None),
+        ("state = 0, state = runtime, state = 0", Some(0)),
+    ] {
+        let source = format!(
+            "function flattened(runtime, flag, other) {{
+                var state, noise, outer;
+                for ({initializer}; ((99 !== state));) {{
+                    if (state === 0) state = 1;
+                    else if (state === 1) state = 2;
+                    else if (state === 2) state = 3;
+                    else if (state === 3) state = 99;
+                }}
+            }}"
+        );
+        let detected = detect(&source);
+        assert_eq!(
+            detected
+                .if_ladder_machines
+                .first()
+                .map(|machine| machine.init_state),
+            expected,
+            "{initializer}"
+        );
+        if let Some(machine) = detected.if_ladder_machines.first() {
+            assert_eq!(machine.state_var, "state");
+        }
+    }
+}
+
+#[test]
+fn while_initializer_does_not_prove_a_value_after_unknown_write() -> TestResult {
+    let source = r"
+        function flattened(runtime) {
+            let state;
+            state = 0, state = runtime;
+            while (state !== 99) {
+                if (state === 0) { target(); state = 99; }
+                else if (state === 1) state = 99;
+                else if (state === 2) state = 99;
+                else if (state === 3) state = 99;
+            }
+        }
+    ";
+    assert!(!prove_while_order(source, "target()", &[])?);
+    Ok(())
+}
+
+#[test]
+fn shared_scalar_invocation_uses_effective_formals_and_direct_eval_semantics() -> TestResult {
+    let cases = [
+        (
+            "function f(x) { { let x = 0; if (x === 0) target(); } }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { { let x = 0; consume(x); } if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(undefined) { if (undefined === 1) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { function change() { eval('x = 0'); } change(); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { (() => { arguments[0] = 0; })(); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { function other() { return arguments[0]; } if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { var x = 0; if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x, x) { if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x, x) { if (x === 0) target(); }",
+            BTreeMap::from([(0, 0), (1, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { (eval)('x = 0'); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { (0, eval)('x = 0'); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { switch (x) { case 0: target(); break; case 1: break; } }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+    ];
+    for (source, bindings, expected) in cases {
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        assert!(parsed.is_clean(), "{source}");
+        let semantic = oxc_semantic::SemanticBuilder::new().build(&parsed.program);
+        let function = last_direct_function_span(&parsed.program).test_value("exact function")?;
+        let event = source_span(source, "target()", "excluded event")?;
+        assert_eq!(
+            super::prove_function_event_unreachable_with_integer_parameters(
+                source,
+                &parsed.program,
+                semantic.semantic.scoping(),
+                IntegerParameterEvent {
+                    function: Span::new(function.start, function.end),
+                    event,
+                    parameter_bindings: &bindings,
+                },
+            ),
+            expected,
+            "{source}"
+        );
+    }
     Ok(())
 }

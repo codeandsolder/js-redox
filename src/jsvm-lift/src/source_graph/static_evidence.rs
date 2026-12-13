@@ -5,7 +5,7 @@
 //! derivative takes precedence over its original captured source.
 
 use super::{
-    GraphBuilder, InlineSourceIndex, array_field, bool_field, field, required_u64,
+    GraphBuilder, InlineSourceIndex, array_field, bool_field_or_false, field, required_u64,
     runtime_evidence::captured_runtime_source, string_field, u64_field,
 };
 use anyhow::{Result, bail};
@@ -41,19 +41,19 @@ pub(super) fn seed_safe_deobfuscation_sources(
                 "input_path":field(unit,"input_path"),
                 "source_path":field(unit,"output_path"),
                 "readable_source_path":field(unit,"readable_output_path"),
-                "readable_formatted":bool_field(unit,"readable_formatted"),
+                "readable_formatted":bool_field_or_false(unit,"readable_formatted"),
                 "input_sha256":field(unit,"input_sha256"),
                 "output_sha256":field(unit,"output_sha256"),
-                "changed":bool_field(unit,"changed"),
+                "changed":bool_field_or_false(unit,"changed"),
                 "iterations":field(unit,"iterations"),
                 "transforms":unit.get("transforms").cloned().unwrap_or_else(|| json!({})),
                 "arithmetic_state_proofs":unit.get("arithmetic_state_proofs").cloned().unwrap_or_else(|| json!([])),
                 "string_recovery_report_path":field(unit,"string_recovery_report_path"),
-                "string_recovery_changed":bool_field(unit,"string_recovery_changed"),
+                "string_recovery_changed":bool_field_or_false(unit,"string_recovery_changed"),
                 "string_recovery_replacements":unit.get("string_recovery_replacements").cloned().unwrap_or_else(|| json!(0)),
                 "pre_deob_sha256":field(unit,"pre_deob_sha256"),
                 "safe_static_only":true,
-                "presentation_formatted":bool_field(unit,"presentation_formatted"),
+                "presentation_formatted":bool_field_or_false(unit,"presentation_formatted"),
                 "runtime_semantics_preserved_by_design":unit.get("runtime_semantics_preserved_by_design").and_then(Value::as_bool).unwrap_or(true),
             }),
         )?;
@@ -81,7 +81,7 @@ pub(super) fn seed_safe_deobfuscation_sources(
                 &node_id,
                 "safe_deobfuscation",
                 json!({
-                    "changed":bool_field(unit,"changed"),
+                    "changed":bool_field_or_false(unit,"changed"),
                     "transforms":unit.get("transforms").cloned().unwrap_or_else(|| json!({})),
                     "string_recovery_replacements":unit.get("string_recovery_replacements").cloned().unwrap_or_else(|| json!(0)),
                 }),
@@ -199,7 +199,7 @@ fn link_api_targets(
     node_id: &str,
     budget: &WorkBudget,
 ) -> Result<()> {
-    if bool_field(row, "absolute_network_url")
+    if bool_field_or_false(row, "absolute_network_url")
         && !string_field(row, "kind").is_some_and(|kind| kind.ends_with("_candidate"))
         && string_field(row, "binding_status") != Some("candidate")
         && !matches!(
@@ -217,7 +217,7 @@ fn link_api_targets(
                         "sink_kind":field(row,"kind"),
                         "method":field(row,"method"),
                         "method_status":field(row,"method_status"),
-                        "standard_browser_api_semantics_required":bool_field(row,"standard_browser_api_semantics_required"),
+                        "standard_browser_api_semantics_required":bool_field_or_false(row,"standard_browser_api_semantics_required"),
                     }),
                 )?;
         }
@@ -295,7 +295,7 @@ pub(super) fn seed_browser_api_callsites(
                 "method_status":field(row,"method_status"),
                 "url":field(row,"url"),
                 "url_expression":field(row,"url_expression"),
-                "standard_browser_api_semantics_required":bool_field(row,"standard_browser_api_semantics_required"),
+                "standard_browser_api_semantics_required":bool_field_or_false(row,"standard_browser_api_semantics_required"),
             }),
         )?;
         if let Some(parent) = api_source_parent(row, deob_nodes, inline_nodes) {

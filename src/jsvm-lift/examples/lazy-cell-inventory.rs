@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use jsvm_lift::{
-    forwarding_semantics::{
-        ProvenLazyRegistryReadCall, structurally_proven_lazy_registry_read_calls,
-    },
+    cfg_order::CfgOrder,
+    forwarding_semantics::{ProvenLazyRegistryReadCall, RegistryAnalysis},
     lazy_cell::{
         FastLazyCellFactoryShape, ProvenSlowLazyCellCapturedHandlerInstall,
         ProvenSlowLazyCellCapturedValueInstall, ProvenSlowLazyCellExactRegistryAssignment,
@@ -394,20 +393,21 @@ impl SlowCallAnalyzer<'_, '_> {
     fn captures(
         &self,
         exact_assignments: &[ProvenSlowLazyCellExactRegistryAssignment],
-    ) -> (
+    ) -> Result<(
         Vec<ProvenSlowLazyCellCapturedValueInstall>,
         Vec<ProvenSlowLazyCellCapturedHandlerInstall>,
-    ) {
+    )> {
+        let order = CfgOrder::new(self.semantic, self.budget);
         let mut captured_values = Vec::new();
         for exact_assignment in exact_assignments {
             for install in self.origin_value_installs {
                 if let Some(proof) = proven_slow_lazy_cell_captured_value_install(
                     self.source,
                     self.program,
-                    self.semantic,
+                    &order,
                     exact_assignment,
                     install,
-                ) {
+                )? {
                     captured_values.push(proof);
                 }
             }
@@ -420,7 +420,7 @@ impl SlowCallAnalyzer<'_, '_> {
                 })
             })
             .collect::<Vec<_>>();
-        (captured_values, captured_handlers)
+        Ok((captured_values, captured_handlers))
     }
     fn resolvers(
         &self,
@@ -480,7 +480,7 @@ impl SlowCallAnalyzer<'_, '_> {
             )
         });
         let (path_state_fields, carrier_proofs) = self.carriers(&exact_assignments)?;
-        let (captured_values, captured_handlers) = self.captures(&exact_assignments);
+        let (captured_values, captured_handlers) = self.captures(&exact_assignments)?;
         let resolver_proofs = self.resolvers(update.as_ref(), &exact_assignments);
         let mut resolved_handlers = Vec::new();
         for resolver in &resolver_proofs {
@@ -639,8 +639,8 @@ fn main() -> Result<()> {
     anyhow::ensure!(semantic.diagnostics.is_empty(), "semantic diagnostics");
     let scoping = semantic.semantic.scoping();
 
-    let lazy_reads =
-        structurally_proven_lazy_registry_read_calls(&parsed.program, scoping, &budget)?;
+    let registry = RegistryAnalysis::new(&parsed.program, scoping, &budget);
+    let lazy_reads = registry.lazy_read_calls()?;
     let accessors = distinct_lazy_accessor_families(&lazy_reads, &budget)?;
 
     let shapes = structurally_proven_slow_lazy_cell_factory_shapes(&parsed.program, scoping);
@@ -655,10 +655,8 @@ fn main() -> Result<()> {
         &parsed.program,
         &semantic.semantic,
     );
-    let origin_installs =
-        proven_origin_registry_handler_installs(&parsed.program, scoping, &flow, &budget)?;
-    let origin_value_installs =
-        proven_origin_registry_value_installs(&parsed.program, scoping, &flow, &budget)?;
+    let origin_installs = proven_origin_registry_handler_installs(&registry, &flow, &budget)?;
+    let origin_value_installs = proven_origin_registry_value_installs(&registry, &flow, &budget)?;
     let analyzer = SlowCallAnalyzer {
         source: &source,
         program: &parsed.program,
@@ -702,7 +700,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::distinct_lazy_accessor_families;
-    use jsvm_lift::forwarding_semantics::structurally_proven_lazy_registry_read_calls;
+    use jsvm_lift::forwarding_semantics::RegistryAnalysis;
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
     use oxc_span::SourceType;
@@ -734,12 +732,9 @@ mod tests {
         let semantic = SemanticBuilder::new().build(&parsed.program);
         assert!(semantic.diagnostics.is_empty());
         let budget = WorkBudget::unlimited("lazy families");
-        let reads = structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            semantic.semantic.scoping(),
-            &budget,
-        )
-        .expect("lazy registry reads");
+        let reads = RegistryAnalysis::new(&parsed.program, semantic.semantic.scoping(), &budget)
+            .lazy_read_calls()
+            .expect("lazy registry reads");
         assert_eq!(reads.len(), 3);
         let families =
             distinct_lazy_accessor_families(&reads, &budget).expect("distinct accessor families");

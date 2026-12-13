@@ -457,6 +457,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecma-semantics"
+version = "0.1.0"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=5efdffd91d3c525aebc4587f24db96671f2d3823#5efdffd91d3c525aebc4587f24db96671f2d3823"
+dependencies = [
+ "ecma-string",
+ "num-bigint",
+ "num-traits",
+ "zmij_ecma",
+]
+
+[[package]]
+name = "ecma-string"
+version = "0.1.0"
+source = "git+https://github.com/codeandsolder/ecma-semantics.git?rev=5efdffd91d3c525aebc4587f24db96671f2d3823#5efdffd91d3c525aebc4587f24db96671f2d3823"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -951,6 +967,7 @@ name = "jsvm-safe-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "ecma-semantics",
  "foldhash",
  "oxc_allocator",
  "oxc_ast",
@@ -968,22 +985,6 @@ dependencies = [
  "sha2",
  "string_wizard",
  "work-budget",
-]
-
-[[package]]
-name = "knitsail-ast-site-probe"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1647,7 +1648,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rolldown_redox"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=0ea2e46a2b0d54f652fe0f395bbebb3396f60c78#0ea2e46a2b0d54f652fe0f395bbebb3396f60c78"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=f9c1b3673c45e98908e0735ebd7eea12c6a32e3d#f9c1b3673c45e98908e0735ebd7eea12c6a32e3d"
 dependencies = [
  "memchr",
  "oxc_allocator",
@@ -1873,7 +1874,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "string_wizard"
 version = "1.2.12-redox.1"
-source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=0ea2e46a2b0d54f652fe0f395bbebb3396f60c78#0ea2e46a2b0d54f652fe0f395bbebb3396f60c78"
+source = "git+https://github.com/codeandsolder/rolldown-crates-redox.git?rev=f9c1b3673c45e98908e0735ebd7eea12c6a32e3d#f9c1b3673c45e98908e0735ebd7eea12c6a32e3d"
 dependencies = [
  "memchr",
  "regex",

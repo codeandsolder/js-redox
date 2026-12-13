@@ -106,11 +106,6 @@ enum Command {
     },
 }
 
-fn read_json(path: &Path) -> Result<Value> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-}
-
 fn integer(value: Option<&Value>, label: &str) -> Result<i64> {
     value
         .and_then(Value::as_i64)
@@ -489,7 +484,7 @@ fn dictionary_document(clusters: BTreeMap<&str, Vec<DictionaryMember<'_>>>) -> R
 }
 
 fn semantic_dictionary(batch_json: &Path, output: Option<&Path>) -> Result<()> {
-    let rows = read_json(batch_json)?;
+    let rows: Value = jsvm_lift::report_file::read_input_json(batch_json, "debug batch")?;
     let rows = rows
         .as_array()
         .context("batch JSON root must be an array")?;

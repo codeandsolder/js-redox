@@ -18,7 +18,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_digest(&Sha256::digest(bytes))
 }
 
-fn encode_digest(digest: &[u8]) -> String {
+pub(crate) fn encode_digest(digest: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(digest.len() * 2);
     for &byte in digest {
@@ -26,6 +26,54 @@ fn encode_digest(digest: &[u8]) -> String {
         output.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     output
+}
+
+/// Stable occurrence groups, using the first occurrence as representative.
+pub(crate) struct ContentGroup {
+    pub representative: usize,
+    pub count: usize,
+}
+
+pub(crate) struct ContentInventory<K, T> {
+    pub units: Vec<T>,
+    pub groups: std::collections::BTreeMap<K, ContentGroup>,
+}
+
+impl<K: Ord, T> ContentInventory<K, T> {
+    pub const fn new() -> Self {
+        Self {
+            units: Vec::new(),
+            groups: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, key: K, unit: T) {
+        let group = self.groups.entry(key).or_insert(ContentGroup {
+            representative: self.units.len(),
+            count: 0,
+        });
+        group.count += 1;
+        self.units.push(unit);
+    }
+}
+
+/// Preserve key order in error reporting, and complete started work before
+/// proceeding to the next dependent stage.
+pub(crate) fn analyze_groups<K: Ord + Clone + Sync + Send, A: Sync, B: Send>(
+    pool: &rayon::ThreadPool,
+    groups: &std::collections::BTreeMap<K, A>,
+    analyze: impl Fn(&K, &A) -> Result<B> + Sync,
+) -> Result<std::collections::BTreeMap<K, B>> {
+    use rayon::prelude::*;
+    let group_refs = groups.iter().collect::<Vec<_>>();
+    pool.install(|| {
+        group_refs
+            .par_iter()
+            .map(|(key, group)| analyze(key, group).map(|result| ((*key).clone(), result)))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Content-addressed paths use exactly the spelling produced by the encoder.

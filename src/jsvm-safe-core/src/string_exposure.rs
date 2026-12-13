@@ -3,7 +3,7 @@ use crate::control_flow::collect_reference_spans;
 use crate::fresh_data::FreshDataReads;
 use crate::iteration_history::{RewriteCompletion, run_validated_rewrites};
 #[cfg(test)]
-use crate::parse_as;
+use crate::parse_program_strict;
 use crate::rewrite::{Counts, Replacement, apply};
 use crate::value_eval::{Value, canonical_array_index, eval, eval_binary};
 use crate::{
@@ -535,7 +535,7 @@ mod tests {
             }
         "#;
         let allocator = Allocator::default();
-        let program = parse_as(&allocator, source, SourceType::cjs());
+        let program = parse_program_strict(&allocator, source, SourceType::cjs());
         assert!(program.is_some());
         let Some(program) = program else {
             return;

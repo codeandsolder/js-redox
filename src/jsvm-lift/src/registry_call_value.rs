@@ -1,8 +1,7 @@
 //! Proven registry-accessor call results flowing into local indirect invocations.
 //! An accessor may project a lazy cell: its result is NOT necessarily a handler.
-use crate::cfg_order::{
-    cfg_has_write_free_path, prove_event_before_barriers, prove_event_completion_before_event,
-};
+use crate::ast_utils::enclosing_function_node;
+use crate::cfg_order::CfgOrder;
 use crate::forwarding_semantics::{ProvenLazyRegistryReadCall, ProvenRegistryReadCall};
 use crate::registry_identity::ProvenOriginRegistryReadCall;
 use oxc_ast::{
@@ -174,23 +173,6 @@ struct Source {
     context: NodeId,
     target: Option<Span>,
 }
-fn reference_symbol(
-    s: &Semantic<'_>,
-    id: &oxc_ast::ast::IdentifierReference<'_>,
-) -> Option<SymbolId> {
-    s.scoping()
-        .get_reference(id.reference_id.get()?)
-        .symbol_id()
-}
-fn owner(s: &Semantic<'_>, id: NodeId) -> Option<NodeId> {
-    s.nodes().ancestors_enumerated(id).find_map(|(id, n)| {
-        matches!(
-            n.kind(),
-            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
-        )
-        .then_some(id)
-    })
-}
 fn source_call(e: &Expression<'_>, sites: &HashSet<(u32, u32)>) -> Option<Span> {
     match e {
         Expression::ParenthesizedExpression(p) => source_call(&p.expression, sites),
@@ -204,7 +186,7 @@ fn source_call(e: &Expression<'_>, sites: &HashSet<(u32, u32)>) -> Option<Span> 
 /// Ask Oxc for the declaration node instead of approximating scope ownership
 /// with a file-global set of declared symbols.
 fn locally_owned_symbol(s: &Semantic<'_>, symbol: SymbolId, context: NodeId) -> bool {
-    owner(s, s.scoping().symbol_declaration(symbol)) == Some(context)
+    enclosing_function_node(s.nodes(), s.scoping().symbol_declaration(symbol)) == Some(context)
 }
 fn has_dynamic_scope(
     s: &Semantic<'_>,
@@ -271,7 +253,7 @@ fn eligible_write_barriers(
         if !r.is_write() {
             continue;
         }
-        if owner(s, r.node_id()) != Some(d.context) {
+        if enclosing_function_node(s.nodes(), r.node_id()) != Some(d.context) {
             // Captured writes are unsafe. Captured reads alone are fine.
             return Ok(None);
         }
@@ -284,12 +266,23 @@ fn eligible_write_barriers(
     Ok(Some(writes))
 }
 
-fn is_definite(s: &Semantic<'_>, d: &Source, call: Span, writes: &[Span]) -> bool {
-    prove_event_completion_before_event(s, d.assignment, call)
-        && writes.iter().all(|&barrier| {
-            prove_event_completion_before_event(s, barrier, d.assignment)
-                || prove_event_before_barriers(s, call, &[barrier])
-        })
+fn is_definite(
+    order: &CfgOrder<'_, '_>,
+    d: &Source,
+    call: Span,
+    writes: &[Span],
+) -> Result<bool, BudgetExceeded> {
+    if !order.completion_before_event(d.assignment, call)? {
+        return Ok(false);
+    }
+    for &barrier in writes {
+        if !order.completion_before_event(barrier, d.assignment)?
+            && !order.event_before_barriers(call, &[barrier])?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// Non-definite edges are structural candidates, never confirmed dispatch.
 ///
@@ -313,7 +306,7 @@ pub fn analyze(
     let mut calls = Vec::new();
     for (id, n) in s.nodes().iter_enumerated() {
         budget.consume(1)?;
-        let Some(context) = owner(s, id) else {
+        let Some(context) = enclosing_function_node(s.nodes(), id) else {
             continue;
         };
         match n.kind() {
@@ -340,7 +333,7 @@ pub fn analyze(
                 let AssignmentTarget::AssignmentTargetIdentifier(b) = &a.left else {
                     continue;
                 };
-                let Some(symbol) = reference_symbol(s, b) else {
+                let Some(symbol) = crate::ast_utils::identifier_symbol(s.scoping(), b) else {
                     continue;
                 };
                 if let Some(accessor) = source_call(&a.right, &sites) {
@@ -357,13 +350,14 @@ pub fn analyze(
                 let Expression::Identifier(b) = &c.callee else {
                     continue;
                 };
-                if let Some(symbol) = reference_symbol(s, b) {
+                if let Some(symbol) = crate::ast_utils::identifier_symbol(s.scoping(), b) {
                     calls.push((symbol, b.name.to_string(), c.span, context));
                 }
             }
             _ => {}
         }
     }
+    let order = CfgOrder::new(s, budget);
     let mut edges = Vec::new();
     for (symbol, binding, call, context) in calls {
         for d in &defs {
@@ -374,8 +368,8 @@ pub fn analyze(
             let guards = eligible_write_barriers(s, d, budget)?;
             let (definite_accessor_result, cfg_write_free_path) = match guards {
                 Some(ref writes) => (
-                    is_definite(s, d, call, writes),
-                    cfg_has_write_free_path(s, d.assignment, call, writes, budget)?,
+                    is_definite(&order, d, call, writes)?,
+                    order.has_write_free_path(d.assignment, call, writes)?,
                 ),
                 None => (false, false),
             };
@@ -405,7 +399,7 @@ pub fn analyze(
 #[cfg(test)]
 mod tests {
     use super::analyze;
-    use crate::forwarding_semantics::structurally_proven_registry_read_calls;
+    use crate::forwarding_semantics::RegistryAnalysis;
     use crate::test_support::{TestFailure, TestResult, TestValue};
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
@@ -425,9 +419,9 @@ mod tests {
             .build(&parsed.program);
         assert!(ret.diagnostics.is_empty());
         let b = WorkBudget::unlimited("call-value-tests");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, ret.semantic.scoping(), &b)
-                .test_value("reads")?;
+        let reads = RegistryAnalysis::new(&parsed.program, ret.semantic.scoping(), &b)
+            .read_calls()
+            .test_value("reads")?;
         assert_ne!(reads.len(), 0);
         analyze(&ret.semantic, &reads, &b).test_value("edges")
     }
@@ -609,10 +603,34 @@ mod tests {
         Ok(())
     }
 
+    fn lazy_join_fixture(
+        source: &str,
+    ) -> Result<
+        (
+            Vec<super::RegistryAccessorResultUse>,
+            Vec<crate::forwarding_semantics::ProvenLazyRegistryReadCall>,
+        ),
+        crate::test_support::TestFailure,
+    > {
+        let alloc = Allocator::default();
+        let parsed = parse_program(&alloc, source, SourceType::cjs());
+        assert!(parsed.is_clean());
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .with_cfg(true)
+            .build(&parsed.program);
+        assert!(built.diagnostics.is_empty());
+        let budget = WorkBudget::unlimited("lazy-result-fixture");
+        let registry = RegistryAnalysis::new(&parsed.program, built.semantic.scoping(), &budget);
+        let reads = registry.read_calls().test_value("structural reads")?;
+        let lazy = registry.lazy_read_calls().test_value("lazy reads")?;
+        let uses = analyze(&built.semantic, &reads, &budget).test_value("result uses")?;
+        Ok((uses, lazy))
+    }
+
     #[test]
     fn joins_lazy_shape_without_inventing_handler_identity() -> TestResult {
         use super::join_lazy_accessor_results;
-        use crate::forwarding_semantics::structurally_proven_lazy_registry_read_calls;
         let source = r"
             function get(state, index, cell) {
                 if (cell = state.T[index], cell === undefined) throw Error();
@@ -625,26 +643,9 @@ mod tests {
                 h();
             }
         ";
-        let alloc = Allocator::default();
-        let parsed = parse_program(&alloc, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let built = SemanticBuilder::new()
-            .with_build_nodes(true)
-            .with_cfg(true)
-            .build(&parsed.program);
-        assert!(built.diagnostics.is_empty());
+        let (uses, lazy) = lazy_join_fixture(source)?;
         let b = WorkBudget::unlimited("lazy-result-join");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, built.semantic.scoping(), &b)
-                .test_value("structural reads")?;
-        let lazy = structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            built.semantic.scoping(),
-            &b,
-        )
-        .test_value("lazy reads")?;
         assert_eq!(lazy.len(), 1);
-        let uses = analyze(&built.semantic, &reads, &b).test_value("result uses")?;
         assert_eq!(uses.len(), 1);
         let joined = join_lazy_accessor_results(&uses, &lazy, &b).test_value("joined")?;
         assert_eq!(joined.len(), 1);
@@ -661,7 +662,6 @@ mod tests {
     #[test]
     fn unrelated_accessor_does_not_inherit_lazy_shape() -> TestResult {
         use super::join_lazy_accessor_results;
-        use crate::forwarding_semantics::structurally_proven_lazy_registry_read_calls;
         let source = r"
             function get(state, index, cell) {
                 if (cell = state.T[index], cell === undefined) throw Error();
@@ -671,26 +671,9 @@ mod tests {
             function plain(state, index) { return state.T[index]; }
             function run(s, n) { let a = get(s, n); let b = plain(s, n); a(); b(); }
         ";
-        let alloc = Allocator::default();
-        let parsed = parse_program(&alloc, source, SourceType::cjs());
-        assert!(parsed.is_clean());
-        let built = SemanticBuilder::new()
-            .with_build_nodes(true)
-            .with_cfg(true)
-            .build(&parsed.program);
-        assert!(built.diagnostics.is_empty());
-        let b = WorkBudget::unlimited("lazy-result-mismatch");
-        let reads =
-            structurally_proven_registry_read_calls(&parsed.program, built.semantic.scoping(), &b)
-                .test_value("structural reads")?;
-        let lazy = structurally_proven_lazy_registry_read_calls(
-            &parsed.program,
-            built.semantic.scoping(),
-            &b,
-        )
-        .test_value("lazy reads")?;
+        let (uses, lazy) = lazy_join_fixture(source)?;
+        let b = WorkBudget::unlimited("lazy-result-join");
         assert_eq!(lazy.len(), 1);
-        let uses = analyze(&built.semantic, &reads, &b).test_value("result uses")?;
         assert_eq!(uses.len(), 2);
         let joined = join_lazy_accessor_results(&uses, &lazy, &b).test_value("joined")?;
         assert_eq!(joined.len(), 1);

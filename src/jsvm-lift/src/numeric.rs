@@ -33,6 +33,14 @@ pub fn eval_js_bitwise_i64(op: &str, lhs: i64, rhs: i64) -> Option<i64> {
     }
 }
 
+pub(crate) fn saturating_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+pub(crate) fn capped_u32(value: usize, cap: u32) -> u32 {
+    saturating_u32(value).min(cap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{eval_js_bitwise_i64, js_int32_from_i64, js_uint32_from_i64};

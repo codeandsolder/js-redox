@@ -1,4 +1,6 @@
-use super::{assignment_property, module_identity::ExactModuleSite, symbol_of, unparenthesized};
+use super::{
+    assignment_property, module_identity::ExactModuleSite, parenthesized_expression_symbol,
+};
 use crate::global_builtin::namespace_member_name;
 use crate::global_builtin::{GlobalAliases, InvocationSite};
 use oxc_ast::ast::{
@@ -70,7 +72,7 @@ fn identifier_symbol_and_name(
     scoping: &Scoping,
     expression: &Expression<'_>,
 ) -> Option<(SymbolId, String)> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
         return None;
     };
     let symbol = scoping
@@ -83,12 +85,12 @@ fn module_member_root(
     scoping: &Scoping,
     expression: &Expression<'_>,
 ) -> Option<(SymbolId, String)> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => {
             identifier_symbol_and_name(scoping, &member.object)
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
-            let Expression::StringLiteral(_) = unparenthesized(&member.expression) else {
+            let Expression::StringLiteral(_) = member.expression.without_parentheses() else {
                 return None;
             };
             identifier_symbol_and_name(scoping, &member.object)
@@ -121,7 +123,7 @@ fn second_argument_symbol(scoping: &Scoping, arguments: &[Argument<'_>]) -> Opti
     let [_, import_object] = arguments else {
         return None;
     };
-    symbol_of(scoping, import_object.as_expression()?)
+    parenthesized_expression_symbol(scoping, import_object.as_expression()?)
 }
 
 fn site_record(
@@ -207,10 +209,10 @@ impl<'a> Visit<'a> for InstantiationSiteCollector<'_, '_, '_> {
 }
 
 fn returned_symbol(expression: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
-    match unparenthesized(expression) {
-        Expression::Identifier(_) => symbol_of(scoping, expression),
+    match expression.without_parentheses() {
+        Expression::Identifier(_) => parenthesized_expression_symbol(scoping, expression),
         Expression::SequenceExpression(sequence) => {
-            symbol_of(scoping, sequence.expressions.last()?)
+            parenthesized_expression_symbol(scoping, sequence.expressions.last()?)
         }
         _ => None,
     }
@@ -309,7 +311,7 @@ fn fresh_returned_object(
             },
             return_index: *return_index,
         })
-        .filter(|fresh| super::symbol_binding_is_stable(scoping, fresh.object_symbol))
+        .filter(|fresh| super::symbol_has_no_reference_writes(scoping, fresh.object_symbol))
 }
 
 struct ReturnedObjectFunctionCollector<'c> {
@@ -324,7 +326,7 @@ impl<'a> Visit<'a> for ReturnedObjectFunctionCollector<'_> {
                 .id
                 .as_ref()
                 .and_then(|identifier| identifier.symbol_id.get())
-            && super::symbol_binding_is_stable(self.scoping, function_symbol)
+            && super::symbol_has_no_reference_writes(self.scoping, function_symbol)
             && let Some(object) = fresh_returned_object(function, self.scoping)
         {
             self.functions.insert(function_symbol, object);
@@ -459,7 +461,7 @@ fn record_direct_import_assignment(
     else {
         return;
     };
-    if !super::symbol_binding_is_stable(scoping, symbol) {
+    if !super::symbol_has_no_reference_writes(scoping, symbol) {
         return;
     }
     facts.assignments.push(DirectAssignment {
@@ -478,14 +480,14 @@ fn record_return_sequence_assignments(
     scoping: &Scoping,
     facts: &mut DirectExecutionFacts,
 ) {
-    let Expression::SequenceExpression(sequence) = unparenthesized(expression) else {
+    let Expression::SequenceExpression(sequence) = expression.without_parentheses() else {
         return;
     };
     let Some((_, prefix)) = sequence.expressions.split_last() else {
         return;
     };
     for expression in prefix {
-        if let Expression::AssignmentExpression(assignment) = unparenthesized(expression) {
+        if let Expression::AssignmentExpression(assignment) = expression.without_parentheses() {
             record_direct_import_assignment(assignment, position, true, scoping, facts);
         }
     }
@@ -497,13 +499,13 @@ fn returned_object_for_call(
     functions: &HashMap<SymbolId, FreshReturnedObject>,
     expression: &Expression<'_>,
 ) -> Option<(FreshReturnedObject, InvocationSite)> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     if call.optional || call.arguments.iter().any(Argument::is_spread) {
         return None;
     }
-    let Expression::Identifier(identifier) = unparenthesized(&call.callee) else {
+    let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
         return None;
     };
     let reference = identifier.reference_id.get()?;
@@ -537,7 +539,7 @@ fn record_region(
         record_statement_site_positions(statement, position, &mut facts.site_positions);
         match statement {
             Statement::ExpressionStatement(statement) => {
-                let expression = unparenthesized(&statement.expression);
+                let expression = statement.expression.without_parentheses();
                 if let Expression::AssignmentExpression(assignment) = expression {
                     record_direct_import_assignment(assignment, position, false, scoping, facts);
                 }

@@ -19,13 +19,6 @@ use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::symbol::SymbolId;
 
-fn unparen<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    match expr {
-        Expression::ParenthesizedExpression(paren) => unparen(&paren.expression),
-        _ => expr,
-    }
-}
-
 fn final_numeric_write(stmt: &Statement<'_>, scoping: &Scoping) -> Option<(SymbolId, f64)> {
     let last = match stmt {
         Statement::BlockStatement(block) => block.body.last()?,
@@ -34,7 +27,7 @@ fn final_numeric_write(stmt: &Statement<'_>, scoping: &Scoping) -> Option<(Symbo
     let Statement::ExpressionStatement(expr) = last else {
         return None;
     };
-    let Expression::AssignmentExpression(assign) = unparen(&expr.expression) else {
+    let Expression::AssignmentExpression(assign) = expr.expression.without_parentheses() else {
         return None;
     };
     if assign.operator.as_str() != "=" || !inert_literal_value(&assign.right) {
@@ -66,7 +59,7 @@ fn compared_number(expr: &Expression<'_>, strict: bool) -> Option<f64> {
 }
 
 fn numeric_guard_label(test: &Expression<'_>, scoping: &Scoping) -> Option<(SymbolId, f64)> {
-    let Expression::BinaryExpression(bin) = unparen(test) else {
+    let Expression::BinaryExpression(bin) = test.without_parentheses() else {
         return None;
     };
     let strict = match bin.operator.as_str() {
@@ -75,7 +68,7 @@ fn numeric_guard_label(test: &Expression<'_>, scoping: &Scoping) -> Option<(Symb
         _ => return None,
     };
     for (candidate, other) in [(&bin.left, &bin.right), (&bin.right, &bin.left)] {
-        if let Expression::Identifier(id) = unparen(candidate) {
+        if let Expression::Identifier(id) = candidate.without_parentheses() {
             let Some(reference) = id.reference_id.get() else {
                 continue;
             };

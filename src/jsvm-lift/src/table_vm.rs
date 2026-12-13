@@ -1,8 +1,6 @@
 use crate::ast_utils::target_ident;
 use crate::forwarding_semantics::{
-    ProvenRegistryForwardingCall, ProvenRegistryReadCall,
-    structurally_proven_lazy_registry_read_calls, structurally_proven_registry_forwarding_calls,
-    structurally_proven_registry_read_calls,
+    ProvenRegistryForwardingCall, ProvenRegistryReadCall, RegistryAnalysis,
 };
 use crate::numeric::exact_u64;
 use crate::receiver_identity::{ProvenOriginFlow, structurally_proven_runtime_origin_flow};
@@ -11,9 +9,9 @@ use crate::registry_call_value::{
     join_lazy_accessor_results,
 };
 use crate::registry_identity::{
-    ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin,
-    proven_origin_registry_handler_installs, proven_origin_registry_read_calls,
+    ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin, RegistryOriginIndex,
 };
+use crate::source_text::collapsed_source_text;
 use jsvm_safe_core::string_literal_value;
 use oxc_ast::{
     AstKind,
@@ -271,7 +269,7 @@ fn append_registry_path(mut binding: String, registry_path: &[String]) -> String
 /// Compose existing independent proofs only after the concrete handler table
 /// has been materialized. Never promote these edges to `table_vms`.
 fn collect_lazy_registry_indirect_calls(
-    program: &oxc_ast::ast::Program<'_>,
+    registry: &RegistryAnalysis<'_, '_>,
     semantic: &oxc_semantic::Semantic<'_>,
     reads: &[ProvenRegistryReadCall],
     origins: &[ProvenOriginRegistryReadCall],
@@ -285,8 +283,7 @@ fn collect_lazy_registry_indirect_calls(
     if uses.is_empty() {
         return Ok(Vec::new());
     }
-    let lazy_reads =
-        structurally_proven_lazy_registry_read_calls(program, semantic.scoping(), budget)?;
+    let lazy_reads = registry.lazy_read_calls()?;
     let lazy_uses = join_lazy_accessor_results(&uses, &lazy_reads, budget)?;
     let exact_uses = join_exact_origin_lazy_accessor_results(&lazy_uses, origins, budget)?;
     let mut candidates = Vec::new();
@@ -347,17 +344,6 @@ fn collect_lazy_registry_indirect_calls(
     Ok(candidates)
 }
 
-fn fragment(source: &str, span: Span) -> String {
-    let start = span.start as usize;
-    let end = (span.end as usize).min(source.len());
-    source
-        .get(start..end)
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn root_ident(expr: &Expression<'_>) -> Option<String> {
     match expr {
         Expression::Identifier(id) => Some(id.name.to_string()),
@@ -414,14 +400,14 @@ fn nested_transition(
         outer.span.start,
         outer.span.end,
         transition_table,
-        fragment(source, state_lookup.expression.span()),
+        collapsed_source_text(source, state_lookup.expression.span()),
         byte_stream,
-        fragment(source, byte_lookup.expression.span()),
+        collapsed_source_text(source, byte_lookup.expression.span()),
     ))
 }
 
 fn target_source(source: &str, target: &AssignmentTarget<'_>) -> String {
-    fragment(source, target.span())
+    collapsed_source_text(source, target.span())
 }
 
 fn static_method(call: &CallExpression<'_>) -> Option<String> {
@@ -610,7 +596,7 @@ impl<'s> Analyzer<'s> {
         origin: Option<&ProvenRegistryObjectOrigin>,
     ) -> String {
         let binding = origin.map_or_else(
-            || fragment(self.source, Span::new(receiver_start, receiver_end)),
+            || collapsed_source_text(self.source, Span::new(receiver_start, receiver_end)),
             origin_prefix,
         );
         append_registry_path(binding, registry_path)
@@ -633,7 +619,7 @@ impl<'s> Analyzer<'s> {
             &proof.registry_path,
             origin,
         );
-        let key = fragment(self.source, Span::new(proof.key_start, proof.key_end));
+        let key = collapsed_source_text(self.source, Span::new(proof.key_start, proof.key_end));
         let scope_key = self.registry_scope_key(binding);
         self.forwarded_registry_handlers
             .entry(scope_key.clone())
@@ -671,7 +657,7 @@ impl<'s> Analyzer<'s> {
             &proof.registry_path,
             origin,
         );
-        let index = fragment(self.source, Span::new(proof.key_start, proof.key_end));
+        let index = collapsed_source_text(self.source, Span::new(proof.key_start, proof.key_end));
         if let Some(current) = self.current_mut() {
             current
                 .registry_reads
@@ -782,8 +768,8 @@ impl<'s> Analyzer<'s> {
         let AssignmentTarget::ComputedMemberExpression(dst) = &assign.left else {
             return;
         };
-        let receiver = fragment(self.source, dst.object.span());
-        let key = fragment(self.source, dst.expression.span());
+        let receiver = collapsed_source_text(self.source, dst.object.span());
+        let key = collapsed_source_text(self.source, dst.expression.span());
         let scope_key = self.registry_scope_key(receiver);
 
         if let Some((start, end, params, r#async)) = function_expr_meta(&assign.right) {
@@ -828,7 +814,7 @@ impl<'s> Analyzer<'s> {
         let Expression::ComputedMemberExpression(src) = unwrap_parens(bind_object) else {
             return;
         };
-        let source_table = fragment(self.source, src.object.span());
+        let source_table = collapsed_source_text(self.source, src.object.span());
         self.registry_sources
             .insert(scope_key.clone(), source_table);
         self.registry_spans
@@ -873,8 +859,8 @@ impl<'s> Analyzer<'s> {
                 }
             };
         let alias = HandlerCall {
-            table: fragment(self.source, member.object.span()),
-            index: fragment(self.source, member.expression.span()),
+            table: collapsed_source_text(self.source, member.object.span()),
+            index: collapsed_source_text(self.source, member.expression.span()),
             start: member.span.start,
             end: member.span.end,
             schedule_backed,
@@ -991,11 +977,11 @@ impl<'s> Analyzer<'s> {
         self.record_registry_read_call(call);
         match unwrap_parens(&call.callee) {
             Expression::ComputedMemberExpression(member) => {
-                let table = fragment(self.source, member.object.span());
+                let table = collapsed_source_text(self.source, member.object.span());
                 if table.is_empty() {
                     return;
                 }
-                let index = fragment(self.source, member.expression.span());
+                let index = collapsed_source_text(self.source, member.expression.span());
                 let empty_schedules = HashSet::new();
                 let schedules = self
                     .function_stack
@@ -1075,7 +1061,7 @@ impl<'s> Analyzer<'s> {
                 state_target,
                 state_result_index,
                 opcode_result_index,
-                preview: fragment(self.source, Span::new(state.start, state.end))
+                preview: collapsed_source_text(self.source, Span::new(state.start, state.end))
                     .chars()
                     .take(240)
                     .collect(),
@@ -1426,86 +1412,7 @@ pub fn analyze(
     program: &oxc_ast::ast::Program<'_>,
     budget: &WorkBudget,
 ) -> Result<TableVmAnalysis, BudgetExceeded> {
-    budget.checkpoint()?;
-    let semantic_ret = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .with_check_syntax_error(true)
-        .build(program);
-    budget.checkpoint()?;
-    let (
-        forwarded_calls,
-        read_calls,
-        forwarded_registry_origins,
-        registry_read_origins,
-        origin_read_proofs,
-    ) = if semantic_ret.diagnostics.is_empty() {
-        let scoping = semantic_ret.semantic.scoping();
-        let forwarded_calls =
-            structurally_proven_registry_forwarding_calls(program, scoping, budget)?;
-        let read_calls = structurally_proven_registry_read_calls(program, scoping, budget)?;
-        let flow =
-            structurally_proven_runtime_origin_flow(program, &semantic_ret.semantic, budget)?;
-        let forwarded_registry_origins =
-            proven_origin_registry_handler_installs(program, scoping, &flow, budget)?
-                .into_iter()
-                .map(|proof| {
-                    (
-                        (proof.install.call_start, proof.install.call_end),
-                        proof.origin,
-                    )
-                })
-                .collect();
-        let origin_read_proofs =
-            proven_origin_registry_read_calls(program, scoping, &flow, budget)?;
-        let registry_read_origins = origin_read_proofs
-            .iter()
-            .map(|proof| {
-                (
-                    (proof.read.call_start, proof.read.call_end),
-                    proof.origin.clone(),
-                )
-            })
-            .collect();
-        (
-            forwarded_calls,
-            read_calls,
-            forwarded_registry_origins,
-            registry_read_origins,
-            origin_read_proofs,
-        )
-    } else {
-        (
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            HashMap::new(),
-            Vec::new(),
-        )
-    };
-    budget.checkpoint()?;
-    let read_proofs = read_calls.clone();
-    let mut analyzer = Analyzer::new(
-        source,
-        budget,
-        forwarded_calls,
-        read_calls,
-        forwarded_registry_origins,
-        registry_read_origins,
-    );
-    analyzer.visit_program(program);
-    let mut analysis = analyzer.finish()?;
-    if semantic_ret.diagnostics.is_empty() {
-        analysis.lazy_registry_indirect_calls = collect_lazy_registry_indirect_calls(
-            program,
-            &semantic_ret.semantic,
-            &read_proofs,
-            &origin_read_proofs,
-            &analysis.handler_function_tables,
-            budget,
-        )?;
-    }
-    Ok(analysis)
+    analyze_impl(source, program, RegistryOrigins::Infer, budget)
 }
 
 /// Analyze handler tables while canonicalizing proven registry receivers by exact
@@ -1525,12 +1432,40 @@ pub fn analyze_with_registry_origins(
     read_flow: &ProvenOriginFlow,
     budget: &WorkBudget,
 ) -> Result<TableVmAnalysis, BudgetExceeded> {
+    analyze_impl(
+        source,
+        program,
+        RegistryOrigins::Supplied {
+            installs: install_flow,
+            reads: read_flow,
+        },
+        budget,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RegistryOrigins<'a> {
+    Infer,
+    Supplied {
+        installs: &'a ProvenOriginFlow,
+        reads: &'a ProvenOriginFlow,
+    },
+}
+
+fn analyze_impl(
+    source: &str,
+    program: &oxc_ast::ast::Program<'_>,
+    origins: RegistryOrigins<'_>,
+    budget: &WorkBudget,
+) -> Result<TableVmAnalysis, BudgetExceeded> {
     budget.checkpoint()?;
     let semantic_ret = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_cfg(true)
         .with_check_syntax_error(true)
         .build(program);
+    budget.checkpoint()?;
+    let registry = RegistryAnalysis::new(program, semantic_ret.semantic.scoping(), budget);
     let (
         forwarded_calls,
         read_calls,
@@ -1538,22 +1473,36 @@ pub fn analyze_with_registry_origins(
         registry_read_origins,
         origin_read_proofs,
     ) = if semantic_ret.diagnostics.is_empty() {
-        let scoping = semantic_ret.semantic.scoping();
-        let forwarded_calls =
-            structurally_proven_registry_forwarding_calls(program, scoping, budget)?;
-        let read_calls = structurally_proven_registry_read_calls(program, scoping, budget)?;
-        let forwarded_registry_origins =
-            proven_origin_registry_handler_installs(program, scoping, install_flow, budget)?
-                .into_iter()
-                .map(|proof| {
-                    (
-                        (proof.install.call_start, proof.install.call_end),
-                        proof.origin,
-                    )
-                })
-                .collect();
-        let origin_read_proofs =
-            proven_origin_registry_read_calls(program, scoping, read_flow, budget)?;
+        let forwarded_calls = registry.forwarding_calls()?;
+        let read_calls = registry.read_calls()?;
+        let inferred;
+        let (install_flow, read_flow) = match origins {
+            RegistryOrigins::Infer => {
+                inferred = structurally_proven_runtime_origin_flow(
+                    program,
+                    &semantic_ret.semantic,
+                    budget,
+                )?;
+                (&inferred, &inferred)
+            }
+            RegistryOrigins::Supplied { installs, reads } => (installs, reads),
+        };
+        let install_index = RegistryOriginIndex::new(install_flow, budget)?;
+        let forwarded_registry_origins = install_index
+            .join_forwarding_calls(&forwarded_calls, budget)?
+            .into_iter()
+            .map(|proof| {
+                (
+                    (proof.install.call_start, proof.install.call_end),
+                    proof.origin,
+                )
+            })
+            .collect();
+        let origin_read_proofs = if std::ptr::eq(install_flow, read_flow) {
+            install_index.join_read_calls(&read_calls, budget)?
+        } else {
+            RegistryOriginIndex::new(read_flow, budget)?.join_read_calls(&read_calls, budget)?
+        };
         let registry_read_origins = origin_read_proofs
             .iter()
             .map(|proof| {
@@ -1593,7 +1542,7 @@ pub fn analyze_with_registry_origins(
     let mut analysis = analyzer.finish()?;
     if semantic_ret.diagnostics.is_empty() {
         analysis.lazy_registry_indirect_calls = collect_lazy_registry_indirect_calls(
-            program,
+            &registry,
             &semantic_ret.semantic,
             &read_proofs,
             &origin_read_proofs,

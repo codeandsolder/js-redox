@@ -7,19 +7,12 @@ use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::HashMap;
 
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
-fn unparenthesized<'a>(mut expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(parenthesized) = expression {
-        expression = &parenthesized.expression;
-    }
-    expression
-}
-
 fn direct_global_name(
     scoping: &Scoping,
     facts: &BindingFacts,
     expression: &Expression<'_>,
 ) -> Option<String> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
+    let Expression::Identifier(identifier) = expression.without_parentheses() else {
         return None;
     };
     let reference_id = identifier.reference_id.get()?;
@@ -60,7 +53,7 @@ impl GlobalAliases {
     ) -> Option<SymbolId> {
         let symbol = self
             .facts
-            .initialized_read(scoping, unparenthesized(expression))?;
+            .initialized_read(scoping, expression.without_parentheses())?;
         self.aliases.contains_key(&symbol).then_some(symbol)
     }
 
@@ -83,7 +76,7 @@ impl GlobalAliases {
         invocation: InvocationSite,
     ) -> Option<(SymbolId, String)> {
         let object = namespace_receiver(expression, namespace)?;
-        let Expression::Identifier(identifier) = unparenthesized(object) else {
+        let Expression::Identifier(identifier) = object.without_parentheses() else {
             return None;
         };
         let reference = identifier.reference_id.get()?;
@@ -193,7 +186,7 @@ fn namespace_global(
     expression: &Expression<'_>,
     namespace: &str,
 ) -> Option<String> {
-    if let Expression::Identifier(identifier) = unparenthesized(expression)
+    if let Expression::Identifier(identifier) = expression.without_parentheses()
         && identifier.name.as_str() == namespace
     {
         let reference_id = identifier.reference_id.get()?;
@@ -213,14 +206,15 @@ fn namespace_receiver<'a>(
     expression: &'a Expression<'a>,
     namespace: &str,
 ) -> Option<&'a Expression<'a>> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member)
             if !member.optional && member.property.name.as_str() == namespace =>
         {
             Some(&member.object)
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
-            let Expression::StringLiteral(property) = unparenthesized(&member.expression) else {
+            let Expression::StringLiteral(property) = member.expression.without_parentheses()
+            else {
                 return None;
             };
             (property.value.as_str()? == namespace).then_some(&member.object)
@@ -235,13 +229,14 @@ pub fn namespace_member_name<'a>(
     expression: &'a Expression<'a>,
     namespace: &str,
 ) -> Option<(&'a str, String)> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => Some((
             member.property.name.as_str(),
             namespace_global(scoping, global_aliases, &member.object, namespace)?,
         )),
         Expression::ComputedMemberExpression(member) if !member.optional => {
-            let Expression::StringLiteral(property) = unparenthesized(&member.expression) else {
+            let Expression::StringLiteral(property) = member.expression.without_parentheses()
+            else {
                 return None;
             };
             Some((

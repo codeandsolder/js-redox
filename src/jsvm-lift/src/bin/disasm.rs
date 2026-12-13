@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
+use jsvm_lift::bytecode::PushBuilderCandidate;
+use jsvm_lift::decoder::DecoderCandidate;
 use jsvm_lift::{
     parse_int::{parse_int_aliases, resolve_literal_parse_int},
     pipeline::{BindingInfo, NormalizedPath, NormalizedVm, read_json_records},
@@ -29,34 +31,7 @@ struct ScanReport {
     file: String,
     path_base: ReportPathBase,
     decoder_candidates: Vec<DecoderCandidate>,
-    push_builders: Vec<PushBuilder>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DecoderCandidate {
-    function_id: String,
-    builder_var: Option<String>,
-    builder_start: Option<u32>,
-    ip: String,
-    width: u64,
-    operand_vars: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PushBuilder {
-    start: u32,
-    end: u32,
-    #[serde(rename = "receiver")]
-    _receiver: String,
-    arguments: usize,
-    values: Vec<Option<u64>>,
-    unknowns: Vec<BuilderUnknown>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BuilderUnknown {
-    index: usize,
-    preview: String,
+    push_builders: Vec<PushBuilderCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,7 +60,7 @@ struct Disassembly {
     builder_span: [u32; 2],
     width: usize,
     ip_var: String,
-    operand_vars: BTreeMap<String, String>,
+    operand_vars: BTreeMap<u64, String>,
     role_bindings: BTreeMap<String, BindingInfo>,
     arguments: usize,
     resolved_symbolic_fields: usize,
@@ -130,7 +105,10 @@ fn safe_name(decoder: &str) -> String {
         .collect()
 }
 
-fn resolve_fields(builder: &PushBuilder, aliases: &BTreeSet<String>) -> (Vec<Field>, usize, usize) {
+fn resolve_fields(
+    builder: &PushBuilderCandidate,
+    aliases: &BTreeSet<String>,
+) -> (Vec<Field>, usize, usize) {
     let unknowns: HashMap<_, _> = builder
         .unknowns
         .iter()
@@ -196,7 +174,7 @@ fn build_instructions(fields: &[Field], width: usize, vm: &NormalizedVm) -> Vec<
 fn build_disassembly(
     report: &ScanReport,
     decoder: &DecoderCandidate,
-    builder: &PushBuilder,
+    builder: &PushBuilderCandidate,
     vm: &NormalizedVm,
     aliases: &BTreeSet<String>,
 ) -> Option<Disassembly> {
@@ -344,22 +322,28 @@ mod tests {
 
     #[test]
     fn field_resolution_preserves_literal_precedence_and_symbolic_counts() {
-        let builder = PushBuilder {
+        let builder = PushBuilderCandidate {
             start: 0,
             end: 4,
-            _receiver: "stack".to_owned(),
+            receiver: "stack".to_owned(),
+            numeric_literals: 1,
+            byte_literals: 1,
+            call_arguments: 2,
+            other_arguments: 1,
+            width_hints: Vec::new(),
+            preview: "fixture".into(),
             arguments: 4,
             values: vec![Some(7), None, None, None],
             unknowns: vec![
-                BuilderUnknown {
+                jsvm_lift::bytecode::BuilderUnknown {
                     index: 0,
                     preview: "p('0', 16)".to_owned(),
                 },
-                BuilderUnknown {
+                jsvm_lift::bytecode::BuilderUnknown {
                     index: 1,
                     preview: "p('ff', 16)".to_owned(),
                 },
-                BuilderUnknown {
+                jsvm_lift::bytecode::BuilderUnknown {
                     index: 2,
                     preview: "p(runtime, 16)".to_owned(),
                 },

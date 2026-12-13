@@ -3,6 +3,7 @@
 //! Script source links are matched against captured resource URLs, not guessed
 //! from filenames. DOM-inserted scripts, import-map resolution and runtime
 //! network choices are separate work and explicitly left unresolved.
+use crate::report_json::string_field;
 use crate::{
     browser_script_types::{is_executable_script, script_type_essence},
     capture_project::CaptureManifest,
@@ -78,10 +79,6 @@ pub struct DocumentEntrypoints {
     pub document_matches_manifest_sha256: bool,
     pub static_base_url: String,
     pub scripts: Vec<DocumentScriptRoot>,
-}
-
-fn str_field<'a>(entry: &'a Value, name: &str) -> Option<&'a str> {
-    entry.get(name).and_then(Value::as_str)
 }
 
 fn first_base_href(html: &str) -> Option<String> {
@@ -172,7 +169,7 @@ pub fn captured_document_entrypoints(
     let mut inline_by_document = BTreeMap::<(u64, usize), &Value>::new();
     for resource in &manifest.resources {
         budget.consume(1)?;
-        if let Some(url) = str_field(resource, "url") {
+        if let Some(url) = string_field(resource, "url") {
             resources_by_url
                 .entry(url.to_string())
                 .or_default()
@@ -193,7 +190,7 @@ pub fn captured_document_entrypoints(
     }
 
     let captured = |record: &Value| -> Result<Option<CapturedScriptSource>> {
-        let Some(output_path) = str_field(record, "output_path") else {
+        let Some(output_path) = string_field(record, "output_path") else {
             return Ok(None);
         };
         let bytes = fs::read(project.join(output_path))
@@ -202,7 +199,7 @@ pub fn captured_document_entrypoints(
         Ok(Some(CapturedScriptSource {
             resource_id: record.get("id").and_then(Value::as_u64),
             output_path: output_path.to_string(),
-            matches_manifest_sha256: str_field(record, "sha256") == Some(digest.as_str()),
+            matches_manifest_sha256: string_field(record, "sha256") == Some(digest.as_str()),
             sha256: digest,
         }))
     };
@@ -210,13 +207,13 @@ pub fn captured_document_entrypoints(
     let mut documents = Vec::new();
     for resource in &manifest.resources {
         budget.consume(1)?;
-        if str_field(resource, "kind") != Some("html") {
+        if string_field(resource, "kind") != Some("html") {
             continue;
         }
         let (Some(document_resource_id), Some(document_url), Some(output_path)) = (
             resource.get("id").and_then(Value::as_u64),
-            str_field(resource, "url"),
-            str_field(resource, "output_path"),
+            string_field(resource, "url"),
+            string_field(resource, "output_path"),
         ) else {
             continue;
         };
@@ -246,7 +243,7 @@ pub fn captured_document_entrypoints(
             document_resource_id,
             document_url: document_url.to_string(),
             document_source_sha256: document_source_sha256.clone(),
-            document_matches_manifest_sha256: str_field(resource, "sha256")
+            document_matches_manifest_sha256: string_field(resource, "sha256")
                 == Some(document_source_sha256.as_str()),
             static_base_url: base,
             scripts,

@@ -1,31 +1,32 @@
+use crate::ast_utils::assignment_target_symbol;
+use crate::ast_utils::enclosing_function_span;
+use crate::ast_utils::fixed_parameter_symbols;
+use crate::ast_utils::parameter_symbol;
 use crate::probe_result::ProbeResult;
 use crate::{
-    cfg_order::prove_event_before_barriers,
+    cfg_order::CfgOrder,
     forwarding_semantics::ProvenLazyRegistryReadCall,
     numeric::{eval_js_bitwise_i64, exact_i64},
     receiver_identity::{
-        ProvenExactOwnDataFieldAtDirectCall, ProvenOriginDirectCall,
-        ProvenPrototypeStringAtDirectCall, proven_exact_own_data_field_at_direct_call,
+        FieldPreservation, ProvenExactOwnDataFieldAtDirectCall, ProvenOriginDirectCall,
+        ProvenPrototypeStringAtDirectCall, ReceiverAnalysis,
         proven_origin_direct_call_event_unreachable,
-        proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call,
-        proven_origin_direct_call_preserves_exact_property, proven_prototype_string_at_allocation,
-        proven_prototype_string_at_direct_calls,
     },
     state_flatten::{
-        CallArgumentEvent, IntegerParameterEvent, prove_function_if_ladder_event_before_barriers,
-        prove_function_if_ladder_event_unreachable_with_integer_parameters,
+        CallArgumentEvent, IntegerParameterEvent,
+        prove_function_event_unreachable_with_call_arguments,
+        prove_function_event_unreachable_with_integer_parameters,
+        prove_function_if_ladder_event_before_barriers,
         prove_function_if_ladder_states_before_event_with_integer_parameters,
-        prove_function_protected_if_ladder_event_unreachable_with_call_arguments,
-        prove_function_structured_branch_event_unreachable_with_integer_parameters,
-        prove_function_switch_event_unreachable_with_integer_parameters,
     },
     symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial},
 };
+use jsvm_safe_core::ast_utils::last_sequence_expression;
 use oxc_ast::{
     AstKind,
     ast::{
-        ArrayExpressionElement, AssignmentTarget, BindingPattern, Expression, FormalParameter,
-        Function, ObjectPropertyKind, Program, Statement,
+        ArrayExpressionElement, AssignmentTarget, BindingPattern, Expression, Function,
+        ObjectPropertyKind, Program, Statement,
     },
 };
 use oxc_ast_visit::{Visit, walk};
@@ -230,35 +231,8 @@ pub struct SlowLazyCellReadCompatibility {
     pub carrier: ProvenSlowLazyCellPrototypeCarrier,
 }
 
-fn strip_parentheses<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    match expression {
-        Expression::ParenthesizedExpression(parenthesized) => {
-            strip_parentheses(&parenthesized.expression)
-        }
-        _ => expression,
-    }
-}
-
-fn last_sequence_expression<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    match expression {
-        Expression::ParenthesizedExpression(parenthesized) => {
-            last_sequence_expression(&parenthesized.expression)
-        }
-        Expression::SequenceExpression(sequence) => sequence
-            .expressions
-            .last()
-            .map_or(expression, last_sequence_expression),
-        _ => expression,
-    }
-}
-
 fn reference_symbol(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = last_sequence_expression(expression) else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
+    crate::ast_utils::direct_expression_symbol(scoping, last_sequence_expression(expression))
 }
 
 fn same_direct_receiver(scoping: &Scoping, left: &Expression<'_>, right: &Expression<'_>) -> bool {
@@ -270,29 +244,6 @@ fn same_direct_receiver(scoping: &Scoping, left: &Expression<'_>, right: &Expres
     ) || reference_symbol(scoping, left)
         .zip(reference_symbol(scoping, right))
         .is_some_and(|(left, right)| left == right)
-}
-
-fn assignment_symbol(scoping: &Scoping, target: &AssignmentTarget<'_>) -> Option<SymbolId> {
-    let AssignmentTarget::AssignmentTargetIdentifier(identifier) = target else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
-fn parameter_symbol(parameter: &FormalParameter<'_>) -> Option<SymbolId> {
-    let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
-        return None;
-    };
-    identifier.symbol_id.get()
-}
-
-fn parameter_symbols(function: &Function<'_>) -> Option<Vec<SymbolId>> {
-    if function.params.rest.is_some() {
-        return None;
-    }
-    function.params.items.iter().map(parameter_symbol).collect()
 }
 
 fn direct_identifier_array_slot(
@@ -493,7 +444,7 @@ fn fast_updater_replaces_capture(
         return false;
     };
     assignment.operator.is_assign()
-        && assignment_symbol(scoping, &assignment.left) == Some(captured)
+        && assignment_target_symbol(scoping, &assignment.left) == Some(captured)
         && reference_symbol(scoping, &assignment.right) == Some(parameter)
 }
 
@@ -673,7 +624,7 @@ impl FastLazyCellCandidateCollector<'_, '_> {
         if logical.operator.as_str() != "&&" {
             return None;
         }
-        let Expression::SequenceExpression(sequence) = strip_parentheses(&logical.right) else {
+        let Expression::SequenceExpression(sequence) = logical.right.without_parentheses() else {
             return None;
         };
         let mode_refs = direct_parameter_references(self.scoping, &logical.left, self.parameters)
@@ -688,7 +639,7 @@ impl FastLazyCellCandidateCollector<'_, '_> {
             let Some(assignment) = assignment_expression(expression) else {
                 continue;
             };
-            if let Some(target) = assignment_symbol(self.scoping, &assignment.left) {
+            if let Some(target) = assignment_target_symbol(self.scoping, &assignment.left) {
                 if let Expression::CallExpression(call) =
                     last_sequence_expression(&assignment.right)
                     && !call.optional
@@ -764,7 +715,7 @@ fn fast_shape_for_function(
     if function.r#async || function.generator {
         return None;
     }
-    let parameters = parameter_symbols(function)?;
+    let parameters = fixed_parameter_symbols(function)?;
     let body = function.body.as_deref()?;
     let mut returns = body
         .statements
@@ -940,21 +891,7 @@ pub fn proven_fast_lazy_cell_factory_call(
         return None;
     }
     for barrier in &shape.post_construction_cell_reference_barriers {
-        if !prove_function_structured_branch_event_unreachable_with_integer_parameters(
-            program,
-            semantic.scoping(),
-            shape.function_start,
-            shape.function_end,
-            *barrier,
-            &mode_bindings,
-        ) && !prove_function_switch_event_unreachable_with_integer_parameters(
-            program,
-            semantic.scoping(),
-            shape.function_start,
-            shape.function_end,
-            *barrier,
-            &mode_bindings,
-        ) && !prove_function_if_ladder_event_unreachable_with_integer_parameters(
+        if !prove_function_event_unreachable_with_integer_parameters(
             source,
             program,
             semantic.scoping(),
@@ -1195,7 +1132,7 @@ fn shape_for_function(
     if function.r#async || function.generator {
         return None;
     }
-    let parameters = parameter_symbols(function)?;
+    let parameters = fixed_parameter_symbols(function)?;
     let body = function.body.as_ref()?;
     let mut returns = body
         .statements
@@ -1221,7 +1158,7 @@ fn shape_for_function(
     if logical.operator.as_str() != "&&" {
         return None;
     }
-    let Expression::SequenceExpression(slow_sequence) = strip_parentheses(&logical.right) else {
+    let Expression::SequenceExpression(slow_sequence) = logical.right.without_parentheses() else {
         return None;
     };
 
@@ -1236,7 +1173,7 @@ fn shape_for_function(
         let Some(assignment) = assignment_expression(expression) else {
             continue;
         };
-        if let Some(target_symbol) = assignment_symbol(scoping, &assignment.left) {
+        if let Some(target_symbol) = assignment_target_symbol(scoping, &assignment.left) {
             evidence.record_binding(&scope, target_symbol, assignment)?;
         } else {
             evidence.record_member(&scope, assignment)?;
@@ -1246,7 +1183,7 @@ fn shape_for_function(
 }
 
 fn pure_integer_expression(expression: &Expression<'_>) -> bool {
-    match strip_parentheses(expression) {
+    match expression.without_parentheses() {
         Expression::NumericLiteral(_) | Expression::Identifier(_) => true,
         Expression::UnaryExpression(unary) => {
             matches!(unary.operator.as_str(), "+" | "-" | "~")
@@ -1303,7 +1240,7 @@ fn exact_guard_value(
     parameters: &[SymbolId],
     call: &ProvenOriginDirectCall,
 ) -> Option<bool> {
-    let Expression::BinaryExpression(binary) = strip_parentheses(guard) else {
+    let Expression::BinaryExpression(binary) = guard.without_parentheses() else {
         return None;
     };
     if !matches!(binary.operator.as_str(), "==" | "===" | "!=" | "!==")
@@ -1363,41 +1300,10 @@ fn function_body_uses_arguments(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
 }
 
 fn function_subtree_has_dynamic_scope(function: &Function<'_>) -> bool {
-    #[derive(Default)]
-    struct Probe {
-        dynamic: bool,
-    }
-    impl<'a> Visit<'a> for Probe {
-        fn visit_with_statement(&mut self, _statement: &oxc_ast::ast::WithStatement<'a>) {
-            self.dynamic = true;
-        }
-        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-            if matches!(
-                strip_parentheses(&call.callee),
-                Expression::Identifier(identifier) if identifier.name.as_str() == "eval"
-            ) {
-                self.dynamic = true;
-            }
-            walk::walk_call_expression(self, call);
-        }
-    }
-    let Some(body) = function.body.as_deref() else {
-        return true;
-    };
-    let mut probe = Probe::default();
-    probe.visit_function_body(body);
-    probe.dynamic
-}
-
-fn enclosing_function_span(semantic: &Semantic<'_>, node_id: oxc_semantic::NodeId) -> Option<Span> {
-    semantic
-        .nodes()
-        .ancestors(node_id)
-        .find_map(|node| match node.kind() {
-            AstKind::Function(function) => Some(function.span),
-            AstKind::ArrowFunctionExpression(function) => Some(function.span),
-            _ => None,
-        })
+    function
+        .body
+        .as_deref()
+        .is_none_or(jsvm_safe_core::ast_utils::body_has_dynamic_scope)
 }
 
 fn enclosing_write_event_span(
@@ -1479,7 +1385,7 @@ fn two_stage_return_guard<'a>(function: &'a Function<'a>) -> Option<&'a Expressi
 
 fn guard_expression<'a>(function: &'a Function<'a>) -> Option<&'a Expression<'a>> {
     let Expression::LogicalExpression(logical) =
-        strip_parentheses(two_stage_return_guard(function)?)
+        Expression::without_parentheses(two_stage_return_guard(function)?)
     else {
         return None;
     };
@@ -1502,7 +1408,7 @@ fn specialize_shape_for_call(
     {
         return None;
     }
-    let parameters = parameter_symbols(function)?;
+    let parameters = fixed_parameter_symbols(function)?;
     if !call
         .callee
         .parameter_indices
@@ -1634,7 +1540,7 @@ fn slow_sequence<'a>(
     if logical.operator.as_str() != "&&" {
         return None;
     }
-    let Expression::SequenceExpression(sequence) = strip_parentheses(&logical.right) else {
+    let Expression::SequenceExpression(sequence) = logical.right.without_parentheses() else {
         return None;
     };
     Some(sequence)
@@ -1644,7 +1550,7 @@ fn flatten_top_level_sequence<'a>(
     expression: &'a Expression<'a>,
     out: &mut Vec<&'a Expression<'a>>,
 ) {
-    match strip_parentheses(expression) {
+    match expression.without_parentheses() {
         Expression::SequenceExpression(sequence) => {
             for expression in &sequence.expressions {
                 flatten_top_level_sequence(expression, out);
@@ -1695,7 +1601,7 @@ fn update_selector_capture_symbol(
         ) {
             if assignment.operator.is_assign()
                 && reference_symbol(self.scoping, &assignment.right) == Some(self.update_parameter)
-                && let Some(target) = assignment_symbol(self.scoping, &assignment.left)
+                && let Some(target) = assignment_target_symbol(self.scoping, &assignment.left)
             {
                 self.targets.push(target);
             }
@@ -1778,7 +1684,7 @@ fn analyze_slow_lazy_cell_update_state(
     factory_call: &ProvenSlowLazyCellFactoryCall,
 ) -> Option<ProvenSlowLazyCellUpdateState> {
     let shape = &factory_call.shape;
-    let parameters = parameter_symbols(function)?;
+    let parameters = fixed_parameter_symbols(function)?;
     let sequence = slow_sequence(function)?;
     let initialization = sequence.expressions.iter().find_map(|expression| {
         let assignment = assignment_expression(expression)?;
@@ -1786,7 +1692,8 @@ fn analyze_slow_lazy_cell_update_state(
             && assignment.span.end == shape.index_state_initialization_end)
             .then_some(assignment)
     })?;
-    if assignment_symbol(semantic.scoping(), &initialization.left) != Some(shape.index_state_symbol)
+    if assignment_target_symbol(semantic.scoping(), &initialization.left)
+        != Some(shape.index_state_symbol)
     {
         return None;
     }
@@ -1803,7 +1710,7 @@ fn analyze_slow_lazy_cell_update_state(
         sequence,
         Span::new(shape.update_function_start, shape.update_function_end),
     )?;
-    let update_parameters = parameter_symbols(update)?;
+    let update_parameters = fixed_parameter_symbols(update)?;
     let [update_parameter] = update_parameters.as_slice() else {
         return None;
     };
@@ -1816,16 +1723,18 @@ fn analyze_slow_lazy_cell_update_state(
     let [first_expression, second_expression] = items.as_slice() else {
         return None;
     };
-    let Expression::AssignmentExpression(first) = strip_parentheses(first_expression) else {
+    let Expression::AssignmentExpression(first) = first_expression.without_parentheses() else {
         return None;
     };
-    let Expression::AssignmentExpression(second) = strip_parentheses(second_expression) else {
+    let Expression::AssignmentExpression(second) = second_expression.without_parentheses() else {
         return None;
     };
     if first.operator.as_str() != "+="
         || second.operator.as_str() != "&="
-        || assignment_symbol(semantic.scoping(), &first.left) != Some(shape.index_state_symbol)
-        || assignment_symbol(semantic.scoping(), &second.left) != Some(shape.index_state_symbol)
+        || assignment_target_symbol(semantic.scoping(), &first.left)
+            != Some(shape.index_state_symbol)
+        || assignment_target_symbol(semantic.scoping(), &second.left)
+            != Some(shape.index_state_symbol)
     {
         return None;
     }
@@ -1916,7 +1825,7 @@ pub fn proven_slow_lazy_cell_update_state(
 fn registry_receiver_and_path<'a>(
     expression: &'a Expression<'a>,
 ) -> Option<(&'a Expression<'a>, Vec<String>)> {
-    match strip_parentheses(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => {
             let (receiver, mut path) = registry_receiver_and_path(&member.object)?;
             path.push(member.property.name.to_string());
@@ -2055,7 +1964,7 @@ pub fn proven_slow_lazy_cell_registry_assignment(
         .copied()?;
 
     let factory_parameters =
-        function_parameter_symbols_at(program, shape.function_start, shape.function_end)?;
+        parameter_symbols_for_span(program, Span::new(shape.function_start, shape.function_end))?;
 
     unique_factory_registry_assignment(
         program,
@@ -2064,36 +1973,6 @@ pub fn proven_slow_lazy_cell_registry_assignment(
         &factory_parameters,
         factory_call,
     )
-}
-
-fn function_parameter_symbols_at(
-    program: &Program<'_>,
-    start: u32,
-    end: u32,
-) -> Option<Vec<SymbolId>> {
-    struct Probe<'o> {
-        start: u32,
-        end: u32,
-        output: &'o mut Option<Vec<SymbolId>>,
-    }
-    impl<'a> Visit<'a> for Probe<'_> {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            if function.span.start == self.start && function.span.end == self.end {
-                *self.output = parameter_symbols(function);
-                return;
-            }
-            walk::walk_function(self, function, flags);
-        }
-    }
-
-    let mut output = None;
-    Probe {
-        start,
-        end,
-        output: &mut output,
-    }
-    .visit_program(program);
-    output
 }
 
 fn call_argument_symbol_at(
@@ -2156,7 +2035,7 @@ struct IntegerParameterReachability {
     event: Span,
     parameter_index: usize,
     value: i64,
-    provided_argument_count: usize,
+    provided_argument_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2169,9 +2048,10 @@ struct IntegerProvenanceQuery<'a> {
 fn symbol_only_forwarded_at_direct_call(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     query: ForwardedSymbolQuery<'_>,
 ) -> bool {
+    let semantic = order.semantic();
     let ForwardedSymbolQuery {
         symbol,
         function_span,
@@ -2228,16 +2108,21 @@ fn symbol_only_forwarded_at_direct_call(
         }
     }
 
-    allowed_references == 1
-        && (prove_event_before_barriers(semantic, call_span, &barriers)
-            || prove_function_if_ladder_event_before_barriers(
-                source,
-                program,
-                function_span.start,
-                function_span.end,
-                call_span,
-                &barriers,
-            ))
+    if allowed_references != 1 {
+        return false;
+    }
+    match order.event_before_barriers(call_span, &barriers) {
+        Ok(true) => true,
+        Ok(false) => prove_function_if_ladder_event_before_barriers(
+            source,
+            program,
+            function_span.start,
+            function_span.end,
+            call_span,
+            &barriers,
+        ),
+        Err(_) => false, // The enclosing proof publication boundary propagates exhaustion.
+    }
 }
 
 fn event_unreachable_with_integer_parameter(
@@ -2254,30 +2139,7 @@ fn event_unreachable_with_integer_parameter(
         provided_argument_count,
     } = facts;
     let bindings = BTreeMap::from([(parameter_index, value)]);
-    prove_function_if_ladder_event_unreachable_with_integer_parameters(
-        source,
-        program,
-        scoping,
-        IntegerParameterEvent {
-            function,
-            event,
-            parameter_bindings: &bindings,
-        },
-    ) || prove_function_switch_event_unreachable_with_integer_parameters(
-        program,
-        scoping,
-        function.start,
-        function.end,
-        event,
-        &bindings,
-    ) || prove_function_structured_branch_event_unreachable_with_integer_parameters(
-        program,
-        scoping,
-        function.start,
-        function.end,
-        event,
-        &bindings,
-    ) || prove_function_protected_if_ladder_event_unreachable_with_call_arguments(
+    prove_function_event_unreachable_with_call_arguments(
         source,
         program,
         scoping,
@@ -2306,9 +2168,10 @@ fn exact_integer_parameter_provenance(
     if !visiting.insert((context.clone(), symbol)) {
         return Vec::new();
     }
-    let Some(parameters) =
-        function_parameter_symbols_at(program, context.function_start, context.function_end)
-    else {
+    let Some(parameters) = parameter_symbols_for_span(
+        program,
+        Span::new(context.function_start, context.function_end),
+    ) else {
         visiting.remove(&(context.clone(), symbol));
         return Vec::new();
     };
@@ -2386,7 +2249,7 @@ fn exact_integer_parameter_provenance(
                     event,
                     parameter_index: *parameter_index,
                     value,
-                    provided_argument_count: incoming.argument_spans.len(),
+                    provided_argument_count: incoming.provided_argument_count,
                 },
             ) {
                 continue;
@@ -2416,10 +2279,9 @@ pub fn proven_slow_lazy_cell_exact_registry_assignments(
     assignment: &ProvenSlowLazyCellRegistryAssignment,
 ) -> Vec<ProvenSlowLazyCellExactRegistryAssignment> {
     let caller_context = &assignment.factory_call.call.caller;
-    let Some(caller_parameters) = function_parameter_symbols_at(
+    let Some(caller_parameters) = parameter_symbols_for_span(
         program,
-        caller_context.function_start,
-        caller_context.function_end,
+        Span::new(caller_context.function_start, caller_context.function_end),
     ) else {
         return Vec::new();
     };
@@ -2460,7 +2322,7 @@ pub fn proven_slow_lazy_cell_exact_registry_assignments(
                 event,
                 parameter_index: *key_parameter_index,
                 value: exact_key_value,
-                provided_argument_count: caller.argument_spans.len(),
+                provided_argument_count: caller.provided_argument_count,
             },
         ) {
             return None;
@@ -2487,22 +2349,6 @@ pub fn proven_slow_lazy_cell_exact_registry_assignments(
     proven
 }
 
-fn unique_argument_containing(
-    argument_spans: &[(u32, u32)],
-    start: u32,
-    end: u32,
-) -> Option<usize> {
-    let mut matches = argument_spans
-        .iter()
-        .enumerate()
-        .filter(|(_, (argument_start, argument_end))| {
-            *argument_start <= start && end <= *argument_end
-        })
-        .map(|(index, _)| index);
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
-}
-
 #[derive(Debug, Clone, Copy)]
 struct RegistryInstallFacts<'a> {
     call: Span,
@@ -2524,7 +2370,7 @@ struct CapturedPathCursor<'a> {
 struct CapturedPathProof<'a, 'ast> {
     source: &'a str,
     program: &'a Program<'ast>,
-    semantic: &'a Semantic<'ast>,
+    order: &'a CfgOrder<'a, 'ast>,
     exact_key: i64,
 }
 
@@ -2537,7 +2383,7 @@ impl CapturedPathProof<'_, '_> {
         let mut matches = (0..call.argument_spans.len()).filter(|index| {
             call_argument_symbol_at(
                 self.program,
-                self.semantic.scoping(),
+                self.order.semantic().scoping(),
                 call.call_start,
                 call.call_end,
                 *index,
@@ -2556,7 +2402,7 @@ impl CapturedPathProof<'_, '_> {
         parameter_binding_preserved_before_event(
             self.source,
             self.program,
-            self.semantic,
+            self.order.semantic(),
             cursor.incoming,
             Span::new(context.function_start, context.function_end),
             cursor.value_symbol,
@@ -2574,7 +2420,7 @@ impl CapturedPathProof<'_, '_> {
         symbol_only_forwarded_at_direct_call(
             self.source,
             self.program,
-            self.semantic,
+            self.order,
             ForwardedSymbolQuery {
                 symbol: cursor.value_symbol,
                 function_span: Span::new(context.function_start, context.function_end),
@@ -2599,10 +2445,9 @@ impl CapturedPathProof<'_, '_> {
             return None;
         }
         let key_index = self.unique_argument_for_symbol(next, cursor.key_symbol)?;
-        let parameters = function_parameter_symbols_at(
+        let parameters = parameter_symbols_for_span(
             self.program,
-            next.callee.function_start,
-            next.callee.function_end,
+            Span::new(next.callee.function_start, next.callee.function_end),
         )?;
         Some(CapturedPathCursor {
             incoming: next,
@@ -2622,7 +2467,7 @@ impl CapturedPathProof<'_, '_> {
         if cursor.incoming.callee != call.caller
             || call_argument_symbol_at(
                 self.program,
-                self.semantic.scoping(),
+                self.order.semantic().scoping(),
                 call.call_start,
                 call.call_end,
                 value_index,
@@ -2639,7 +2484,7 @@ impl CapturedPathProof<'_, '_> {
 fn proven_slow_lazy_cell_captured_value_path(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     exact_assignment: &ProvenSlowLazyCellExactRegistryAssignment,
     install: RegistryInstallFacts<'_>,
 ) -> Option<(usize, SymbolId)> {
@@ -2664,14 +2509,11 @@ fn proven_slow_lazy_cell_captured_value_path(
         return None;
     }
 
-    let root_value_parameter_index =
-        unique_argument_containing(&root.argument_spans, install_value.start, install_value.end)?;
-    let root_key_parameter_index =
-        unique_argument_containing(&root.argument_spans, install_key.start, install_key.end)?;
-    let root_parameters = function_parameter_symbols_at(
+    let root_value_parameter_index = root.argument_containing(install_value)?;
+    let root_key_parameter_index = root.argument_containing(install_key)?;
+    let root_parameters = parameter_symbols_for_span(
         program,
-        root.callee.function_start,
-        root.callee.function_end,
+        Span::new(root.callee.function_start, root.callee.function_end),
     )?;
     let mut cursor = CapturedPathCursor {
         incoming: root,
@@ -2682,7 +2524,7 @@ fn proven_slow_lazy_cell_captured_value_path(
     let proof = CapturedPathProof {
         source,
         program,
-        semantic,
+        order,
         exact_key: exact_assignment.exact_key_value,
     };
     for next in chain.iter().skip(1) {
@@ -2698,35 +2540,39 @@ fn proven_slow_lazy_cell_captured_value_path(
 /// The same exact object-origin, key-provenance, binding-preservation, and
 /// no-use-before-forwarding barriers used for logical function handlers are
 /// required for arbitrary values.
-#[must_use = "Only a returned proof establishes the installed value flows into the cell"]
+/// # Errors
+/// Returns the supplied CFG query budget error.
 pub fn proven_slow_lazy_cell_captured_value_install(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     exact_assignment: &ProvenSlowLazyCellExactRegistryAssignment,
     install: &crate::registry_identity::ProvenOriginRegistryValueInstall,
-) -> Option<ProvenSlowLazyCellCapturedValueInstall> {
-    let (caller_value_parameter_index, caller_value_symbol) =
-        proven_slow_lazy_cell_captured_value_path(
-            source,
-            program,
-            semantic,
-            exact_assignment,
-            RegistryInstallFacts {
-                call: Span::new(install.install.call_start, install.install.call_end),
-                key: Span::new(install.install.key_start, install.install.key_end),
-                value: Span::new(install.install.value_start, install.install.value_end),
-                registry_path: &install.install.registry_path,
-                origin: &install.origin,
-                exact_key: install.exact_key,
-            },
-        )?;
-    Some(ProvenSlowLazyCellCapturedValueInstall {
+) -> Result<Option<ProvenSlowLazyCellCapturedValueInstall>, BudgetExceeded> {
+    let captured = proven_slow_lazy_cell_captured_value_path(
+        source,
+        program,
+        order,
+        exact_assignment,
+        RegistryInstallFacts {
+            call: Span::new(install.install.call_start, install.install.call_end),
+            key: Span::new(install.install.key_start, install.install.key_end),
+            value: Span::new(install.install.value_start, install.install.value_end),
+            registry_path: &install.install.registry_path,
+            origin: &install.origin,
+            exact_key: install.exact_key,
+        },
+    );
+    order.checkpoint()?;
+    let Some((caller_value_parameter_index, caller_value_symbol)) = captured else {
+        return Ok(None);
+    };
+    Ok(Some(ProvenSlowLazyCellCapturedValueInstall {
         exact_assignment: exact_assignment.clone(),
         install: install.clone(),
         caller_value_parameter_index,
         caller_value_symbol,
-    })
+    }))
 }
 
 /// Specialize an already-proven arbitrary captured value to the function-valued
@@ -2772,23 +2618,29 @@ pub fn proven_slow_lazy_cell_captured_handler_from_value(
 ///
 /// This is the function-valued specialization of the generic captured-value
 /// theorem above, using the same exact value-flow proof.
-#[must_use = "Only a returned proof establishes the captured handler identity"]
+/// # Errors
+/// Returns the supplied CFG query budget error.
 pub fn proven_slow_lazy_cell_captured_handler_install(
     source: &str,
     program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    order: &CfgOrder<'_, '_>,
     exact_assignment: &ProvenSlowLazyCellExactRegistryAssignment,
     install: &crate::registry_identity::ProvenOriginRegistryHandlerInstall,
-) -> Option<ProvenSlowLazyCellCapturedHandlerInstall> {
+) -> Result<Option<ProvenSlowLazyCellCapturedHandlerInstall>, BudgetExceeded> {
     let value = install.into();
-    let captured = proven_slow_lazy_cell_captured_value_install(
+    let Some(captured) = proven_slow_lazy_cell_captured_value_install(
         source,
         program,
-        semantic,
+        order,
         exact_assignment,
         &value,
-    )?;
-    proven_slow_lazy_cell_captured_handler_from_value(&captured, install)
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(proven_slow_lazy_cell_captured_handler_from_value(
+        &captured, install,
+    ))
 }
 
 /// Join the independently proven resolver index and captured logical handler.
@@ -2964,7 +2816,7 @@ fn exact_js_integer_binary(op: &str, left: i64, right: i64) -> Option<i64> {
 }
 
 fn exact_static_safe_integer(expression: &Expression<'_>) -> Option<i64> {
-    match strip_parentheses(expression) {
+    match expression.without_parentheses() {
         Expression::NumericLiteral(number) => {
             exact_js_safe_integer(i128::from(exact_i64(number.value)?))
         }
@@ -2994,7 +2846,7 @@ struct ExactSafeIntegerEvaluator<'s, 'h> {
 
 impl ExactSafeIntegerEvaluator<'_, '_> {
     fn eval(&mut self, expression: &Expression<'_>) -> Option<i64> {
-        match strip_parentheses(expression) {
+        match expression.without_parentheses() {
             Expression::NumericLiteral(number) => {
                 exact_js_safe_integer(i128::from(exact_i64(number.value)?))
             }
@@ -3019,7 +2871,7 @@ impl ExactSafeIntegerEvaluator<'_, '_> {
                 value
             }
             Expression::AssignmentExpression(assignment) if assignment.operator.is_assign() => {
-                let symbol = assignment_symbol(self.scoping, &assignment.left)?;
+                let symbol = assignment_target_symbol(self.scoping, &assignment.left)?;
                 let declaration = self.scoping.symbol_span(symbol);
                 let local = self.local_assignment_span?;
                 if !(local.start <= declaration.start && declaration.end <= local.end) {
@@ -3135,8 +2987,9 @@ impl<'a> Visit<'a> for ResolverIndexAssignmentProbe<'_, 'a, 'a, '_> {
             flatten_top_level_sequence(&member.object, &mut object_items);
             let mut assignments = object_items.into_iter().filter_map(|expression| {
                 let assignment = assignment_expression(expression)?;
-                (assignment_symbol(self.semantic.scoping(), &assignment.left) == Some(index_symbol))
-                    .then_some(assignment)
+                (assignment_target_symbol(self.semantic.scoping(), &assignment.left)
+                    == Some(index_symbol))
+                .then_some(assignment)
             });
             if let Some(assignment) = assignments.next()
                 && assignments.next().is_none()
@@ -3264,7 +3117,7 @@ fn analyze_slow_lazy_cell_resolver_index(
     let exact_key_value = exact_assignment.exact_key_value;
     let factory_key_symbol = exact_assignment.assignment.factory_key_symbol;
     let shape = &factory_call.shape;
-    let parameters = parameter_symbols(function)?;
+    let parameters = fixed_parameter_symbols(function)?;
     let handler_symbol = *parameters.get(shape.handler_parameter_index)?;
     let sequence = slow_sequence(function)?;
 
@@ -3273,7 +3126,7 @@ fn analyze_slow_lazy_cell_resolver_index(
         shape.handler_capture_start,
         shape.handler_capture_end,
     )?;
-    if assignment_symbol(semantic.scoping(), &handler_capture.left) != Some(handler_symbol) {
+    if assignment_target_symbol(semantic.scoping(), &handler_capture.left) != Some(handler_symbol) {
         return None;
     }
     let Expression::ArrayExpression(handler_array) =
@@ -3433,12 +3286,9 @@ pub fn proven_slow_lazy_cell_resolver_index(
 // Extract the two independent exact-value proofs at one concrete origin
 // call. The path-level theorem separately verifies each forwarding edge.
 fn proven_slow_cell_fields_at_direct_call(
-    source: &str,
-    program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    analysis: &ReceiverAnalysis<'_, '_>,
     shape: &SlowLazyCellFactoryShape,
     call: &ProvenOriginDirectCall,
-    budget: &WorkBudget,
 ) -> Result<
     Option<(
         ProvenExactOwnDataFieldAtDirectCall,
@@ -3448,25 +3298,15 @@ fn proven_slow_cell_fields_at_direct_call(
 > {
     let allocation = Span::new(call.callee.allocation_start, call.callee.allocation_end);
 
-    let Some(string_at_allocation) = proven_prototype_string_at_allocation(
-        program,
-        semantic,
-        call.callee.constructor_start,
-        call.callee.constructor_end,
+    let Some(string_at_allocation) = analysis.prototype_string_at_allocation(
+        Span::new(call.callee.constructor_start, call.callee.constructor_end),
         allocation,
         &shape.method_key_field,
-        budget,
     )?
     else {
         return Ok(None);
     };
-    let method_key_proofs = proven_prototype_string_at_direct_calls(
-        source,
-        program,
-        semantic,
-        &string_at_allocation,
-        budget,
-    )?;
+    let method_key_proofs = analysis.prototype_string_at_direct_calls(&string_at_allocation)?;
     let mut method_keys = method_key_proofs
         .into_iter()
         .filter(|proof| proof.call == *call);
@@ -3477,14 +3317,8 @@ fn proven_slow_cell_fields_at_direct_call(
         return Ok(None);
     }
 
-    let prototype_field_proofs = proven_exact_own_data_field_at_direct_call(
-        source,
-        program,
-        semantic,
-        &shape.prototype_field,
-        call,
-        budget,
-    )?;
+    let prototype_field_proofs =
+        analysis.exact_own_data_field_at_direct_call(&shape.prototype_field, call)?;
     let mut prototype_fields = prototype_field_proofs.into_iter().filter(|proof| {
         proof.direct_call == *call
             && proof.initialization.allocation_start == call.callee.allocation_start
@@ -3521,14 +3355,9 @@ pub fn proven_slow_lazy_cell_state_fields(
     factory_call: &ProvenSlowLazyCellFactoryCall,
     budget: &WorkBudget,
 ) -> Result<Option<ProvenSlowLazyCellStateFields>, BudgetExceeded> {
-    let Some((prototype_field, method_key)) = proven_slow_cell_fields_at_direct_call(
-        source,
-        program,
-        semantic,
-        &factory_call.shape,
-        &factory_call.call,
-        budget,
-    )?
+    let analysis = ReceiverAnalysis::new(source, program, semantic, budget)?;
+    let Some((prototype_field, method_key)) =
+        proven_slow_cell_fields_at_direct_call(&analysis, &factory_call.shape, &factory_call.call)?
     else {
         return Ok(None);
     };
@@ -3577,8 +3406,9 @@ pub fn proven_slow_lazy_cell_state_fields_for_exact_assignment(
         return Ok(None);
     }
 
+    let analysis = ReceiverAnalysis::new(source, program, semantic, budget)?;
     let Some((prototype_field, method_key)) =
-        proven_slow_cell_fields_at_direct_call(source, program, semantic, shape, root, budget)?
+        proven_slow_cell_fields_at_direct_call(&analysis, shape, root)?
     else {
         return Ok(None);
     };
@@ -3587,23 +3417,12 @@ pub fn proven_slow_lazy_cell_state_fields_for_exact_assignment(
                            before: &ProvenOriginDirectCall|
      -> Result<bool, BudgetExceeded> {
         Ok(
-            proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call(
-                source,
-                program,
-                semantic.scoping(),
-                entry,
-                before,
-                &shape.prototype_field,
-                budget,
-            )? && proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call(
-                source,
-                program,
-                semantic.scoping(),
-                entry,
-                before,
-                &shape.method_key_field,
-                budget,
-            )?,
+            analysis.prefix_preserves_exact_property(entry, before, &shape.prototype_field)?
+                && analysis.prefix_preserves_exact_property(
+                    entry,
+                    before,
+                    &shape.method_key_field,
+                )?,
         )
     };
     for pair in chain.windows(2) {
@@ -3950,20 +3769,20 @@ fn descriptor_parameter_for_projection(
 }
 
 fn carrier_guard_equality_state(expression: &Expression<'_>, state_var: &str) -> Option<u64> {
-    let Expression::BinaryExpression(binary) = strip_parentheses(expression) else {
+    let Expression::BinaryExpression(binary) = expression.without_parentheses() else {
         return None;
     };
     if !matches!(binary.operator.as_str(), "==" | "===") {
         return None;
     }
     let parse = |id: &Expression<'_>, value: &Expression<'_>| {
-        let Expression::Identifier(identifier) = strip_parentheses(id) else {
+        let Expression::Identifier(identifier) = id.without_parentheses() else {
             return None;
         };
         if identifier.name.as_str() != state_var {
             return None;
         }
-        let Expression::NumericLiteral(number) = strip_parentheses(value) else {
+        let Expression::NumericLiteral(number) = value.without_parentheses() else {
             return None;
         };
         u64::try_from(exact_i64(number.value)?).ok()
@@ -4090,7 +3909,7 @@ struct CarrierHelperBodyProbe<'c, 'p, 'o> {
 impl<'a> Visit<'a> for CarrierHelperBodyProbe<'_, '_, '_> {
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
         if assignment.operator.is_assign()
-            && let Some(target) = assignment_symbol(self.scoping, &assignment.left)
+            && let Some(target) = assignment_target_symbol(self.scoping, &assignment.left)
             && let Expression::CallExpression(call) = last_sequence_expression(&assignment.right)
             && !call.optional
             && call.arguments.len() == 2
@@ -4174,7 +3993,7 @@ impl CarrierHelperFactoryProbe<'_, '_, '_> {
         if function.r#async || function.generator {
             return;
         }
-        let Some(parameters) = parameter_symbols(function) else {
+        let Some(parameters) = fixed_parameter_symbols(function) else {
             return;
         };
         let Some(body) = function.body.as_ref() else {
@@ -4349,20 +4168,15 @@ pub fn proven_slow_lazy_cell_prototype_carrier(
     {
         return Ok(None);
     }
-    if !proven_origin_direct_call_preserves_exact_property(
-        source,
-        program,
-        scoping,
+    let analysis = ReceiverAnalysis::new(source, program, semantic, budget)?;
+    if !analysis.preserves_field(
         &factory_call.call,
         &shape.prototype_field,
-        budget,
-    )? || !proven_origin_direct_call_preserves_exact_property(
-        source,
-        program,
-        scoping,
+        FieldPreservation::ExactValue,
+    )? || !analysis.preserves_field(
         &factory_call.call,
         &shape.method_key_field,
-        budget,
+        FieldPreservation::ExactValue,
     )? {
         return Ok(None);
     }
@@ -4439,28 +4253,8 @@ pub fn proven_slow_lazy_cell_prototype_carrier(
     Ok(proven)
 }
 
-struct FunctionParameterSpanProbe<'o> {
-    span: Span,
-    output: &'o mut Option<Vec<SymbolId>>,
-}
-impl<'a> Visit<'a> for FunctionParameterSpanProbe<'_> {
-    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-        if function.span == self.span {
-            *self.output = parameter_symbols(function);
-            return;
-        }
-        walk::walk_function(self, function, flags);
-    }
-}
-
 fn parameter_symbols_for_span(program: &Program<'_>, span: Span) -> Option<Vec<SymbolId>> {
-    let mut output = None;
-    FunctionParameterSpanProbe {
-        span,
-        output: &mut output,
-    }
-    .visit_program(program);
-    output
+    crate::ast_utils::with_function_at_span(program, span, fixed_parameter_symbols).flatten()
 }
 
 #[must_use = "Use the returned shape evidence; structural recognition alone does not prove execution"]

@@ -1,3 +1,5 @@
+use crate::report_json::{array_field, object_field, string_field};
+use crate::report_json::{bool_field_or_false, usize_field_or_zero};
 use crate::{
     analysis_artifacts::{
         API_SURFACE, BUNDLES, DEOBFUSCATION, GENERATED_RECOVERY, IMPORT_MAPS, JS_REFERENCES,
@@ -13,38 +15,11 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
-fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map_or_default(Vec::as_slice)
-}
-
-fn object<'a>(value: &'a Value, key: &str) -> Option<&'a serde_json::Map<String, Value>> {
-    value.get(key).and_then(Value::as_object)
-}
-
-fn usize_field(value: &Value, key: &str) -> usize {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or_default()
-}
-
-fn bool_field(value: &Value, key: &str) -> bool {
-    value.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
 fn nonzero_integer_field(value: &Value, key: &str) -> bool {
     value
         .get(key)
         .and_then(Value::as_i64)
         .is_some_and(|number| number != 0)
-}
-
-fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
 }
 
 fn load_empty(
@@ -157,12 +132,12 @@ fn collect_source_counts(
     source_index: &Value,
     budget: &work_budget::WorkBudget,
 ) -> Result<SourceCounts> {
-    let source_units = array(source_index, "units");
+    let source_units = array_field(source_index, "units");
     let mut source_kinds = BTreeMap::<String, usize>::new();
     for unit in source_units {
         budget.checkpoint()?;
         *source_kinds
-            .entry(str_field(unit, "kind").unwrap_or("unknown").to_owned())
+            .entry(string_field(unit, "kind").unwrap_or("unknown").to_owned())
             .or_default() += 1;
     }
 
@@ -179,19 +154,19 @@ fn sourcemap_counts(
 ) -> Result<(usize, usize)> {
     let mut recovered_originals = 0usize;
     let mut composed_sourcemap_links = 0usize;
-    for sm in array(sourcemaps, "source_maps") {
+    for sm in array_field(sourcemaps, "source_maps") {
         budget.checkpoint()?;
-        let composed = array(sm, "composed_recovered");
+        let composed = array_field(sm, "composed_recovered");
         let recovered = if composed.is_empty() {
-            array(sm, "recovered")
+            array_field(sm, "recovered")
         } else {
             composed
         };
         recovered_originals += recovered
             .iter()
-            .filter(|record| str_field(record, "status") == Some("recovered"))
+            .filter(|record| string_field(record, "status") == Some("recovered"))
             .count();
-        composed_sourcemap_links += object(sm, "composition")
+        composed_sourcemap_links += object_field(sm, "composition")
             .and_then(|o| o.get("composed_links"))
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
@@ -208,16 +183,16 @@ fn render_introduction(
     declared_scripts: usize,
 ) -> Vec<String> {
     let runtime_summary = summary(&artifacts.runtime_scripts);
-    let capture_state = if bool_field(source, "salvaged") {
+    let capture_state = if bool_field_or_false(source, "salvaged") {
         "SALVAGED / truncated"
     } else {
         "complete"
     };
-    let source_capture = str_field(source, "input").unwrap_or("browser capture");
-    let source_kind = str_field(source, "kind").unwrap_or("unknown");
+    let source_capture = string_field(source, "input").unwrap_or("browser capture");
+    let source_kind = string_field(source, "kind").unwrap_or("unknown");
     let original_url =
-        str_field(source, "original_page_url").or_else(|| str_field(source, "requested_url"));
-    let final_url = str_field(source, "final_url");
+        string_field(source, "original_page_url").or_else(|| string_field(source, "requested_url"));
+    let final_url = string_field(source, "final_url");
     let mut lines = vec![
         "# Recovered source project".to_owned(),
         String::new(),
@@ -296,7 +271,7 @@ fn render_introduction(
 }
 
 fn append_http_acquisition(lines: &mut Vec<String>, source: &Value) {
-    if str_field(source, "kind") != Some("http_static") {
+    if string_field(source, "kind") != Some("http_static") {
         return;
     }
     let capture = source.get("http_static").unwrap_or(&Value::Null);
@@ -304,11 +279,11 @@ fn append_http_acquisition(lines: &mut Vec<String>, source: &Value) {
         String::new(),
         "## HTTP-only acquisition".into(),
         String::new(),
-        format!("- HTTP responses: **{}**; request failures: **{}**; pending due to limits: **{}**; response bytes: **{}**", usize_field(capture, "resources"), usize_field(capture, "failed_resources"), usize_field(capture, "pending_resources"), usize_field(capture, "bytes")),
+        format!("- HTTP responses: **{}**; request failures: **{}**; pending due to limits: **{}**; response bytes: **{}**", usize_field_or_zero(capture, "resources"), usize_field_or_zero(capture, "failed_resources"), usize_field_or_zero(capture, "pending_resources"), usize_field_or_zero(capture, "bytes")),
         "- [Raw HTTP capture](analysis/http-capture.har) and [fetch details](analysis/http-static.json).".into(),
         "- This is HTTP-discovered source, not a browser execution trace. Runtime-generated scripts may require a browser capture.".into(),
     ]);
-    for warning in array(capture, "warnings") {
+    for warning in array_field(capture, "warnings") {
         if let Some(message) = warning.as_str() {
             lines.push(format!("- Acquisition note: {}", literal_text(message)));
         }
@@ -332,35 +307,35 @@ fn append_capture_summary(
         String::new(),
         format!(
             "- Captured resources: **{}**",
-            array(manifest_value, "resources").len()
+            array_field(manifest_value, "resources").len()
         ),
         format!(
             "- Inline scripts: **{}**",
-            array(manifest_value, "inline_scripts").len()
+            array_field(manifest_value, "inline_scripts").len()
         ),
     ]);
     if runtime_summary
         .as_object()
         .is_some_and(|summary| !summary.is_empty())
     {
-        lines.push(format!("- Runtime debugger scripts: **{}** scriptParsed events / **{}** unique JavaScript sources", usize_field(runtime_summary, "script_parsed_events"), usize_field(runtime_summary, "unique_javascript_sources")));
+        lines.push(format!("- Runtime debugger scripts: **{}** scriptParsed events / **{}** unique JavaScript sources", usize_field_or_zero(runtime_summary, "script_parsed_events"), usize_field_or_zero(runtime_summary, "unique_javascript_sources")));
         let class = |key| {
             runtime_classes
                 .and_then(|v| v.get(key))
                 .and_then(Value::as_u64)
                 .unwrap_or_default()
         };
-        lines.push(format!("- Runtime provenance: **{}** exact network-body matches, **{}** URL-proven network scripts without exact body bytes, **{}** snapshot/HAR inline, **{}** CDP-proven ephemeral document-inline, **{}** Alpine-generated expressions, **{}** GTM-generated custom JavaScript, **{}** generated by CDP-proven runtime parents, **{}** capture helpers, **{}** unexplained", class("network_response"), class("network_observed"), class("inline_script"), class("document_inline_script"), class("alpine_expression"), class("gtm_custom_javascript"), class("generated_runtime"), class("capture_instrumentation"), usize_field(runtime_summary, "anonymous_runtime_sources")));
-        lines.push(format!("- Alpine runtime reduction: **{}** generated sources -> **{}** literal-normalized expression families; **{}** mapped back to captured DOM directives", class("alpine_expression"), usize_field(runtime_summary, "alpine_expression_shapes"), usize_field(runtime_summary, "alpine_dom_mapped_sources")));
-        lines.push(format!("- GTM runtime reduction: **{}** generated custom-JavaScript sources -> **{}** literal-normalized families", class("gtm_custom_javascript"), usize_field(runtime_summary, "gtm_expression_shapes")));
+        lines.push(format!("- Runtime provenance: **{}** exact network-body matches, **{}** URL-proven network scripts without exact body bytes, **{}** snapshot/HAR inline, **{}** CDP-proven ephemeral document-inline, **{}** Alpine-generated expressions, **{}** GTM-generated custom JavaScript, **{}** generated by CDP-proven runtime parents, **{}** capture helpers, **{}** unexplained", class("network_response"), class("network_observed"), class("inline_script"), class("document_inline_script"), class("alpine_expression"), class("gtm_custom_javascript"), class("generated_runtime"), class("capture_instrumentation"), usize_field_or_zero(runtime_summary, "anonymous_runtime_sources")));
+        lines.push(format!("- Alpine runtime reduction: **{}** generated sources -> **{}** literal-normalized expression families; **{}** mapped back to captured DOM directives", class("alpine_expression"), usize_field_or_zero(runtime_summary, "alpine_expression_shapes"), usize_field_or_zero(runtime_summary, "alpine_dom_mapped_sources")));
+        lines.push(format!("- GTM runtime reduction: **{}** generated custom-JavaScript sources -> **{}** literal-normalized families", class("gtm_custom_javascript"), usize_field_or_zero(runtime_summary, "gtm_expression_shapes")));
     }
     if let Some(summary) = wasm_runtime_summary {
-        if bool_field(summary, "applicable") {
-            lines.push(format!("- Runtime-observed WASM responses: **{}** exact response observations / **{}** unique module bodies; exact runtime-script initiators: **{}**; identity proof: **{}** CDP-body + **{}** unique-URL/cardinality; unmatched body-bearing WASM events: **{}**; non-body WASM observations: **{}**", usize_field(summary, "observations"), usize_field(summary, "unique_wasm_sha256"), usize_field(summary, "runtime_script_identities"), usize_field(summary, "direct_body_identities"), usize_field(summary, "url_unique_body_identities"), usize_field(summary, "unmatched_wasm_events"), usize_field(summary, "ignored_non_body_wasm_events")));
+        if bool_field_or_false(summary, "applicable") {
+            lines.push(format!("- Runtime-observed WASM responses: **{}** exact response observations / **{}** unique module bodies; exact runtime-script initiators: **{}**; identity proof: **{}** CDP-body + **{}** unique-URL/cardinality; unmatched body-bearing WASM events: **{}**; non-body WASM observations: **{}**", usize_field_or_zero(summary, "observations"), usize_field_or_zero(summary, "unique_wasm_sha256"), usize_field_or_zero(summary, "runtime_script_identities"), usize_field_or_zero(summary, "direct_body_identities"), usize_field_or_zero(summary, "url_unique_body_identities"), usize_field_or_zero(summary, "unmatched_wasm_events"), usize_field_or_zero(summary, "ignored_non_body_wasm_events")));
         } else {
             lines.push(format!(
                 "- Runtime WASM provenance unavailable: **{}**",
-                literal_text(str_field(summary, "unavailable_reason").unwrap_or("unknown"))
+                literal_text(string_field(summary, "unavailable_reason").unwrap_or("unknown"))
             ));
         }
     }
@@ -380,36 +355,36 @@ fn append_source_summary(
         .as_ref()
         .map_or(&Value::Null, summary);
     let (recovered_originals, composed_sourcemap_links) = maps;
-    let unique_js = usize_field(source_summary, "unique_javascript_inputs");
+    let unique_js = usize_field_or_zero(source_summary, "unique_javascript_inputs");
     let unique_js = if source_summary.get("unique_javascript_inputs").is_some() {
         unique_js
     } else {
         counts.javascript
     };
     let extractor_invocations = if jsref_summary.get("extractor_invocations").is_some() {
-        usize_field(jsref_summary, "extractor_invocations")
+        usize_field_or_zero(jsref_summary, "extractor_invocations")
     } else {
         counts.javascript
     };
     lines.extend([
         format!("- Readable source units: **{}** ({} JavaScript)", counts.total, counts.javascript),
-        format!("- Exact-content JS reuse: **{unique_js}** unique bodies / **{}** occurrences (**{}** formatter reuses)", counts.javascript, usize_field(source_summary, "deduplicated_javascript_units")),
-        format!("- JS-reference extraction: **{extractor_invocations}** parser invocations / **{}** exact-hash reuses", usize_field(jsref_summary, "deduplicated_units")),
+        format!("- Exact-content JS reuse: **{unique_js}** unique bodies / **{}** occurrences (**{}** formatter reuses)", counts.javascript, usize_field_or_zero(source_summary, "deduplicated_javascript_units")),
+        format!("- JS-reference extraction: **{extractor_invocations}** parser invocations / **{}** exact-hash reuses", usize_field_or_zero(jsref_summary, "deduplicated_units")),
         format!("- Source kinds: {}", code_span(&serde_json::to_string(&counts.kinds)?)),
-        format!("- JS/module/worker references: **{}**", usize_field(jsref_summary, "references")),
+        format!("- JS/module/worker references: **{}**", usize_field_or_zero(jsref_summary, "references")),
     ]);
     if artifacts.api_surface_doc.is_some() {
-        lines.push(format!("- Static browser API callsites: **{}**; callsites with exact absolute network URLs: **{}**; proven invalid methods: **{}**; failed source units: **{}**", usize_field(api_summary, "callsites"), usize_field(api_summary, "absolute_network_urls"), usize_field(api_summary, "invalid_methods"), usize_field(api_summary, "failures")));
+        lines.push(format!("- Static browser API callsites: **{}**; callsites with exact absolute network URLs: **{}**; proven invalid methods: **{}**; failed source units: **{}**", usize_field_or_zero(api_summary, "callsites"), usize_field_or_zero(api_summary, "absolute_network_urls"), usize_field_or_zero(api_summary, "invalid_methods"), usize_field_or_zero(api_summary, "failures")));
         lines.push(format!(
             "- Static browser API sink kinds: {}",
             code_span(&compact(api_summary.get("kinds")))
         ));
     }
     lines.extend([
-        format!("- Bounded dynamic-import patterns: **{}**; captured candidate URLs: **{}**; unmatched patterns: **{}**", usize_field(jsref_summary, "dynamic_import_globs"), usize_field(jsref_summary, "dynamic_import_candidate_urls"), usize_field(jsref_summary, "dynamic_import_unmatched")),
-        format!("- Import-map blocks captured: **{}**", usize_field(import_summary, "import_map_scripts")),
-        format!("- Imports resolved through import maps: **{}**", usize_field(jsref_summary, "resolved_by_import_map")),
-        format!("- Unresolved bare module specifiers: **{}**", usize_field(jsref_summary, "unresolved_bare_specifiers")),
+        format!("- Bounded dynamic-import patterns: **{}**; captured candidate URLs: **{}**; unmatched patterns: **{}**", usize_field_or_zero(jsref_summary, "dynamic_import_globs"), usize_field_or_zero(jsref_summary, "dynamic_import_candidate_urls"), usize_field_or_zero(jsref_summary, "dynamic_import_unmatched")),
+        format!("- Import-map blocks captured: **{}**", usize_field_or_zero(import_summary, "import_map_scripts")),
+        format!("- Imports resolved through import maps: **{}**", usize_field_or_zero(jsref_summary, "resolved_by_import_map")),
+        format!("- Unresolved bare module specifiers: **{}**", usize_field_or_zero(jsref_summary, "unresolved_bare_specifiers")),
         format!("- Source-map originals recovered: **{recovered_originals}**"),
         format!("- Nested source-map links composed: **{composed_sourcemap_links}**"),
     ]);
@@ -418,19 +393,19 @@ fn append_source_summary(
 
 fn append_generated_summary(lines: &mut Vec<String>, artifacts: &ReadmeArtifacts) {
     let generated_summary = summary(&artifacts.generated_recovery);
-    let dynamic = array(&artifacts.jsvm, "dynamic_code_units");
-    let recursive_generated = array(&artifacts.jsvm, "code_units")
+    let dynamic = array_field(&artifacts.jsvm, "dynamic_code_units");
+    let recursive_generated = array_field(&artifacts.jsvm, "code_units")
         .iter()
-        .filter(|unit| str_field(unit, "origin") == Some("generated_dynamic_code"))
+        .filter(|unit| string_field(unit, "origin") == Some("generated_dynamic_code"))
         .count();
     lines.extend([
         format!("- Literal generated-code units recovered: **{}**", dynamic.len()),
         format!("- Generated-code units recursively scanned: **{recursive_generated}**"),
-        format!("- Generated-code safe recovery: **{}** safe deob, **{}** string-only, **{}** exact fallback", usize_field(generated_summary, "safe_deobfuscation"), usize_field(generated_summary, "string_recovery_only"), usize_field(generated_summary, "exact_fallback")),
-        format!("- Generated-child exact-content reuse: **{}** unique bodies / **{}** occurrences (**{}** recovery reuses)", if generated_summary.get("unique_raw_inputs").is_some() { usize_field(generated_summary, "unique_raw_inputs") } else { usize_field(generated_summary, "generated_units") }, usize_field(generated_summary, "generated_units"), usize_field(generated_summary, "deduplicated_units")),
-        format!("- Generated children with full safe deobfuscation: **{}**", usize_field(generated_summary, "safe_deobfuscation")),
-        format!("- Generated children with string-recovery only: **{}**", usize_field(generated_summary, "string_recovery_only")),
-        format!("- Generated children scanned from exact fallback bytes: **{}**", usize_field(generated_summary, "exact_fallback")),
+        format!("- Generated-code safe recovery: **{}** safe deob, **{}** string-only, **{}** exact fallback", usize_field_or_zero(generated_summary, "safe_deobfuscation"), usize_field_or_zero(generated_summary, "string_recovery_only"), usize_field_or_zero(generated_summary, "exact_fallback")),
+        format!("- Generated-child exact-content reuse: **{}** unique bodies / **{}** occurrences (**{}** recovery reuses)", if generated_summary.get("unique_raw_inputs").is_some() { usize_field_or_zero(generated_summary, "unique_raw_inputs") } else { usize_field_or_zero(generated_summary, "generated_units") }, usize_field_or_zero(generated_summary, "generated_units"), usize_field_or_zero(generated_summary, "deduplicated_units")),
+        format!("- Generated children with full safe deobfuscation: **{}**", usize_field_or_zero(generated_summary, "safe_deobfuscation")),
+        format!("- Generated children with string-recovery only: **{}**", usize_field_or_zero(generated_summary, "string_recovery_only")),
+        format!("- Generated children scanned from exact fallback bytes: **{}**", usize_field_or_zero(generated_summary, "exact_fallback")),
     ]);
 }
 
@@ -441,9 +416,9 @@ fn append_deobfuscation(lines: &mut Vec<String>, deob: &Value, javascript_units:
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or_else(|| {
-            array(deob, "units")
+            array_field(deob, "units")
                 .iter()
-                .filter(|unit| bool_field(unit, "changed"))
+                .filter(|unit| bool_field_or_false(unit, "changed"))
                 .count()
         });
     let deob_failures = deob_summary
@@ -451,14 +426,14 @@ fn append_deobfuscation(lines: &mut Vec<String>, deob: &Value, javascript_units:
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or_else(|| {
-            array(deob, "units")
+            array_field(deob, "units")
                 .iter()
                 .filter(|unit| nonzero_integer_field(unit, "exit"))
                 .count()
         });
-    let arithmetic_state_proofs = array(deob, "units")
+    let arithmetic_state_proofs = array_field(deob, "units")
         .iter()
-        .map(|unit| array(unit, "arithmetic_state_proofs").len())
+        .map(|unit| array_field(unit, "arithmetic_state_proofs").len())
         .sum::<usize>();
 
     lines.extend([
@@ -467,8 +442,8 @@ fn append_deobfuscation(lines: &mut Vec<String>, deob: &Value, javascript_units:
         String::new(),
         format!("- Changed JavaScript units: **{changed_deob}**"),
         format!("- Failed units: **{deob_failures}**"),
-        format!("- Content-addressed work: **{}** unique raw inputs, **{}** safe-deob invocations, **{}** readable-format invocations for **{}** JS occurrences", if deob_summary.get("unique_raw_inputs").is_some() { usize_field(deob_summary, "unique_raw_inputs") } else { javascript_units }, if deob_summary.get("safe_deob_invocations").is_some() { usize_field(deob_summary, "safe_deob_invocations") } else { javascript_units }, if deob_summary.get("readable_format_invocations").is_some() { usize_field(deob_summary, "readable_format_invocations") } else { javascript_units }, if deob_summary.get("javascript_units").is_some() { usize_field(deob_summary, "javascript_units") } else { javascript_units }),
-        format!("- Encoded string-decoder recovery: **{}** call sites across **{}** unit(s)", usize_field(deob_summary, "string_recovery_replacements"), usize_field(deob_summary, "string_recovery_changed_units")),
+        format!("- Content-addressed work: **{}** unique raw inputs, **{}** safe-deob invocations, **{}** readable-format invocations for **{}** JS occurrences", if deob_summary.get("unique_raw_inputs").is_some() { usize_field_or_zero(deob_summary, "unique_raw_inputs") } else { javascript_units }, if deob_summary.get("safe_deob_invocations").is_some() { usize_field_or_zero(deob_summary, "safe_deob_invocations") } else { javascript_units }, if deob_summary.get("readable_format_invocations").is_some() { usize_field_or_zero(deob_summary, "readable_format_invocations") } else { javascript_units }, if deob_summary.get("javascript_units").is_some() { usize_field_or_zero(deob_summary, "javascript_units") } else { javascript_units }),
+        format!("- Encoded string-decoder recovery: **{}** call sites across **{}** unit(s)", usize_field_or_zero(deob_summary, "string_recovery_replacements"), usize_field_or_zero(deob_summary, "string_recovery_changed_units")),
         format!("- Proven arithmetic-state unflattenings: **{arithmetic_state_proofs}**"),
         "- Encoded string-table proof/provenance: [analysis/string-recovery.json](analysis/string-recovery.json)".into(),
         "- Detailed captured-unit final-view hashes, pass counts and provenance: [analysis/deobfuscation.json](analysis/deobfuscation.json)".into(),
@@ -482,49 +457,52 @@ fn append_bundle_summary(lines: &mut Vec<String>, bundles: &Value) {
         String::new(),
         "## Structured bundle modules".into(),
         String::new(),
-        format!("- Bundle inventory work: **{}** parser invocations for **{}** eligible JS occurrences (**{}** exact-hash reuses)", if bundle_summary.get("inventory_invocations").is_some() { usize_field(bundle_summary, "inventory_invocations") } else { usize_field(bundle_summary, "eligible_units") }, usize_field(bundle_summary, "eligible_units"), usize_field(bundle_summary, "deduplicated_units")),
-        format!("- Module-wrapper formatting: **{}** formatter invocations for **{}** outputs (**{}** exact-template reuses)", if bundle_summary.get("module_format_invocations").is_some() { usize_field(bundle_summary, "module_format_invocations") } else { usize_field(bundle_summary, "modules") }, usize_field(bundle_summary, "modules"), usize_field(bundle_summary, "deduplicated_module_formats")),
-        format!("- Explicit bundle payloads recovered: **{}**", usize_field(bundle_summary, "bundles")),
-        format!("- Readable module wrappers materialized: **{}** (**{}** Webpack/Next, **{}** Browserify, **{}** global named AMD, **{}** member-loader named modules)", usize_field(bundle_summary, "modules"), usize_field(bundle_summary, "webpack_modules"), usize_field(bundle_summary, "browserify_modules"), usize_field(bundle_summary, "amd_named_modules"), usize_field(bundle_summary, "member_named_modules")),
-        format!("- Literal intra-bundle/module-loader dependencies recovered: **{}**", usize_field(bundle_summary, "literal_module_dependencies")),
-        format!("- Modules with statically named exports: **{}** (**{}** distinct module-local export names observed)", usize_field(bundle_summary, "modules_with_named_exports"), usize_field(bundle_summary, "named_exports")),
-        format!("- Modules with a static CommonJS `module.exports` write: **{}**", usize_field(bundle_summary, "commonjs_export_modules")),
-        format!("- Bundle-analysis failures: **{}**", usize_field(bundle_summary, "failed_units")),
+        format!("- Bundle inventory work: **{}** parser invocations for **{}** eligible JS occurrences (**{}** exact-hash reuses)", if bundle_summary.get("inventory_invocations").is_some() { usize_field_or_zero(bundle_summary, "inventory_invocations") } else { usize_field_or_zero(bundle_summary, "eligible_units") }, usize_field_or_zero(bundle_summary, "eligible_units"), usize_field_or_zero(bundle_summary, "deduplicated_units")),
+        format!("- Module-wrapper formatting: **{}** formatter invocations for **{}** outputs (**{}** exact-template reuses)", if bundle_summary.get("module_format_invocations").is_some() { usize_field_or_zero(bundle_summary, "module_format_invocations") } else { usize_field_or_zero(bundle_summary, "modules") }, usize_field_or_zero(bundle_summary, "modules"), usize_field_or_zero(bundle_summary, "deduplicated_module_formats")),
+        format!("- Explicit bundle payloads recovered: **{}**", usize_field_or_zero(bundle_summary, "bundles")),
+        format!("- Readable module wrappers materialized: **{}** (**{}** Webpack/Next, **{}** Browserify, **{}** global named AMD, **{}** member-loader named modules)", usize_field_or_zero(bundle_summary, "modules"), usize_field_or_zero(bundle_summary, "webpack_modules"), usize_field_or_zero(bundle_summary, "browserify_modules"), usize_field_or_zero(bundle_summary, "amd_named_modules"), usize_field_or_zero(bundle_summary, "member_named_modules")),
+        format!("- Literal intra-bundle/module-loader dependencies recovered: **{}**", usize_field_or_zero(bundle_summary, "literal_module_dependencies")),
+        format!("- Modules with statically named exports: **{}** (**{}** distinct module-local export names observed)", usize_field_or_zero(bundle_summary, "modules_with_named_exports"), usize_field_or_zero(bundle_summary, "named_exports")),
+        format!("- Modules with a static CommonJS `module.exports` write: **{}**", usize_field_or_zero(bundle_summary, "commonjs_export_modules")),
+        format!("- Bundle-analysis failures: **{}**", usize_field_or_zero(bundle_summary, "failed_units")),
         "- Module inventory/provenance: [analysis/bundles.json](analysis/bundles.json)".into(),
     ]);
 }
 
 fn append_vm_analysis(lines: &mut Vec<String>, jsvm: &Value) {
-    let vm_units = array(jsvm, "code_units");
+    let vm_units = array_field(jsvm, "code_units");
     let confirmed = vm_units
         .iter()
-        .filter(|unit| bool_field(unit, "confirmed_vm_signal"))
+        .filter(|unit| bool_field_or_false(unit, "confirmed_vm_signal"))
         .collect::<Vec<_>>();
     let candidates = vm_units
         .iter()
-        .filter(|unit| bool_field(unit, "vm_signal") && !bool_field(unit, "confirmed_vm_signal"))
+        .filter(|unit| {
+            bool_field_or_false(unit, "vm_signal")
+                && !bool_field_or_false(unit, "confirmed_vm_signal")
+        })
         .collect::<Vec<_>>();
-    let devirtualized = array(jsvm, "devirtualized_units");
+    let devirtualized = array_field(jsvm, "devirtualized_units");
     let large_handler_candidates = candidates
         .iter()
         .copied()
-        .filter(|unit| bool_field(unit, "large_handler_table_candidate"))
+        .filter(|unit| bool_field_or_false(unit, "large_handler_table_candidate"))
         .collect::<Vec<_>>();
     let switch_devirtualized = devirtualized
         .iter()
-        .filter(|unit| str_field(unit, "vm_kind") == Some("direct_switch"))
+        .filter(|unit| string_field(unit, "vm_kind") == Some("direct_switch"))
         .count();
     let table_devirtualized = devirtualized
         .iter()
-        .filter(|unit| str_field(unit, "vm_kind") == Some("function_table"))
+        .filter(|unit| string_field(unit, "vm_kind") == Some("function_table"))
         .count();
 
     lines.extend([
         String::new(),
         "## VM analysis".into(),
         String::new(),
-        format!("- Scanner work: **{}** scanner invocations / **{}** exact-hash reuses", if jsvm.get("scanner_invocations").is_some() { usize_field(jsvm, "scanner_invocations") } else { vm_units.len() }, usize_field(jsvm, "deduplicated_scans")),
-        format!("- Proven bundle module tables excluded from handler-table candidate scoring: **{}**", vm_units.iter().map(|unit| usize_field(unit, "bundle_module_table_handler_tables")).sum::<usize>()),
+        format!("- Scanner work: **{}** scanner invocations / **{}** exact-hash reuses", if jsvm.get("scanner_invocations").is_some() { usize_field_or_zero(jsvm, "scanner_invocations") } else { vm_units.len() }, usize_field_or_zero(jsvm, "deduplicated_scans")),
+        format!("- Proven bundle module tables excluded from handler-table candidate scoring: **{}**", vm_units.iter().map(|unit| usize_field_or_zero(unit, "bundle_module_table_handler_tables")).sum::<usize>()),
         format!("- Confirmed VM-bearing JavaScript units: **{}**", confirmed.len()),
         format!("- Weaker VM candidates: **{}**", candidates.len()),
         format!("- Large unlinked handler-table candidates: **{}**", large_handler_candidates.len()),
@@ -537,16 +515,16 @@ fn append_vm_analysis(lines: &mut Vec<String>, jsvm: &Value) {
             "Confirmed VM-bearing resources/code units:".into(),
         ]);
         for unit in confirmed {
-            let label = str_field(unit, "path")
-                .or_else(|| str_field(unit, "url"))
+            let label = string_field(unit, "path")
+                .or_else(|| string_field(unit, "url"))
                 .map_or_else(
-                    || format!("scan {}", usize_field(unit, "scan_id")),
+                    || format!("scan {}", usize_field_or_zero(unit, "scan_id")),
                     ToOwned::to_owned,
                 );
             lines.push(format!(
                 "- {} — {} devirtualized interpreter module(s)",
                 code_span(&label),
-                array(unit, "devirtualized_units").len()
+                array_field(unit, "devirtualized_units").len()
             ));
         }
     }
@@ -556,16 +534,16 @@ fn append_vm_analysis(lines: &mut Vec<String>, jsvm: &Value) {
             "Large handler-table candidates not yet linked to a supported dispatcher:".into(),
         ]);
         for unit in large_handler_candidates {
-            let label = str_field(unit, "path")
-                .or_else(|| str_field(unit, "url"))
+            let label = string_field(unit, "path")
+                .or_else(|| string_field(unit, "url"))
                 .map_or_else(
-                    || format!("scan {}", usize_field(unit, "scan_id")),
+                    || format!("scan {}", usize_field_or_zero(unit, "scan_id")),
                     ToOwned::to_owned,
                 );
             let handlers = if unit.get("largest_non_bundle_handler_table").is_some() {
-                usize_field(unit, "largest_non_bundle_handler_table")
+                usize_field_or_zero(unit, "largest_non_bundle_handler_table")
             } else {
-                usize_field(unit, "largest_handler_table")
+                usize_field_or_zero(unit, "largest_handler_table")
             };
             lines.push(format!(
                 "- {} — largest static function table {handlers} handlers",
@@ -584,15 +562,15 @@ fn append_provenance(lines: &mut Vec<String>, graph: &Value, source: &Value) {
             String::new(),
             "## Provenance graph".into(),
             String::new(),
-            format!("- Nodes: **{}**", usize_field(summary, "nodes")),
-            format!("- Edges: **{}**", usize_field(summary, "edges")),
+            format!("- Nodes: **{}**", usize_field_or_zero(summary, "nodes")),
+            format!("- Edges: **{}**", usize_field_or_zero(summary, "edges")),
             format!(
                 "- Unresolved link claims (missing graph endpoints): **{}**",
-                usize_field(summary, "unresolved_edges")
+                usize_field_or_zero(summary, "unresolved_edges")
             ),
             format!(
                 "- External uncaptured URLs: **{}**",
-                usize_field(summary, "external_urls")
+                usize_field_or_zero(summary, "external_urls")
             ),
             format!(
                 "- Edge kinds: {}",
@@ -601,14 +579,14 @@ fn append_provenance(lines: &mut Vec<String>, graph: &Value, source: &Value) {
         ]);
     }
 
-    if bool_field(source, "salvaged") {
+    if bool_field_or_false(source, "salvaged") {
         lines.extend([
             String::new(),
             "## Capture caveat".into(),
             String::new(),
             "The input HAR ended before valid JSON completion. Structurally complete entries before the truncation point were salvaged; absence of later resources is not evidence they were never requested.".into(),
         ]);
-        if let Some(parse_error) = str_field(source, "parse_error") {
+        if let Some(parse_error) = string_field(source, "parse_error") {
             lines.push(format!("- HAR parse error: {}", literal_text(parse_error)));
         }
     }

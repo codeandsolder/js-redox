@@ -1,7 +1,8 @@
 use super::{
+    alignment::AlignmentAnalysis,
     helper_recognition::SemanticCallNames,
-    ir::i32_const,
-    value_flow::{incoming_block_param_values, unique_transparent_origin},
+    ir::{entry_parameter_index, i32_const, table_get_slot},
+    value_flow::{ModuleFlows, ValueFlow},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -9,6 +10,7 @@ use waffle::{
     Block, Func, FunctionBody, ImportKind, Module, Operator, SideEffect, Value, ValueDef,
     cfg::CFGInfo, entity::EntityRef,
 };
+use work_budget::BudgetExceeded;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StructuralInputCopyLoadReport {
@@ -123,60 +125,25 @@ pub struct ExternrefBulkCopyCandidateReport {
     pub destination_loads: Vec<StructuralInputCopyLoadReport>,
 }
 
-fn direct_call(body: &FunctionBody, value: Value, depth: usize) -> Option<(Func, Vec<Value>)> {
-    if depth == 0 {
-        return None;
-    }
-    let value = body.resolve_alias(value);
-    match &body.values[value] {
-        ValueDef::Operator(Operator::Call { function_index }, args, _) => {
-            Some((*function_index, body.arg_pool[*args].to_vec()))
-        }
-        ValueDef::PickOutput(source, 0, _) => direct_call(body, *source, depth - 1),
-        _ => None,
-    }
+fn same_origin(flow: &ValueFlow<'_>, left: Value, right: Value) -> bool {
+    flow.transparent_origin(left, 8) == flow.transparent_origin(right, 8)
 }
 
-fn entry_parameter_index(body: &FunctionBody, value: Value) -> Option<usize> {
-    match body.values[body.resolve_alias(value)] {
-        ValueDef::BlockParam(block, index, _)
-            if block == body.entry
-                && usize::try_from(index).is_ok_and(|index| index < body.n_params) =>
-        {
-            usize::try_from(index).ok()
-        }
-        _ => None,
-    }
-}
-
-fn table_get_slot(body: &FunctionBody, value: Value) -> Option<Value> {
-    let value = body.resolve_alias(value);
-    let ValueDef::Operator(Operator::TableGet { .. }, args, _) = &body.values[value] else {
-        return None;
-    };
-    let [slot] = &body.arg_pool[*args] else {
-        return None;
-    };
-    Some(unique_transparent_origin(body, *slot, 8))
-}
-
-fn same_origin(body: &FunctionBody, left: Value, right: Value) -> bool {
-    unique_transparent_origin(body, left, 8) == unique_transparent_origin(body, right, 8)
-}
-
-fn same_table_slot(body: &FunctionBody, left: Value, right: Value) -> bool {
-    same_origin(body, left, right)
+fn same_table_slot(flow: &ValueFlow<'_>, left: Value, right: Value) -> bool {
+    let body = flow.body;
+    same_origin(flow, left, right)
         || matches!((i32_const(body, left), i32_const(body, right)), (Some(a), Some(b)) if a == b)
 }
 
-fn carried_origin_leaves(body: &FunctionBody, value: Value, depth: usize) -> BTreeSet<Value> {
+fn carried_origin_leaves(flow: &ValueFlow<'_>, value: Value, depth: usize) -> BTreeSet<Value> {
     fn visit(
-        body: &FunctionBody,
+        flow: &ValueFlow<'_>,
         value: Value,
         depth: usize,
         seen: &mut BTreeSet<Value>,
         leaves: &mut BTreeSet<Value>,
     ) {
+        let body = flow.body;
         if depth == 0 {
             leaves.insert(body.resolve_alias(value));
             return;
@@ -186,14 +153,14 @@ fn carried_origin_leaves(body: &FunctionBody, value: Value, depth: usize) -> BTr
             return;
         }
         match &body.values[value] {
-            ValueDef::PickOutput(source, 0, _) => visit(body, *source, depth - 1, seen, leaves),
-            ValueDef::BlockParam(block, _, _) => {
-                let incoming = incoming_block_param_values(body, *block, value);
+            ValueDef::PickOutput(source, 0, _) => visit(flow, *source, depth - 1, seen, leaves),
+            ValueDef::BlockParam(..) => {
+                let incoming = flow.origins(value).collect::<Vec<_>>();
                 if incoming.is_empty() {
                     leaves.insert(value);
                 } else {
                     for incoming in incoming {
-                        visit(body, incoming, depth - 1, seen, leaves);
+                        visit(flow, incoming, depth - 1, seen, leaves);
                     }
                 }
             }
@@ -205,21 +172,21 @@ fn carried_origin_leaves(body: &FunctionBody, value: Value, depth: usize) -> BTr
 
     let mut seen = BTreeSet::new();
     let mut leaves = BTreeSet::new();
-    visit(body, value, depth, &mut seen, &mut leaves);
+    visit(flow, value, depth, &mut seen, &mut leaves);
     leaves
 }
 
-fn same_carried_origin(body: &FunctionBody, left: Value, right: Value) -> bool {
-    let left = carried_origin_leaves(body, left, 32);
-    let right = carried_origin_leaves(body, right, 32);
+fn same_carried_origin(flow: &ValueFlow<'_>, left: Value, right: Value) -> bool {
+    let left = carried_origin_leaves(flow, left, 32);
+    let right = carried_origin_leaves(flow, right, 32);
     !left.is_empty() && left == right
 }
 
-fn unique_carried_direct_callee(body: &FunctionBody, value: Value) -> Option<Func> {
-    let leaves = carried_origin_leaves(body, value, 32);
+fn unique_carried_direct_callee(flow: &ValueFlow<'_>, value: Value) -> Option<Func> {
+    let leaves = carried_origin_leaves(flow, value, 32);
     let mut callees = BTreeSet::new();
     for leaf in leaves {
-        callees.insert(direct_call(body, leaf, 8)?.0);
+        callees.insert(flow.call_origin(leaf, 8, false)?.0);
     }
     (callees.len() == 1)
         .then(|| callees.into_iter().next())
@@ -235,10 +202,11 @@ struct TableStoreSite {
 }
 
 fn table_store_for_slot(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     instruction: Value,
     wanted_slot: Value,
 ) -> Option<(Value, Value)> {
+    let body = flow.body;
     let value = body.resolve_alias(instruction);
     let ValueDef::Operator(Operator::TableSet { .. }, args, _) = &body.values[value] else {
         return None;
@@ -246,23 +214,24 @@ fn table_store_for_slot(
     let [slot, stored] = &body.arg_pool[*args] else {
         return None;
     };
-    same_table_slot(body, *slot, wanted_slot).then_some((value, *stored))
+    same_table_slot(flow, *slot, wanted_slot).then_some((value, *stored))
 }
 
 fn no_slot_overwrite_between(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     cfg: &CFGInfo,
     store: TableStoreSite,
     target_block: Block,
     target_position: usize,
     wanted_slot: Value,
 ) -> bool {
+    let body = flow.body;
     if store.block == target_block {
         return store.position < target_position
             && !body.blocks[target_block].insts[store.position + 1..target_position]
                 .iter()
                 .any(|instruction| {
-                    table_store_for_slot(body, *instruction, wanted_slot).is_some()
+                    table_store_for_slot(flow, *instruction, wanted_slot).is_some()
                 });
     }
     if cfg.rpo_pos[store.block].is_none()
@@ -273,7 +242,7 @@ fn no_slot_overwrite_between(
     }
     if body.blocks[store.block].insts[store.position + 1..]
         .iter()
-        .any(|instruction| table_store_for_slot(body, *instruction, wanted_slot).is_some())
+        .any(|instruction| table_store_for_slot(flow, *instruction, wanted_slot).is_some())
     {
         return false;
     }
@@ -291,7 +260,7 @@ fn no_slot_overwrite_between(
         };
         if body.blocks[block].insts[..end]
             .iter()
-            .any(|instruction| table_store_for_slot(body, *instruction, wanted_slot).is_some())
+            .any(|instruction| table_store_for_slot(flow, *instruction, wanted_slot).is_some())
         {
             return false;
         }
@@ -309,16 +278,17 @@ fn no_slot_overwrite_between(
 }
 
 fn safe_store_before(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     cfg: &CFGInfo,
     target_block: Block,
     target_position: usize,
     wanted_slot: Value,
 ) -> Option<TableStoreSite> {
+    let body = flow.body;
     let mut candidates = Vec::new();
     for (block, block_definition) in body.blocks.entries() {
         for (position, instruction) in block_definition.insts.iter().copied().enumerate() {
-            let Some((value, stored)) = table_store_for_slot(body, instruction, wanted_slot) else {
+            let Some((value, stored)) = table_store_for_slot(flow, instruction, wanted_slot) else {
                 continue;
             };
             let site = TableStoreSite {
@@ -328,7 +298,7 @@ fn safe_store_before(
                 stored,
             };
             if no_slot_overwrite_between(
-                body,
+                flow,
                 cfg,
                 site,
                 target_block,
@@ -344,7 +314,8 @@ fn safe_store_before(
         .flatten()
 }
 
-fn base_shifted_right_by_two(body: &FunctionBody, value: Value) -> Option<Value> {
+fn base_shifted_right_by_two(flow: &ValueFlow<'_>, value: Value) -> Option<Value> {
+    let body = flow.body;
     let value = body.resolve_alias(value);
     let ValueDef::Operator(Operator::I32ShrU, args, _) = &body.values[value] else {
         return None;
@@ -352,16 +323,17 @@ fn base_shifted_right_by_two(body: &FunctionBody, value: Value) -> Option<Value>
     let [base, shift] = &body.arg_pool[*args] else {
         return None;
     };
-    (i32_const(body, *shift) == Some(2)).then(|| unique_transparent_origin(body, *base, 8))
+    (i32_const(body, *shift) == Some(2)).then(|| flow.transparent_origin(*base, 8))
 }
 
 fn collect_origin_values(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     value: Value,
     depth: usize,
     visiting: &mut BTreeSet<Value>,
     origins: &mut BTreeSet<Value>,
 ) -> bool {
+    let body = flow.body;
     if depth == 0 {
         return false;
     }
@@ -371,13 +343,13 @@ fn collect_origin_values(
     }
     let complete = match &body.values[value] {
         ValueDef::Alias(alias) | ValueDef::PickOutput(alias, 0, _) => {
-            collect_origin_values(body, *alias, depth - 1, visiting, origins)
+            collect_origin_values(flow, *alias, depth - 1, visiting, origins)
         }
         ValueDef::BlockParam(block, _, _) if *block != body.entry => {
-            let incoming = incoming_block_param_values(body, *block, value);
+            let incoming = flow.origins(value).collect::<Vec<_>>();
             !incoming.is_empty()
                 && incoming.into_iter().all(|incoming| {
-                    collect_origin_values(body, incoming, depth - 1, visiting, origins)
+                    collect_origin_values(flow, incoming, depth - 1, visiting, origins)
                 })
         }
         _ => {
@@ -391,14 +363,15 @@ fn collect_origin_values(
 
 fn fresh_destination_base_recipe(
     module: &Module<'_>,
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     destination_base: Value,
     source_slot: Value,
     names: &SemanticCallNames,
 ) -> Option<FreshDestinationBaseRecipeReport> {
+    let body = flow.body;
     let mut origins = BTreeSet::new();
     if !collect_origin_values(
-        body,
+        flow,
         destination_base,
         16,
         &mut BTreeSet::new(),
@@ -418,9 +391,9 @@ fn fresh_destination_base_recipe(
             continue;
         }
 
-        let (function, args) = direct_call(body, origin, 4)?;
+        let (function, args) = flow.call_origin(origin, 4, false)?;
         module.funcs[function].body()?;
-        let [byte_count] = args.as_slice() else {
+        let [byte_count] = args else {
             return None;
         };
         let byte_count = body.resolve_alias(*byte_count);
@@ -434,11 +407,11 @@ fn fresh_destination_base_recipe(
         if shift >= 32 {
             return None;
         }
-        let (length_helper, length_args) = direct_call(body, *source_length, 4)?;
-        let [length_source_slot] = length_args.as_slice() else {
+        let (length_helper, length_args) = flow.call_origin(*source_length, 4, false)?;
+        let [length_source_slot] = length_args else {
             return None;
         };
-        if !same_table_slot(body, *length_source_slot, source_slot) {
+        if !same_table_slot(flow, *length_source_slot, source_slot) {
             return None;
         }
         let length_import = names.externref_length_import(length_helper)?;
@@ -461,15 +434,17 @@ fn fresh_destination_base_recipe(
 }
 
 fn provider_chain(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     input_slot: Value,
     names: &SemanticCallNames,
 ) -> (Option<usize>, Option<usize>, Option<usize>) {
-    let Some((provider, args)) = direct_call(body, input_slot, 4) else {
+    let Some((provider, args)) = flow.call_origin(input_slot, 4, false) else {
         return (None, None, None);
     };
-    let nested = match args.as_slice() {
-        [argument] => direct_call(body, *argument, 4).map(|(function, _)| function),
+    let nested = match args {
+        [argument] => flow
+            .call_origin(*argument, 4, false)
+            .map(|(function, _)| function),
         _ => None,
     };
     let memory_import = nested
@@ -479,266 +454,6 @@ fn provider_chain(
         Some(provider.index()),
         nested.map(waffle::entity::EntityRef::index),
         memory_import,
-    )
-}
-
-fn function_return_trailing_zero_bits(
-    module: &Module<'_>,
-    function: Func,
-    function_cache: &mut BTreeMap<Func, u32>,
-    visiting_functions: &mut BTreeSet<Func>,
-) -> u32 {
-    if let Some(bits) = function_cache.get(&function) {
-        return *bits;
-    }
-    if !visiting_functions.insert(function) {
-        return 0;
-    }
-    let bits = module.funcs[function].body().map_or(0, |body| {
-        let mut value_cache = BTreeMap::new();
-        let mut visiting_values = BTreeSet::new();
-        let mut found = false;
-        let mut result = 32;
-        for (_, block) in body.blocks.entries() {
-            let waffle::Terminator::Return { values } = &block.terminator else {
-                continue;
-            };
-            let [value] = values.as_slice() else {
-                return 0;
-            };
-            found = true;
-            result = result.min(value_trailing_zero_bits(
-                module,
-                body,
-                *value,
-                function_cache,
-                visiting_functions,
-                &mut value_cache,
-                &mut visiting_values,
-            ));
-        }
-        if found { result } else { 0 }
-    });
-    visiting_functions.remove(&function);
-    function_cache.insert(function, bits);
-    bits
-}
-
-fn binary_argument_bits(
-    module: &Module<'_>,
-    body: &FunctionBody,
-    args: &[Value],
-    function_cache: &mut BTreeMap<Func, u32>,
-    visiting_functions: &mut BTreeSet<Func>,
-    value_cache: &mut BTreeMap<Value, u32>,
-    visiting_values: &mut BTreeSet<Value>,
-) -> Option<(u32, u32)> {
-    let [left, right] = args else {
-        return None;
-    };
-    Some((
-        value_trailing_zero_bits(
-            module,
-            body,
-            *left,
-            function_cache,
-            visiting_functions,
-            value_cache,
-            visiting_values,
-        ),
-        value_trailing_zero_bits(
-            module,
-            body,
-            *right,
-            function_cache,
-            visiting_functions,
-            value_cache,
-            visiting_values,
-        ),
-    ))
-}
-
-fn operator_trailing_zero_bits(
-    module: &Module<'_>,
-    body: &FunctionBody,
-    value: Value,
-    function_cache: &mut BTreeMap<Func, u32>,
-    visiting_functions: &mut BTreeSet<Func>,
-    value_cache: &mut BTreeMap<Value, u32>,
-    visiting_values: &mut BTreeSet<Value>,
-) -> u32 {
-    let ValueDef::Operator(operator, args, _) = &body.values[value] else {
-        return 0;
-    };
-    let args = &body.arg_pool[*args];
-    match operator {
-        Operator::I32Add | Operator::I32Sub | Operator::I32Or | Operator::I32Xor => {
-            binary_argument_bits(
-                module,
-                body,
-                args,
-                function_cache,
-                visiting_functions,
-                value_cache,
-                visiting_values,
-            )
-            .map_or(0, |(left, right)| left.min(right))
-        }
-        Operator::I32Mul => binary_argument_bits(
-            module,
-            body,
-            args,
-            function_cache,
-            visiting_functions,
-            value_cache,
-            visiting_values,
-        )
-        .map_or(0, |(left, right)| left.saturating_add(right).min(32)),
-        Operator::I32And => binary_argument_bits(
-            module,
-            body,
-            args,
-            function_cache,
-            visiting_functions,
-            value_cache,
-            visiting_values,
-        )
-        .map_or(0, |(left, right)| left.max(right)),
-        Operator::I32Shl => match args {
-            [input, shift] => i32_const(body, *shift).map_or(0, |shift| {
-                let input_bits = value_trailing_zero_bits(
-                    module,
-                    body,
-                    *input,
-                    function_cache,
-                    visiting_functions,
-                    value_cache,
-                    visiting_values,
-                );
-                input_bits.saturating_add(shift & 31).min(32)
-            }),
-            _ => 0,
-        },
-        Operator::I32ShrS | Operator::I32ShrU => match args {
-            [input, shift] => i32_const(body, *shift).map_or(0, |shift| {
-                value_trailing_zero_bits(
-                    module,
-                    body,
-                    *input,
-                    function_cache,
-                    visiting_functions,
-                    value_cache,
-                    visiting_values,
-                )
-                .saturating_sub(shift & 31)
-            }),
-            _ => 0,
-        },
-        Operator::Call { function_index } => function_return_trailing_zero_bits(
-            module,
-            *function_index,
-            function_cache,
-            visiting_functions,
-        ),
-        _ => 0,
-    }
-}
-
-fn value_trailing_zero_bits(
-    module: &Module<'_>,
-    body: &FunctionBody,
-    value: Value,
-    function_cache: &mut BTreeMap<Func, u32>,
-    visiting_functions: &mut BTreeSet<Func>,
-    value_cache: &mut BTreeMap<Value, u32>,
-    visiting_values: &mut BTreeSet<Value>,
-) -> u32 {
-    let value = body.resolve_alias(value);
-    if let Some(bits) = value_cache.get(&value) {
-        return *bits;
-    }
-    if !visiting_values.insert(value) {
-        // A cyclic value may progressively destroy alignment (for example a
-        // loop-carried right shift). Solving that fixed point is deliberately out
-        // of scope here; fail closed rather than treating the backedge as an
-        // identity-preserving path.
-        return 0;
-    }
-    let bits = match &body.values[value] {
-        ValueDef::Alias(alias) => value_trailing_zero_bits(
-            module,
-            body,
-            *alias,
-            function_cache,
-            visiting_functions,
-            value_cache,
-            visiting_values,
-        ),
-        ValueDef::BlockParam(block, _, _) if *block != body.entry => {
-            let incoming = incoming_block_param_values(body, *block, value);
-            if incoming.is_empty() {
-                0
-            } else {
-                incoming.into_iter().fold(32, |known, argument| {
-                    known.min(value_trailing_zero_bits(
-                        module,
-                        body,
-                        argument,
-                        function_cache,
-                        visiting_functions,
-                        value_cache,
-                        visiting_values,
-                    ))
-                })
-            }
-        }
-        ValueDef::Operator(Operator::I32Const { value }, _, _) => value.trailing_zeros(),
-        ValueDef::Operator(..) => operator_trailing_zero_bits(
-            module,
-            body,
-            value,
-            function_cache,
-            visiting_functions,
-            value_cache,
-            visiting_values,
-        ),
-        ValueDef::PickOutput(source, index, _) if *index == 0 => {
-            let source = body.resolve_alias(*source);
-            match &body.values[source] {
-                ValueDef::Operator(Operator::Call { function_index }, _, _) => {
-                    function_return_trailing_zero_bits(
-                        module,
-                        *function_index,
-                        function_cache,
-                        visiting_functions,
-                    )
-                }
-                _ => 0,
-            }
-        }
-        ValueDef::BlockParam(..)
-        | ValueDef::PickOutput(..)
-        | ValueDef::Placeholder(_)
-        | ValueDef::None => 0,
-    };
-    visiting_values.remove(&value);
-    value_cache.insert(value, bits);
-    bits
-}
-
-fn guaranteed_trailing_zero_bits(module: &Module<'_>, body: &FunctionBody, value: Value) -> u32 {
-    let mut function_cache = BTreeMap::new();
-    let mut visiting_functions = BTreeSet::new();
-    let mut value_cache = BTreeMap::new();
-    let mut visiting_values = BTreeSet::new();
-    value_trailing_zero_bits(
-        module,
-        body,
-        value,
-        &mut function_cache,
-        &mut visiting_functions,
-        &mut value_cache,
-        &mut visiting_values,
     )
 }
 
@@ -813,7 +528,7 @@ fn operator_direct_memory_mutation(operator: &Operator, target_memory: usize) ->
 struct MemoryBarrierAnalyzer<'m, 'n, 'b> {
     module: &'m Module<'m>,
     names: &'n SemanticCallNames,
-    body: &'b FunctionBody,
+    flow: &'b ValueFlow<'b>,
     target_memory: usize,
     source_slot: Value,
     function_cache: BTreeMap<Func, MemoryBarrierSummary>,
@@ -860,11 +575,11 @@ impl MemoryBarrierAnalyzer<'_, '_, '_> {
     }
 
     fn instruction(&mut self, instruction: Value) -> MemoryBarrierSummary {
-        let value = self.body.resolve_alias(instruction);
-        match &self.body.values[value] {
+        let value = self.flow.body.resolve_alias(instruction);
+        match &self.flow.body.values[value] {
             ValueDef::Operator(Operator::Call { function_index }, args, _) => {
                 if let Some(imported) = self.names.externref_length_import(*function_index)
-                    && matches!(&self.body.arg_pool[*args], [slot] if same_origin(self.body, *slot, self.source_slot))
+                    && matches!(&self.flow.body.arg_pool[*args], [slot] if same_origin(self.flow, *slot, self.source_slot))
                 {
                     return MemoryBarrierSummary {
                         source_length_imports: BTreeSet::from([imported.index()]),
@@ -926,11 +641,12 @@ struct LoadSite {
 fn barriers_before_load(
     module: &Module<'_>,
     names: &SemanticCallNames,
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     cfg: &CFGInfo,
     copy: CopySite,
     load: LoadSite,
 ) -> Option<MemoryBarrierSummary> {
+    let body = flow.body;
     if (copy.block == load.block && copy.position >= load.position)
         || (copy.block != load.block && !cfg.dominates(copy.block, load.block))
     {
@@ -948,7 +664,7 @@ fn barriers_before_load(
     let mut analyzer = MemoryBarrierAnalyzer {
         module,
         names,
-        body,
+        flow,
         target_memory: load.memory,
         source_slot: copy.source_slot,
         function_cache: BTreeMap::new(),
@@ -1050,29 +766,22 @@ fn point_reachable_without_crossing(
     false
 }
 
-fn unique_return_direct_callee(module: &Module<'_>, function: Func) -> Option<Func> {
-    let body = module.funcs[function].body()?;
-    let mut callees = BTreeSet::new();
-    let mut saw_return = false;
-    for (_, block) in body.blocks.entries() {
+fn unique_return_direct_callee(flow: &ValueFlow<'_>) -> Option<Func> {
+    let mut callee = None;
+    for (_, block) in flow.body.blocks.entries() {
         let waffle::Terminator::Return { values } = &block.terminator else {
             continue;
         };
         let [value] = values.as_slice() else {
             return None;
         };
-        saw_return = true;
-        let leaves = carried_origin_leaves(body, *value, 32);
-        if leaves.is_empty() {
+        let function = unique_carried_direct_callee(flow, *value)?;
+        if callee.is_some_and(|previous| previous != function) {
             return None;
         }
-        for leaf in leaves {
-            callees.insert(direct_call(body, leaf, 8)?.0);
-        }
+        callee = Some(function);
     }
-    (saw_return && callees.len() == 1)
-        .then(|| callees.into_iter().next())
-        .flatten()
+    callee
 }
 
 fn provider_wrapper_imports_around_allocator(
@@ -1100,12 +809,13 @@ fn provider_wrapper_imports_around_allocator(
 }
 
 fn exact_cleanup_role_order(
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     cleanup_function: Func,
     slots: [Value; 3],
     copy: CopySite,
     receiver_store: TableStoreSite,
 ) -> bool {
+    let body = flow.body;
     let copy_point = ProgramPoint {
         block: copy.block,
         position: copy.position,
@@ -1135,12 +845,12 @@ fn exact_cleanup_role_order(
             let [argument] = &body.arg_pool[*args] else {
                 return false;
             };
-            let argument = unique_transparent_origin(body, *argument, 8);
-            let role = if same_carried_origin(body, argument, slots[0]) {
+            let argument = flow.transparent_origin(*argument, 8);
+            let role = if same_carried_origin(flow, argument, slots[0]) {
                 FreshCleanupSlotRole::Memory
-            } else if same_carried_origin(body, argument, slots[1]) {
+            } else if same_carried_origin(flow, argument, slots[1]) {
                 FreshCleanupSlotRole::Buffer
-            } else if same_carried_origin(body, argument, slots[2]) {
+            } else if same_carried_origin(flow, argument, slots[2]) {
                 FreshCleanupSlotRole::Receiver
             } else {
                 continue;
@@ -1173,7 +883,8 @@ fn exact_cleanup_role_order(
 
 fn fresh_cleanup_disjointness_recipe(
     module: &Module<'_>,
-    body: &FunctionBody,
+    provider_flows: (&ValueFlow<'_>, &ValueFlow<'_>),
+    flow: &ValueFlow<'_>,
     copy: CopySite,
     context: FreshCleanupContext,
     destination_loads: &[StructuralInputCopyLoadReport],
@@ -1181,17 +892,17 @@ fn fresh_cleanup_disjointness_recipe(
     let slot_provider = Func::new(context.slot_provider?);
     let provider_argument = Func::new(context.provider_argument?);
 
-    let (_, provider_args) = direct_call(body, context.constructor_input_slot, 8)?;
-    let [memory_slot] = provider_args.as_slice() else {
+    let (_, provider_args) = flow.call_origin(context.constructor_input_slot, 8, false)?;
+    let [memory_slot] = provider_args else {
         return None;
     };
-    let memory_slot = unique_transparent_origin(body, *memory_slot, 8);
-    let buffer_slot = unique_transparent_origin(body, context.constructor_input_slot, 8);
-    let receiver_slot = unique_transparent_origin(body, context.receiver_slot, 8);
+    let memory_slot = flow.transparent_origin(*memory_slot, 8);
+    let buffer_slot = flow.transparent_origin(context.constructor_input_slot, 8);
+    let receiver_slot = flow.transparent_origin(context.receiver_slot, 8);
 
-    let receiver_allocator = unique_carried_direct_callee(body, receiver_slot)?;
-    let buffer_allocator = unique_return_direct_callee(module, slot_provider)?;
-    let memory_allocator = unique_return_direct_callee(module, provider_argument)?;
+    let receiver_allocator = unique_carried_direct_callee(flow, receiver_slot)?;
+    let buffer_allocator = unique_return_direct_callee(provider_flows.0)?;
+    let memory_allocator = unique_return_direct_callee(provider_flows.1)?;
     if receiver_allocator != buffer_allocator || receiver_allocator != memory_allocator {
         return None;
     }
@@ -1213,7 +924,7 @@ fn fresh_cleanup_disjointness_recipe(
     let cleanup_function = Func::new(*cleanup_functions.iter().next()?);
 
     if !exact_cleanup_role_order(
-        body,
+        flow,
         cleanup_function,
         [memory_slot, buffer_slot, receiver_slot],
         copy,
@@ -1234,10 +945,11 @@ fn fresh_cleanup_disjointness_recipe(
 fn destination_loads_dominated_by_set(
     module: &Module<'_>,
     names: &SemanticCallNames,
-    body: &FunctionBody,
+    flow: &ValueFlow<'_>,
     cfg: &CFGInfo,
     copy: CopySite,
 ) -> Vec<StructuralInputCopyLoadReport> {
+    let body = flow.body;
     let mut loads = Vec::new();
     for (block, block_definition) in body.blocks.entries() {
         if !cfg.dominates(copy.block, block) {
@@ -1263,13 +975,13 @@ fn destination_loads_dominated_by_set(
             let [address] = &body.arg_pool[*args] else {
                 continue;
             };
-            if !same_origin(body, *address, copy.destination_base) {
+            if !same_origin(flow, *address, copy.destination_base) {
                 continue;
             }
             let barriers = barriers_before_load(
                 module,
                 names,
-                body,
+                flow,
                 cfg,
                 copy,
                 LoadSite {
@@ -1315,15 +1027,55 @@ fn destination_loads_dominated_by_set(
     loads
 }
 
+fn cleanup_recipe_for_candidate(
+    flows: &ModuleFlows<'_, '_, '_>,
+    flow: &ValueFlow<'_>,
+    copy: CopySite,
+    context: FreshCleanupContext,
+    destination_loads: &[StructuralInputCopyLoadReport],
+) -> Result<Option<FreshCleanupDisjointnessRecipeReport>, BudgetExceeded> {
+    let Some((provider, argument)) = context.slot_provider.zip(context.provider_argument) else {
+        return Ok(None);
+    };
+    let (Some(provider_flow), Some(argument_flow)) = (
+        flows.get(Func::new(provider))?,
+        flows.get(Func::new(argument))?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(fresh_cleanup_disjointness_recipe(
+        flows.module,
+        (&provider_flow, &argument_flow),
+        flow,
+        copy,
+        context,
+        destination_loads,
+    ))
+}
+
+struct CopyCandidateContext<'s, 'f, 'a, 'b, 'v> {
+    flows: &'s ModuleFlows<'f, 'a, 'b>,
+    flow: &'s ValueFlow<'v>,
+    names: &'s SemanticCallNames,
+    cfg: &'s CFGInfo,
+    imported: &'s BTreeSet<Func>,
+}
+
 fn candidate_for_set_call(
-    module: &Module<'_>,
-    body: &FunctionBody,
-    names: &SemanticCallNames,
-    cfg: &CFGInfo,
-    imported: &BTreeSet<Func>,
+    alignment: &mut AlignmentAnalysis<'_, '_, '_, '_>,
+    context: &CopyCandidateContext<'_, '_, '_, '_, '_>,
     location: (Block, usize),
     instruction: Value,
-) -> Option<ExternrefBulkCopyCandidateReport> {
+) -> Option<Result<ExternrefBulkCopyCandidateReport, BudgetExceeded>> {
+    let CopyCandidateContext {
+        flows,
+        flow,
+        names,
+        cfg,
+        imported,
+    } = *context;
+    let body = flow.body;
+    let module = flows.module;
     let (block, position) = location;
     let call_value = body.resolve_alias(instruction);
     let ValueDef::Operator(Operator::Call { function_index }, args, _) = &body.values[call_value]
@@ -1336,85 +1088,89 @@ fn candidate_for_set_call(
     let [receiver, source, element_offset] = &body.arg_pool[*args] else {
         return None;
     };
-    let receiver_slot = table_get_slot(body, *receiver)?;
-    let source_slot = table_get_slot(body, *source)?;
-    let source_store = safe_store_before(body, cfg, block, position, source_slot)?;
+    let receiver_slot = flow.transparent_origin(table_get_slot(body, *receiver)?, 8);
+    let source_slot = flow.transparent_origin(table_get_slot(body, *source)?, 8);
+    let source_store = safe_store_before(flow, cfg, block, position, source_slot)?;
     let source_entry_parameter = entry_parameter_index(body, source_store.stored)?;
-    let destination_base = base_shifted_right_by_two(body, *element_offset)?;
-    let receiver_store = safe_store_before(body, cfg, block, position, receiver_slot)?;
-    let (constructor_import, constructor_args) = direct_call(body, receiver_store.stored, 4)?;
-    let [constructor_input] = constructor_args.as_slice() else {
+    let destination_base = base_shifted_right_by_two(flow, *element_offset)?;
+    let receiver_store = safe_store_before(flow, cfg, block, position, receiver_slot)?;
+    let (constructor_import, constructor_args) =
+        flow.call_origin(receiver_store.stored, 4, false)?;
+    let [constructor_input] = constructor_args else {
         return None;
     };
     if !imported.contains(&constructor_import) || constructor_import == *function_index {
         return None;
     }
-    let constructor_input_slot = table_get_slot(body, *constructor_input)?;
+    let constructor_input_slot =
+        flow.transparent_origin(table_get_slot(body, *constructor_input)?, 8);
     let (slot_provider, provider_argument, memory_import) =
-        provider_chain(body, constructor_input_slot, names);
+        provider_chain(flow, constructor_input_slot, names);
     let copy = CopySite {
         block,
         position,
         destination_base,
         source_slot,
     };
-    let destination_loads = destination_loads_dominated_by_set(module, names, body, cfg, copy);
-    let fresh_cleanup_disjointness_recipe = fresh_cleanup_disjointness_recipe(
-        module,
-        body,
-        copy,
-        FreshCleanupContext {
-            receiver_store,
-            receiver_slot,
-            constructor_input_slot,
-            slot_provider,
-            provider_argument,
-        },
-        &destination_loads,
-    );
-    Some(ExternrefBulkCopyCandidateReport {
-        block: block.index(),
-        set_instruction_index: position,
-        set_call_value: call_value.index(),
-        set_import_function: function_index.index(),
-        constructor_import_function: constructor_import.index(),
-        source_entry_parameter,
-        source_slot_value: source_slot.index(),
-        source_store_block: source_store.block.index(),
-        source_store_instruction_index: source_store.position,
-        source_store_value: source_store.value.index(),
-        receiver_slot_value: receiver_slot.index(),
-        receiver_store_block: receiver_store.block.index(),
-        receiver_store_instruction_index: receiver_store.position,
-        receiver_store_value: receiver_store.value.index(),
-        destination_base_value: destination_base.index(),
-        destination_element_index_shift: 2,
-        destination_base_guaranteed_trailing_zero_bits: guaranteed_trailing_zero_bits(
-            module,
-            body,
-            destination_base,
-        ),
-        fresh_destination_base_recipe: fresh_destination_base_recipe(
-            module,
-            body,
-            destination_base,
-            source_slot,
-            names,
-        ),
-        constructor_input_slot_value: constructor_input_slot.index(),
-        constructor_input_slot_provider_function: slot_provider,
-        constructor_input_provider_argument_function: provider_argument,
-        constructor_input_memory_import_function: memory_import,
-        fresh_cleanup_disjointness_recipe,
-        destination_loads,
-    })
+    let destination_loads = destination_loads_dominated_by_set(module, names, flow, cfg, copy);
+    Some((|| {
+        let fresh_cleanup_disjointness_recipe = cleanup_recipe_for_candidate(
+            flows,
+            flow,
+            copy,
+            FreshCleanupContext {
+                receiver_store,
+                receiver_slot,
+                constructor_input_slot,
+                slot_provider,
+                provider_argument,
+            },
+            &destination_loads,
+        )?;
+        let bits = alignment.guaranteed_bits(destination_base)?;
+        Ok(ExternrefBulkCopyCandidateReport {
+            block: block.index(),
+            set_instruction_index: position,
+            set_call_value: call_value.index(),
+            set_import_function: function_index.index(),
+            constructor_import_function: constructor_import.index(),
+            source_entry_parameter,
+            source_slot_value: source_slot.index(),
+            source_store_block: source_store.block.index(),
+            source_store_instruction_index: source_store.position,
+            source_store_value: source_store.value.index(),
+            receiver_slot_value: receiver_slot.index(),
+            receiver_store_block: receiver_store.block.index(),
+            receiver_store_instruction_index: receiver_store.position,
+            receiver_store_value: receiver_store.value.index(),
+            destination_base_value: destination_base.index(),
+            destination_element_index_shift: 2,
+            destination_base_guaranteed_trailing_zero_bits: bits,
+            fresh_destination_base_recipe: fresh_destination_base_recipe(
+                module,
+                flow,
+                destination_base,
+                source_slot,
+                names,
+            ),
+            constructor_input_slot_value: constructor_input_slot.index(),
+            constructor_input_slot_provider_function: slot_provider,
+            constructor_input_provider_argument_function: provider_argument,
+            constructor_input_memory_import_function: memory_import,
+            fresh_cleanup_disjointness_recipe,
+            destination_loads,
+        })
+    })())
 }
 
 pub(super) fn externref_bulk_copy_candidates(
-    module: &Module<'_>,
-    body: &FunctionBody,
+    flows: &ModuleFlows<'_, '_, '_>,
+    function: Func,
+    flow: &ValueFlow<'_>,
     names: &SemanticCallNames,
-) -> Vec<ExternrefBulkCopyCandidateReport> {
+) -> Result<Vec<ExternrefBulkCopyCandidateReport>, BudgetExceeded> {
+    let body = flow.body;
+    let module = flows.module;
     let cfg = CFGInfo::new(body);
     let imported = module
         .imports
@@ -1425,23 +1181,27 @@ pub(super) fn externref_bulk_copy_candidates(
         })
         .collect::<BTreeSet<_>>();
 
+    let mut alignment = AlignmentAnalysis::new(flows, function);
+    let context = CopyCandidateContext {
+        flows,
+        flow,
+        names,
+        cfg: &cfg,
+        imported: &imported,
+    };
     let mut reports = Vec::new();
     for (block, block_definition) in body.blocks.entries() {
         for (position, instruction) in block_definition.insts.iter().enumerate() {
-            if let Some(report) = candidate_for_set_call(
-                module,
-                body,
-                names,
-                &cfg,
-                &imported,
-                (block, position),
-                *instruction,
-            ) {
+            if let Some(report) =
+                candidate_for_set_call(&mut alignment, &context, (block, position), *instruction)
+                    .transpose()?
+            {
                 reports.push(report);
             }
         }
     }
     reports.sort();
     reports.dedup();
-    reports
+    flows.budget.checkpoint()?;
+    Ok(reports)
 }

@@ -1,3 +1,4 @@
+use crate::report_json::string_field;
 use crate::{
     analysis_artifacts::{
         API_SURFACE, DEOBFUSCATION, SOURCE_INDEX, load_artifact, load_optional_artifact,
@@ -19,10 +20,6 @@ fn absolute_network_url(value: Option<&Value>) -> bool {
         return false;
     };
     matches!(url.scheme(), "http" | "https" | "ws" | "wss") && url.host().is_some()
-}
-
-fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
 }
 
 struct SelectedUnit<'a> {

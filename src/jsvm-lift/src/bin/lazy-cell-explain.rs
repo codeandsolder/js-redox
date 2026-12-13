@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use jsvm_lift::{
-    forwarding_semantics::structurally_proven_lazy_registry_read_calls,
+    cfg_order::CfgOrder,
+    forwarding_semantics::RegistryAnalysis,
     function_surface::{FunctionSourceSurface, analyze_function_source_surfaces},
     lazy_cell::{
         SlowLazyCellFactoryShape, proven_slow_lazy_cell_captured_handler_install,
@@ -126,6 +127,7 @@ fn collect_captures(
     let mut with_registry = Vec::new();
     let mut with_update = Vec::new();
     let mut exact = Vec::new();
+    let order = CfgOrder::new(semantic, budget);
     let mut captured_handlers = Vec::new();
     for call in &flow.direct_calls {
         budget.consume(1)?;
@@ -161,8 +163,8 @@ fn collect_captures(
                 }) {
                     budget.consume(1)?;
                     if let Some(proven) = proven_slow_lazy_cell_captured_handler_install(
-                        source, program, semantic, &item, install,
-                    ) {
+                        source, program, &order, &item, install,
+                    )? {
                         captured_handlers.push(HandlerCapture {
                             exact_key: proven.install.exact_key,
                             factory_call: [factory.call.call_start, factory.call.call_end],
@@ -513,9 +515,9 @@ fn main() -> Result<()> {
     let shapes = structurally_proven_slow_lazy_cell_factory_shapes(&parsed.program, scoping);
     let mut phase_mutation_audits =
         audit_phase_mutations(&parsed.program, semantic, &shapes, &budget)?;
-    let reads = structurally_proven_lazy_registry_read_calls(&parsed.program, scoping, &budget)?;
-    let installs =
-        proven_origin_registry_handler_installs(&parsed.program, scoping, &flow, &budget)?;
+    let registry = RegistryAnalysis::new(&parsed.program, scoping, &budget);
+    let reads = registry.lazy_read_calls()?;
+    let installs = proven_origin_registry_handler_installs(&registry, &flow, &budget)?;
     eprintln!(
         "shapes={} direct_calls={} lazy_reads={} installs={}",
         shapes.len(),

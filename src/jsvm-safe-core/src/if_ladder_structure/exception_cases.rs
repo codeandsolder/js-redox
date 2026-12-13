@@ -5,9 +5,7 @@
 //! original case bodies, loop iterations, catch/finally and transfer targets.
 //! No assumption about a reachable body's completion value is necessary:
 //! the same body executes under the same `IfStatement` `UpdateEmpty` boundary.
-use super::{
-    ExceptionStateWrites, HoistedVars, fragment, private_exception_state, state_test, unparen,
-};
+use super::{ExceptionStateWrites, HoistedVars, fragment, private_exception_state, state_test};
 use crate::{
     BindingFacts,
     numeric::js_number_from_u64,
@@ -74,7 +72,7 @@ impl StateDomain<'_> {
 
     fn label(&self, test: &Expression<'_>) -> Option<u64> {
         let label = state_test(test, self.name)?;
-        let Expression::BinaryExpression(binary) = unparen(test) else {
+        let Expression::BinaryExpression(binary) = test.without_parentheses() else {
             return None;
         };
         // The reused numeric comparison matcher proves the literal side.
@@ -82,7 +80,9 @@ impl StateDomain<'_> {
         [&binary.left, &binary.right]
             .iter()
             .any(|side| {
-                self.bindings.initialized_read(self.scoping, unparen(side)) == Some(self.symbol)
+                self.bindings
+                    .initialized_read(self.scoping, side.without_parentheses())
+                    == Some(self.symbol)
             })
             .then_some(label)
     }

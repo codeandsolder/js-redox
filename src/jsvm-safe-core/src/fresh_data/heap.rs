@@ -9,7 +9,7 @@ use super::{
 use crate::numeric::{exact_u32, js_number_from_u64};
 use crate::value_eval::{
     ResultFacts, ResultTypes, Value, canonical_array_index_key, identical_primitive_value,
-    strict_primitive_equal,
+    strict_result_equality,
 };
 use foldhash::{HashMap as NumericMap, HashSet as NumericSet};
 use std::collections::{HashMap, HashSet};
@@ -176,7 +176,6 @@ impl Fact {
     ) -> Result<Option<bool>, BudgetExceeded> {
         self.charge_merge(other, budget)?;
         Ok(match (self, other) {
-            (Self::Primitive(a), Self::Primitive(b)) => Some(strict_primitive_equal(a, b)),
             (Self::Objects(a), Self::Objects(b)) => {
                 if a.len() == 1 && b.len() == 1 {
                     return Ok(Some(a == b));
@@ -203,7 +202,9 @@ impl Fact {
             _ => self
                 .primitive_facts()
                 .zip(other.primitive_facts())
-                .and_then(|(left, right)| left.disjoint(right).then_some(false)),
+                .and_then(|(left, right)| {
+                    strict_result_equality(self.primitive(), left, other.primitive(), right)
+                }),
         })
     }
 

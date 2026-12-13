@@ -1,3 +1,6 @@
+use crate::ast_utils::parenthesized_expression_symbol;
+use crate::ast_utils::positional_parameter_symbols;
+use crate::ast_utils::symbol_has_no_reference_writes;
 use crate::global_builtin::GlobalAliases;
 use crate::global_builtin::{collect_global_aliases, global_constructor};
 use oxc_allocator::Allocator;
@@ -63,29 +66,13 @@ pub struct WasmImportDataViewSetU32Shape {
     pub method: &'static str,
 }
 
-fn unparenthesized<'a>(mut expression: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(parenthesized) = expression {
-        expression = &parenthesized.expression;
-    }
-    expression
-}
-
-fn symbol_of(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
 fn expression_property_name<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => {
             Some(member.property.name.as_str())
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
-            match unparenthesized(&member.expression) {
+            match member.expression.without_parentheses() {
                 Expression::StringLiteral(literal) => Some(literal.value.as_str()?),
                 _ => None,
             }
@@ -101,7 +88,7 @@ fn assignment_property<'a>(target: &'a AssignmentTarget<'a>) -> Option<(&'a str,
             expression_property_name(&member.object),
         )),
         AssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
-            let Expression::StringLiteral(literal) = unparenthesized(&member.expression) else {
+            let Expression::StringLiteral(literal) = member.expression.without_parentheses() else {
                 return None;
             };
             Some((
@@ -113,24 +100,12 @@ fn assignment_property<'a>(target: &'a AssignmentTarget<'a>) -> Option<(&'a str,
     }
 }
 
-fn parameter_symbols(function: &Function<'_>) -> Option<Vec<SymbolId>> {
-    function
-        .params
-        .items
-        .iter()
-        .map(|parameter| match &parameter.pattern {
-            BindingPattern::BindingIdentifier(identifier) => identifier.symbol_id.get(),
-            _ => None,
-        })
-        .collect()
-}
-
 fn exact_zero(expression: &Expression<'_>) -> bool {
-    matches!(unparenthesized(expression), Expression::NumericLiteral(literal) if literal.value == 0.0)
+    matches!(expression.without_parentheses(), Expression::NumericLiteral(literal) if literal.value == 0.0)
 }
 
 fn expression_is_symbol(scoping: &Scoping, expression: &Expression<'_>, symbol: SymbolId) -> bool {
-    symbol_of(scoping, expression) == Some(symbol)
+    parenthesized_expression_symbol(scoping, expression) == Some(symbol)
 }
 
 fn u32_argument_matches_symbol(
@@ -141,7 +116,7 @@ fn u32_argument_matches_symbol(
     let Some(expression) = argument.as_expression() else {
         return false;
     };
-    let expression = unparenthesized(expression);
+    let expression = expression.without_parentheses();
     if expression_is_symbol(scoping, expression, symbol) {
         return true;
     }
@@ -151,13 +126,6 @@ fn u32_argument_matches_symbol(
     binary.operator.as_str() == ">>>"
         && expression_is_symbol(scoping, &binary.left, symbol)
         && exact_zero(&binary.right)
-}
-
-fn symbol_binding_is_stable(scoping: &Scoping, symbol: SymbolId) -> bool {
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|reference_id| !scoping.get_reference(*reference_id).is_write())
 }
 
 fn symbol_is_stable(scoping: &Scoping, symbol: SymbolId) -> bool {
@@ -184,7 +152,7 @@ impl<'a> Visit<'a> for DynamicScopeProbe<'_> {
         if self.found {
             return;
         }
-        if let Expression::Identifier(identifier) = unparenthesized(&call.callee)
+        if let Expression::Identifier(identifier) = call.callee.without_parentheses()
             && identifier.name.as_str() == "eval"
             && identifier.reference_id.get().is_some_and(|reference_id| {
                 self.scoping
@@ -215,7 +183,7 @@ fn static_member_of_symbol(
     symbol: SymbolId,
     property: &str,
 ) -> bool {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member)
             if !member.optional && member.property.name.as_str() == property =>
         {
@@ -223,7 +191,7 @@ fn static_member_of_symbol(
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
             expression_is_symbol(scoping, &member.object, symbol)
-                && matches!(unparenthesized(&member.expression), Expression::StringLiteral(literal) if literal.value.as_str() == Some(property))
+                && matches!(member.expression.without_parentheses(), Expression::StringLiteral(literal) if literal.value.as_str() == Some(property))
         }
         _ => false,
     }
@@ -271,7 +239,7 @@ fn sum_of_symbols(
     left: SymbolId,
     right: SymbolId,
 ) -> bool {
-    let Expression::BinaryExpression(binary) = unparenthesized(expression) else {
+    let Expression::BinaryExpression(binary) = expression.without_parentheses() else {
         return false;
     };
     if binary.operator.as_str() != "+" {
@@ -321,7 +289,7 @@ fn proven_set_u32_call(
     if expression_property_name(&call.callee) != Some("setUint32") {
         return false;
     }
-    let receiver = match unparenthesized(&call.callee) {
+    let receiver = match call.callee.without_parentheses() {
         Expression::StaticMemberExpression(member) => &member.object,
         Expression::ComputedMemberExpression(member) => &member.object,
         _ => return false,
@@ -340,7 +308,7 @@ fn numeric_value_for_offset(
     offset_symbol: SymbolId,
     offset_value: u32,
 ) -> Option<f64> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::NumericLiteral(literal) => Some(literal.value),
         Expression::Identifier(_) if expression_is_symbol(scoping, expression, offset_symbol) => {
             Some(f64::from(offset_value))
@@ -355,7 +323,7 @@ fn known_bool_for_offset(
     offset_symbol: SymbolId,
     offset_value: u32,
 ) -> Option<bool> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::BooleanLiteral(literal) => Some(literal.value),
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
             known_bool_for_offset(scoping, &unary.argument, offset_symbol, offset_value)
@@ -408,7 +376,7 @@ fn every_normal_result_is_write(
     offset_symbol: SymbolId,
     offset_value: Option<u32>,
 ) -> bool {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::CallExpression(call) => {
             proven_set_u32_call(scoping, call, view_symbol, address_symbol)
         }
@@ -495,13 +463,13 @@ fn analyze_direct_write_function(
     if function.r#async || function.generator {
         return None;
     }
-    let parameters = parameter_symbols(function)?;
+    let parameters = positional_parameter_symbols(function)?;
     let [memory_param, base_param, offset_param] = parameters.as_slice() else {
         return None;
     };
     if parameters
         .iter()
-        .any(|symbol| !symbol_binding_is_stable(scoping, *symbol))
+        .any(|symbol| !symbol_has_no_reference_writes(scoping, *symbol))
     {
         return None;
     }
@@ -551,10 +519,10 @@ fn analyze_direct_write_function(
 }
 
 fn unwrap_iife_call<'a>(expression: &'a Expression<'a>) -> Option<&'a CallExpression<'a>> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::CallExpression(call) => Some(call),
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
-            let Expression::CallExpression(call) = unparenthesized(&unary.argument) else {
+            let Expression::CallExpression(call) = unary.argument.without_parentheses() else {
                 return None;
             };
             Some(call)
@@ -572,13 +540,13 @@ fn analyze_wrapped_write_function(
     if function.r#async || function.generator {
         return None;
     }
-    let outer_params = parameter_symbols(function)?;
+    let outer_params = positional_parameter_symbols(function)?;
     let [memory_param, base_param, offset_param] = outer_params.as_slice() else {
         return None;
     };
     if outer_params
         .iter()
-        .any(|symbol| !symbol_binding_is_stable(scoping, *symbol))
+        .any(|symbol| !symbol_has_no_reference_writes(scoping, *symbol))
     {
         return None;
     }
@@ -597,7 +565,7 @@ fn analyze_wrapped_write_function(
     {
         return None;
     }
-    let Expression::FunctionExpression(inner) = unparenthesized(&call.callee) else {
+    let Expression::FunctionExpression(inner) = call.callee.without_parentheses() else {
         return None;
     };
     analyze_direct_write_function(inner, scoping, global_aliases, offset_value)
@@ -625,7 +593,7 @@ fn handler_shape(
         |(symbol, import_object, module, name)| {
             (module == import_module.unwrap_or_default()
                 && name == import_name
-                && symbol_binding_is_stable(scoping, symbol))
+                && symbol_has_no_reference_writes(scoping, symbol))
             .then_some(import_object)
         },
     );
@@ -657,7 +625,7 @@ impl<'a> Visit<'a> for HandlerCollector<'_, '_, '_, '_> {
         if assignment.operator.as_str() == "="
             && let (Some((import_name, import_module)), Expression::FunctionExpression(function)) = (
                 assignment_property(&assignment.left),
-                unparenthesized(&assignment.right),
+                assignment.right.without_parentheses(),
             )
             && self
                 .import_filter
@@ -670,7 +638,7 @@ impl<'a> Visit<'a> for HandlerCollector<'_, '_, '_, '_> {
                 assignment_import_object(self.scoping, &assignment.left)
                 && module == import_module.unwrap_or_default()
                 && name == import_name
-                && symbol_binding_is_stable(self.scoping, symbol)
+                && symbol_has_no_reference_writes(self.scoping, symbol)
                 && let Some(sites) = self
                     .instantiation_sites
                     .get(&(assignment.span.start, assignment.span.end))
@@ -812,7 +780,7 @@ impl<'a> Visit<'a> for NormalizedHandlerSemanticsCollector<'_, '_> {
         if assignment.operator.as_str() == "="
             && let (Some((import_name, import_module)), Expression::FunctionExpression(function)) = (
                 assignment_property(&assignment.left),
-                unparenthesized(&assignment.right),
+                assignment.right.without_parentheses(),
             )
         {
             *self

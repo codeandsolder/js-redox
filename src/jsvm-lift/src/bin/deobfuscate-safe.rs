@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
-use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use jsvm_lift::{
     analysis_artifacts::{DEOBFUSCATION, JS_REFERENCES, SOURCE_INDEX, load_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation},
     observed_eval_import::{
-        ObservedEvalInput, attach_observed_eval_sources, discover_direct_eval_sites,
-        expand_observed_direct_bundle,
+        ObservedEvalInput, attach_observed_eval_sources, attach_observed_to_existing_tree,
+        discover_direct_eval_sites, expand_observed_direct_bundle, observed_tree_inputs,
     },
     project_deob::{ProjectDeobOptions, materialize_project_deobfuscation},
     project_import_names::propagate_imported_names,
@@ -25,6 +25,7 @@ use jsvm_lift::{
     source_tree_specialize::{
         ResolvedSpecialization, Specialization, specialize_calls, specialize_resolved_call_graph,
     },
+    stage_new_tree,
 };
 use serde_json::json;
 use std::fmt::Write as _;
@@ -53,6 +54,8 @@ enum Command {
     EvalSites(EvalSitesArgs),
     /// Materialize an entire directory of ordinary JavaScript source files as a readable tree.
     SourceTree(SourceTreeArgs),
+    /// Copy an existing static tree and attach execution-observed eval evidence.
+    AttachObserved(AttachObservedArgs),
     /// Trace lexical call chains and parameter origins in a standalone JS program.
     CallerViews(CallerViewsArgs),
     /// Materialize safe source recovery/deobfuscation for a normalized capture project.
@@ -78,7 +81,7 @@ struct SourceArgs {
     max_iterations: usize,
     /// Override JavaScript source mode instead of inferring it from the input suffix.
     #[arg(long, value_enum)]
-    source_mode: Option<SourceModeArg>,
+    source_mode: Option<SourceMode>,
     /// Pretty-print the final analyst view. This is intentionally opt-in:
     /// Function#toString and related self-defending code can observe formatting.
     #[arg(long)]
@@ -125,26 +128,9 @@ struct ProjectNamesArgs {
     project: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum SourceModeArg {
-    Auto,
-    Module,
-    Commonjs,
-}
-
-impl From<SourceModeArg> for SourceMode {
-    fn from(value: SourceModeArg) -> Self {
-        match value {
-            SourceModeArg::Auto => Self::Auto,
-            SourceModeArg::Module => Self::Module,
-            SourceModeArg::Commonjs => Self::CommonJs,
-        }
-    }
-}
-
 fn source_mode(args: &SourceArgs) -> SourceMode {
     args.source_mode
-        .map_or_else(|| SourceMode::for_path(&args.input), SourceMode::from)
+        .unwrap_or_else(|| SourceMode::for_path(&args.input))
 }
 
 #[derive(ClapArgs, Debug)]
@@ -183,23 +169,39 @@ struct SourceTreeArgs {
     /// Does not modify executable JS or infer dynamic method dispatch.
     #[arg(long, requires = "context_source")]
     caller_view_entry: Option<String>,
+    #[command(flatten)]
+    observed: ObservedInputs,
+}
+
+#[derive(ClapArgs, Debug)]
+struct AttachObservedArgs {
+    /// Existing static source tree, including its README and reconstruction report.
+    input: PathBuf,
+    /// New combined tree. The input is never modified.
+    output: PathBuf,
+    #[command(flatten)]
+    observed: ObservedInputs,
+}
+
+#[derive(ClapArgs, Debug, Default)]
+struct ObservedInputs {
     /// Attach independently validated runtime-eval source evidence.
     /// Repeat each group of three values for another capture.
     /// Original sample JS is never executed; OXC validates the executable
     /// eval callsite and lexical bindings within the exact inner VM.
     #[arg(long = "observed-eval", num_args = 3, action = clap::ArgAction::Append,
           value_names = ["EXPORTED_TREE", "OUTER_VM_JS", "INNER_VM_JS"])]
-    observed_eval: Vec<PathBuf>,
+    eval: Vec<PathBuf>,
     /// Attach a single original executable with no preceding indirect loader.
     /// Repeat each pair for independent captured direct-eval sites.
     #[arg(long = "observed-direct", num_args = 2, action = clap::ArgAction::Append,
           value_names = ["EXPORTED_TREE", "EXECUTABLE_JS"])]
-    observed_direct: Vec<PathBuf>,
+    direct: Vec<PathBuf>,
     /// Import a whole execution with multiple independently attributed direct
     /// eval sites; the bundle manifest enumerates their individual witnesses.
     #[arg(long = "observed-direct-bundle", num_args = 2, action = clap::ArgAction::Append,
           value_names = ["EXPORTED_BUNDLE", "EXECUTABLE_JS"])]
-    observed_direct_bundle: Vec<PathBuf>,
+    direct_bundle: Vec<PathBuf>,
 }
 
 fn collect_js_sources(root: &Path) -> Result<Vec<PathBuf>> {
@@ -699,88 +701,31 @@ fn materialize_full_lexical_context(
     }))
 }
 
-/// Publish a fully validated output tree without replacing a destination
-/// created after the initial existence check. Linux/Android and Apple supply
-/// a kernel-level exclusive rename for this operation.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn publish_complete_tree(source: &Path, destination: &Path) -> Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
-        .map_err(std::io::Error::from)
-        .with_context(|| {
-            format!(
-                "publishing observed source tree to {}",
-                destination.display()
-            )
-        })
-}
-
-// On other platforms, use the native rename behavior. The destination
-// existence check still protects ordinary single-process invocation.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn publish_complete_tree(source: &Path, destination: &Path) -> Result<()> {
-    fs::rename(source, destination).with_context(|| {
-        format!(
-            "publishing observed source tree to {}",
-            destination.display()
-        )
-    })
-}
-
 fn run_source_tree(mut args: SourceTreeArgs) -> Result<()> {
-    if args.observed_eval.is_empty()
-        && args.observed_direct.is_empty()
-        && args.observed_direct_bundle.is_empty()
-    {
-        println!("{}", build_source_tree(&args)?);
+    let observed = args.observed.load()?;
+    if observed.is_empty() {
+        println!("{}", build_source_tree(&args, &observed)?);
         return Ok(());
     }
-    // Observed evidence can fail only after the static output is constructed.
-    // Build the entire tree beside its destination and publish it atomically:
-    // invalid provenance must not leave a partial tree that blocks a retry.
-    let input = args
-        .input
-        .canonicalize()
-        .with_context(|| format!("source tree does not exist: {}", args.input.display()))?;
-    anyhow::ensure!(input.is_dir(), "source tree must be a directory");
-    let output_name = args
-        .output
-        .file_name()
-        .context("observed source-tree destination needs a directory name")?
-        .to_owned();
-    let parent = args
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let parent = parent.canonicalize()?;
-    let destination = parent.join(output_name);
-    anyhow::ensure!(
-        !destination.starts_with(&input) && !input.starts_with(&destination),
-        "source and output trees must be disjoint"
-    );
-    // Even a dangling symlink must not be treated as an unused output path.
-    match fs::symlink_metadata(&destination) {
-        Ok(_) => anyhow::bail!(
-            "observed source-tree destination already exists: {}",
-            destination.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("checking observed source-tree destination"),
-    }
-    let stage = tempfile::Builder::new()
-        .prefix(".jsvm-observed-stage-")
-        .tempdir_in(&parent)?;
-    args.output = stage.path().join("tree");
-    let mut result = build_source_tree(&args)?;
-    anyhow::ensure!(
-        fs::symlink_metadata(&destination).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-        "observed source-tree destination appeared during staging"
-    );
-    publish_complete_tree(&stage.path().join("tree"), &destination)?;
+    let output = args.output.clone();
+    let input = args.input.clone();
+    let input_paths = observed_tree_inputs(&input, &observed);
+    let (destination, mut result) = stage_new_tree(&output, &input_paths, |tree| {
+        tree.clone_into(&mut args.output);
+        build_source_tree(&args, &observed)
+    })?;
     result["output"] = json!(destination.display().to_string());
     println!("{result}");
+    Ok(())
+}
+
+fn run_attach_observed(args: &AttachObservedArgs) -> Result<()> {
+    let observed = args.observed.load()?;
+    let destination = attach_observed_to_existing_tree(&args.input, &args.output, &observed)?;
+    println!(
+        "{}",
+        json!({"output":destination,"captures":observed.len()})
+    );
     Ok(())
 }
 
@@ -2080,37 +2025,39 @@ impl SourceRecovery {
     }
 }
 
-fn attach_observed_inputs(args: &SourceTreeArgs, out: &Path) -> Result<()> {
-    let (groups, remainder) = args.observed_eval.as_chunks::<3>();
-    anyhow::ensure!(
-        remainder.is_empty(),
-        "each observed-eval requires three paths"
-    );
-    let mut observed = groups
-        .iter()
-        .map(|paths| ObservedEvalInput {
+impl ObservedInputs {
+    fn load(&self) -> Result<Vec<ObservedEvalInput>> {
+        let (groups, remainder) = self.eval.as_chunks::<3>();
+        anyhow::ensure!(
+            remainder.is_empty(),
+            "each observed-eval requires three paths"
+        );
+        let mut observed = groups
+            .iter()
+            .map(|paths| ObservedEvalInput {
+                observed_tree: paths[0].clone(),
+                source_files: vec![paths[1].clone(), paths[2].clone()],
+            })
+            .collect::<Vec<_>>();
+        let (direct_groups, direct_remainder) = self.direct.as_chunks::<2>();
+        anyhow::ensure!(
+            direct_remainder.is_empty(),
+            "each observed-direct requires two paths"
+        );
+        observed.extend(direct_groups.iter().map(|paths| ObservedEvalInput {
             observed_tree: paths[0].clone(),
-            source_files: vec![paths[1].clone(), paths[2].clone()],
-        })
-        .collect::<Vec<_>>();
-    let (direct_groups, direct_remainder) = args.observed_direct.as_chunks::<2>();
-    anyhow::ensure!(
-        direct_remainder.is_empty(),
-        "each observed-direct requires two paths"
-    );
-    observed.extend(direct_groups.iter().map(|paths| ObservedEvalInput {
-        observed_tree: paths[0].clone(),
-        source_files: vec![paths[1].clone()],
-    }));
-    let (bundles, bundle_remainder) = args.observed_direct_bundle.as_chunks::<2>();
-    anyhow::ensure!(
-        bundle_remainder.is_empty(),
-        "each observed-direct-bundle requires an exported bundle and original source"
-    );
-    for paths in bundles {
-        observed.extend(expand_observed_direct_bundle(&paths[0], &paths[1])?);
+            source_files: vec![paths[1].clone()],
+        }));
+        let (bundles, bundle_remainder) = self.direct_bundle.as_chunks::<2>();
+        anyhow::ensure!(
+            bundle_remainder.is_empty(),
+            "each observed-direct-bundle requires an exported bundle and original source"
+        );
+        for paths in bundles {
+            observed.extend(expand_observed_direct_bundle(&paths[0], &paths[1])?);
+        }
+        Ok(observed)
     }
-    attach_observed_eval_sources(out, &observed)
 }
 
 fn publish_lexical_context(
@@ -2154,7 +2101,10 @@ fn publish_lexical_context(
     .publish(md)
 }
 
-fn build_source_tree(args: &SourceTreeArgs) -> Result<serde_json::Value> {
+fn build_source_tree(
+    args: &SourceTreeArgs,
+    observed: &[ObservedEvalInput],
+) -> Result<serde_json::Value> {
     let paths = TreePaths::prepare(args)?;
     let sources = collect_js_sources(&paths.root)?;
     anyhow::ensure!(
@@ -2186,7 +2136,7 @@ fn build_source_tree(args: &SourceTreeArgs) -> Result<serde_json::Value> {
         publish_lexical_context(args, &paths, context_path, &budgets, &mut md)?;
     }
     fs::write(paths.out.join("README.md"), md)?;
-    attach_observed_inputs(args, &paths.out)?;
+    attach_observed_eval_sources(&paths.out, observed)?;
     Ok(json!({
         "source_count": summary["source_count"],
         "semantically_changed_count": recovery.semantically_changed,
@@ -2650,6 +2600,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::SourceTree(args) => run_source_tree(args),
+        Command::AttachObserved(args) => run_attach_observed(&args),
         Command::CallerViews(args) => run_caller_views(&args),
         Command::Project(args) => run_project(&args),
         Command::ProjectNames(args) => run_project_names(&args),
@@ -2659,8 +2610,8 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, CallerViewsArgs, Command, SourceTreeArgs, run_caller_views, run_source_tree,
-        sha256_hex,
+        Args, CallerViewsArgs, Command, ObservedInputs, SourceTreeArgs, run_caller_views,
+        run_source_tree, sha256_hex, stage_new_tree,
     };
     use anyhow::{Context, Result};
     use clap::Parser;
@@ -2675,6 +2626,34 @@ mod tests {
         };
         assert_eq!(command.input, PathBuf::from("original.js"));
         assert!(Args::try_parse_from(["deobfuscate-safe", "eval-sites"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn attach_observed_cli_uses_shared_witness_arguments() -> Result<()> {
+        let args = Args::try_parse_from([
+            "deobfuscate-safe",
+            "attach-observed",
+            "static",
+            "combined",
+            "--observed-eval",
+            "capture",
+            "outer.js",
+            "inner.js",
+            "--observed-direct",
+            "direct",
+            "original.js",
+        ])?;
+        let Command::AttachObserved(command) = args.command else {
+            anyhow::bail!("attach-observed command not selected");
+        };
+        let inputs = command.observed.load()?;
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(
+            inputs[0].source_files,
+            [PathBuf::from("outer.js"), PathBuf::from("inner.js")]
+        );
+        assert_eq!(inputs[1].source_files, [PathBuf::from("original.js")]);
         Ok(())
     }
 
@@ -2696,7 +2675,7 @@ mod tests {
             anyhow::bail!("source-tree command not selected");
         };
         assert_eq!(
-            tree.observed_direct_bundle,
+            tree.observed.direct_bundle,
             ["first-bundle", "source.js", "second-bundle", "other.js"]
                 .into_iter()
                 .map(PathBuf::from)
@@ -2738,14 +2717,14 @@ mod tests {
             anyhow::bail!("source-tree command not selected");
         };
         assert_eq!(
-            source_tree.observed_direct,
+            source_tree.observed.direct,
             ["direct-tree", "original.js", "another-tree", "more.js"]
                 .into_iter()
                 .map(PathBuf::from)
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            source_tree.observed_eval,
+            source_tree.observed.eval,
             ["loader-tree", "outer.js", "inner.js"]
                 .into_iter()
                 .map(PathBuf::from)
@@ -2786,7 +2765,7 @@ mod tests {
             anyhow::bail!("source-tree subcommand not selected");
         };
         assert_eq!(
-            source_tree.observed_eval,
+            source_tree.observed.eval,
             [
                 "first",
                 "outer-1.js",
@@ -2842,9 +2821,7 @@ mod tests {
             context_guarded_helpers: vec!["helper".into()],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let lexical = output.join("lexical-context");
         let metadata: serde_json::Value =
@@ -3081,9 +3058,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
 
         let index: serde_json::Value =
@@ -3130,9 +3105,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let context_dir = output.join("lexical-context");
         let context: serde_json::Value =
@@ -3197,9 +3170,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let lexical = output.join("lexical-context");
         let context: serde_json::Value =
@@ -3245,9 +3216,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let lexical = output.join("lexical-context");
         let context: serde_json::Value =
@@ -3297,9 +3266,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let folder = output.join("lexical-context");
         let metadata: serde_json::Value =
@@ -3356,9 +3323,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         Ok(output)
     }
@@ -3473,9 +3438,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let folder = output.join("lexical-context");
         let metadata: serde_json::Value =
@@ -3659,9 +3622,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let folder = output.join("lexical-context");
         let metadata: serde_json::Value =
@@ -3750,9 +3711,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let lexical = output.join("lexical-context");
         let context: serde_json::Value =
@@ -3801,9 +3760,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let lexical = output.join("lexical-context");
         let context: serde_json::Value =
@@ -3853,9 +3810,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let context_dir = output.join("lexical-context");
         let metadata: serde_json::Value =
@@ -3932,9 +3887,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let ctx = output.join("lexical-context");
         let meta: serde_json::Value =
@@ -4010,9 +3963,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: Some(original),
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let context_dir = output.join("lexical-context");
         let meta: serde_json::Value =
@@ -4054,9 +4005,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: Some(entry.into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let context = output.join("lexical-context");
         let report = serde_json::from_slice(&fs::read(context.join("context.json"))?)?;
@@ -4107,9 +4056,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: Some("enter".into()),
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
         let dir = output.join("lexical-context");
         let index: serde_json::Value =
@@ -4253,21 +4200,26 @@ mod tests {
     #[test]
     fn exclusive_publish_refuses_even_an_empty_existing_directory() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let source = tmp.path().join("finished");
+        let source = tmp.path().join("input");
         let destination = tmp.path().join("existing");
         fs::create_dir(&source)?;
-        fs::write(source.join("entry"), "complete")?;
-        fs::create_dir(&destination)?;
+        let result = stage_new_tree(&destination, &[&source], |tree| {
+            fs::create_dir(tree)?;
+            fs::write(tree.join("entry"), "complete")?;
+            fs::create_dir(&destination)?;
+            Ok(())
+        });
         assert!(
-            super::publish_complete_tree(&source, &destination).is_err(),
-            "an empty destination must not be replaced"
+            result.is_err(),
+            "a concurrently created empty destination must not be replaced"
         );
-        assert_eq!(fs::read_to_string(source.join("entry"))?, "complete");
-        assert!(destination.is_dir());
-
+        assert_eq!(fs::read_dir(&destination)?.count(), 0);
         fs::remove_dir(&destination)?;
-        super::publish_complete_tree(&source, &destination)?;
-        assert!(!source.exists());
+        stage_new_tree(&destination, &[&source], |tree| {
+            fs::create_dir(tree)?;
+            fs::write(tree.join("entry"), "complete")?;
+            Ok(())
+        })?;
         assert_eq!(fs::read_to_string(destination.join("entry"))?, "complete");
         Ok(())
     }
@@ -4361,9 +4313,11 @@ mod tests {
             context_guarded_helpers: Vec::new(),
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: vec![observed.clone(), outer.clone(), inner.clone()],
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs {
+                eval: vec![observed.clone(), outer.clone(), inner.clone()],
+                direct: Vec::new(),
+                direct_bundle: Vec::new(),
+            },
         };
 
         // Invalid evidence fails *after* the static transformation, but no
@@ -4416,9 +4370,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         });
         assert!(error.is_err());
         assert_eq!(fs::read_to_string(input.join("a.js"))?, "const a=1;");
@@ -4451,9 +4403,7 @@ mod tests {
             context_guarded_helpers: vec![],
             origin_source: None,
             caller_view_entry: None,
-            observed_eval: Vec::new(),
-            observed_direct: Vec::new(),
-            observed_direct_bundle: Vec::new(),
+            observed: ObservedInputs::default(),
         })?;
 
         let lexical = output.join("lexical-context");
