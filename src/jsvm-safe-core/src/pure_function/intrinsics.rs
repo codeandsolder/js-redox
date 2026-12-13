@@ -6,7 +6,7 @@ use crate::{
     numeric::{exact_u64, exact_usize, js_number_from_u64},
     value_eval::{Value, exact_member_expression},
 };
-use ecma_semantics::{JsString, string};
+use ecma_semantics::{JsString, Portable, number, string};
 use oxc_ast::ast::{CallExpression, Expression};
 use work_budget::WorkBudget;
 
@@ -19,6 +19,8 @@ pub(super) enum Intrinsic {
     ToString,
     FromCharCode,
     DecodeUriComponent,
+    ParseInt,
+    ParseFloat,
 }
 
 impl Compiler<'_> {
@@ -35,6 +37,10 @@ impl Compiler<'_> {
         }
         let (operation, receiver) = if self.global_name(&call.callee, "decodeURIComponent") {
             (Intrinsic::DecodeUriComponent, None)
+        } else if self.global_name(&call.callee, "parseInt") {
+            (Intrinsic::ParseInt, None)
+        } else if self.global_name(&call.callee, "parseFloat") {
+            (Intrinsic::ParseFloat, None)
         } else {
             let (receiver, name) = exact_member_expression(&call.callee)?;
             if name == "fromCharCode" && self.global_name(receiver, "String") {
@@ -120,7 +126,7 @@ fn primitive_to_string(receiver: Value, arguments: &[Value]) -> Option<Value> {
         Value::Number(number) => {
             let radix = match arguments.first() {
                 None | Some(Value::Undefined) => 10,
-                Some(value) => u32::try_from(exact_u64(integer(value.number()))?).ok()?,
+                Some(value) => u32::try_from(exact_u64(integer(value.number()?))?).ok()?,
             };
             integer_radix(number, radix)?
         }
@@ -159,7 +165,7 @@ impl Intrinsic {
         let first = arguments.first().unwrap_or(&Value::Undefined);
         let result = match self {
             Self::CharAt | Self::CharCodeAt => {
-                let unit = exact_usize(integer(first.number()))
+                let unit = exact_usize(integer(first.number()?))
                     .and_then(|index| units.get(index).copied());
                 if matches!(self, Self::CharCodeAt) {
                     Value::Number(unit.map_or(f64::NAN, f64::from))
@@ -175,13 +181,20 @@ impl Intrinsic {
                 budget
                     .consume(u64::try_from(work).unwrap_or(u64::MAX))
                     .ok()?;
-                index_of(units, &needle, arguments.get(1).map_or(0.0, Value::number))?
+                index_of(
+                    units,
+                    &needle,
+                    match arguments.get(1) {
+                        Some(value) => value.number()?,
+                        None => 0.0,
+                    },
+                )?
             }
             Self::Slice => {
-                let start = slice_index(first.number(), units.len())?;
+                let start = slice_index(first.number()?, units.len())?;
                 let end = match arguments.get(1) {
                     None | Some(Value::Undefined) => units.len(),
-                    Some(end) => slice_index(end.number(), units.len())?,
+                    Some(end) => slice_index(end.number()?, units.len())?,
                 }
                 .max(start);
                 budget
@@ -203,11 +216,24 @@ impl Intrinsic {
     ) -> Option<Value> {
         let first = arguments.first().unwrap_or(&Value::Undefined);
         let result = match self {
-            Self::FromCharCode => {
-                Value::String(string::from_char_code(arguments.iter().map(Value::number)))
-            }
+            Self::FromCharCode => Value::String(string::from_char_code(
+                arguments
+                    .iter()
+                    .map(Value::number)
+                    .collect::<Option<Vec<_>>>()?,
+            )),
             Self::DecodeUriComponent => {
                 Value::String(string::decode_uri_component(first.js_string().view()).ok()?)
+            }
+            Self::ParseInt => {
+                let radix = arguments.get(1).unwrap_or(&Value::Undefined).number()?;
+                Value::Number(
+                    number::parse_int(first.js_string().view(), number::to_int32(radix), &Portable)
+                        .ok()?,
+                )
+            }
+            Self::ParseFloat => {
+                Value::Number(number::parse_float(first.js_string().view(), &Portable).ok()?)
             }
             Self::ToString => primitive_to_string(receiver?, arguments)?,
             Self::CharAt | Self::CharCodeAt | Self::IndexOf | Self::Slice => {

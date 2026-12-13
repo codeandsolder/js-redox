@@ -188,15 +188,9 @@ impl Value {
         self.primitive().truthy()
     }
 
-    #[must_use = "Use the converted ECMAScript number, including NaN"]
-    pub fn number(&self) -> f64 {
-        match self {
-            Self::Number(n) => *n,
-            Self::Bool(v) => f64::from(u8::from(*v)),
-            Self::Null => 0.0,
-            Self::Undefined => f64::NAN,
-            Self::String(s) => number::string_to_number(s.view()),
-        }
+    #[must_use = "Use the converted number only when it is portable, including known NaN"]
+    pub fn number(&self) -> Option<f64> {
+        self.primitive().to_number(&Portable).ok()
     }
 
     #[must_use = "Use the converted ECMAScript string"]
@@ -1131,6 +1125,7 @@ pub fn eval_unary_value(op: &str, value: &Value) -> Option<Value> {
         ecma_semantics::unary(
             UnaryOp::from_token(op)?,
             value.primitive(),
+            &Portable,
             PRIMITIVE_LIMITS,
         )
         .ok()?,
@@ -1708,6 +1703,33 @@ mod tests {
             let actual = super::eval(&statement.expression).and_then(|value| value.render());
             assert_eq!(actual.as_deref(), expected, "{expression}");
         }
+    }
+
+    #[test]
+    fn ambiguous_decimal_coercion_is_not_a_known_number_or_nan() {
+        let midpoint =
+            super::Value::String("1.00000000000000011102230246251565404236316680908203125".into());
+        let one = super::Value::Number(1.0);
+        assert!(midpoint.number().is_none());
+        assert!(super::eval_unary_value("+", &midpoint).is_none());
+        for operator in ["==", "+", "-", "<", "|"] {
+            if operator == "+" {
+                // Addition concatenates when either operand is a string.
+                assert!(matches!(
+                    super::eval_binary(operator, &midpoint, &one),
+                    Some(super::Value::String(_))
+                ));
+            } else {
+                assert!(
+                    super::eval_binary(operator, &midpoint, &one).is_none(),
+                    "{operator}"
+                );
+            }
+        }
+        assert!(matches!(
+            super::eval_binary("===", &midpoint, &one),
+            Some(super::Value::Bool(false))
+        ));
     }
 
     #[test]

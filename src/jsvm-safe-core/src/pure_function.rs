@@ -339,7 +339,7 @@ impl PureExpr {
                 prefix,
             } => {
                 let cell = cells.get_mut(*index)?;
-                let previous = cell.read(budget)?.number();
+                let previous = cell.read(budget)?.number()?;
                 let next = match operator {
                     UpdateOperator::Increment => previous + 1.0,
                     UpdateOperator::Decrement => previous - 1.0,
@@ -1017,6 +1017,28 @@ mod tests {
             arguments.iter().map(Some),
             &WorkBudget::unlimited("primitive helper test"),
         )
+    }
+
+    #[test]
+    fn primitive_helpers_share_prefix_parsing_and_radix_coercion() {
+        for (helper, expected) in [
+            (r"function f(){return parseInt('\ufeff-0x10tail');}", "-16"),
+            (
+                r"function f(){return parseInt('12\ud8003', 4294967306);}",
+                "12",
+            ),
+            (r"function f(){return parseFloat('1e+');}", "1"),
+            (r"function f(){return parseFloat('-.5e2rest');}", "-50"),
+        ] {
+            let actual = evaluate_helper(helper, &[]).and_then(|value| value.render());
+            assert_eq!(actual.as_deref(), Some(expected), "{helper}");
+        }
+        for helper in [
+            "function f(){return parseFloat('1.00000000000000011102230246251565404236316680908203125');}",
+            "function f(){let parseInt=other;return parseInt('12');}",
+        ] {
+            assert!(evaluate_helper(helper, &[]).is_none(), "{helper}");
+        }
     }
 
     #[test]

@@ -2327,6 +2327,13 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_array_length_conversion_does_not_prove_a_throw() -> Result<(), BudgetExceeded> {
+        let source = "let a=[7,8];try{a.length='1.00000000000000011102230246251565404236316680908203125';a[0]=9;}catch{}a[0];";
+        assert_eq!(reads(source)?, Vec::<(String, String)>::new());
+        Ok(())
+    }
+
+    #[test]
     fn exact_property_keys_keep_surrogates_distinct_in_the_heap() -> Result<(), BudgetExceeded> {
         for (source, expected) in [
             (

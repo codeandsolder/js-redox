@@ -203,7 +203,7 @@ pub(super) enum ArgumentValue<'a> {
 impl ArgumentValue<'_> {
     pub(super) fn number(self) -> Option<f64> {
         match self {
-            Self::Primitive(value) => Some(value.number()),
+            Self::Primitive(value) => value.number(),
             Self::BigInt(_) => None,
         }
     }

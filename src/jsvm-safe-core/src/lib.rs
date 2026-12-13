@@ -1145,7 +1145,7 @@ impl Collector<'_, '_> {
         let numbers = call
             .arguments
             .iter()
-            .map(|argument| Some(eval_static_argument(argument)?.number()))
+            .map(|argument| eval_static_argument(argument)?.number())
             .collect::<Option<Vec<_>>>()?;
         let value = ecma_semantics::string::from_char_code(numbers);
         let text = Value::String(value).render()?;

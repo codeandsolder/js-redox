@@ -10,7 +10,7 @@ mod rotation_proof;
 
 use crate::binding_facts::{BindingFacts, ReferenceIdentity};
 use crate::execution_regions::{CompletionRegion, for_each_completion_region};
-use crate::numeric::{exact_usize, js_number_from_i64, js_number_from_u64};
+use crate::numeric::{exact_usize, js_number_from_i64};
 use crate::rewrite::Replacement;
 use crate::value_eval::{
     ResultFacts, ResultTypes, Value, canonical_array_index_key, eval, identical_primitive_values,
@@ -950,7 +950,7 @@ fn eval_from_char_code_concat(
             let numbers = call
                 .arguments
                 .iter()
-                .map(|argument| Some(eval(argument.as_expression()?)?.number()))
+                .map(|argument| eval(argument.as_expression()?)?.number())
                 .collect::<Option<Vec<_>>>()?;
             Some(ecma_semantics::string::from_char_code(numbers))
         }
@@ -1781,55 +1781,6 @@ fn parse_i64_literal(text: &str) -> Option<i64> {
     } else {
         text.parse::<i64>().ok()?
     };
-    Some(if negative { -value } else { value })
-}
-
-/// ECMAScript parseInt with a known radix. Zero selects the standard
-/// inferred radix; explicit hexadecimal also consumes an optional prefix.
-/// NaN is a proved result, whereas arithmetic beyond the representable
-/// integer accumulator is deliberately unknown.
-pub fn js_parse_int(text: &str, mut radix: u32) -> Option<f64> {
-    let text = text.trim_start_matches(|ch: char| {
-        matches!(ch,
-        '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-        '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-        '\u{205f}' | '\u{3000}' | '\u{feff}')
-    });
-    let (negative, text) = text.strip_prefix('-').map_or_else(
-        || (false, text.strip_prefix('+').unwrap_or(text)),
-        |rest| (true, rest),
-    );
-    let inferred = radix == 0;
-    if inferred {
-        radix = 10;
-    }
-    if !(2..=36).contains(&radix) {
-        return Some(f64::NAN);
-    }
-    let hexadecimal = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
-    let text = if inferred || radix == 16 {
-        hexadecimal.map_or(text, |rest| {
-            radix = 16;
-            rest
-        })
-    } else {
-        text
-    };
-    let mut value = 0u64;
-    let mut digits = 0usize;
-    for ch in text.chars() {
-        let Some(digit) = ch.to_digit(radix) else {
-            break;
-        };
-        value = value
-            .checked_mul(u64::from(radix))?
-            .checked_add(u64::from(digit))?;
-        digits += 1;
-    }
-    if digits == 0 {
-        return Some(f64::NAN);
-    }
-    let value = js_number_from_u64(value);
     Some(if negative { -value } else { value })
 }
 
@@ -3745,17 +3696,5 @@ mod tests {
             radix: 0,
         };
         assert_eq!(unknown.evaluate(&decoders, provider, 3), None);
-    }
-
-    #[test]
-    fn parse_int_distinguishes_inferred_radix_and_known_nan() {
-        assert_eq!(js_parse_int("\u{feff}-0Xf", 0), Some(-15.0));
-        assert_eq!(js_parse_int("0x10", 10), Some(0.0));
-        assert_eq!(js_parse_int("0x10", 16), Some(16.0));
-        assert_eq!(js_parse_int("011", 0), Some(11.0));
-        assert!(js_parse_int("no digits", 0).is_some_and(f64::is_nan));
-        assert!(js_parse_int("\u{0085}12", 0).is_some_and(f64::is_nan));
-        assert!(js_parse_int("1", 1).is_some_and(f64::is_nan));
-        assert_eq!(js_parse_int("18446744073709551616", 10), None);
     }
 }

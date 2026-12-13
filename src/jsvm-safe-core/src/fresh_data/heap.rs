@@ -1309,7 +1309,7 @@ impl OwnData {
     }
 
     fn length_value(value: Option<&Fact>) -> Option<u32> {
-        exact_u32(value?.primitive()?.number())
+        exact_u32(value?.primitive()?.number()?)
     }
 
     fn exact_length(&self) -> Option<u32> {
@@ -3209,8 +3209,12 @@ impl Environment {
             if resolution.data {
                 if data.can_write(key, value) {
                     normal.push(id);
-                } else if matches!(value, Some(Fact::Primitive(_))) {
-                    // Invalid primitive ArraySetLength fails before mutation.
+                } else if value
+                    .and_then(Fact::primitive)
+                    .and_then(Value::number)
+                    .is_some()
+                {
+                    // Only a known invalid primitive ArraySetLength proves a throw.
                     throws = true;
                 } else {
                     return Ok(Access::Opaque);
