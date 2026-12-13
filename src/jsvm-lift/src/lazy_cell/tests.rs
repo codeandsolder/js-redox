@@ -755,7 +755,7 @@ fn proves_object_create_carrier_getter_delegation() -> TestResult {
 
 #[test]
 fn proves_exact_slow_cell_update_state_and_selector_capture() -> TestResult {
-    let source = r"
+    const SOURCE: &str = r"
             let outer_phase;
             const C = function() { enter(this); };
             function enter(state) {
@@ -776,6 +776,36 @@ fn proves_exact_slow_cell_update_state_and_selector_capture() -> TestResult {
             }
             new C();
         ";
+    for (source, initial, post) in [
+        (SOURCE.to_owned(), 1, 6),
+        (
+            SOURCE.replace(
+                "s = -2 * ~(y & 7) + -8 + (y ^ 7) + (~y | 7)",
+                "s = (9007199254740992 + 1) - 9007199254740992",
+            ),
+            0,
+            5,
+        ),
+        (
+            SOURCE.replace(
+                "6 + 7 * (capture = value, y)",
+                "((9007199254740992 + 1) - 9007199254740992) + (capture = value, 0)",
+            ),
+            1,
+            1,
+        ),
+    ] {
+        check_update_state(&source, Some((initial, post)))?;
+    }
+    check_update_state(
+        &SOURCE.replace("6 + 7 * (capture = value, y)", "(capture = value, capture)"),
+        None,
+    )?;
+    check_update_state(&SOURCE.replace("out = cell", "y = key, out = cell"), None)?;
+    Ok(())
+}
+
+fn check_update_state(source: &str, expected: Option<(i64, i64)>) -> TestResult {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
@@ -799,10 +829,17 @@ fn proves_exact_slow_cell_update_state_and_selector_capture() -> TestResult {
     let factory =
         proven_slow_lazy_cell_factory_call(source, &parsed.program, &semantic.semantic, call)
             .test_value("factory proof")?;
-    let update = proven_slow_lazy_cell_update_state(&parsed.program, &semantic.semantic, &factory)
-        .test_value("update proof")?;
-    assert_eq!(update.initial_state_value, 1);
-    assert_eq!(update.post_update_state_value, 6);
+    let update = proven_slow_lazy_cell_update_state(&parsed.program, &semantic.semantic, &factory);
+    assert_eq!(
+        update
+            .as_ref()
+            .map(|value| (value.initial_state_value, value.post_update_state_value)),
+        expected,
+        "{source}"
+    );
+    let Some(update) = update else {
+        return Ok(());
+    };
     assert_eq!(
         semantic
             .semantic
@@ -1268,6 +1305,15 @@ fn specialization_rejects_false_slow_guard() -> TestResult {
             new C();
         ";
     assert!(!specialized_call(source, "make(7")?);
+    let rounded = source.replace(
+        "(mode | 48) == mode",
+        "((9007199254740992 + mode) - 9007199254740992) == mode",
+    );
+    assert!(!specialized_call(&rounded, "make(7")?);
+    let accepted = rounded.replace(") == mode &&", ") == 8 &&");
+    assert!(specialized_call(&accepted, "make(7")?);
+    let mutated = source.replace("return (mode | 48) == mode", "mode=48; return mode == 7");
+    assert!(!specialized_call(&mutated, "make(7")?);
 
     Ok(())
 }

@@ -2,11 +2,15 @@ use crate::ast_utils::assignment_target_symbol;
 use crate::ast_utils::enclosing_function_span;
 use crate::ast_utils::fixed_parameter_symbols;
 use crate::ast_utils::parameter_symbol;
+use crate::numeric::scalar::{Scalar, eval_scalar_binary, eval_scalar_unary};
 use crate::probe_result::ProbeResult;
 use crate::{
     cfg_order::CfgOrder,
     forwarding_semantics::ProvenLazyRegistryReadCall,
-    numeric::{eval_js_bitwise_i64, exact_i64},
+    numeric::{
+        eval_safe_integer_binary, eval_safe_integer_unary, exact_i64, safe_integer,
+        safe_integer_from_number,
+    },
     receiver_identity::{
         FieldPreservation, ProvenExactOwnDataFieldAtDirectCall, ProvenOriginDirectCall,
         ProvenPrototypeStringAtDirectCall, ReceiverAnalysis,
@@ -19,7 +23,6 @@ use crate::{
         prove_function_if_ladder_event_before_barriers,
         prove_function_if_ladder_states_before_event_with_integer_parameters,
     },
-    symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial},
 };
 use jsvm_safe_core::ast_utils::last_sequence_expression;
 use oxc_ast::{
@@ -1200,38 +1203,21 @@ fn pure_integer_expression(expression: &Expression<'_>) -> bool {
     }
 }
 
-fn exact_integer_bindings(
-    parameters: &[SymbolId],
-    call: &ProvenOriginDirectCall,
-) -> HashMap<SymbolId, IntegerPolynomial> {
-    parameters
-        .iter()
-        .enumerate()
-        .filter_map(|(index, symbol)| {
-            call.exact_integer_arguments
-                .get(index)
-                .copied()
-                .flatten()
-                .map(|value| (*symbol, IntegerPolynomial::constant(i128::from(value))))
-        })
-        .collect()
-}
-
 fn exact_integer_scalar_bindings(
     parameters: &[SymbolId],
     call: &ProvenOriginDirectCall,
 ) -> HashMap<SymbolId, i64> {
-    parameters
-        .iter()
-        .enumerate()
-        .filter_map(|(index, symbol)| {
-            call.exact_integer_arguments
-                .get(index)
-                .copied()
-                .flatten()
-                .map(|value| (*symbol, value))
-        })
-        .collect()
+    let mut bindings = HashMap::new();
+    for (index, &symbol) in parameters.iter().enumerate() {
+        // Sloppy duplicate formals refer to the effective last binding,
+        // including a later unknown or missing argument.
+        if let Some(value) = call.exact_integer_arguments.get(index).copied().flatten() {
+            bindings.insert(symbol, value);
+        } else {
+            bindings.remove(&symbol);
+        }
+    }
+    bindings
 }
 
 fn exact_guard_value(
@@ -1239,6 +1225,7 @@ fn exact_guard_value(
     scoping: &Scoping,
     parameters: &[SymbolId],
     call: &ProvenOriginDirectCall,
+    stable: impl Fn(SymbolId) -> bool,
 ) -> Option<bool> {
     let Expression::BinaryExpression(binary) = guard.without_parentheses() else {
         return None;
@@ -1249,28 +1236,23 @@ fn exact_guard_value(
     {
         return None;
     }
-    let bindings = exact_integer_bindings(parameters, call);
-    let left = normalize_integer_polynomial(
-        &binary.left,
-        scoping,
-        &bindings,
-        &HashMap::new(),
-        &HashSet::new(),
-    )?
-    .constant_value()?;
-    let right = normalize_integer_polynomial(
-        &binary.right,
-        scoping,
-        &bindings,
-        &HashMap::new(),
-        &HashSet::new(),
-    )?
-    .constant_value()?;
-    Some(match binary.operator.as_str() {
-        "==" | "===" => left == right,
-        "!=" | "!==" => left != right,
-        _ => return None,
-    })
+    let bindings = exact_integer_scalar_bindings(parameters, call);
+    let resolve = |expression: &Expression<'_>| {
+        let symbol = crate::ast_utils::direct_expression_symbol(scoping, expression)?;
+        if !stable(symbol) {
+            return None;
+        }
+        let Scalar::Number(number) = Scalar::from_integer(*bindings.get(&symbol)?)? else {
+            return None;
+        };
+        Some(jsvm_safe_core::StaticPrimitiveValue::Number(number))
+    };
+    let jsvm_safe_core::StaticPrimitiveValue::Bool(value) =
+        jsvm_safe_core::eval_static_primitive_with_resolver(guard, &resolve)?
+    else {
+        return None;
+    };
+    Some(value)
 }
 
 fn function_body_uses_arguments(body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
@@ -1419,7 +1401,17 @@ fn specialize_shape_for_call(
     let guard = guard_expression(function)?;
     if guard.span().start != shape.guard_start
         || guard.span().end != shape.guard_end
-        || !exact_guard_value(guard, semantic.scoping(), &parameters, call)?
+        || !exact_guard_value(guard, semantic.scoping(), &parameters, call, |symbol| {
+            parameter_binding_preserved_before_event(
+                source,
+                program,
+                semantic,
+                call,
+                function.span,
+                symbol,
+                guard.span(),
+            )
+        })?
     {
         return None;
     }
@@ -1560,28 +1552,120 @@ fn flatten_top_level_sequence<'a>(
     }
 }
 
-fn exact_integer_value(
-    expression: &Expression<'_>,
-    scoping: &Scoping,
-    bindings: &HashMap<SymbolId, IntegerPolynomial>,
-) -> Option<i64> {
-    let value = normalize_integer_polynomial(
-        expression,
-        scoping,
-        bindings,
-        &HashMap::new(),
-        &HashSet::new(),
-    )?
-    .constant_value()?;
-    i64::try_from(value).ok()
+/// Concrete Number evaluation of the update arithmetic. The one admitted
+/// opaque value is the selector copied into its already-proven capture.
+#[derive(Clone, Copy)]
+enum UpdateValue {
+    Entry(Scalar),
+    Known(Scalar),
+    Selector,
 }
 
-fn exact_js_integer_add(left: i64, right: i64) -> Option<i64> {
-    const MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
-    let value = i128::from(left).checked_add(i128::from(right))?;
-    (value.abs() <= MAX_SAFE_INTEGER)
-        .then(|| i64::try_from(value).ok())
-        .flatten()
+impl UpdateValue {
+    const fn known(self) -> Option<Scalar> {
+        match self {
+            Self::Known(value) | Self::Entry(value) => Some(value),
+            Self::Selector => None,
+        }
+    }
+}
+
+struct UpdateArithmetic<'s> {
+    scoping: &'s Scoping,
+    values: HashMap<SymbolId, UpdateValue>,
+    capture: Option<(SymbolId, SymbolId)>,
+    entry_reads: HashSet<SymbolId>,
+}
+
+impl<'s> UpdateArithmetic<'s> {
+    fn new(scoping: &'s Scoping, bindings: HashMap<SymbolId, i64>) -> Self {
+        Self {
+            scoping,
+            values: bindings
+                .into_iter()
+                .filter_map(|(symbol, integer)| {
+                    Some((symbol, UpdateValue::Entry(Scalar::from_integer(integer)?)))
+                })
+                .collect(),
+            capture: None,
+            entry_reads: HashSet::new(),
+        }
+    }
+
+    fn set(&mut self, symbol: SymbolId, value: Scalar) {
+        self.values.insert(symbol, UpdateValue::Known(value));
+    }
+
+    fn eval(&mut self, expression: &Expression<'_>) -> Option<UpdateValue> {
+        match expression.without_parentheses() {
+            Expression::NumericLiteral(value) => {
+                Some(UpdateValue::Known(Scalar::Number(value.value)))
+            }
+            Expression::Identifier(_) => {
+                let symbol = crate::ast_utils::direct_expression_symbol(self.scoping, expression)?;
+                let value = self.values.get(&symbol).copied()?;
+                if matches!(value, UpdateValue::Entry(_)) {
+                    self.entry_reads.insert(symbol);
+                }
+                Some(value)
+            }
+            Expression::UnaryExpression(unary)
+                if matches!(unary.operator.as_str(), "+" | "-" | "~") =>
+            {
+                Some(UpdateValue::Known(eval_scalar_unary(
+                    unary.operator.as_str(),
+                    self.number(&unary.argument)?,
+                )?))
+            }
+            Expression::BinaryExpression(binary)
+                if matches!(
+                    binary.operator.as_str(),
+                    "+" | "-" | "*" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>"
+                ) =>
+            {
+                let left = self.number(&binary.left)?;
+                let right = self.number(&binary.right)?;
+                Some(UpdateValue::Known(eval_scalar_binary(
+                    binary.operator.as_str(),
+                    left,
+                    right,
+                )?))
+            }
+            Expression::SequenceExpression(sequence) => {
+                let mut result = None;
+                for item in &sequence.expressions {
+                    result = Some(self.eval(item)?);
+                }
+                result
+            }
+            Expression::AssignmentExpression(assignment) if assignment.operator.is_assign() => {
+                let (target, parameter) = self.capture?;
+                if assignment_target_symbol(self.scoping, &assignment.left) != Some(target)
+                    || crate::ast_utils::direct_expression_symbol(
+                        self.scoping,
+                        assignment.right.without_parentheses(),
+                    ) != Some(parameter)
+                {
+                    return None;
+                }
+                self.values.insert(target, UpdateValue::Selector);
+                Some(UpdateValue::Selector)
+            }
+            _ => None,
+        }
+    }
+
+    fn number(&mut self, expression: &Expression<'_>) -> Option<Scalar> {
+        let value = self.eval(expression)?.known()?;
+        matches!(value, Scalar::Number(_)).then_some(value)
+    }
+}
+
+fn integer_projection(value: Scalar) -> Option<i64> {
+    let Scalar::Number(number) = value else {
+        return None;
+    };
+    exact_i64(number)
 }
 
 fn update_selector_capture_symbol(
@@ -1679,6 +1763,7 @@ fn unique_assigned_closure<'a>(
 }
 
 fn analyze_slow_lazy_cell_update_state(
+    program: &Program<'_>,
     function: &Function<'_>,
     semantic: &Semantic<'_>,
     factory_call: &ProvenSlowLazyCellFactoryCall,
@@ -1698,13 +1783,26 @@ fn analyze_slow_lazy_cell_update_state(
         return None;
     }
 
-    let mut bindings = exact_integer_bindings(&parameters, &factory_call.call);
-    let initial_state_value =
-        exact_integer_value(&initialization.right, semantic.scoping(), &bindings)?;
-    bindings.insert(
-        shape.index_state_symbol,
-        IntegerPolynomial::constant(i128::from(initial_state_value)),
+    let mut arithmetic = UpdateArithmetic::new(
+        semantic.scoping(),
+        exact_integer_scalar_bindings(&parameters, &factory_call.call),
     );
+    let initial = arithmetic.number(&initialization.right)?;
+    let initial_state_value = integer_projection(initial)?;
+    for symbol in arithmetic.entry_reads.drain() {
+        if !parameter_binding_preserved_before_event(
+            program.source_text,
+            program,
+            semantic,
+            &factory_call.call,
+            function.span,
+            symbol,
+            initialization.span,
+        ) {
+            return None;
+        }
+    }
+    arithmetic.set(shape.index_state_symbol, initial);
 
     let update = unique_assigned_closure(
         sequence,
@@ -1747,24 +1845,20 @@ fn analyze_slow_lazy_cell_update_state(
         second.span,
     )?;
 
-    let selector_capture_symbol =
-        update_selector_capture_symbol(&first.right, semantic.scoping(), *update_parameter)?;
-    let declaration = semantic.scoping().symbol_span(selector_capture_symbol);
-    if !(function.span.start <= declaration.start
-        && declaration.end <= function.span.end
-        && !(update.span.start <= declaration.start && declaration.end <= update.span.end))
-    {
-        return None;
-    }
-
-    let delta = exact_integer_value(&first.right, semantic.scoping(), &bindings)?;
-    let after_add = exact_js_integer_add(initial_state_value, delta)?;
-    bindings.insert(
-        shape.index_state_symbol,
-        IntegerPolynomial::constant(i128::from(after_add)),
-    );
-    let mask = exact_integer_value(&second.right, semantic.scoping(), &bindings)?;
-    let post_update_state_value = eval_js_bitwise_i64("&", after_add, mask)?;
+    let (selector_capture_symbol, post_update_state_value) = finish_update_arithmetic(
+        arithmetic,
+        UpdateOperands {
+            program,
+            semantic,
+            factory_call,
+            function,
+            update,
+            first,
+            second,
+            update_parameter: *update_parameter,
+            initial,
+        },
+    )?;
 
     Some(ProvenSlowLazyCellUpdateState {
         factory_call: factory_call.clone(),
@@ -1773,6 +1867,77 @@ fn analyze_slow_lazy_cell_update_state(
         selector_capture_symbol,
         update_parameter_symbol: *update_parameter,
     })
+}
+
+#[derive(Clone, Copy)]
+struct UpdateOperands<'p, 'm, 'c, 'f, 'a> {
+    program: &'p Program<'p>,
+    semantic: &'m Semantic<'m>,
+    factory_call: &'c ProvenSlowLazyCellFactoryCall,
+    function: &'f Function<'a>,
+    update: &'f Function<'a>,
+    first: &'f oxc_ast::ast::AssignmentExpression<'a>,
+    second: &'f oxc_ast::ast::AssignmentExpression<'a>,
+    update_parameter: SymbolId,
+    initial: Scalar,
+}
+
+fn finish_update_arithmetic(
+    mut arithmetic: UpdateArithmetic<'_>,
+    operands: UpdateOperands<'_, '_, '_, '_, '_>,
+) -> Option<(SymbolId, i64)> {
+    let UpdateOperands {
+        program,
+        semantic,
+        factory_call,
+        function,
+        update,
+        first,
+        second,
+        update_parameter,
+        initial,
+    } = operands;
+    let shape = &factory_call.shape;
+    let selector_capture_symbol =
+        update_selector_capture_symbol(&first.right, semantic.scoping(), update_parameter)?;
+    let declaration = semantic.scoping().symbol_span(selector_capture_symbol);
+    if !(function.span.start <= declaration.start
+        && declaration.end <= function.span.end
+        && !(update.span.start <= declaration.start && declaration.end <= update.span.end))
+    {
+        return None;
+    }
+
+    // Formal parameters and function-scoped variables have initialized
+    // mutable storage at activation entry. Other bindings require a separate
+    // reaching-initialization proof before this capture can complete normally.
+    let flags = semantic.scoping().symbol_flags(selector_capture_symbol);
+    if !flags.is_function_scoped_declaration() || !flags.is_variable() || flags.is_const_variable()
+    {
+        return None;
+    }
+    arithmetic.capture = Some((selector_capture_symbol, update_parameter));
+    arithmetic
+        .values
+        .insert(update_parameter, UpdateValue::Selector);
+    let delta = arithmetic.number(&first.right)?;
+    let after_add = eval_scalar_binary("+", initial, delta)?;
+    arithmetic.set(shape.index_state_symbol, after_add);
+    let mask = arithmetic.number(&second.right)?;
+    let post_update_state_value = integer_projection(eval_scalar_binary("&", after_add, mask)?)?;
+    if arithmetic.entry_reads.iter().any(|&symbol| {
+        !binding_stable_from_factory_entry(
+            program.source_text,
+            program,
+            semantic,
+            factory_call,
+            symbol,
+        )
+    }) {
+        return None;
+    }
+
+    Some((selector_capture_symbol, post_update_state_value))
 }
 
 /// Prove the exact scalar state established by the installed one-argument
@@ -1789,12 +1954,13 @@ pub fn proven_slow_lazy_cell_update_state(
     semantic: &Semantic<'_>,
     factory_call: &ProvenSlowLazyCellFactoryCall,
 ) -> Option<ProvenSlowLazyCellUpdateState> {
-    struct Harness<'m, 'c> {
+    struct Harness<'p, 'm, 'c> {
+        program: &'p Program<'p>,
         semantic: &'m Semantic<'m>,
         factory_call: &'c ProvenSlowLazyCellFactoryCall,
         result: ProbeResult<ProvenSlowLazyCellUpdateState>,
     }
-    impl<'a> Visit<'a> for Harness<'_, '_> {
+    impl<'a> Visit<'a> for Harness<'_, '_, '_> {
         fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
             if self.result.is_decided() {
                 return;
@@ -1804,6 +1970,7 @@ pub fn proven_slow_lazy_cell_update_state(
                 && function.span.end == shape.function_end
             {
                 self.result = ProbeResult::resolve(analyze_slow_lazy_cell_update_state(
+                    self.program,
                     function,
                     self.semantic,
                     self.factory_call,
@@ -1814,6 +1981,7 @@ pub fn proven_slow_lazy_cell_update_state(
         }
     }
     let mut harness = Harness {
+        program,
         semantic,
         factory_call,
         result: ProbeResult::default(),
@@ -2785,46 +2953,14 @@ fn binding_stable_from_factory_entry(
         })
 }
 
-const MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
-
-fn exact_js_safe_integer(value: i128) -> Option<i64> {
-    (value.abs() <= MAX_SAFE_INTEGER)
-        .then(|| i64::try_from(value).ok())
-        .flatten()
-}
-
-fn exact_js_integer_unary(op: &str, value: i64) -> Option<i64> {
-    match op {
-        "+" => Some(value),
-        "-" => exact_js_safe_integer(i128::from(value).checked_neg()?),
-        "~" => eval_js_bitwise_i64("^", value, -1),
-        _ => None,
-    }
-}
-
-fn exact_js_integer_binary(op: &str, left: i64, right: i64) -> Option<i64> {
-    let left128 = i128::from(left);
-    let right128 = i128::from(right);
-    match op {
-        "+" => exact_js_safe_integer(left128.checked_add(right128)?),
-        "-" => exact_js_safe_integer(left128.checked_sub(right128)?),
-        "*" => exact_js_safe_integer(left128.checked_mul(right128)?),
-        "%" if right != 0 => exact_js_safe_integer(left128.checked_rem(right128)?),
-        "&" | "|" | "^" | "<<" | ">>" | ">>>" => eval_js_bitwise_i64(op, left, right),
-        _ => None,
-    }
-}
-
 fn exact_static_safe_integer(expression: &Expression<'_>) -> Option<i64> {
     match expression.without_parentheses() {
-        Expression::NumericLiteral(number) => {
-            exact_js_safe_integer(i128::from(exact_i64(number.value)?))
-        }
-        Expression::UnaryExpression(unary) => exact_js_integer_unary(
+        Expression::NumericLiteral(number) => safe_integer_from_number(number.value),
+        Expression::UnaryExpression(unary) => eval_safe_integer_unary(
             unary.operator.as_str(),
             exact_static_safe_integer(&unary.argument)?,
         ),
-        Expression::BinaryExpression(binary) => exact_js_integer_binary(
+        Expression::BinaryExpression(binary) => eval_safe_integer_binary(
             binary.operator.as_str(),
             exact_static_safe_integer(&binary.left)?,
             exact_static_safe_integer(&binary.right)?,
@@ -2847,21 +2983,19 @@ struct ExactSafeIntegerEvaluator<'s, 'h> {
 impl ExactSafeIntegerEvaluator<'_, '_> {
     fn eval(&mut self, expression: &Expression<'_>) -> Option<i64> {
         match expression.without_parentheses() {
-            Expression::NumericLiteral(number) => {
-                exact_js_safe_integer(i128::from(exact_i64(number.value)?))
-            }
+            Expression::NumericLiteral(number) => safe_integer_from_number(number.value),
             Expression::Identifier(_) => {
                 let symbol = reference_symbol(self.scoping, expression)?;
                 self.bindings.get(&symbol).copied()
             }
             Expression::UnaryExpression(unary) => {
                 let value = self.eval(&unary.argument)?;
-                exact_js_integer_unary(unary.operator.as_str(), value)
+                eval_safe_integer_unary(unary.operator.as_str(), value)
             }
             Expression::BinaryExpression(binary) => {
                 let left = self.eval(&binary.left)?;
                 let right = self.eval(&binary.right)?;
-                exact_js_integer_binary(binary.operator.as_str(), left, right)
+                eval_safe_integer_binary(binary.operator.as_str(), left, right)
             }
             Expression::SequenceExpression(sequence) => {
                 let mut value = None;
@@ -2947,7 +3081,7 @@ fn exact_selector_value(
     selector_key_symbol: SymbolId,
     exact_key_value: i64,
 ) -> Option<i64> {
-    exact_js_safe_integer(i128::from(exact_key_value))?;
+    safe_integer(exact_key_value)?;
 
     let mut probe = ExactSelectorValueProbe {
         scoping,
