@@ -2186,8 +2186,9 @@ impl ExactFieldProof<'_, '_, '_> {
             });
         }
 
+        let target_caller = &target.caller;
         for entry in self.flow.outgoing(&initialization.context).filter(|call| {
-            call.callee == target.caller && initialization.evaluation_order < call.evaluation_order
+            &call.callee == target_caller && initialization.evaluation_order < call.evaluation_order
         }) {
             if !self.order.completion_before_event(
                 Span::new(initialization.write_start, initialization.write_end),

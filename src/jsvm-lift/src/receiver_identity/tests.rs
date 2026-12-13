@@ -2679,7 +2679,13 @@ fn unique_origin_paths_distinguish_parallel_edges_cycles_and_detours() -> TestRe
     };
     // These are direct graph fixtures, independent of how reachability is
     // computed. Distinct source sites remain distinct parallel edges.
-    let cases: &[(&str, &[(u32, u32)], u32, Option<&[u32]>)] = &[
+    type GraphCase = (
+        &'static str,
+        &'static [(u32, u32)],
+        u32,
+        Option<&'static [u32]>,
+    );
+    let cases: &[GraphCase] = &[
         ("single chain", &[(0, 1), (1, 2)], 2, Some(&[1, 2])),
         ("no path", &[(0, 1), (2, 1)], 2, None),
         ("diamond", &[(0, 1), (1, 3), (0, 2), (2, 3)], 3, None),
