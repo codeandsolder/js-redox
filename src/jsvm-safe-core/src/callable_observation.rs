@@ -51,6 +51,19 @@ impl<'c> CallableUses<'c> {
         uses
     }
 
+    /// Reuse a decoder's observation graph when it belongs to this snapshot.
+    pub(super) fn scopes_for_rewrite(
+        cached: Option<Self>,
+        program: &oxc_ast::ast::Program<'_>,
+        scoping: &'c Scoping,
+        facts: &'c BindingFacts,
+        budget: &WorkBudget,
+    ) -> Result<HashSet<ScopeId>, BudgetExceeded> {
+        cached
+            .unwrap_or_else(|| Self::collect(program, scoping, facts, false))
+            .invocation_only_scopes(budget)
+    }
+
     /// Trace an expression result that is invoked, copied to declarative
     /// bindings, or discarded. One value can have several observations:
     /// `(a = b = f)()` copies into both cells and invokes the original.

@@ -1739,6 +1739,26 @@ struct DecoderSyntaxInventory<'a> {
     executions: HashMap<(u32, u32), CompletionRegion>,
 }
 
+impl DecoderSyntaxInventory<'_> {
+    fn direct_table_functions(
+        &self,
+        arrays: &[StaticArrayInfo],
+        scoping: &Scoping,
+        facts: &BindingFacts,
+        aliases: &HashMap<SymbolId, u32>,
+    ) -> Vec<DirectFnInfo> {
+        if arrays.is_empty() {
+            return Vec::new();
+        }
+        self.functions
+            .iter()
+            .filter_map(|(function, flags)| {
+                direct_function_info(function, *flags, scoping, facts, aliases)
+            })
+            .collect()
+    }
+}
+
 impl<'a> Visit<'a> for DecoderSyntaxInventory<'a> {
     fn visit_function(&mut self, function: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
         self.functions.push((self.alloc(function), flags));
@@ -2978,17 +2998,8 @@ pub fn analyze_decoders<'c>(
         .filter_map(static_array_info)
         .collect();
     let rotations = collect_rotation_iifes(&syntax, scoping, facts);
-    let direct_functions: Vec<_> = if arrays.is_empty() {
-        Vec::new()
-    } else {
-        syntax
-            .functions
-            .iter()
-            .filter_map(|(function, flags)| {
-                direct_function_info(function, *flags, scoping, facts, &from_char_code_aliases)
-            })
-            .collect()
-    };
+    let direct_functions =
+        syntax.direct_table_functions(&arrays, scoping, facts, &from_char_code_aliases);
     let context = DecoderBindingContext {
         scoping,
         facts,

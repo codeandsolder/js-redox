@@ -1889,17 +1889,13 @@ fn transform_once(
     }
     let mut initial_replacements = Vec::new();
     budget.checkpoint()?;
-    let invocation_only_scopes = decoder_analysis
-        .callable_uses
-        .unwrap_or_else(|| {
-            callable_observation::CallableUses::collect(
-                program,
-                scoping,
-                &constants.initialization,
-                false,
-            )
-        })
-        .invocation_only_scopes(budget)?;
+    let invocation_only_scopes = callable_observation::CallableUses::scopes_for_rewrite(
+        decoder_analysis.callable_uses,
+        program,
+        scoping,
+        &constants.initialization,
+        budget,
+    )?;
     let arrays = static_readonly_arrays(program, scoping, &constants.initialization);
     let pure_functions = collect_pure_functions(program, scoping, &constants.initialization);
     let fresh_data = fresh_data::FreshDataReads::analyze(
