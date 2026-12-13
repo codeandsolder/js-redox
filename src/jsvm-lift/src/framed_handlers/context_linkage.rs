@@ -468,13 +468,8 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
 }
 
 fn enclosing_function(nodes: &AstNodes<'_>, id: NodeId) -> Option<Coordinates> {
-    nodes
-        .ancestor_kinds(id)
-        .find_map(|ancestor| match ancestor {
-            AstKind::Function(function) => Some(coordinates(function.span)),
-            AstKind::ArrowFunctionExpression(function) => Some(coordinates(function.span)),
-            _ => None,
-        })
+    crate::ast_utils::enclosing_function_node(nodes, id)
+        .map(|id| coordinates(nodes.kind(id).span()))
 }
 
 fn assignment_destination(

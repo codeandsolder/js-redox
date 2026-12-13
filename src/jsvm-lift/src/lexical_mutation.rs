@@ -3,6 +3,7 @@
 //! A resolved binding with one visible write may still be changed by direct
 //! eval in its lexical environment. This audit never infers runtime execution.
 
+use crate::ast_utils::enclosing_function_span;
 use jsvm_safe_core::is_potential_direct_eval;
 use oxc_ast::AstKind;
 use oxc_semantic::Semantic;
@@ -27,17 +28,6 @@ pub struct LexicalBindingMutationAudit {
     pub root_scope_binding: bool,
     /// No syntax-level hazards; never implies initialization or call ordering.
     pub source_mutation_isolated: bool,
-}
-
-fn enclosing_function(semantic: &Semantic<'_>, node: &oxc_semantic::AstNode<'_>) -> Option<Span> {
-    semantic
-        .nodes()
-        .ancestors(node.id())
-        .find_map(|parent| match parent.kind() {
-            AstKind::Function(function) => Some(function.span),
-            AstKind::ArrowFunctionExpression(function) => Some(function.span),
-            _ => None,
-        })
 }
 
 /// Audit mutation hazards for any resolved lexical binding.
@@ -79,7 +69,7 @@ pub fn audit_lexical_binding_mutation(
         }
         let site = LexicalDynamicSourceSite {
             span: node.span(),
-            enclosing_function: enclosing_function(semantic, node),
+            enclosing_function: enclosing_function_span(semantic, node.id()),
         };
         match node.kind() {
             AstKind::CallExpression(call) if is_potential_direct_eval(call) => {

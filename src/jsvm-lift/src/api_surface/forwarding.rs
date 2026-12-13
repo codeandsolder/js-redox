@@ -8,7 +8,7 @@ use super::{
     ApiBindingWitness, BTreeSet, CallExpression, Callable, CallableIndex, Collector, Expression,
     GetSpan, ProvenConstantEnvironment, Result, Scoping, Span, SymbolId, WorkBudget,
     callables::{DispatchOperands, member_parts},
-    expression_symbol, unparenthesized, xhr_binding_is_not_reassigned,
+    parenthesized_expression_symbol, symbol_has_no_reference_writes,
 };
 pub(super) use factories::collect_returned_values;
 use factories::resolve_returned_callable;
@@ -56,7 +56,7 @@ impl<'a> LocalBinding<'a> {
                     wrapper.invocation().is_some()
                         || (wrapper.returns_value
                             && matches!(
-                                unparenthesized(wrapper.body),
+                                wrapper.body.without_parentheses(),
                                 Expression::Identifier(_)
                                     | Expression::StaticMemberExpression(_)
                                     | Expression::ComputedMemberExpression(_)
@@ -74,7 +74,7 @@ impl<'a> LocalBinding<'a> {
                 }
                 let value = decl.init.as_ref()?;
                 if !matches!(
-                    unparenthesized(value),
+                    value.without_parentheses(),
                     Expression::Identifier(_)
                         | Expression::FunctionExpression(_)
                         | Expression::ArrowFunctionExpression(_)
@@ -113,14 +113,8 @@ impl DeferredLookup<'_, '_> {
         {
             return Ok(false);
         }
-        Ok(
-            crate::cfg_order::prove_event_completion_before_nested_event(
-                self.semantic,
-                declaration,
-                self.invocation,
-                budget,
-            )?,
-        )
+        Ok(crate::cfg_order::CfgOrder::new(self.semantic, budget)
+            .completion_before_nested_event(declaration, self.invocation)?)
     }
 }
 
@@ -163,7 +157,7 @@ impl<'a> WrapperIndex<'a> {
             };
             positional_limit = positional_limit.saturating_add(params);
             if let AstKind::CallExpression(call) = node.kind()
-                && matches!(unparenthesized(&call.callee), Expression::Identifier(id) if id.name == "eval")
+                && matches!(call.callee.without_parentheses(), Expression::Identifier(id) if id.name == "eval")
             {
                 eval_scopes.insert(node.scope_id());
             }
@@ -182,7 +176,7 @@ impl<'a> WrapperIndex<'a> {
                 continue;
             };
             if !scoping.symbol_redeclarations(symbol).is_empty()
-                || !xhr_binding_is_not_reassigned(scoping, symbol)
+                || !symbol_has_no_reference_writes(scoping, symbol)
             {
                 continue;
             }
@@ -270,9 +264,10 @@ impl<'a> WrapperIndex<'a> {
     }
 
     fn may_resolve(&self, expr: &Expression<'_>, scoping: &Scoping) -> bool {
-        expression_symbol(scoping, expr).is_some_and(|symbol| self.bindings.contains_key(&symbol))
+        parenthesized_expression_symbol(scoping, expr)
+            .is_some_and(|symbol| self.bindings.contains_key(&symbol))
             || matches!(
-                unparenthesized(expr),
+                expr.without_parentheses(),
                 Expression::FunctionExpression(_)
                     | Expression::ArrowFunctionExpression(_)
                     | Expression::CallExpression(_)
@@ -291,7 +286,7 @@ impl<'a> WrapperIndex<'a> {
         let mut visited = BTreeSet::new();
         loop {
             budget.consume(1)?;
-            let Some(symbol) = expression_symbol(scoping, expr) else {
+            let Some(symbol) = parenthesized_expression_symbol(scoping, expr) else {
                 return Ok(Some(BindingOrigin::Expression(expr)));
             };
             let Some(binding) = self.bindings.get(&symbol) else {
@@ -345,7 +340,7 @@ impl<'a> WrapperIndex<'a> {
         else {
             return Ok(None);
         };
-        Ok(match unparenthesized(expr) {
+        Ok(match expr.without_parentheses() {
             Expression::CallExpression(call) if !call.optional => Some(call),
             _ => None,
         })

@@ -9,7 +9,8 @@ use crate::{
     value_eval::{
         ResultFacts, ResultTypes, Value, eval, eval_binary, eval_unary_value,
         first_optional_operand, identical_primitive_value, inert_literal_facts,
-        logical_evaluates_right, strict_primitive_equal, template_element_value,
+        logical_evaluates_right, normal_binary_result, normal_unary_result, strict_result_equality,
+        template_element_value,
     },
 };
 use oxc_ast::ast::{ChainExpression, Comment, Expression};
@@ -81,16 +82,12 @@ impl Evaluation {
     /// Strict equality is decidable for exact values or disjoint result facts.
     /// This does not imply that either evaluation can be omitted.
     pub fn strict_match(&self, other: &Self) -> Option<bool> {
-        if let Some((left, right)) = self.exact_value().zip(other.exact_value()) {
-            return Some(strict_primitive_equal(left, right));
-        }
-        // NaN is strictly unequal even to itself, regardless of the other
-        // operand's possible types or values.
-        let nan = |value: Option<&Value>| matches!(value, Some(Value::Number(n)) if n.is_nan());
-        (nan(self.exact_value())
-            || nan(other.exact_value())
-            || self.facts().disjoint(other.facts()))
-        .then_some(false)
+        strict_result_equality(
+            self.exact_value(),
+            self.facts(),
+            other.exact_value(),
+            other.facts(),
+        )
     }
 
     /// The actual LHS value on a path that skips the RHS, if the
@@ -212,17 +209,8 @@ fn evaluate_binary(
         right.discard_into(&mut effects);
         return Evaluation::exact(value, effects);
     }
-    let types = match op {
-        "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "instanceof" => {
-            ResultTypes::BOOLEAN
-        }
-        ">>>" => ResultTypes::NUMBER,
-        "+" => left.facts().types.addition(right.facts().types),
-        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | "&" | "|" | "^" => {
-            left.facts().types.numeric_pair(right.facts().types)
-        }
-        _ => ResultTypes::ANY,
-    };
+    let types = normal_binary_result(op, left.facts().types, right.facts().types)
+        .unwrap_or(ResultTypes::ANY);
     Evaluation::opaque(expr, ResultFacts::of_type(types))
 }
 
@@ -315,30 +303,24 @@ fn evaluate_unary(
     }
     let argument = evaluate_with_resolver(&unary.argument, resolve);
     let facts = argument.facts();
-    let value = match op {
-        "void" => Some(Value::Undefined),
-        "!" => facts.truthiness.map(|truthy| Value::Bool(!truthy)),
-        "typeof" => facts
+    let result = normal_unary_result(op, facts);
+    let value = if op == "typeof" {
+        facts
             .types
             .typeof_name()
-            .map(|name| Value::String(name.into())),
-        _ => argument
+            .map(|name| Value::String(name.into()))
+    } else {
+        argument
             .exact_value()
-            .and_then(|value| eval_unary_value(op, value)),
+            .and_then(|value| eval_unary_value(op, value))
+            .or_else(|| result.unique_value())
     };
     if let Some(value) = value {
         return Evaluation::exact(value, argument.discarded());
     }
-    // In particular, keep the complete unresolved typeof expression:
-    // evaluating just its operand would introduce ReferenceError.
-    let facts = match op {
-        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
-        "!" => ResultFacts::of_type(ResultTypes::BOOLEAN),
-        "+" => ResultFacts::of_type(ResultTypes::NUMBER),
-        "-" | "~" => ResultFacts::of_type(facts.types.numeric_result()),
-        _ => ResultFacts::default(),
-    };
-    Evaluation::opaque(expr, facts)
+    // Preserve the complete unresolved typeof expression: evaluating just
+    // its operand could introduce a ReferenceError.
+    Evaluation::opaque(expr, result)
 }
 
 fn evaluate_assignment(
@@ -346,31 +328,28 @@ fn evaluate_assignment(
     assignment: &oxc_ast::ast::AssignmentExpression<'_>,
     resolve: &Resolver<'_>,
 ) -> Evaluation {
-    let op = assignment.operator.as_str();
-    if op == "=" {
-        let right = evaluate_with_resolver(&assignment.right, resolve);
+    let operator = assignment.operator;
+    let right = evaluate_with_resolver(&assignment.right, resolve);
+    if operator == oxc_syntax::operator::AssignmentOperator::Assign {
         if let Some(value) = right.exact_value() {
             return Evaluation::exact(value.clone(), vec![expr.span()]);
         }
         Evaluation::opaque(expr, right.facts())
-    } else if assignment.operator.is_logical() {
-        let right = evaluate_with_resolver(&assignment.right, resolve).facts();
-        let op = op.trim_end_matches('=');
+    } else if let Some(logical) = operator.to_logical_operator() {
+        let facts = right.facts();
         Evaluation::opaque(
             expr,
             ResultFacts::default()
-                .short_circuit_left(op)
-                .map_or(right, |skipped| skipped.join(right)),
+                .short_circuit_left(logical.as_str())
+                .map_or(facts, |skipped| skipped.join(facts)),
         )
     } else {
-        let rhs = evaluate_with_resolver(&assignment.right, resolve)
-            .facts()
-            .types;
-        let types = match op {
-            "+=" => ResultTypes::ANY.addition(rhs),
-            ">>>=" => ResultTypes::NUMBER,
-            _ => ResultTypes::ANY.numeric_pair(rhs),
-        };
+        let types = operator
+            .to_binary_operator()
+            .and_then(|binary| {
+                normal_binary_result(binary.as_str(), ResultTypes::ANY, right.facts().types)
+            })
+            .unwrap_or(ResultTypes::ANY);
         Evaluation::opaque(expr, ResultFacts::of_type(types))
     }
 }

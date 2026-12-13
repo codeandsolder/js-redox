@@ -7,7 +7,7 @@
 use super::{
     BindingIdentity, Constants, EvidenceStrength, ResolvedPlace, StatePlace,
     input::{InputLoop, InputMatch, LookupInput},
-    lexical_symbol, method,
+    method, parenthesized_expression_symbol,
 };
 use crate::{base91::Base91Alphabet, base91_recovery::owning_function_scope, string_literal_value};
 use oxc_ast::ast::{
@@ -47,7 +47,7 @@ fn root_reference<'a, 's>(expression: &'s Expression<'a>) -> Option<&'s Identifi
 fn expression_path(constants: &Constants<'_>, expression: &Expression<'_>) -> Option<MemberPath> {
     match expression.without_parentheses() {
         Expression::Identifier(_) => Some(MemberPath {
-            root: lexical_symbol(expression, constants.scoping)?,
+            root: parenthesized_expression_symbol(constants.scoping, expression)?,
             keys: Vec::new(),
         }),
         Expression::StaticMemberExpression(member) if !member.optional => Some(

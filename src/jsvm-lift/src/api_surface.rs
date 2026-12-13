@@ -1,18 +1,23 @@
+use crate::ast_utils::{parenthesized_expression_symbol, symbol_has_no_reference_writes};
 use crate::source_text::SourceLineIndex;
+use crate::source_text::owned_source_text;
 use anyhow::{Result, anyhow};
 use jsvm_safe_core::{
     ProvenConstantEnvironment, StaticPrimitiveValue, exact_property_key, is_prototype_setter,
 };
+use jsvm_safe_core::{
+    ast_utils::{contains_with_statement, parenthesized_reference_id},
+    parse_program_strict,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, ComputedMemberExpression, Expression, NewExpression,
-    ObjectPropertyKind, Program, StaticMemberExpression, VariableDeclarator, WithStatement,
+    ObjectPropertyKind, Program, StaticMemberExpression, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::symbol::SymbolId;
-use rolldown_redox::ecmascript::parse_program;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -88,22 +93,6 @@ pub struct ApiSurfaceAnalysis {
     pub mutation_sites: Vec<ApiMutationSite>,
 }
 
-fn unparenthesized<'a, 'e>(mut expression: &'e Expression<'a>) -> &'e Expression<'a> {
-    while let Expression::ParenthesizedExpression(parenthesized) = expression {
-        expression = &parenthesized.expression;
-    }
-    expression
-}
-
-fn expression_symbol(scoping: &Scoping, expression: &Expression<'_>) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
-        return None;
-    };
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
 fn symbol_is_safe_xhr_receiver(
     scoping: &Scoping,
     symbol: SymbolId,
@@ -123,20 +112,6 @@ fn symbol_is_safe_xhr_receiver(
 // Binding reassignment can replace the XMLHttpRequest instance entirely. We
 // still surface calls on escaped instances as candidates, but never calls on a
 // binding whose value may have been overwritten.
-fn xhr_binding_is_not_reassigned(scoping: &Scoping, symbol: SymbolId) -> bool {
-    scoping
-        .get_resolved_reference_ids(symbol)
-        .iter()
-        .all(|id| !scoping.get_reference(*id).is_write())
-}
-
-fn direct_reference_id(expression: &Expression<'_>) -> Option<ReferenceId> {
-    let Expression::Identifier(identifier) = unparenthesized(expression) else {
-        return None;
-    };
-    identifier.reference_id.get()
-}
-
 fn safe_xhr_member_name(name: &str) -> bool {
     !matches!(name, "constructor" | "__proto__" | "prototype")
 }
@@ -164,8 +139,10 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
                     .arguments
                     .first()
                     .and_then(|arg| arg.as_expression())
-                    .filter(|expr| expression_symbol(self.scoping, expr) == bound.receiver)
-                    .and_then(direct_reference_id);
+                    .filter(|expr| {
+                        parenthesized_expression_symbol(self.scoping, expr) == bound.receiver
+                    })
+                    .and_then(parenthesized_reference_id);
                 Some((bound, receiver_ref))
             });
         if let Some((callable, Some(reference_id))) = resolved
@@ -185,7 +162,7 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
         if !member.optional
             && safe_xhr_member_name(member.property.name.as_str())
-            && let Some(reference_id) = direct_reference_id(&member.object)
+            && let Some(reference_id) = parenthesized_reference_id(&member.object)
         {
             self.refs.insert(reference_id);
         }
@@ -197,7 +174,7 @@ impl<'a> Visit<'a> for SafeMemberReferenceCollector<'_, '_> {
             && static_string(&member.expression, self.scoping, self.constants)
                 .as_deref()
                 .is_some_and(safe_xhr_member_name)
-            && let Some(reference_id) = direct_reference_id(&member.object)
+            && let Some(reference_id) = parenthesized_reference_id(&member.object)
         {
             self.refs.insert(reference_id);
         }
@@ -213,7 +190,7 @@ fn global_path_pattern(
     constants: &ProvenConstantEnvironment,
     expression: &Expression<'_>,
 ) -> Option<Vec<Option<String>>> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::Identifier(identifier) => {
             let reference = scoping.get_reference(identifier.reference_id.get()?);
             reference
@@ -294,13 +271,6 @@ fn effective_http_method(value: &str) -> Option<String> {
         }
     }
     Some(value.to_string())
-}
-
-fn source_fragment(source: &str, span: Span) -> String {
-    source
-        .get(span.start as usize..(span.end as usize).min(source.len()))
-        .unwrap_or_default()
-        .to_string()
 }
 
 fn allowed_fetch_path(path: &str) -> bool {
@@ -526,7 +496,7 @@ impl SinkMutations {
             target_pattern: target_pattern.clone(),
             bound_function_span,
             affected_families: affected,
-            expression: source_fragment(source, span),
+            expression: owned_source_text(source, span),
         });
     }
 
@@ -584,7 +554,7 @@ impl SinkMutationCollector<'_, '_> {
         if let Some(path) = global_path_pattern(self.scoping, self.constants, expression) {
             return Some(MutationPath::Global(path));
         }
-        match unparenthesized(expression) {
+        match expression.without_parentheses() {
             Expression::StaticMemberExpression(member) if !member.optional => {
                 let mut path = self.object_path(&member.object)?;
                 path.push(Some(member.property.name.to_string()));
@@ -669,7 +639,7 @@ impl SinkMutationCollector<'_, '_> {
         source: &Expression<'_>,
         call_span: Span,
     ) {
-        if let Expression::ObjectExpression(object) = unparenthesized(source) {
+        if let Expression::ObjectExpression(object) = source.without_parentheses() {
             for item in &object.properties {
                 if let ObjectPropertyKind::SpreadProperty(spread) = item {
                     self.record_assign_source(target, &spread.argument, call_span);
@@ -799,7 +769,7 @@ fn literal_data_key(
 fn literal_method_evidence(source: &str, literal: &str, span: Span) -> FetchInitMethod {
     FetchInitMethod::Literal {
         value: effective_http_method(literal),
-        expression: source_fragment(source, span),
+        expression: owned_source_text(source, span),
     }
 }
 
@@ -820,7 +790,7 @@ fn fetch_init_method(
     scoping: &Scoping,
     constants: &ProvenConstantEnvironment,
 ) -> FetchInitMethod {
-    let Expression::ObjectExpression(object) = unparenthesized(expression) else {
+    let Expression::ObjectExpression(object) = expression.without_parentheses() else {
         return FetchInitMethod::Unknown;
     };
 
@@ -998,7 +968,7 @@ impl Collector<'_, '_> {
         }
         let proof = invocation_proof(callable, mutated, escaped);
         let callee_text = global_path(self.scoping, self.constants, callee)
-            .unwrap_or_else(|| source_fragment(self.source, callee.span()));
+            .unwrap_or_else(|| owned_source_text(self.source, callee.span()));
         let (line, column) = self.lines.byte_line_column(span.start as usize);
         self.callsites.insert(ApiCallsite {
             kind: callable.kind.callsite_kind(candidate).to_owned(),
@@ -1088,32 +1058,6 @@ impl<'a> Visit<'a> for Collector<'_, '_> {
         );
         walk::walk_new_expression(self, expression);
     }
-}
-
-fn parse_clean<'a>(
-    allocator: &'a Allocator,
-    source: &'a str,
-    source_type: SourceType,
-) -> Option<Program<'a>> {
-    let parsed = parse_program(allocator, source, source_type);
-    parsed.is_clean().then_some(parsed.program)
-}
-
-#[derive(Default)]
-struct WithStatementDetector {
-    found: bool,
-}
-
-impl<'a> Visit<'a> for WithStatementDetector {
-    fn visit_with_statement(&mut self, _statement: &WithStatement<'a>) {
-        self.found = true;
-    }
-}
-
-fn contains_with_statement(program: &Program<'_>) -> bool {
-    let mut detector = WithStatementDetector::default();
-    detector.visit_program(program);
-    detector.found
 }
 
 fn analyze_validated_program<'a>(
@@ -1227,7 +1171,7 @@ pub fn analyze_api_surface(source: &str, budget: &WorkBudget) -> Result<ApiSurfa
     budget.checkpoint()?;
     for source_type in [SourceType::unambiguous(), SourceType::cjs()] {
         let allocator = Allocator::default();
-        let Some(program) = parse_clean(&allocator, source, source_type) else {
+        let Some(program) = parse_program_strict(&allocator, source, source_type) else {
             budget.checkpoint()?;
             continue;
         };

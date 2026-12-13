@@ -10,17 +10,7 @@ fn short_hash(text: &str) -> String {
 }
 
 fn sanitize_component(raw: &str) -> String {
-    let mut out = String::new();
-    for c in raw.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    while out.contains("__") {
-        out = out.replace("__", "_");
-    }
+    let out: String = crate::path_component::component_chars(raw, true).collect();
     let out = out.trim_matches('_');
     if out.is_empty() {
         "_".into()

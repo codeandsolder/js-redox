@@ -29,6 +29,20 @@ deobfuscate-safe source-tree handlers/ readable/ \
   --observed-eval second-export/ outer-2.js inner-2.js
 ~~~
 
+To attach evidence to an existing static tree without repeating recovery:
+
+~~~bash
+deobfuscate-safe attach-observed readable/ combined/ \
+  --observed-eval exported-runtime/ original-outer.js normalized-inner.js
+~~~
+
+The same native importer and witness flags are used by both commands. The
+existing-tree command copies regular entries, rejects symlinks and overlapping
+paths, and publishes only a completed overlay. Original files are untouched.
+Each static JS source is parsed once per import, independently of capture count.
+The v3 index contains the pre-overlay file count and SHA-256 snapshot, computed
+over sorted relative paths, NUL, lowercase file SHA-256, and LF.
+
 EXPORTED_RUNTIME is the v2 export from the js-redox Knitsail experiment,
 containing a manifest.json and content-addressed raw/ and readable/ files.
 The outer and inner JavaScript files must match the complete SHA-256 digests

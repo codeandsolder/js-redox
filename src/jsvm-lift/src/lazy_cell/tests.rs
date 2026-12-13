@@ -369,9 +369,15 @@ fn proves_state_fields_along_concrete_forwarding_chain() -> TestResult {
                     .is_ok_and(|value| value == "\"payload\"")
             })
             .test_value("logical value install")?;
-        let captured =
-            proven_slow_lazy_cell_captured_value_install(source, program, semantic, &exact, value)
-                .test_value("captured non-function value")?;
+        let captured = proven_slow_lazy_cell_captured_value_install(
+            source,
+            program,
+            &crate::cfg_order::CfgOrder::new(semantic, &test_budget()),
+            &exact,
+            value,
+        )
+        .test_value("capture budget")?
+        .test_value("captured non-function value")?;
         assert_eq!(captured.exact_assignment.exact_key_value, 7);
 
         Ok(())
@@ -621,9 +627,15 @@ fn capture_exact_handler(
             .into_iter()
             .find(|install| install.exact_key == exact.exact_key_value)
             .test_value("logical handler install")?;
-    let captured =
-        proven_slow_lazy_cell_captured_handler_install(source, program, semantic, exact, &install)
-            .test_value("captured handler")?;
+    let captured = proven_slow_lazy_cell_captured_handler_install(
+        source,
+        program,
+        &crate::cfg_order::CfgOrder::new(semantic, &test_budget()),
+        exact,
+        &install,
+    )
+    .test_value("capture budget")?
+    .test_value("captured handler")?;
     Ok((install, captured))
 }
 
@@ -649,9 +661,15 @@ fn assert_generic_handler_capture(
                     == Span::new(install.install.handler_start, install.install.handler_end)
         })
         .test_value("same generic value install")?;
-    let captured_value =
-        proven_slow_lazy_cell_captured_value_install(source, program, semantic, exact, value)
-            .test_value("captured generic handler value")?;
+    let captured_value = proven_slow_lazy_cell_captured_value_install(
+        source,
+        program,
+        &crate::cfg_order::CfgOrder::new(semantic, &test_budget()),
+        exact,
+        value,
+    )
+    .test_value("capture budget")?
+    .test_value("captured generic handler value")?;
     let specialized = proven_slow_lazy_cell_captured_handler_from_value(&captured_value, install)
         .test_value("handler specialization")?;
     assert_eq!(&specialized, captured);
@@ -968,22 +986,12 @@ fn proves_real_style_resolver_index_cancellation() -> TestResult {
     })
 }
 
-#[test]
-fn forwarding_order_allows_flattened_use_after_forward() -> TestResult {
-    let source = r"
-            const C = function() { install(this, 7, function handler() {}); };
-            function install(state, key, handler, pc) {
-                pc = 0;
-                while (pc != 99) {
-                    if (pc == 0) pc = 1;
-                    else if (pc == 1) { write(state, key, handler); pc = 2; }
-                    else if (pc == 2) { handler.tag = 1; pc = 99; }
-                    else if (pc == 3) { pc = 99; }
-                }
-            }
-            function write(state, key, handler) { state.T[key] = handler; }
-            new C();
-        ";
+fn check_forwarding_order(
+    source: &str,
+    forwarding_call: &str,
+    expected: bool,
+    require_recovered_key: bool,
+) -> TestResult {
     let allocator = Allocator::default();
     let parsed = parse_program(&allocator, source, SourceType::cjs());
     assert!(parsed.is_clean());
@@ -998,44 +1006,69 @@ fn forwarding_order_allows_flattened_use_after_forward() -> TestResult {
         &test_budget(),
     )
     .test_value("origin flow")?;
-    let call_start = source_offset(source, "write(state, key, handler)", "write call")?;
+    let call_start = source_offset(source, forwarding_call, "forwarding call")?;
     let call = flow
         .direct_calls
         .iter()
         .find(|call| call.call_start == call_start)
         .test_value("exact forwarding call")?;
-    let parameters = super::function_parameter_symbols_at(
-        &parsed.program,
-        call.caller.function_start,
-        call.caller.function_end,
-    )
-    .test_value("installer parameters")?;
-    let handler = parameters[2];
     let incoming = flow
         .direct_calls
         .iter()
         .find(|edge| edge.callee == call.caller)
-        .test_value("exact installer entry")?;
-    assert!(super::symbol_only_forwarded_at_direct_call(
-        source,
-        &parsed.program,
-        &semantic.semantic,
-        ForwardedSymbolQuery {
-            symbol: handler,
-            function_span: Span::new(call.caller.function_start, call.caller.function_end),
-            incoming,
-            exact_integer_parameter: (1, 7),
-            call,
-            argument_index: 2,
-        },
-    ));
-
+        .test_value("exact forwarding entry")?;
+    if require_recovered_key {
+        assert_eq!(incoming.exact_integer_arguments, vec![None, None, None]);
+    }
+    let function_span = Span::new(call.caller.function_start, call.caller.function_end);
+    let parameters = super::parameter_symbols_for_span(&parsed.program, function_span)
+        .test_value("forwarding function parameters")?;
+    assert_eq!(
+        super::symbol_only_forwarded_at_direct_call(
+            source,
+            &parsed.program,
+            &crate::cfg_order::CfgOrder::new(&semantic.semantic, &test_budget()),
+            ForwardedSymbolQuery {
+                symbol: parameters[2],
+                function_span,
+                incoming,
+                exact_integer_parameter: (1, 7),
+                call,
+                argument_index: 2,
+            },
+        ),
+        expected
+    );
     Ok(())
 }
 
 #[test]
+fn forwarding_order_allows_flattened_use_after_forward() -> TestResult {
+    check_forwarding_order(
+        r"
+            const C = function() { install(this, 7, function handler() {}); };
+            function install(state, key, handler, pc) {
+                pc = 0;
+                while (pc != 99) {
+                    if (pc == 0) pc = 1;
+                    else if (pc == 1) { write(state, key, handler); pc = 2; }
+                    else if (pc == 2) { handler.tag = 1; pc = 99; }
+                    else if (pc == 3) { pc = 99; }
+                }
+            }
+            function write(state, key, handler) { state.T[key] = handler; }
+            new C();
+        ",
+        "write(state, key, handler)",
+        true,
+        false,
+    )
+}
+
+#[test]
 fn forwarding_order_uses_recovered_key_across_delegate_edge() -> TestResult {
-    let source = r"
+    check_forwarding_order(
+        r"
             const C = function() { install(this, 7, function handler() {}); };
             function install(state, key, handler) {
                 return write(state, key, handler);
@@ -1049,59 +1082,17 @@ fn forwarding_order_uses_recovered_key_across_delegate_edge() -> TestResult {
             }
             function sink(state, key, handler) { state.T[key] = handler; }
             new C();
-        ";
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    assert!(parsed.is_clean());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    assert!(semantic.diagnostics.is_empty());
-    let flow = structurally_proven_origin_flow(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
+        ",
+        "sink(state, key, handler)",
+        true,
+        true,
     )
-    .test_value("origin flow")?;
-    let call_start = source_offset(source, "sink(state, key, handler)", "sink call")?;
-    let call = flow
-        .direct_calls
-        .iter()
-        .find(|call| call.call_start == call_start)
-        .test_value("inner forwarding call")?;
-    let incoming = flow
-        .direct_calls
-        .iter()
-        .find(|edge| edge.callee == call.caller)
-        .test_value("delegate entry")?;
-    assert_eq!(incoming.exact_integer_arguments, vec![None, None, None]);
-    let parameters = super::function_parameter_symbols_at(
-        &parsed.program,
-        call.caller.function_start,
-        call.caller.function_end,
-    )
-    .test_value("write parameters")?;
-    assert!(super::symbol_only_forwarded_at_direct_call(
-        source,
-        &parsed.program,
-        &semantic.semantic,
-        ForwardedSymbolQuery {
-            symbol: parameters[2],
-            function_span: Span::new(call.caller.function_start, call.caller.function_end),
-            incoming,
-            exact_integer_parameter: (1, 7),
-            call,
-            argument_index: 2,
-        },
-    ));
-
-    Ok(())
 }
 
 #[test]
 fn forwarding_order_rejects_handler_invocation_before_forward() -> TestResult {
-    let source = r"
+    check_forwarding_order(
+        r"
             const C = function() { install(this, 7, function handler() {}); };
             function install(state, key, handler) {
                 handler();
@@ -1109,54 +1100,11 @@ fn forwarding_order_rejects_handler_invocation_before_forward() -> TestResult {
             }
             function write(state, key, handler) { state.T[key] = handler; }
             new C();
-        ";
-    let allocator = Allocator::default();
-    let parsed = parse_program(&allocator, source, SourceType::cjs());
-    assert!(parsed.is_clean());
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_cfg(true)
-        .build(&parsed.program);
-    assert!(semantic.diagnostics.is_empty());
-    let flow = structurally_proven_origin_flow(
-        &parsed.program,
-        semantic.semantic.scoping(),
-        &test_budget(),
+        ",
+        "write(state, key, handler)",
+        false,
+        false,
     )
-    .test_value("origin flow")?;
-    let call_start = source_offset(source, "write(state, key, handler)", "write call")?;
-    let call = flow
-        .direct_calls
-        .iter()
-        .find(|call| call.call_start == call_start)
-        .test_value("exact forwarding call")?;
-    let parameters = super::function_parameter_symbols_at(
-        &parsed.program,
-        call.caller.function_start,
-        call.caller.function_end,
-    )
-    .test_value("installer parameters")?;
-    let handler = parameters[2];
-    let incoming = flow
-        .direct_calls
-        .iter()
-        .find(|edge| edge.callee == call.caller)
-        .test_value("exact installer entry")?;
-    assert!(!super::symbol_only_forwarded_at_direct_call(
-        source,
-        &parsed.program,
-        &semantic.semantic,
-        ForwardedSymbolQuery {
-            symbol: handler,
-            function_span: Span::new(call.caller.function_start, call.caller.function_end),
-            incoming,
-            exact_integer_parameter: (1, 7),
-            call,
-            argument_index: 2,
-        },
-    ));
-
-    Ok(())
 }
 
 #[test]

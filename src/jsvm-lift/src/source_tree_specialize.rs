@@ -30,15 +30,8 @@ pub struct LiteralCall {
     pub span: Span,
 }
 
-fn unparen<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    while let Expression::ParenthesizedExpression(inner) = expr {
-        expr = &inner.expression;
-    }
-    expr
-}
-
 fn literal_argument<'a>(arg: &'a Argument<'a>, source: &'a str) -> Option<String> {
-    let expr = unparen(arg.as_expression()?);
+    let expr = arg.as_expression()?.without_parentheses();
     let literal = match expr {
         Expression::NumericLiteral(_)
         | Expression::BooleanLiteral(_)
@@ -49,7 +42,10 @@ fn literal_argument<'a>(arg: &'a Argument<'a>, source: &'a str) -> Option<String
             matches!(
                 unary.operator,
                 UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation
-            ) && matches!(unparen(&unary.argument), Expression::NumericLiteral(_))
+            ) && matches!(
+                unary.argument.without_parentheses(),
+                Expression::NumericLiteral(_)
+            )
         }
         _ => false,
     };
@@ -70,7 +66,7 @@ struct LiteralCallCollector<'s> {
 impl<'a> Visit<'a> for LiteralCallCollector<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if !call.optional
-            && let Expression::Identifier(callee) = unparen(&call.callee)
+            && let Expression::Identifier(callee) = call.callee.without_parentheses()
         {
             let unresolved = callee.reference_id.get().is_some_and(|reference| {
                 self.scoping.get_reference(reference).symbol_id().is_none()
@@ -404,7 +400,7 @@ impl<'a> Visit<'a> for OriginalCallLiterals<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if !call.optional {
             let offset = usize::from(matches!(
-                unparen(&call.callee),
+                call.callee.without_parentheses(),
                 Expression::StaticMemberExpression(member)
                     if !member.optional && member.property.name == "call"
             ));
@@ -469,7 +465,8 @@ impl<'a> Visit<'a> for UnsafeParameterForwarding {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if matches!(unparen(&call.callee), Expression::Identifier(id) if id.name == "eval") {
+        if matches!(call.callee.without_parentheses(), Expression::Identifier(id) if id.name == "eval")
+        {
             self.mark_enclosing();
             self.dynamic_scope = true;
         }
@@ -801,7 +798,7 @@ fn root_function_params<'a>(program: &'a oxc_ast::ast::Program<'a>) -> Option<Fu
         Statement::FunctionDeclaration(function) => &function.params,
         Statement::VariableDeclaration(declaration) if declaration.declarations.len() == 1 => {
             let init = declaration.declarations[0].init.as_ref()?;
-            match unparen(init) {
+            match init.without_parentheses() {
                 Expression::FunctionExpression(function) => &function.params,
                 Expression::ArrowFunctionExpression(function) => &function.params,
                 _ => return None,

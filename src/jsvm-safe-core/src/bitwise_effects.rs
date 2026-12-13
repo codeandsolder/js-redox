@@ -6,17 +6,14 @@
 //! A `BigInt`-valued `x` throws on XOR with a Number on either side; no
 //! successful `BigInt` path is changed. The other arithmetic operands must be
 //! established primitive numbers so `+` cannot be string concatenation.
-use crate::{
-    bitwise_ast::{integer_literal, unparen},
-    fragment,
-};
+use crate::{bitwise_ast::integer_literal, fragment};
 use oxc_ast::ast::{BinaryExpression, Expression};
 use oxc_span::GetSpan;
 
 /// Expression is known to yield a Number whenever its evaluation succeeds.
 /// The checked numeric literal rules out successful `BigInt`-bitwise results.
 fn number_bitwise(expr: &Expression<'_>) -> bool {
-    let Expression::BinaryExpression(binary) = unparen(expr) else {
+    let Expression::BinaryExpression(binary) = expr.without_parentheses() else {
         return false;
     };
     matches!(
@@ -29,7 +26,7 @@ pub fn normalize(expr: &BinaryExpression<'_>, source: &str) -> Option<String> {
     if expr.operator.as_str() != "+" {
         return None;
     }
-    let Expression::BinaryExpression(lhs) = unparen(&expr.left) else {
+    let Expression::BinaryExpression(lhs) = expr.left.without_parentheses() else {
         return None;
     };
     if lhs.operator.as_str() != "+" {
@@ -44,13 +41,13 @@ pub fn normalize(expr: &BinaryExpression<'_>, source: &str) -> Option<String> {
     if !number_bitwise(&lhs.right) {
         return None;
     }
-    let Expression::BinaryExpression(xor) = unparen(&expr.right) else {
+    let Expression::BinaryExpression(xor) = expr.right.without_parentheses() else {
         return None;
     };
     if xor.operator.as_str() != "^" || integer_literal(&xor.right).is_none() {
         return None;
     }
-    let Expression::UnaryExpression(not) = unparen(&xor.left) else {
+    let Expression::UnaryExpression(not) = xor.left.without_parentheses() else {
         return None;
     };
     if not.operator.as_str() != "~" {

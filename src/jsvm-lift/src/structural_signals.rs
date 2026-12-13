@@ -1,4 +1,6 @@
-use crate::cfg_order::prove_event_completion_before_event;
+use crate::ast_utils::function_expression;
+use crate::cfg_order::CfgOrder;
+use crate::numeric::capped_u32;
 use jsvm_safe_core::{
     BindingFacts, ReferenceIdentity, SelectorStructure, arrow_selector_structure,
     function_selector_structure, selector_formal_bindings, selector_literal_comparison,
@@ -15,14 +17,6 @@ use oxc_span::Span;
 use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
 use std::collections::HashSet;
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
-
-fn saturating_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-fn capped_u32(value: usize, cap: u32) -> u32 {
-    saturating_u32(value).min(cap)
-}
 
 #[derive(Debug)]
 pub struct StructuralSignal {
@@ -121,16 +115,6 @@ fn detect_array_rotation(call: &CallExpression<'_>) -> Option<StructuralSignal> 
         subject: Some(subject),
         detail: "same-array push(shift()) rotation".to_string(),
     })
-}
-
-fn function_expression<'a>(expr: &'a Expression<'a>) -> Option<&'a Function<'a>> {
-    match expr {
-        Expression::FunctionExpression(function) => Some(function),
-        Expression::ParenthesizedExpression(parenthesized) => {
-            function_expression(&parenthesized.expression)
-        }
-        _ => None,
-    }
 }
 
 #[derive(Default)]
@@ -721,6 +705,7 @@ enum LookupTable {
 struct DecoderContext<'s, 'a> {
     semantic: &'s Semantic<'a>,
     facts: &'s BindingFacts,
+    order: &'s CfgOrder<'s, 'a>,
     index: SymbolId,
 }
 
@@ -834,7 +819,10 @@ impl<'a> DecoderContext<'_, 'a> {
             != Some(symbol)
             || (assignment.span.start <= identifier.span.start
                 && identifier.span.end <= assignment.span.end)
-            || !prove_event_completion_before_event(self.semantic, assignment.span, identifier.span)
+            || !self
+                .order
+                .completion_before_event(assignment.span, identifier.span)
+                .ok()?
         {
             return None;
         }
@@ -948,6 +936,7 @@ impl<'a> Visit<'a> for DirectTableDecoderProbe<'_, 'a> {
 fn detect_direct_table_decoder<'a>(
     semantic: &Semantic<'a>,
     facts: &BindingFacts,
+    order: &CfgOrder<'_, 'a>,
     params: &FormalParameters<'a>,
     visit_body: impl FnOnce(&mut DirectTableDecoderProbe<'_, 'a>),
     span: Span,
@@ -956,6 +945,7 @@ fn detect_direct_table_decoder<'a>(
     let context = DecoderContext {
         semantic,
         facts,
+        order,
         index: index.symbol_id.get()?,
     };
     let mut probe = DirectTableDecoderProbe {
@@ -1007,6 +997,7 @@ pub(crate) fn semantic_structural_signals(
     }
     let semantic = &built.semantic;
     let facts = BindingFacts::analyze(program, semantic.scoping());
+    let order = CfgOrder::new(semantic, budget);
     let mut signals = Vec::new();
     let mut poller = BudgetPoller::new(budget, 256);
     for node in semantic.nodes().iter() {
@@ -1021,6 +1012,7 @@ pub(crate) fn semantic_structural_signals(
                     signals.extend(detect_direct_table_decoder(
                         semantic,
                         &facts,
+                        &order,
                         &function.params,
                         |probe| probe.visit_function_body(body),
                         function.span,
@@ -1045,6 +1037,7 @@ pub(crate) fn semantic_structural_signals(
                     signals.extend(detect_direct_table_decoder(
                         semantic,
                         &facts,
+                        &order,
                         &arrow.params,
                         |probe| probe.visit_arrow_function_body(&arrow.body),
                         arrow.span,

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, Statement};
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::{GetSpan, SourceType, Span};
 use regex::Regex;
 use rolldown_redox::ecmascript::parse_program;
 use serde::{Deserialize, Serialize};
@@ -136,28 +136,25 @@ fn all_semantics(map: &DirectSwitchMap) -> String {
         .join("\n")
 }
 
-fn compile_regex(pattern: &str) -> Option<Regex> {
-    Regex::new(pattern).ok()
-}
-
 fn indexed_selector(selector: &str) -> Option<(String, String)> {
-    let re = compile_regex(
-        r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]\s*$",
-    )?;
+    let re =
+        Regex::new(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]\s*$")
+            .ok()?;
     let caps = re.captures(selector)?;
     Some((caps[1].to_string(), caps[2].to_string()))
 }
 
 fn call_selector(selector: &str) -> Option<String> {
-    let re = compile_regex(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*\)\s*$")?;
+    let re = Regex::new(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*\)\s*$").ok()?;
     re.captures(selector).map(|caps| caps[1].to_string())
 }
 
 fn dominant_stack_pair(text: &str) -> Option<(String, String)> {
-    let pre =
-        compile_regex(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*--\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]")?;
+    let pre = Regex::new(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*--\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]")
+        .ok()?;
     let post =
-        compile_regex(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\+\+\s*\]")?;
+        Regex::new(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\+\+\s*\]")
+            .ok()?;
     let mut counts: HashMap<(String, String), usize> = HashMap::new();
     for caps in pre.captures_iter(text).chain(post.captures_iter(text)) {
         *counts
@@ -172,7 +169,7 @@ fn dominant_stack_pair(text: &str) -> Option<(String, String)> {
 }
 
 fn dominant_ip(text: &str, excluded: &HashSet<String>) -> Option<String> {
-    let re = compile_regex(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--|\+=|-=)")?;
+    let re = Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--|\+=|-=)").ok()?;
     let mut counts: HashMap<String, usize> = HashMap::new();
     for caps in re.captures_iter(text) {
         let name = caps[1].to_string();
@@ -188,7 +185,7 @@ fn dominant_ip(text: &str, excluded: &HashSet<String>) -> Option<String> {
 }
 
 fn empty_array_candidates(function: &str) -> Vec<String> {
-    let Some(re) = compile_regex(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\[\s*\]") else {
+    let Some(re) = Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\[\s*\]").ok() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -206,7 +203,9 @@ fn identifier_count(text: &str, ident: &str) -> usize {
         return 0;
     }
     let pattern = format!(r"\b{}\b", regex::escape(ident));
-    compile_regex(&pattern).map_or(0, |re| re.find_iter(text).count())
+    Regex::new(&pattern)
+        .ok()
+        .map_or(0, |re| re.find_iter(text).count())
 }
 
 fn named_function_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
@@ -245,9 +244,9 @@ fn named_function_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn function_declarations(function_prefix: &str) -> Vec<(String, usize)> {
-    compile_regex(r"function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)").map_or_else(
-        Vec::new,
-        |re| {
+    Regex::new(r"function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)")
+        .ok()
+        .map_or_else(Vec::new, |re| {
             re.captures_iter(function_prefix)
                 .map(|caps| {
                     let name = caps[1].to_string();
@@ -259,8 +258,7 @@ fn function_declarations(function_prefix: &str) -> Vec<(String, usize)> {
                     (name, argc)
                 })
                 .collect()
-        },
-    )
+        })
 }
 
 fn infer_stack_helpers(
@@ -305,9 +303,9 @@ fn call_family_roles(
     let mut helpers = BTreeMap::new();
     helpers.insert("read_byte".into(), selector_helper.to_string());
 
-    if let Some(caps) = compile_regex(
+    if let Some(caps) = Regex::new(
         r"return\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\+\+\s*\]\s*\^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\[",
-    )
+    ).ok()
     .and_then(|re| re.captures(function_prefix))
     {
         roles.insert("bytecode".into(), caps[1].to_string());
@@ -371,7 +369,7 @@ fn call_family_roles(
         }
     }
 
-    let Some(in_re) = compile_regex(r"\bin\s+([A-Za-z_$][A-Za-z0-9_$]*)") else {
+    let Some(in_re) = Regex::new(r"\bin\s+([A-Za-z_$][A-Za-z0-9_$]*)").ok() else {
         return (roles, helpers);
     };
     for (name, argc) in &declarations {
@@ -461,10 +459,7 @@ fn normalize(
 }
 
 fn fragment(source: &str, start: u32, end: u32) -> String {
-    source
-        .get(start as usize..(end as usize).min(source.len()))
-        .unwrap_or_default()
-        .to_string()
+    crate::source_text::owned_source_text(source, Span::new(start, end))
 }
 
 fn split_effects(source: &str) -> Vec<String> {

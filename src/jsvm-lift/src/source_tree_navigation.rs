@@ -218,31 +218,44 @@ impl<'a> Visit<'a> for AssignmentOutlineCollector<'_> {
     }
 }
 
-pub(crate) fn long_assignment_roots(
-    source: &str,
-    program: &oxc_ast::ast::Program<'_>,
-) -> std::collections::BTreeSet<(u32, u32)> {
-    let mut collector = AssignmentOutlineCollector {
-        source,
-        ..AssignmentOutlineCollector::default()
-    };
-    collector.visit_program(program);
-    let parents = collector
-        .nodes
-        .iter()
-        .filter_map(|node| node.parent)
-        .collect::<std::collections::BTreeSet<_>>();
-    collector
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
+pub(crate) struct AssignmentTree {
+    nodes: Vec<AssignmentNode>,
+    children: Vec<Vec<usize>>,
+}
+
+impl AssignmentTree {
+    pub(crate) fn collect(source: &str, program: &oxc_ast::ast::Program<'_>) -> Self {
+        let mut collector = AssignmentOutlineCollector {
+            source,
+            ..AssignmentOutlineCollector::default()
+        };
+        collector.visit_program(program);
+        let nodes = collector.nodes;
+        let mut children = vec![Vec::new(); nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(parent) = node.parent {
+                children[parent].push(index);
+            }
+        }
+        Self { nodes, children }
+    }
+
+    fn long_roots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes.iter().enumerate().filter_map(|(index, node)| {
             (node.parent.is_none()
                 && node.span.end.saturating_sub(node.span.start) as usize > LONG_EXPRESSION_BYTES
-                && parents.contains(&index))
-            .then_some((node.span.start, node.span.end))
+                && !self.children[index].is_empty())
+            .then_some(index)
         })
-        .collect()
+    }
+    pub(crate) fn long_root_spans(&self) -> std::collections::BTreeSet<(u32, u32)> {
+        self.long_roots()
+            .map(|index| {
+                let span = self.nodes[index].span;
+                (span.start, span.end)
+            })
+            .collect()
+    }
 }
 
 /// Append a source-bound AST assignment row and all its nested assignments.
@@ -292,31 +305,12 @@ fn append_assignment_outline_node(
 
 fn assignment_outline(
     source: &str,
-    program: &oxc_ast::ast::Program<'_>,
+    tree: &AssignmentTree,
     lines: &SourceLineIndex,
 ) -> Option<String> {
-    let mut collector = AssignmentOutlineCollector {
-        source,
-        ..AssignmentOutlineCollector::default()
-    };
-    collector.visit_program(program);
-    let nodes = &collector.nodes;
-    let mut children = vec![Vec::new(); nodes.len()];
-    for (index, node) in nodes.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            children[parent].push(index);
-        }
-    }
-    let roots = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
-            (node.parent.is_none()
-                && node.span.end.saturating_sub(node.span.start) as usize > LONG_EXPRESSION_BYTES
-                && !children[index].is_empty())
-            .then_some(index)
-        })
-        .collect::<Vec<_>>();
+    let nodes = &tree.nodes;
+    let children = &tree.children;
+    let roots = tree.long_roots().collect::<Vec<_>>();
     if roots.is_empty() {
         return None;
     }
@@ -344,7 +338,7 @@ by AST type and byte length, not evaluated or silently truncated.
             node.span.end - node.span.start,
         );
         output.push_str("| Depth | ID | Assignment target/operator | Assigned RHS | Containment | Nearest guard | Source location |\n|---:|---:|---|---|---|---|---|\n");
-        append_assignment_outline_node(nodes, &children, source, lines, root, 0, &mut output)?;
+        append_assignment_outline_node(nodes, children, source, lines, root, 0, &mut output)?;
         output.push(char::from(10));
     }
     Some(output)
@@ -569,9 +563,15 @@ pub fn helper_navigation(source: &str, helper_path: &str) -> Option<HelperNaviga
         return None;
     }
     let lines = SourceLineIndex::new(source);
-    let assignment_outline_markdown = assignment_outline(source, &parsed.program, &lines);
+    let assignments = AssignmentTree::collect(source, &parsed.program);
+    let assignment_outline_markdown = assignment_outline(source, &assignments, &lines);
     let ordered_assignment_phases_markdown =
-        crate::source_tree_eval_order::ordered_assignment_phases(source, &parsed.program, &lines);
+        crate::source_tree_eval_order::ordered_assignment_phases(
+            source,
+            &parsed.program,
+            &lines,
+            assignments.long_root_spans(),
+        );
     let mut collector = Collector {
         source,
         ..Collector::default()

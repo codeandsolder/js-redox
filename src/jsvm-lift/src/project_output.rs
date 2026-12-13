@@ -116,6 +116,85 @@ fn existing_destination(path: &Path, overwrite: bool) -> Result<bool> {
     Ok(true)
 }
 
+fn check_disjoint_inputs(destination: &Path, inputs: &[&Path]) -> Result<()> {
+    for input in inputs {
+        let input = input
+            .canonicalize()
+            .with_context(|| format!("resolving input {}", input.display()))?;
+        ensure!(
+            !input.starts_with(destination) && !destination.starts_with(&input),
+            "output {} overlaps input {}",
+            destination.display(),
+            input.display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_new_destination(destination: &Path) -> Result<()> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => bail!("output directory already exists: {}", destination.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("checking {}", destination.display())),
+    }
+}
+
+/// Construct a new directory in a private sibling stage and publish it only
+/// after the builder succeeds. Inputs and the destination must be disjoint.
+///
+/// Linux/Android and Apple use an exclusive no-replace rename.
+///
+/// # Errors
+/// Returns an error for overlapping paths, an existing destination, an
+/// unsuccessful builder, or a failed staging/publication operation.
+pub fn stage_new_tree<T>(
+    destination: &Path,
+    inputs: &[&Path],
+    build: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(PathBuf, T)> {
+    let destination = resolve_destination(destination)?;
+    check_disjoint_inputs(&destination, inputs)?;
+    ensure_new_destination(&destination)?;
+    let parent = destination.parent().context("output has no parent")?;
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".jsvm-observed-stage-")
+        .tempdir_in(parent)?;
+    let tree = stage.path().join("tree");
+    let result = build(&tree)?;
+    ensure_new_destination(&destination)?;
+    publish_complete_tree(&tree, &destination)?;
+    Ok((destination, result))
+}
+
+/// Publish a fully validated output tree without replacing a destination
+/// created after the initial existence check. Linux/Android and Apple supply
+/// a kernel-level exclusive rename for this operation.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn publish_complete_tree(source: &Path, destination: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
+        .map_err(std::io::Error::from)
+        .with_context(|| {
+            format!(
+                "publishing observed source tree to {}",
+                destination.display()
+            )
+        })
+}
+
+// On other platforms, use the native rename behavior. The destination
+// existence check still protects ordinary single-process invocation.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn publish_complete_tree(source: &Path, destination: &Path) -> Result<()> {
+    fs::rename(source, destination).with_context(|| {
+        format!(
+            "publishing observed source tree to {}",
+            destination.display()
+        )
+    })
+}
+
 /// Single-writer directory publication. Keep existing projects intact during
 /// import, and retain the backup if a failed rename cannot be rolled back.
 pub struct ProjectOutput {
@@ -130,17 +209,7 @@ impl ProjectOutput {
     /// Input paths must identify existing files or directory trees.
     pub(crate) fn new(destination: &Path, overwrite: bool, inputs: &[&Path]) -> Result<Self> {
         let destination = resolve_destination(destination)?;
-        for input in inputs {
-            let input = input
-                .canonicalize()
-                .with_context(|| format!("resolving capture input {}", input.display()))?;
-            ensure!(
-                !input.starts_with(&destination) && !destination.starts_with(&input),
-                "project output {} overlaps capture input {}",
-                destination.display(),
-                input.display()
-            );
-        }
+        check_disjoint_inputs(&destination, inputs)?;
         let existed = existing_destination(&destination, overwrite)?;
         let parent = destination
             .parent()

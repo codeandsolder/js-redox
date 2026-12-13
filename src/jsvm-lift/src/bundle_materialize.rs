@@ -1,3 +1,4 @@
+use crate::report_json::{bool_field_or_false, string_field};
 use crate::{
     analysis_artifacts::{BUNDLES, DEOBFUSCATION, load_artifact, write_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
@@ -49,19 +50,7 @@ struct ModuleTask {
 }
 
 fn safe_component(value: &str, cap: usize) -> String {
-    let mut cleaned = String::new();
-    let mut pending_underscore = false;
-    for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            if pending_underscore && !cleaned.is_empty() {
-                cleaned.push('_');
-            }
-            pending_underscore = false;
-            cleaned.push(ch);
-        } else {
-            pending_underscore = true;
-        }
-    }
+    let cleaned: String = crate::path_component::component_chars(value, false).collect();
     let cleaned = cleaned.trim_matches(|ch| matches!(ch, '.' | '_'));
     let cleaned = if cleaned.is_empty() {
         "module"
@@ -228,16 +217,8 @@ fn build_module_source(
     }
 }
 
-fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
-}
-
 fn array_len(value: &Value, key: &str) -> usize {
     value.get(key).and_then(Value::as_array).map_or(0, Vec::len)
-}
-
-fn bool_field(value: &Value, key: &str) -> bool {
-    value.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn append_bundle_readme(
@@ -253,7 +234,9 @@ fn append_bundle_readme(
         .collect::<Vec<_>>();
     let commonjs_only = rows
         .iter()
-        .filter(|row| bool_field(row, "commonjs_export") && array_len(row, "export_names") == 0)
+        .filter(|row| {
+            bool_field_or_false(row, "commonjs_export") && array_len(row, "export_names") == 0
+        })
         .count();
     let anonymous = rows
         .len()
@@ -330,7 +313,7 @@ fn write_module_readme(module_root: &Path, bundles: &[Value], modules: &[Value])
         .count();
     let commonjs_count = modules
         .iter()
-        .filter(|module| bool_field(module, "commonjs_export"))
+        .filter(|module| bool_field_or_false(module, "commonjs_export"))
         .count();
     let mut lines = vec![
         "# Recovered structured modules".to_owned(),
@@ -750,7 +733,7 @@ impl BundleOutputs {
             "literal_module_dependencies": modules.iter().map(|module| array_len(module, "dependencies")).sum::<usize>(),
             "modules_with_named_exports": modules.iter().filter(|module| array_len(module, "export_names") > 0).count(),
             "named_exports": modules.iter().map(|module| array_len(module, "export_names")).sum::<usize>(),
-            "commonjs_export_modules": modules.iter().filter(|module| bool_field(module, "commonjs_export")).count(),
+            "commonjs_export_modules": modules.iter().filter(|module| bool_field_or_false(module, "commonjs_export")).count(),
             "failed_units": failures.len(),
         });
         let result = BundleMaterializeSummary {

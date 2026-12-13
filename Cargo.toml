@@ -2,7 +2,6 @@
 members = [
     "src/jsvm-lift",
     "src/jsvm-safe-core",
-    "prototypes/zipp-knitsail/ast-site-probe",
     "src/wasm-redox",
     "src/work-budget",
 ]

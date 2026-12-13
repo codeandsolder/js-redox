@@ -3,16 +3,15 @@ use crate::{
         DEOBFUSCATION, SOURCE_INDEX, STRING_RECOVERY, load_artifact, write_artifact,
     },
     analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
-    content_dedup::{default_jobs, link_or_copy},
+    content_dedup::{ContentInventory, analyze_groups, default_jobs, link_or_copy, sha256_path},
     js_format::{PresentationMetrics, ReadableSource, format_readable_source, format_source},
     project_import_names::propagate_imported_names,
+    recovery_pipeline::{RecoveryAttempt, RecoveryInput, recover_analysis, recover_strings},
     report_file::write_json,
-    safe_deob::{SafeDeobReport, SourceMode, deobfuscate_source},
-    sha256_hex,
-    string_recovery::recover_static_strings,
+    safe_deob::{SafeDeobReport, SourceMode},
 };
-use anyhow::{Context, Result, bail};
-use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+use anyhow::{Context, Result};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
@@ -114,68 +113,44 @@ fn run_string_recovery(
     fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
     let recovered = cache.join(format!("recovered{}", mode.suffix()));
     let report = cache.join("report.json");
-    let original = fs::read_to_string(&canonical.source)
-        .with_context(|| format!("reading {}", canonical.source.display()))?;
-    if sha256_hex(original.as_bytes()) != *raw_sha {
-        bail!(
-            "string recovery input hash mismatch for {}",
-            canonical.source.display()
-        );
-    }
-    let budget = AnalysisOperation::StaticStringRecovery
-        .under(parent_budget, canonical.source.display().to_string());
-    let outcome =
-        match recover_static_strings(&original, canonical.raw_path.clone(), *mode, 8, &budget) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let error = recoverable_unit_error(anyhow::Error::new(error))?;
-                return Ok(StringResult {
-                    mode: *mode,
-                    canonical_ordinal: canonical.ordinal,
-                    canonical_raw_path: canonical.raw_path.clone(),
-                    report_path: None,
-                    exit: 1,
-                    changed: false,
-                    replacements: 0,
-                    decoders: json!([]),
-                    selected_path: canonical.source.clone(),
-                    selected_sha: raw_sha.clone(),
-                    error: Some(error.to_string()),
-                });
-            }
-        };
+    let input = RecoveryInput {
+        path: &canonical.source,
+        label: &canonical.raw_path,
+        sha256: raw_sha,
+        mode: *mode,
+    };
+    let outcome = match recover_strings(&input, parent_budget)? {
+        RecoveryAttempt::Recovered(outcome) => outcome,
+        RecoveryAttempt::Rejected(error) => {
+            return Ok(StringResult {
+                mode: *mode,
+                canonical_ordinal: canonical.ordinal,
+                canonical_raw_path: canonical.raw_path.clone(),
+                report_path: None,
+                exit: 1,
+                changed: false,
+                replacements: 0,
+                decoders: json!([]),
+                selected_path: canonical.source.clone(),
+                selected_sha: raw_sha.clone(),
+                error: Some(error),
+            });
+        }
+    };
     crate::report_file::write_text(&recovered, &outcome.source)
         .with_context(|| format!("writing {}", recovered.display()))?;
     write_json(&report, &outcome.report)?;
-    let recovered_sha = sha256_hex(outcome.source.as_bytes());
-    let meta = outcome.report;
-    if meta.get("safe_static_only").and_then(Value::as_bool) != Some(true)
-        || meta.get("input_sha256").and_then(Value::as_str) != Some(raw_sha.as_str())
-        || meta.get("output_sha256").and_then(Value::as_str) != Some(recovered_sha.as_str())
-    {
-        bail!(
-            "string recovery provenance/hash validation failed for {}",
-            canonical.source.display()
-        );
-    }
     Ok(StringResult {
         mode: *mode,
         canonical_ordinal: canonical.ordinal,
         canonical_raw_path: canonical.raw_path.clone(),
         report_path: Some(report),
         exit: 0,
-        changed: meta
-            .get("changed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        replacements: meta
-            .get("replacements")
-            .and_then(Value::as_u64)
-            .and_then(|count| usize::try_from(count).ok())
-            .unwrap_or(0),
-        decoders: meta.get("decoders").cloned().unwrap_or_else(|| json!([])),
+        changed: outcome.changed,
+        replacements: outcome.replacements,
+        decoders: outcome.report["decoders"].clone(),
         selected_path: recovered,
-        selected_sha: recovered_sha,
+        selected_sha: outcome.output_sha256,
         error: None,
     })
 }
@@ -188,26 +163,14 @@ fn run_safe_deob(
     parent_budget: &WorkBudget,
 ) -> Result<DeobResult> {
     let (selected_sha, mode) = key;
-    let selected = fs::read_to_string(&representative.selected_path)
-        .with_context(|| format!("reading {}", representative.selected_path.display()))?;
-    if sha256_hex(selected.as_bytes()) != *selected_sha {
-        bail!(
-            "pre-deob input hash mismatch for {}",
-            representative.selected_path.display()
-        );
-    }
-
-    let budget = AnalysisOperation::SafeDeobfuscation
-        .under(parent_budget, representative.canonical_raw_path.clone());
-    match deobfuscate_source(
-        &selected,
-        representative.canonical_raw_path.clone(),
-        *mode,
-        max_iterations,
-        false,
-        &budget,
-    ) {
-        Ok(outcome) => {
+    let input = RecoveryInput {
+        path: &representative.selected_path,
+        label: &representative.canonical_raw_path,
+        sha256: selected_sha,
+        mode: *mode,
+    };
+    match recover_analysis(&input, max_iterations, parent_budget)? {
+        RecoveryAttempt::Recovered(outcome) => {
             let cache = work.join("deob").join(mode.as_str()).join(selected_sha);
             fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
             let output_path = cache.join(format!("safe{}", mode.suffix()));
@@ -221,16 +184,13 @@ fn run_safe_deob(
                 error: None,
             })
         }
-        Err(error) => {
-            let error = recoverable_unit_error(error)?;
-            Ok(DeobResult {
-                mode: *mode,
-                report: None,
-                output_path: None,
-                exit: 1,
-                error: Some(error.to_string()),
-            })
-        }
+        RecoveryAttempt::Rejected(error) => Ok(DeobResult {
+            mode: *mode,
+            report: None,
+            output_path: None,
+            exit: 1,
+            error: Some(error),
+        }),
     }
 }
 
@@ -289,20 +249,11 @@ fn as_object_mut(value: &mut Value) -> Result<&mut Map<String, Value>> {
         .context("artifact row must be an object")
 }
 
-struct RawGroup {
-    representative: usize,
-    count: usize,
-}
-
-struct RawInputs {
-    occurrences: Vec<Occurrence>,
-    groups: BTreeMap<ContentKey, RawGroup>,
-}
+type RawInputs = ContentInventory<ContentKey, Occurrence>;
 
 impl RawInputs {
     fn collect(project: &Path, source_units: &[Value]) -> Result<Self> {
-        let mut occurrences = Vec::<Occurrence>::new();
-        let mut groups = BTreeMap::<ContentKey, RawGroup>::new();
+        let mut inputs = Self::new();
         for (ordinal, unit) in source_units.iter().enumerate() {
             if source_value(unit, "kind") != Some("javascript") {
                 continue;
@@ -317,9 +268,7 @@ impl RawInputs {
             if !source.is_file() {
                 continue;
             }
-            let raw_bytes =
-                fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
-            let raw_sha = sha256_hex(&raw_bytes);
+            let raw_sha = sha256_path(&source)?;
             let mode = SourceMode::for_path(Path::new(source_path));
             let occurrence = Occurrence {
                 ordinal,
@@ -329,37 +278,10 @@ impl RawInputs {
                 raw_sha: raw_sha.clone(),
                 mode,
             };
-            let group = groups.entry((raw_sha, mode)).or_insert(RawGroup {
-                representative: occurrences.len(),
-                count: 0,
-            });
-            group.count += 1;
-            occurrences.push(occurrence);
+            inputs.push((raw_sha, mode), occurrence);
         }
-
-        Ok(Self {
-            occurrences,
-            groups,
-        })
+        Ok(inputs)
     }
-}
-
-fn analyze_groups<A: Sync, B: Send>(
-    pool: &ThreadPool,
-    groups: &BTreeMap<ContentKey, A>,
-    analyze: impl Fn(&ContentKey, &A) -> Result<B> + Sync,
-) -> Result<BTreeMap<ContentKey, B>> {
-    // Preserve stable key order for error reporting, and finish the started
-    // batch before publishing results or starting dependent work.
-    let group_refs = groups.iter().collect::<Vec<_>>();
-    pool.install(|| {
-        group_refs
-            .par_iter()
-            .map(|(key, group)| analyze(key, group).map(|result| ((*key).clone(), result)))
-            .collect::<Vec<_>>()
-    })
-    .into_iter()
-    .collect()
 }
 
 struct RecoveryResults {
@@ -377,7 +299,7 @@ impl RecoveryResults {
         budget: &WorkBudget,
     ) -> Result<Self> {
         let strings = analyze_groups(pool, &inputs.groups, |key, group| {
-            run_string_recovery(work, key, &inputs.occurrences[group.representative], budget)
+            run_string_recovery(work, key, &inputs.units[group.representative], budget)
         })?;
         budget.checkpoint()?;
         let mut pre_deob = BTreeMap::new();
@@ -506,14 +428,14 @@ impl RecoveryResults {
         fs::create_dir_all(project.join("analysis/deobfuscation"))?;
         fs::create_dir_all(project.join("analysis/string-recovery"))?;
         let counts = RecoveryCounts {
-            javascript_units: inputs.occurrences.len(),
+            javascript_units: inputs.units.len(),
             unique_raw_inputs: inputs.groups.len(),
             unique_pre_deob_inputs: self.deobfuscated.len(),
             unique_deob_outputs: self.readable.len(),
         };
         let mut units = Vec::with_capacity(counts.javascript_units);
         let mut string_units = Vec::with_capacity(counts.javascript_units);
-        for occurrence in &inputs.occurrences {
+        for occurrence in &inputs.units {
             let group = inputs
                 .groups
                 .get(&(occurrence.raw_sha.clone(), occurrence.mode))

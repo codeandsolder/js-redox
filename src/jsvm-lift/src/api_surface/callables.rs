@@ -8,10 +8,10 @@ use super::{
     ApiBindingWitness, BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod,
     GetSpan, MutationPath, Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span,
     StaticPrimitiveValue, SymbolId, VariableDeclarator, Visit, allowed_fetch_path,
-    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, direct_reference_id,
-    exact_property_key, expression_symbol, fetch_init_method, global_path, literal_method_evidence,
-    method_from_init, method_value_evidence, source_fragment, static_string, unparenthesized, walk,
-    xhr_binding_is_not_reassigned,
+    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, exact_property_key,
+    fetch_init_method, global_path, literal_method_evidence, method_from_init,
+    method_value_evidence, owned_source_text, parenthesized_expression_symbol,
+    parenthesized_reference_id, static_string, symbol_has_no_reference_writes, walk,
 };
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, VariableDeclaration, VariableDeclarationKind,
@@ -202,7 +202,7 @@ fn apply_array_source<'e, 'a>(
         ForwardedValue::Object { span, .. } => Some(ArraySource::Unknown(span)),
         ForwardedValue::Unknown(span) => Some(ArraySource::Unknown(span.unwrap_or(fallback))),
         ForwardedValue::Expression(expr) => {
-            let expr = unparenthesized(expr);
+            let expr = expr.without_parentheses();
             if matches!(expr, Expression::NullLiteral(_))
                 || global_path(scoping, constants, expr).as_deref() == Some("undefined")
             {
@@ -289,19 +289,19 @@ impl ApiArguments {
                             StaticPrimitiveValue::String(text) => Some(text.clone()),
                             _ => None,
                         },
-                        expression: Some(source_fragment(source, span)),
+                        expression: Some(owned_source_text(source, span)),
                         init: FetchInitMethod::Unknown,
                     }));
                 }
                 ForwardedValue::Array { span, .. } => self.prefix.push(Rc::new(ArgumentEvidence {
                     string: None,
-                    expression: Some(source_fragment(source, span)),
+                    expression: Some(owned_source_text(source, span)),
                     init: FetchInitMethod::Unknown,
                 })),
                 ForwardedValue::Object { span, fields } => {
                     self.prefix.push(Rc::new(ArgumentEvidence {
                         string: None,
-                        expression: Some(source_fragment(source, span)),
+                        expression: Some(owned_source_text(source, span)),
                         init: fields
                             .get("method")
                             .map_or(FetchInitMethod::NoOwnMethod, |value| {
@@ -311,7 +311,7 @@ impl ApiArguments {
                 }
                 ForwardedValue::Unknown(span) => self.prefix.push(Rc::new(ArgumentEvidence {
                     string: None,
-                    expression: span.map(|span| source_fragment(source, span)),
+                    expression: span.map(|span| owned_source_text(source, span)),
                     init: FetchInitMethod::Unknown,
                 })),
                 ForwardedValue::Missing => self.prefix.push(Rc::new(ArgumentEvidence {
@@ -322,7 +322,7 @@ impl ApiArguments {
             }
         }
         if !self.complete() {
-            self.unknown_tail = unknown_tail.map(|span| Rc::from(source_fragment(source, span)));
+            self.unknown_tail = unknown_tail.map(|span| Rc::from(owned_source_text(source, span)));
         }
     }
 
@@ -339,7 +339,7 @@ impl ApiArguments {
     ) {
         self.prefix.push(Rc::new(ArgumentEvidence {
             string: static_string(expr, scoping, constants),
-            expression: Some(source_fragment(source, expr.span())),
+            expression: Some(owned_source_text(source, expr.span())),
             init: fetch_init_method(source, expr, scoping, constants),
         }));
     }
@@ -368,7 +368,7 @@ impl ApiArguments {
                         }
                         ArrayExpressionElement::SpreadElement(_) => {
                             self.unknown_tail =
-                                Some(Rc::from(source_fragment(source, element.span())));
+                                Some(Rc::from(owned_source_text(source, element.span())));
                         }
                         _ => {
                             if let Some(expr) = element.as_expression() {
@@ -387,7 +387,7 @@ impl ApiArguments {
             ),
             ArraySource::Unknown(span) => {
                 if !self.complete() {
-                    self.unknown_tail = Some(Rc::from(source_fragment(source, span)));
+                    self.unknown_tail = Some(Rc::from(owned_source_text(source, span)));
                 }
             }
         }
@@ -756,7 +756,7 @@ pub(super) fn member_parts<'a, 'e>(
     scoping: &Scoping,
     constants: &ProvenConstantEnvironment,
 ) -> Option<(&'e Expression<'a>, String)> {
-    match unparenthesized(expr) {
+    match expr.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => {
             Some((&member.object, member.property.name.to_string()))
         }
@@ -818,7 +818,7 @@ impl CallableIndex {
         };
         if scoping.symbol_flags(symbol).is_const_variable()
             && scoping.symbol_redeclarations(symbol).is_empty()
-            && xhr_binding_is_not_reassigned(scoping, symbol)
+            && symbol_has_no_reference_writes(scoping, symbol)
         {
             callable.capture_as_argument();
             callable.add_witness("wrapper_return_alias", declaration.span, None);
@@ -841,7 +841,7 @@ impl CallableIndex {
         if let Some(path) = global_path(scoping, constants, expr) {
             return Namespace::from_path(&path, None);
         }
-        if let Some(symbol) = expression_symbol(scoping, expr) {
+        if let Some(symbol) = parenthesized_expression_symbol(scoping, expr) {
             return self.namespaces.get(&symbol)?.at(expr.span().start).cloned();
         }
         let (object, key) = member_parts(expr, scoping, constants)?;
@@ -882,7 +882,7 @@ impl CallableIndex {
         scoping: &Scoping,
         constants: &ProvenConstantEnvironment,
     ) -> Option<Callable> {
-        let expr = unparenthesized(expr);
+        let expr = expr.without_parentheses();
         if let Some(path) = global_path(scoping, constants, expr)
             && let Some(kind) = ApiKind::from_global(&path)
         {
@@ -892,7 +892,7 @@ impl CallableIndex {
                 .extend(global_root_dependency(&path));
             return Some(callable);
         }
-        if let Some(symbol) = expression_symbol(scoping, expr) {
+        if let Some(symbol) = parenthesized_expression_symbol(scoping, expr) {
             return self.aliases.get(&symbol)?.at(expr.span().start).cloned();
         }
         if let Some((object, key)) = member_parts(expr, scoping, constants) {
@@ -902,7 +902,7 @@ impl CallableIndex {
                 return Some(callable);
             }
             if key == "open" {
-                let symbol = expression_symbol(scoping, object)?;
+                let symbol = parenthesized_expression_symbol(scoping, object)?;
                 let constructor = self.xhr.get(&symbol)?.at(object.span().start)?;
                 let mut callable = Callable::native(ApiKind::XhrOpen);
                 callable.receiver = Some(symbol);
@@ -1019,13 +1019,14 @@ impl CallableIndex {
             || match callable.kind {
                 ApiKind::Fetch => {
                     receiver.is_none_or(|expr| {
-                        matches!(unparenthesized(expr), Expression::NullLiteral(_))
+                        matches!(expr.without_parentheses(), Expression::NullLiteral(_))
                             || global_path(scoping, constants, expr).as_deref() == Some("undefined")
                     }) || path.is_some_and(is_global_receiver)
                 }
                 ApiKind::Beacon => path.is_some_and(is_navigator_receiver),
-                ApiKind::XhrOpen => receiver
-                    .is_some_and(|expr| expression_symbol(scoping, expr) == callable.receiver),
+                ApiKind::XhrOpen => receiver.is_some_and(|expr| {
+                    parenthesized_expression_symbol(scoping, expr) == callable.receiver
+                }),
                 ApiKind::WebSocket | ApiKind::XhrConstructor => true,
             }
     }
@@ -1096,9 +1097,10 @@ impl CallableIndex {
         }
         let receiver_ref = receiver
             .filter(|expr| {
-                callable.receiver.is_some() && expression_symbol(scoping, expr) == callable.receiver
+                callable.receiver.is_some()
+                    && parenthesized_expression_symbol(scoping, expr) == callable.receiver
             })
-            .and_then(direct_reference_id);
+            .and_then(parenthesized_reference_id);
         let operation = head.mode.name();
         let dependency = if head.mode.reflect() {
             operation.to_owned()
@@ -1234,7 +1236,7 @@ impl BindingCollector<'_, '_> {
                 let Some(symbol) = identifier.symbol_id.get() else {
                     return;
                 };
-                if !xhr_binding_is_not_reassigned(self.scoping, symbol) {
+                if !symbol_has_no_reference_writes(self.scoping, symbol) {
                     return;
                 }
                 match value {
@@ -1329,10 +1331,10 @@ impl BindingCollector<'_, '_> {
         let Some(symbol) = identifier.symbol_id.get() else {
             return;
         };
-        if !xhr_binding_is_not_reassigned(self.scoping, symbol) {
+        if !symbol_has_no_reference_writes(self.scoping, symbol) {
             return;
         }
-        if let Expression::NewExpression(new) = unparenthesized(init)
+        if let Expression::NewExpression(new) = init.without_parentheses()
             && let Some(constructor) = self.resolve(&new.callee)
             && constructor.kind == ApiKind::XhrConstructor
         {

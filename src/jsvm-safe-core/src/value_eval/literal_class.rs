@@ -139,7 +139,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("typeof ({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("valid class fixture: {source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");

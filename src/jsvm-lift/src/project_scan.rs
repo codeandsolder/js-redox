@@ -1,3 +1,4 @@
+use crate::report_json::usize_field_or_zero;
 use crate::{
     analysis_artifacts::{
         BUNDLES, DEOBFUSCATION, GENERATED_RECOVERY, JSVM_INDEX, SOURCE_INDEX, load_artifact,
@@ -6,12 +7,12 @@ use crate::{
     analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
     content_dedup::{link_or_copy, sha256_path},
     js_format::format_source,
+    recovery_pipeline::{RecoveryAttempt, RecoveryInput, recover_analysis, recover_strings},
     report_file::{project_relative_path as relative_string, write_json},
-    safe_deob::{SourceMode, deobfuscate_source},
+    safe_deob::SourceMode,
     scan_report::{ScanReport, scan_file},
-    string_recovery::recover_static_strings,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -54,14 +55,6 @@ fn value_string(value: &Value, field: &str) -> Option<String> {
         .get(field)
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-}
-
-fn value_usize(value: &Value, field: &str) -> usize {
-    value
-        .get(field)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(0)
 }
 
 fn generated_output_path(root: &str, scan_id: usize, ordinal: usize) -> PathBuf {
@@ -170,6 +163,7 @@ impl GeneratedPaths {
 
 struct StringSelection {
     input_path: PathBuf,
+    sha256: String,
     changed: bool,
 }
 
@@ -237,74 +231,34 @@ impl<'a> GeneratedRecovery<'a> {
     }
 
     fn recover_strings(&mut self) -> Result<StringSelection> {
-        let raw_source = fs::read_to_string(self.raw)
-            .with_context(|| format!("reading {}", self.raw.display()))?;
-        if crate::sha256_hex(raw_source.as_bytes()) != self.raw_sha {
-            bail!(
-                "generated string recovery input hash mismatch for {}",
-                self.raw.display()
-            );
-        }
-        let string_budget = AnalysisOperation::StaticStringRecovery
-            .under(self.budget, self.raw.display().to_string());
-        match recover_static_strings(
-            &raw_source,
-            self.raw_rel,
-            SourceMode::Auto,
-            8,
-            &string_budget,
-        ) {
-            Ok(string_outcome) => {
-                crate::report_file::write_text(&self.paths.string_tmp, &string_outcome.source)?;
-                write_json(&self.paths.string_report, &string_outcome.report)?;
-                let output_sha = crate::sha256_hex(string_outcome.source.as_bytes());
-                let string_ok = string_outcome
-                    .report
-                    .get("safe_static_only")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                    && string_outcome
-                        .report
-                        .get("input_sha256")
-                        .and_then(Value::as_str)
-                        == Some(self.raw_sha.as_str())
-                    && string_outcome
-                        .report
-                        .get("output_sha256")
-                        .and_then(Value::as_str)
-                        == Some(output_sha.as_str());
-                if !string_ok {
-                    bail!(
-                        "generated string-recovery provenance/hash validation failed for {}",
-                        self.raw.display()
-                    );
-                }
-                let string_changed = string_outcome
-                    .report
-                    .get("changed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+        let input = RecoveryInput {
+            path: self.raw,
+            label: self.raw_rel,
+            sha256: &self.raw_sha,
+            mode: SourceMode::Auto,
+        };
+        match recover_strings(&input, self.budget)? {
+            RecoveryAttempt::Recovered(outcome) => {
+                crate::report_file::write_text(&self.paths.string_tmp, &outcome.source)?;
+                write_json(&self.paths.string_report, &outcome.report)?;
                 self.row["string_recovery"] = json!({
                     "exit": 0,
-                    "changed": string_changed,
-                    "replacements": value_usize(&string_outcome.report, "replacements"),
-                    "output_sha256": output_sha,
+                    "changed": outcome.changed,
+                    "replacements": outcome.replacements,
+                    "output_sha256": outcome.output_sha256,
                 });
                 Ok(StringSelection {
                     input_path: self.paths.string_tmp.clone(),
-                    changed: string_changed,
+                    sha256: outcome.output_sha256,
+                    changed: outcome.changed,
                 })
             }
-            Err(error) => {
-                let error = recoverable_unit_error(anyhow::Error::new(error))?;
+            RecoveryAttempt::Rejected(error) => {
                 self.row["string_recovery_report"] = Value::Null;
-                self.row["string_recovery"] = json!({
-                    "exit": 1,
-                    "changed": false,
-                    "error": error.to_string(),
-                });
+                self.row["string_recovery"] = json!({"exit":1,"changed":false,"error":error});
                 Ok(StringSelection {
                     input_path: self.raw.to_path_buf(),
+                    sha256: self.raw_sha.clone(),
                     changed: false,
                 })
             }
@@ -312,37 +266,14 @@ impl<'a> GeneratedRecovery<'a> {
     }
 
     fn recover_analysis(&mut self, strings: &StringSelection) -> Result<AnalysisSelection> {
-        let selected = &strings.input_path;
-        let selected_source = fs::read_to_string(selected)
-            .with_context(|| format!("reading {}", selected.display()))?;
-        let selected_sha = sha256_path(selected)?;
-        let deob_budget =
-            AnalysisOperation::SafeDeobfuscation.under(self.budget, selected.display().to_string());
-        let deob = deobfuscate_source(
-            &selected_source,
-            self.raw_rel,
-            SourceMode::Auto,
-            16,
-            false,
-            &deob_budget,
-        );
-        match deob {
-            Ok(outcome) => {
-                let output_sha = crate::sha256_hex(outcome.source.as_bytes());
-                if outcome.report.input_sha256 != selected_sha
-                    || outcome.report.output_sha256 != output_sha
-                    || !outcome.report.guarantees.safe_static_only
-                    || !outcome
-                        .report
-                        .guarantees
-                        .runtime_semantics_preserved_by_design
-                    || outcome.report.guarantees.presentation_formatted
-                {
-                    bail!(
-                        "safe deobfuscation provenance invariant failed for {}",
-                        selected.display()
-                    );
-                }
+        let input = RecoveryInput {
+            path: &strings.input_path,
+            label: self.raw_rel,
+            sha256: &strings.sha256,
+            mode: SourceMode::Auto,
+        };
+        match recover_analysis(&input, 16, self.budget)? {
+            RecoveryAttempt::Recovered(outcome) => {
                 crate::report_file::write_text(&self.paths.safe_dest, &outcome.source)?;
                 write_json(&self.paths.deob_report, &outcome.report)?;
                 self.row["deobfuscation"] = json!({
@@ -350,18 +281,16 @@ impl<'a> GeneratedRecovery<'a> {
                     "changed": outcome.report.changed,
                     "iterations": outcome.report.iterations,
                     "transforms": outcome.report.transforms,
-                    "output_sha256": output_sha,
+                    "output_sha256": outcome.report.output_sha256,
                 });
                 Ok(AnalysisSelection {
                     relative_path: self.paths.safe_rel.clone(),
                     stage: AnalysisStage::SafeDeobfuscation,
                 })
             }
-            Err(error) => {
-                let error = recoverable_unit_error(error)?;
+            RecoveryAttempt::Rejected(error) => {
                 self.row["deobfuscation_report"] = Value::Null;
-                self.row["deobfuscation"] =
-                    json!({"exit": 1, "changed": false, "error": error.to_string()});
+                self.row["deobfuscation"] = json!({"exit": 1, "changed": false, "error": error});
                 if strings.changed {
                     link_or_copy(&self.paths.string_tmp, &self.paths.safe_dest)?;
                     Ok(AnalysisSelection {
@@ -549,7 +478,7 @@ fn load_scan_queue(project: &Path, limit: usize) -> Result<ScanQueue> {
         .flatten()
         .filter_map(|unit| {
             let raw = value_string(unit, "raw_path")?;
-            if value_usize(unit, "exit") != 0
+            if usize_field_or_zero(unit, "exit") != 0
                 || unit.get("output_path").and_then(Value::as_str).is_none()
             {
                 return None;
@@ -689,11 +618,11 @@ fn classify_vm_signal(row: &mut Value) {
         "byte_transducers",
     ]
     .iter()
-    .any(|field| value_usize(row, field) > 0);
-    let large_handler_table_candidate =
-        !confirmed_vm_signal && value_usize(row, "largest_looped_dynamic_handler_table") >= 32;
+    .any(|field| usize_field_or_zero(row, field) > 0);
+    let large_handler_table_candidate = !confirmed_vm_signal
+        && usize_field_or_zero(row, "largest_looped_dynamic_handler_table") >= 32;
     let vm_signal = confirmed_vm_signal
-        || value_usize(row, "weak_direct_switch_maps") > 0
+        || usize_field_or_zero(row, "weak_direct_switch_maps") > 0
         || large_handler_table_candidate;
     row["confirmed_vm_signal"] = confirmed_vm_signal.into();
     row["large_handler_table_candidate"] = large_handler_table_candidate.into();
@@ -808,7 +737,7 @@ impl ProjectScanner<'_> {
         unit: &Value,
         report: &ScanReport,
     ) -> Result<Vec<Value>> {
-        let parent_depth = value_usize(unit, "generated_depth");
+        let parent_depth = usize_field_or_zero(unit, "generated_depth");
         let mut embedded_units = Vec::<Value>::new();
         for (offset, node) in report.embedded.iter().enumerate() {
             let ordinal = offset + 1;
@@ -886,10 +815,10 @@ impl ProjectScanner<'_> {
         report_path: &Path,
         row: &mut Value,
     ) -> Result<()> {
-        if value_usize(row, "confirmed_direct_switch_maps") > 0 {
+        if usize_field_or_zero(row, "confirmed_direct_switch_maps") > 0 {
             self.write_ir(scan_id, source, report_path, row, IrKind::Switch)?;
         }
-        if value_usize(row, "table_vms") > 0 {
+        if usize_field_or_zero(row, "table_vms") > 0 {
             self.write_ir(scan_id, source, report_path, row, IrKind::Table)?;
         }
         Ok(())
@@ -1023,10 +952,10 @@ impl ProjectScanner<'_> {
         let failures = rows
             .iter()
             .filter(|row| {
-                value_usize(row, "scanner_exit") != 0
+                usize_field_or_zero(row, "scanner_exit") != 0
                     || row.get("error").is_some()
-                    || value_usize(row, "switch_ir_exit") != 0
-                    || value_usize(row, "table_ir_exit") != 0
+                    || usize_field_or_zero(row, "switch_ir_exit") != 0
+                    || usize_field_or_zero(row, "table_ir_exit") != 0
             })
             .count();
         Ok(ProjectScanSummary {

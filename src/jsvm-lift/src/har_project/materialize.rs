@@ -7,6 +7,7 @@ use super::resource::{
     decode_body, format_json_if_possible, output_path_for, refine_resource_kind, resource_kind,
 };
 use super::{HarProjectOptions, HarProjectSummary};
+use crate::http_semantics::response_body_expected;
 use crate::{
     archive_storage::ResourceStore,
     browser_decode::decode_html,
@@ -229,13 +230,6 @@ impl EntryMaterializer<'_, '_> {
         }
         Ok(())
     }
-}
-
-fn response_body_expected(method: &str, status: i64) -> bool {
-    if method.eq_ignore_ascii_case("HEAD") {
-        return false;
-    }
-    !((100..200).contains(&status) || (300..400).contains(&status) || matches!(status, 204 | 205))
 }
 
 const fn response_body_complete(body_expected: bool, network_failed: bool) -> bool {

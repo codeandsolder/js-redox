@@ -4,7 +4,7 @@ use crate::{
     bytecode::{PushBuilderCandidate, WidthHint},
 };
 use oxc_ast::ast::Expression;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -42,7 +42,7 @@ pub struct IndexedAccess {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DecoderCandidate {
     pub function_id: String,
     pub object: String,

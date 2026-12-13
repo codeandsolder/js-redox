@@ -1,8 +1,7 @@
 //! Proven registry-accessor call results flowing into local indirect invocations.
 //! An accessor may project a lazy cell: its result is NOT necessarily a handler.
-use crate::cfg_order::{
-    cfg_has_write_free_path, prove_event_before_barriers, prove_event_completion_before_event,
-};
+use crate::ast_utils::enclosing_function_node;
+use crate::cfg_order::CfgOrder;
 use crate::forwarding_semantics::{ProvenLazyRegistryReadCall, ProvenRegistryReadCall};
 use crate::registry_identity::ProvenOriginRegistryReadCall;
 use oxc_ast::{
@@ -174,23 +173,6 @@ struct Source {
     context: NodeId,
     target: Option<Span>,
 }
-fn reference_symbol(
-    s: &Semantic<'_>,
-    id: &oxc_ast::ast::IdentifierReference<'_>,
-) -> Option<SymbolId> {
-    s.scoping()
-        .get_reference(id.reference_id.get()?)
-        .symbol_id()
-}
-fn owner(s: &Semantic<'_>, id: NodeId) -> Option<NodeId> {
-    s.nodes().ancestors_enumerated(id).find_map(|(id, n)| {
-        matches!(
-            n.kind(),
-            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
-        )
-        .then_some(id)
-    })
-}
 fn source_call(e: &Expression<'_>, sites: &HashSet<(u32, u32)>) -> Option<Span> {
     match e {
         Expression::ParenthesizedExpression(p) => source_call(&p.expression, sites),
@@ -204,7 +186,7 @@ fn source_call(e: &Expression<'_>, sites: &HashSet<(u32, u32)>) -> Option<Span> 
 /// Ask Oxc for the declaration node instead of approximating scope ownership
 /// with a file-global set of declared symbols.
 fn locally_owned_symbol(s: &Semantic<'_>, symbol: SymbolId, context: NodeId) -> bool {
-    owner(s, s.scoping().symbol_declaration(symbol)) == Some(context)
+    enclosing_function_node(s.nodes(), s.scoping().symbol_declaration(symbol)) == Some(context)
 }
 fn has_dynamic_scope(
     s: &Semantic<'_>,
@@ -271,7 +253,7 @@ fn eligible_write_barriers(
         if !r.is_write() {
             continue;
         }
-        if owner(s, r.node_id()) != Some(d.context) {
+        if enclosing_function_node(s.nodes(), r.node_id()) != Some(d.context) {
             // Captured writes are unsafe. Captured reads alone are fine.
             return Ok(None);
         }
@@ -284,12 +266,23 @@ fn eligible_write_barriers(
     Ok(Some(writes))
 }
 
-fn is_definite(s: &Semantic<'_>, d: &Source, call: Span, writes: &[Span]) -> bool {
-    prove_event_completion_before_event(s, d.assignment, call)
-        && writes.iter().all(|&barrier| {
-            prove_event_completion_before_event(s, barrier, d.assignment)
-                || prove_event_before_barriers(s, call, &[barrier])
-        })
+fn is_definite(
+    order: &CfgOrder<'_, '_>,
+    d: &Source,
+    call: Span,
+    writes: &[Span],
+) -> Result<bool, BudgetExceeded> {
+    if !order.completion_before_event(d.assignment, call)? {
+        return Ok(false);
+    }
+    for &barrier in writes {
+        if !order.completion_before_event(barrier, d.assignment)?
+            && !order.event_before_barriers(call, &[barrier])?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// Non-definite edges are structural candidates, never confirmed dispatch.
 ///
@@ -313,7 +306,7 @@ pub fn analyze(
     let mut calls = Vec::new();
     for (id, n) in s.nodes().iter_enumerated() {
         budget.consume(1)?;
-        let Some(context) = owner(s, id) else {
+        let Some(context) = enclosing_function_node(s.nodes(), id) else {
             continue;
         };
         match n.kind() {
@@ -340,7 +333,7 @@ pub fn analyze(
                 let AssignmentTarget::AssignmentTargetIdentifier(b) = &a.left else {
                     continue;
                 };
-                let Some(symbol) = reference_symbol(s, b) else {
+                let Some(symbol) = crate::ast_utils::identifier_symbol(s.scoping(), b) else {
                     continue;
                 };
                 if let Some(accessor) = source_call(&a.right, &sites) {
@@ -357,13 +350,14 @@ pub fn analyze(
                 let Expression::Identifier(b) = &c.callee else {
                     continue;
                 };
-                if let Some(symbol) = reference_symbol(s, b) {
+                if let Some(symbol) = crate::ast_utils::identifier_symbol(s.scoping(), b) {
                     calls.push((symbol, b.name.to_string(), c.span, context));
                 }
             }
             _ => {}
         }
     }
+    let order = CfgOrder::new(s, budget);
     let mut edges = Vec::new();
     for (symbol, binding, call, context) in calls {
         for d in &defs {
@@ -374,8 +368,8 @@ pub fn analyze(
             let guards = eligible_write_barriers(s, d, budget)?;
             let (definite_accessor_result, cfg_write_free_path) = match guards {
                 Some(ref writes) => (
-                    is_definite(s, d, call, writes),
-                    cfg_has_write_free_path(s, d.assignment, call, writes, budget)?,
+                    is_definite(&order, d, call, writes)?,
+                    order.has_write_free_path(d.assignment, call, writes)?,
                 ),
                 None => (false, false),
             };

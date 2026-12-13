@@ -19,7 +19,7 @@ Provenance-preserving static recovery for hostile browser JavaScript and embedde
 
 ## Build
 
-The Rust side is one Cargo workspace with five crates: `jsvm-safe-core`, `jsvm-lift`, `knitsail-ast-site-probe`, `wasm-redox`, and `work-budget`. It uses a single root `Cargo.lock`, shared dependency-version pins, and `rust-version = "1.100"`. Whole-workspace correctness gates are therefore ordinary Cargo commands:
+The Rust side is one Cargo workspace with four crates: `jsvm-safe-core`, `jsvm-lift`, `wasm-redox`, and `work-budget`. It uses a single root `Cargo.lock`, shared dependency-version pins, and `rust-version = "1.100"`. Whole-workspace correctness gates are therefore ordinary Cargo commands:
 
 ```sh
 cargo fmt --all -- --check

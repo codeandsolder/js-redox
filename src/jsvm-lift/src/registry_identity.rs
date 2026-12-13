@@ -73,20 +73,6 @@ impl From<&ProvenOriginRegistryHandlerInstall> for ProvenOriginRegistryValueInst
     }
 }
 
-fn unique_argument_containing(
-    argument_spans: &[(u32, u32)],
-    start: u32,
-    end: u32,
-) -> Option<usize> {
-    let mut matches = argument_spans
-        .iter()
-        .enumerate()
-        .filter(|(_, (arg_start, arg_end))| *arg_start <= start && end <= *arg_end)
-        .map(|(index, _)| index);
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
-}
-
 fn joined_origin_and_key(
     flow: &ProvenOriginFlow,
     call_start: u32,
@@ -106,11 +92,11 @@ fn joined_origin_and_key(
     }
 
     let receiver_index =
-        unique_argument_containing(&call.argument_spans, receiver_start, receiver_end)?;
+        call.argument_containing(oxc_span::Span::new(receiver_start, receiver_end))?;
     if !call.callee.parameter_indices.contains(&receiver_index) {
         return None;
     }
-    let key_index = unique_argument_containing(&call.argument_spans, key_start, key_end)?;
+    let key_index = call.argument_containing(oxc_span::Span::new(key_start, key_end))?;
     let exact_key = call
         .exact_integer_arguments
         .get(key_index)

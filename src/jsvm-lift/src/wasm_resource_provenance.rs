@@ -61,11 +61,7 @@ fn is_wasm_response(url: Option<&Value>, mime_type: Option<&Value>) -> bool {
 }
 
 fn response_body_expected(method: Option<&Value>, status: Option<&Value>) -> bool {
-    if stringish(method).eq_ignore_ascii_case("HEAD") {
-        return false;
-    }
-    let status = status_code(status);
-    !((100..200).contains(&status) || (300..400).contains(&status) || matches!(status, 204 | 205))
+    crate::http_semantics::response_body_expected(&stringish(method), status_code(status))
 }
 
 fn resource_body_expected(resource: &Map<String, Value>) -> bool {

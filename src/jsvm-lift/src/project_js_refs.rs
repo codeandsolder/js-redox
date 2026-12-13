@@ -4,12 +4,12 @@ use crate::{
     analysis_artifacts::{IMPORT_MAPS, JS_REFERENCES, SOURCE_INDEX, load_artifact, write_artifact},
     analysis_budget::{AnalysisBudgets, AnalysisOperation, recoverable_unit_error},
     capture_project::{CaptureManifest, load_manifest},
-    content_dedup::{default_jobs, sha256_path},
+    content_dedup::{ContentInventory, analyze_groups, default_jobs, sha256_path},
     import_map::{ImportMap, join_url, merge_import_map, parse_import_map},
     js_refs::extract_js_references,
 };
 use anyhow::{Context, Result};
-use rayon::{ThreadPoolBuilder, prelude::*};
+use rayon::ThreadPoolBuilder;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::{
@@ -262,20 +262,11 @@ fn extract_group(
     })
 }
 
-struct ContentGroup {
-    first: usize,
-    size: usize,
-}
-
-struct ReferenceInputs {
-    units: Vec<JsUnit>,
-    groups: BTreeMap<String, ContentGroup>,
-}
+type ReferenceInputs = ContentInventory<String, JsUnit>;
 
 impl ReferenceInputs {
     fn collect(project: &Path, source_index: &Value) -> Result<Self> {
-        let mut javascript_units = Vec::<JsUnit>::new();
-        let mut groups = BTreeMap::<String, ContentGroup>::new();
+        let mut inputs = Self::new();
         for unit in source_index
             .get("units")
             .and_then(Value::as_array)
@@ -289,24 +280,17 @@ impl ReferenceInputs {
             };
             let source = project.join(source_path);
             let digest = sha256_path(&source)?;
-            let index = javascript_units.len();
-            javascript_units.push(JsUnit {
-                unit: unit.clone(),
-                source,
-                source_path: source_path.to_owned(),
-                digest: digest.clone(),
-            });
-            let group = groups.entry(digest).or_insert(ContentGroup {
-                first: index,
-                size: 0,
-            });
-            group.size += 1;
+            inputs.push(
+                digest.clone(),
+                JsUnit {
+                    unit: unit.clone(),
+                    source,
+                    source_path: source_path.to_owned(),
+                    digest,
+                },
+            );
         }
-
-        Ok(Self {
-            units: javascript_units,
-            groups,
-        })
+        Ok(inputs)
     }
 
     fn extract(
@@ -318,18 +302,9 @@ impl ReferenceInputs {
             .num_threads(jobs)
             .build()
             .context("building JS-reference thread pool")?;
-        let group_refs = self.groups.iter().collect::<Vec<_>>();
-        let extracted = pool.install(|| {
-            group_refs
-                .par_iter()
-                .map(|(digest, group)| {
-                    let canonical = &self.units[group.first];
-                    extract_group(canonical, group.size, stage_budget)
-                        .map(|result| ((*digest).clone(), result))
-                })
-                .collect::<Vec<_>>()
-        });
-        let results = extracted.into_iter().collect::<Result<BTreeMap<_, _>>>()?;
+        let results = analyze_groups(&pool, &self.groups, |_, group| {
+            extract_group(&self.units[group.representative], group.count, stage_budget)
+        })?;
         stage_budget.checkpoint()?;
         Ok(results)
     }

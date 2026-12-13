@@ -313,6 +313,20 @@ impl BindingFacts {
         }
     }
 
+    /// Resolve a bare or parenthesized identifier using this snapshot's
+    /// dynamic-with and sloppy-eval scope evidence.
+    #[must_use = "Use the symbol only when its identity is resolved"]
+    pub fn resolved_expression_symbol(
+        &self,
+        scoping: &Scoping,
+        expression: &Expression<'_>,
+    ) -> Option<SymbolId> {
+        self.resolved_symbol(
+            scoping,
+            crate::ast_utils::parenthesized_reference_id(expression)?,
+        )
+    }
+
     #[must_use = "Only a true result proves that this reference is global"]
     pub fn proves_global_reference(&self, scoping: &Scoping, reference_id: ReferenceId) -> bool {
         self.resolve_reference(scoping, reference_id) == ReferenceIdentity::Global
@@ -1537,7 +1551,7 @@ mod tests {
             ),
         ] {
             let allocator = Allocator::default();
-            let program = crate::parse_as(&allocator, source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let semantic = SemanticBuilder::new()
                 .with_check_syntax_error(true)
@@ -1622,7 +1636,7 @@ mod tests {
             ),
         ] {
             let allocator = Allocator::default();
-            let program = crate::parse_as(&allocator, source, mode)
+            let program = crate::parse_program_strict(&allocator, source, mode)
                 .unwrap_or_else(|| unreachable!("{source}"));
             let semantic = SemanticBuilder::new()
                 .with_check_syntax_error(true)
@@ -1677,7 +1691,7 @@ mod tests {
             function dynamic(scope) { with(scope) { missing; outer; } }
         "#;
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("valid proof fixture"));
         let semantic = SemanticBuilder::new()
             .with_check_syntax_error(true)
@@ -1741,7 +1755,7 @@ mod tests {
             ("const x=1,y=2;export {};", false),
         ] {
             let allocator = Allocator::default();
-            let program = crate::parse_as(&allocator, source, SourceType::mjs())
+            let program = crate::parse_program_strict(&allocator, source, SourceType::mjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let semantic = SemanticBuilder::new()
                 .with_check_syntax_error(true)
@@ -1776,7 +1790,7 @@ mod tests {
             ("let x=1;const f=function x(a=eval('x=2')){};", false, true),
         ] {
             let allocator = Allocator::default();
-            let program = crate::parse_as(&allocator, source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let semantic = SemanticBuilder::new()
                 .with_check_syntax_error(true)

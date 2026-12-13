@@ -1,4 +1,4 @@
-use super::{symbol_of, unparenthesized};
+use super::parenthesized_expression_symbol;
 use crate::global_builtin::GlobalAliases;
 use crate::{
     global_builtin::namespace_member_name, sha256_hex,
@@ -379,15 +379,16 @@ struct Evaluator<'c, 'h, 'v, 'g> {
 
 impl Evaluator<'_, '_, '_, '_> {
     fn expression(&self, expression: &Expression<'_>) -> Option<StaticWasmValue> {
-        let expression = unparenthesized(expression);
+        let expression = expression.without_parentheses();
         match expression {
             Expression::StringLiteral(literal) => base64_module_value(literal.value.as_str()?),
             Expression::Identifier(_) => self
                 .values
-                .get(&symbol_of(self.scoping, expression)?)
+                .get(&parenthesized_expression_symbol(self.scoping, expression)?)
                 .cloned(),
             Expression::ComputedMemberExpression(member) if !member.optional => {
-                let Expression::NumericLiteral(index) = unparenthesized(&member.expression) else {
+                let Expression::NumericLiteral(index) = member.expression.without_parentheses()
+                else {
                     return None;
                 };
                 if index.value != 0.0 {
@@ -401,7 +402,7 @@ impl Evaluator<'_, '_, '_, '_> {
             Expression::CallExpression(call)
                 if !call.optional && !call.arguments.iter().any(Argument::is_spread) =>
             {
-                let Expression::Identifier(callee) = unparenthesized(&call.callee) else {
+                let Expression::Identifier(callee) = call.callee.without_parentheses() else {
                     return None;
                 };
                 let reference = callee.reference_id.get()?;
@@ -626,7 +627,7 @@ impl SiteCollector<'_, '_, '_, '_, '_> {
         if let Some(value) = self.evaluator.expression(expression) {
             return Some(value);
         }
-        let symbol = symbol_of(self.evaluator.scoping, expression)?;
+        let symbol = parenthesized_expression_symbol(self.evaluator.scoping, expression)?;
         let mut proven = None;
         for write in self.ordered_writes.get(&symbol)? {
             if write.start >= site_start {

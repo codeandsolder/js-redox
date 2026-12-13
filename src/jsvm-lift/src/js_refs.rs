@@ -1,4 +1,5 @@
 use anyhow::Result;
+use jsvm_safe_core::ast_utils::clipped_source_text;
 use jsvm_safe_core::string_literal_value;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -77,15 +78,6 @@ impl Collector<'_> {
         }
     }
 
-    fn source_fragment(&self, span: oxc_span::Span) -> &str {
-        let (Ok(start), Ok(end)) = (usize::try_from(span.start), usize::try_from(span.end)) else {
-            return "";
-        };
-        self.source
-            .get(start..end.min(self.source.len()))
-            .unwrap_or_default()
-    }
-
     fn worker_url_from_arg(arg: &Argument<'_>) -> Option<String> {
         match arg {
             Argument::StringLiteral(value) => string_literal_value(value),
@@ -134,7 +126,7 @@ impl<'a> Visit<'a> for Collector<'_> {
             self.push("import_dynamic", specifier, it.span.start, it.span.end);
         } else if let Ok(Some(glob)) = dynamic_import_to_glob(&it.source) {
             self.push_glob(
-                self.source_fragment(it.source.span()).to_string(),
+                clipped_source_text(self.source, it.source.span()).to_string(),
                 glob,
                 it.span.start,
                 it.span.end,
@@ -160,7 +152,7 @@ impl<'a> Visit<'a> for Collector<'_> {
             );
         }
 
-        let callee = self.source_fragment(it.callee.span());
+        let callee = clipped_source_text(self.source, it.callee.span());
         if (callee == "navigator.serviceWorker.register"
             || callee.ends_with(".serviceWorker.register"))
             && let Some(specifier) = it.arguments.first().and_then(Self::literal_arg)
@@ -192,10 +184,9 @@ impl<'a> Visit<'a> for Collector<'_> {
                     );
                 }
             } else if name == "URL" {
-                let import_meta_base = it
-                    .arguments
-                    .get(1)
-                    .is_some_and(|arg| self.source_fragment(arg.span()) == "import.meta.url");
+                let import_meta_base = it.arguments.get(1).is_some_and(|arg| {
+                    clipped_source_text(self.source, arg.span()) == "import.meta.url"
+                });
                 if import_meta_base
                     && let Some(specifier) = it.arguments.first().and_then(Self::literal_arg)
                 {

@@ -12,6 +12,7 @@ mod input;
 mod lookup;
 mod schedule;
 mod source_origin;
+use crate::ast_utils::parenthesized_expression_symbol;
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
 pub use input::InputEvidence;
 use input::InputLoop;
@@ -115,17 +116,6 @@ impl RecognitionBudget {
 
 type Tables = HashMap<SymbolId, Vec<Value>>;
 
-fn lexical_symbol(expression: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
-    let Expression::Identifier(identifier) = expression.without_parentheses() else {
-        return None;
-    };
-    // This is a lexical candidate, not an assertion that a dynamic with
-    // environment cannot intercept the reference at runtime.
-    scoping
-        .get_reference(identifier.reference_id.get()?)
-        .symbol_id()
-}
-
 fn literal_number(value: &Value) -> Option<i64> {
     let Value::Number(number) = value else {
         return None;
@@ -203,7 +193,7 @@ impl<'s> Constants<'s> {
             if member.optional {
                 return None;
             }
-            let table = lexical_symbol(&member.object, self.scoping)?;
+            let table = parenthesized_expression_symbol(self.scoping, &member.object)?;
             let index =
                 usize::try_from(canonical_array_index(&self.value(&member.expression)?)?).ok()?;
             self.tables.get(&table)?.get(index).cloned()
@@ -211,13 +201,13 @@ impl<'s> Constants<'s> {
     }
 
     fn affine(&self, expression: &Expression<'_>) -> Option<(SymbolId, i64)> {
-        if let Some(state) = lexical_symbol(expression, self.scoping) {
+        if let Some(state) = parenthesized_expression_symbol(self.scoping, expression) {
             return Some((state, 0));
         }
         let Expression::BinaryExpression(binary) = expression.without_parentheses() else {
             return None;
         };
-        let state = lexical_symbol(&binary.left, self.scoping)?;
+        let state = parenthesized_expression_symbol(self.scoping, &binary.left)?;
         let offset = literal_number(&self.value(&binary.right)?)?;
         match binary.operator.as_str() {
             "+" => Some((state, offset)),
@@ -247,7 +237,7 @@ impl<'s> Constants<'s> {
         member: &ComputedMemberExpression<'_>,
         accepts: impl Fn(&Value) -> bool,
     ) -> bool {
-        let Some(table) = lexical_symbol(&member.object, self.scoping) else {
+        let Some(table) = parenthesized_expression_symbol(self.scoping, &member.object) else {
             return false;
         };
         let Some((state, offset)) = self.affine(&member.expression) else {
@@ -322,7 +312,7 @@ impl<'s> Constants<'s> {
         if member.optional {
             return None;
         }
-        let table = lexical_symbol(&member.object, self.scoping)?;
+        let table = parenthesized_expression_symbol(self.scoping, &member.object)?;
         if !self.tables.contains_key(&table) {
             return None;
         }

@@ -4,15 +4,8 @@
 use crate::numeric::exact_i64;
 use oxc_ast::ast::Expression;
 
-pub fn unparen<'e, 'a>(mut expr: &'e Expression<'a>) -> &'e Expression<'a> {
-    while let Expression::ParenthesizedExpression(parenthesized) = expr {
-        expr = &parenthesized.expression;
-    }
-    expr
-}
-
 pub fn integer_literal(expr: &Expression<'_>) -> Option<i64> {
-    match unparen(expr) {
+    match expr.without_parentheses() {
         Expression::NumericLiteral(number) => exact_i64(number.value),
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "-" => {
             integer_literal(&unary.argument)?.checked_neg()

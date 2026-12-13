@@ -1,8 +1,8 @@
 use super::import_object::WasmInstantiationSite;
 use super::{
     exact_zero, expression_is_symbol, expression_property_name, global_constructor,
-    parameter_symbols, static_member_of_symbol, symbol_binding_is_stable, symbol_of,
-    unparenthesized,
+    parenthesized_expression_symbol, positional_parameter_symbols, static_member_of_symbol,
+    symbol_has_no_reference_writes,
 };
 use crate::global_builtin::GlobalAliases;
 use crate::numeric::exact_u64;
@@ -85,10 +85,10 @@ fn stable_parameters(function: &Function<'_>, scoping: &Scoping) -> Option<Vec<S
     if function.r#async || function.generator {
         return None;
     }
-    let params = parameter_symbols(function)?;
+    let params = positional_parameter_symbols(function)?;
     params
         .iter()
-        .all(|symbol| symbol_binding_is_stable(scoping, *symbol))
+        .all(|symbol| symbol_has_no_reference_writes(scoping, *symbol))
         .then_some(params)
 }
 
@@ -140,7 +140,7 @@ fn uint32_array_constructor(
         return None;
     };
     let Expression::NewExpression(new_expression) =
-        unparenthesized(single_return_expression(function)?)
+        Expression::without_parentheses(single_return_expression(function)?)
     else {
         return None;
     };
@@ -200,7 +200,7 @@ fn u32_coerced_symbol(scoping: &Scoping, argument: &Argument<'_>, symbol: Symbol
     let Some(expression) = argument.as_expression() else {
         return false;
     };
-    let Expression::BinaryExpression(binary) = unparenthesized(expression) else {
+    let Expression::BinaryExpression(binary) = expression.without_parentheses() else {
         return false;
     };
     binary.operator.as_str() == ">>>"
@@ -216,7 +216,8 @@ fn typed_array_set(
     let [receiver, source, offset] = params.as_slice() else {
         return None;
     };
-    let Expression::CallExpression(call) = unparenthesized(single_expression(function)?) else {
+    let Expression::CallExpression(call) = single_expression(function)?.without_parentheses()
+    else {
         return None;
     };
     if call.optional || call.arguments.len() != 2 || call.arguments.iter().any(Argument::is_spread)
@@ -226,7 +227,7 @@ fn typed_array_set(
     if expression_property_name(&call.callee) != Some("set") {
         return None;
     }
-    let call_receiver = match unparenthesized(&call.callee) {
+    let call_receiver = match call.callee.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => &member.object,
         Expression::ComputedMemberExpression(member) if !member.optional => &member.object,
         _ => return None,
@@ -251,12 +252,13 @@ fn typed_array_set(
 fn static_member_parts<'a>(
     expression: &'a Expression<'a>,
 ) -> Option<(&'a Expression<'a>, &'a str)> {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::StaticMemberExpression(member) if !member.optional => {
             Some((&member.object, member.property.name.as_str()))
         }
         Expression::ComputedMemberExpression(member) if !member.optional => {
-            let Expression::StringLiteral(property) = unparenthesized(&member.expression) else {
+            let Expression::StringLiteral(property) = member.expression.without_parentheses()
+            else {
                 return None;
             };
             Some((&member.object, property.value.as_str()?))
@@ -294,7 +296,7 @@ pub(super) fn proof_primitive_expression(
     global_aliases: &GlobalAliases,
     primitive_locals: &HashSet<SymbolId>,
 ) -> bool {
-    match unparenthesized(expression) {
+    match expression.without_parentheses() {
         Expression::BooleanLiteral(_)
         | Expression::NullLiteral(_)
         | Expression::NumericLiteral(_)
@@ -342,7 +344,7 @@ fn table_initializer_receiver_call<'a>(
     method: &str,
     argument_count: usize,
 ) -> Option<&'a CallExpression<'a>> {
-    let Expression::CallExpression(call) = unparenthesized(expression) else {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
         return None;
     };
     if call.optional
@@ -352,7 +354,8 @@ fn table_initializer_receiver_call<'a>(
         return None;
     }
     let (object, property) = static_member_parts(&call.callee)?;
-    (property == method && symbol_of(scoping, object) == Some(receiver)).then_some(call)
+    (property == method && parenthesized_expression_symbol(scoping, object) == Some(receiver))
+        .then_some(call)
 }
 
 struct TableInitializerVerifier<'c, 'g, 'l> {
@@ -399,7 +402,7 @@ impl TableInitializerVerifier<'_, '_, '_> {
                 return false;
             };
             if property != "__wbindgen_export_0"
-                || symbol_of(self.scoping, object) != Some(self.exports)
+                || parenthesized_expression_symbol(self.scoping, object) != Some(self.exports)
             {
                 return false;
             }
@@ -428,7 +431,7 @@ impl TableInitializerVerifier<'_, '_, '_> {
             ) {
                 return false;
             }
-            let Expression::NumericLiteral(delta) = unparenthesized(argument) else {
+            let Expression::NumericLiteral(delta) = argument.without_parentheses() else {
                 return false;
             };
             let Some(delta) = exact_u64(delta.value).and_then(|value| u32::try_from(value).ok())
@@ -483,7 +486,7 @@ impl TableInitializerVerifier<'_, '_, '_> {
                 true
             }
             Statement::ExpressionStatement(statement) => {
-                let expression = unparenthesized(&statement.expression);
+                let expression = statement.expression.without_parentheses();
                 if let Expression::AssignmentExpression(assignment) = expression {
                     self.verify_assignment(assignment)
                 } else if let Some(call) = table_initializer_receiver_call(
@@ -544,7 +547,7 @@ impl<'a> Visit<'a> for TableExportBindingCollector<'_, '_> {
                 left.reference_id
                     .get()
                     .and_then(|id| self.scoping.get_reference(id).symbol_id()),
-                symbol_of(self.scoping, object),
+                parenthesized_expression_symbol(self.scoping, object),
             )
             && self.locals.contains(&receiver)
         {

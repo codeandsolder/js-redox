@@ -84,17 +84,6 @@ fn pending_guard(
     })
 }
 
-fn last_expression<'a, 's>(mut expression: &'s Expression<'a>) -> Option<&'s Expression<'a>> {
-    loop {
-        expression = expression.without_parentheses();
-        if let Expression::SequenceExpression(sequence) = expression {
-            expression = sequence.expressions.last()?;
-        } else {
-            return Some(expression);
-        }
-    }
-}
-
 fn returns_output(
     constants: &mut Constants<'_>,
     states: &HashMap<StateRole, ResolvedPlace>,
@@ -103,7 +92,7 @@ fn returns_output(
 ) -> Option<()> {
     let argument = statement.argument.as_ref()?;
     let expression = if conditional {
-        last_expression(argument)?
+        crate::ast_utils::last_sequence_expression(argument)
     } else {
         argument.without_parentheses()
     };

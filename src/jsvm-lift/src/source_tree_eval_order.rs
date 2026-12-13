@@ -15,7 +15,6 @@ use std::fmt::Write as _;
 use crate::{
     report_markdown::literal_text,
     source_text::{SourceLineIndex, collapsed_whitespace},
-    source_tree_navigation::long_assignment_roots,
 };
 
 struct Phase {
@@ -1330,8 +1329,8 @@ pub fn ordered_assignment_phases(
     source: &str,
     program: &Program<'_>,
     lines: &SourceLineIndex,
+    roots: BTreeSet<(u32, u32)>,
 ) -> Option<String> {
-    let roots = long_assignment_roots(source, program);
     if roots.is_empty() {
         return None;
     }
@@ -1424,8 +1423,13 @@ mod tests {
         let arena = Allocator::default();
         let parsed = parse_program(&arena, source, SourceType::unambiguous());
         assert!(parsed.is_clean(), "{source}");
-        let result =
-            ordered_assignment_phases(source, &parsed.program, &SourceLineIndex::new(source));
+        let result = ordered_assignment_phases(
+            source,
+            &parsed.program,
+            &SourceLineIndex::new(source),
+            crate::source_tree_navigation::AssignmentTree::collect(source, &parsed.program)
+                .long_root_spans(),
+        );
         assert!(result.is_some(), "{source}");
         result.unwrap_or_default()
     }

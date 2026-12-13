@@ -3,10 +3,10 @@ use crate::numeric::exact_u64;
 use crate::source_text::preview;
 use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement, CallExpression, Expression};
 use oxc_span::GetSpan;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WidthHint {
     pub width: usize,
     pub opcode_unique: usize,
@@ -27,13 +27,13 @@ pub struct ArrayCandidate {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BuilderUnknown {
     pub index: usize,
     pub preview: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PushBuilderCandidate {
     pub start: u32,
     pub end: u32,

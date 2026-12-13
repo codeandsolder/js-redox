@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use jsvm_lift::{
+    cfg_order::CfgOrder,
     forwarding_semantics::structurally_proven_lazy_registry_read_calls,
     function_surface::{FunctionSourceSurface, analyze_function_source_surfaces},
     lazy_cell::{
@@ -126,6 +127,7 @@ fn collect_captures(
     let mut with_registry = Vec::new();
     let mut with_update = Vec::new();
     let mut exact = Vec::new();
+    let order = CfgOrder::new(semantic, budget);
     let mut captured_handlers = Vec::new();
     for call in &flow.direct_calls {
         budget.consume(1)?;
@@ -161,8 +163,8 @@ fn collect_captures(
                 }) {
                     budget.consume(1)?;
                     if let Some(proven) = proven_slow_lazy_cell_captured_handler_install(
-                        source, program, semantic, &item, install,
-                    ) {
+                        source, program, &order, &item, install,
+                    )? {
                         captured_handlers.push(HandlerCapture {
                             exact_key: proven.install.exact_key,
                             factory_call: [factory.call.call_start, factory.call.call_end],

@@ -1,5 +1,5 @@
 use super::{
-    ir::{i32_const, operator_family},
+    ir::{entry_parameter_index, i32_const, operator_family, table_get_slot},
     value_flow::{incoming_block_param_values, unique_transparent_origin},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,35 +122,7 @@ fn call_label<'a>(
 }
 
 fn is_entry_parameter(body: &FunctionBody, value: Value) -> bool {
-    matches!(
-        body.values[body.resolve_alias(value)],
-        ValueDef::BlockParam(block, index, _)
-            if block == body.entry
-                && usize::try_from(index).is_ok_and(|index| index < body.n_params)
-    )
-}
-
-fn entry_parameter_index(body: &FunctionBody, value: Value) -> Option<usize> {
-    match body.values[body.resolve_alias(value)] {
-        ValueDef::BlockParam(block, index, _)
-            if block == body.entry
-                && usize::try_from(index).is_ok_and(|index| index < body.n_params) =>
-        {
-            usize::try_from(index).ok()
-        }
-        _ => None,
-    }
-}
-
-fn table_get_slot(body: &FunctionBody, value: Value) -> Option<Value> {
-    let value = body.resolve_alias(value);
-    let ValueDef::Operator(Operator::TableGet { .. }, args, _) = &body.values[value] else {
-        return None;
-    };
-    let [slot] = &body.arg_pool[*args] else {
-        return None;
-    };
-    Some(*slot)
+    entry_parameter_index(body, value).is_some()
 }
 
 fn is_table_get_of_entry_parameter(body: &FunctionBody, value: Value) -> bool {

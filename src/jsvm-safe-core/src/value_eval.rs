@@ -693,6 +693,62 @@ impl ResultFacts {
     }
 }
 
+/// Strict equality of normal results, independent of evaluation effects.
+pub fn strict_result_equality(
+    left: Option<&Value>,
+    left_facts: ResultFacts,
+    right: Option<&Value>,
+    right_facts: ResultFacts,
+) -> Option<bool> {
+    if let Some((left, right)) = left.zip(right) {
+        return Some(strict_primitive_equal(left, right));
+    }
+    let nan = |value: Option<&Value>| matches!(value, Some(Value::Number(n)) if n.is_nan());
+    if nan(left) || nan(right) || left_facts.disjoint(right_facts) {
+        return Some(false);
+    }
+    let left_unique = left_facts.unique_value();
+    let right_unique = right_facts.unique_value();
+    left.or(left_unique.as_ref())
+        .zip(right.or(right_unique.as_ref()))
+        .map(|(left, right)| strict_primitive_equal(left, right))
+}
+
+/// Facts on normal completion of a unary operation; not an effect or
+/// non-throwing proof. Reference-sensitive deletion is handled by callers.
+pub fn normal_unary_result(op: &str, operand: ResultFacts) -> ResultFacts {
+    match op {
+        "!" => ResultFacts {
+            types: ResultTypes::BOOLEAN,
+            truthiness: operand.truthiness.map(|value| !value),
+        },
+        "void" => ResultFacts::of_type(ResultTypes::UNDEFINED),
+        "delete" => ResultFacts::of_type(ResultTypes::BOOLEAN),
+        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
+        "+" => ResultFacts::of_type(ResultTypes::NUMBER),
+        "-" | "~" => ResultFacts::of_type(operand.types.numeric_result()),
+        _ => ResultFacts::default(),
+    }
+}
+
+/// Normal result type including effectful coercions and operators which
+/// may throw. Callers must independently establish evaluation safety.
+pub fn normal_binary_result(
+    op: &str,
+    left: ResultTypes,
+    right: ResultTypes,
+) -> Option<ResultTypes> {
+    Some(match op {
+        "+" => left.addition(right),
+        ">>>" => ResultTypes::NUMBER,
+        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | "&" | "|" | "^" => left.numeric_pair(right),
+        "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "instanceof" => {
+            ResultTypes::BOOLEAN
+        }
+        _ => return None,
+    })
+}
+
 /// Independent evidence that all reference outcomes are fresh allocations.
 /// An invariant binding read can instead return an existing object.
 #[derive(Clone, Copy)]
@@ -835,12 +891,10 @@ where
     F: Fn(&IdentifierReference<'a>) -> Option<ResultFacts>,
 {
     let facts = inert_evaluation(&unary.argument, resolve)?.facts;
-    let result = match unary.operator.as_str() {
-        "!" => ResultFacts {
-            types: ResultTypes::BOOLEAN,
-            truthiness: facts.truthiness.map(|value| !value),
-        },
-        "void" => ResultFacts::of_type(ResultTypes::UNDEFINED),
+    let op = unary.operator.as_str();
+    match op {
+        "!" | "void" | "typeof" => {}
+        "+" | "-" | "~" if facts.types.ordinary_primitive() => {}
         "delete"
             if crate::trivial_loops::inherently_value(&unary.argument)
                 || matches!(
@@ -849,15 +903,14 @@ where
                 ) =>
         {
             // Inert chain evaluation is admitted only after a proven short circuit.
-            ResultFacts::with_truthiness(ResultTypes::BOOLEAN, true)
-        }
-        "typeof" => ResultFacts::with_truthiness(ResultTypes::STRING, true),
-        "+" | "-" | "~" if facts.types.subset_of(ResultTypes::ORDINARY_PRIMITIVE) => {
-            ResultFacts::of_type(ResultTypes::NUMBER)
+            return Some(InertResult::literal(ResultFacts::with_truthiness(
+                ResultTypes::BOOLEAN,
+                true,
+            )));
         }
         _ => return None,
-    };
-    Some(InertResult::literal(result))
+    }
+    Some(InertResult::literal(normal_unary_result(op, facts)))
 }
 
 /// Equality of independently evaluated inert operands. Type disjointness
@@ -879,24 +932,23 @@ fn inert_equality(op: &str, left: InertResult, right: InertResult) -> Option<boo
             || (right.fresh_reference && rt.subset_of(ResultTypes::REFERENCE)));
     let reference_types_disjoint =
         lt.union(rt).subset_of(ResultTypes::REFERENCE) && !lt.includes(rt);
-    let equal =
-        if fresh_pair || fresh_strict || reference_types_disjoint || (strict && !lt.includes(rt)) {
-            false
-        } else if !strict
-            && ((lt.subset_of(ResultTypes::NULLISH) && rt.subset_of(nullish_equal))
-                || (rt.subset_of(ResultTypes::NULLISH) && lt.subset_of(nullish_equal)))
-        {
-            true
-        } else if !strict
-            && ((lt.subset_of(ResultTypes::NULLISH) && !rt.includes(nullish_equal))
-                || (rt.subset_of(ResultTypes::NULLISH) && !lt.includes(nullish_equal)))
-        {
-            false
-        } else if lt == ResultTypes::BOOLEAN && rt == ResultTypes::BOOLEAN {
-            left.facts.truthiness? == right.facts.truthiness?
-        } else {
-            return None;
-        };
+    let equal = if fresh_pair || fresh_strict || reference_types_disjoint {
+        false
+    } else if strict {
+        strict_result_equality(None, left.facts, None, right.facts)?
+    } else if (lt.subset_of(ResultTypes::NULLISH) && rt.subset_of(nullish_equal))
+        || (rt.subset_of(ResultTypes::NULLISH) && lt.subset_of(nullish_equal))
+    {
+        true
+    } else if (lt.subset_of(ResultTypes::NULLISH) && !rt.includes(nullish_equal))
+        || (rt.subset_of(ResultTypes::NULLISH) && !lt.includes(nullish_equal))
+    {
+        false
+    } else if lt == ResultTypes::BOOLEAN && rt == ResultTypes::BOOLEAN {
+        left.facts.truthiness? == right.facts.truthiness?
+    } else {
+        return None;
+    };
     Some(equal != negated)
 }
 
@@ -907,15 +959,10 @@ pub fn ordinary_binary_result(
     left: ResultTypes,
     right: ResultTypes,
 ) -> Option<ResultTypes> {
-    if !left.union(right).ordinary_primitive() {
+    if !left.union(right).ordinary_primitive() || matches!(op, "in" | "instanceof") {
         return None;
     }
-    Some(match op {
-        "+" => left.addition(right),
-        "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" => ResultTypes::NUMBER,
-        "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" => ResultTypes::BOOLEAN,
-        _ => return None,
-    })
+    normal_binary_result(op, left, right)
 }
 
 fn binary_inert_facts<'a, F>(binary: &BinaryExpression<'a>, resolve: &F) -> Option<InertResult>
@@ -1046,16 +1093,10 @@ pub fn eval_unary_value(op: &str, value: &Value) -> Option<Value> {
         "-" => Some(Value::Number(-value.number())),
         "~" => Some(Value::Number(f64::from(!js_to_int32(value.number())))),
         "void" => Some(Value::Undefined),
-        "typeof" => Some(Value::String(
-            match value {
-                Value::String(_) => "string",
-                Value::Number(_) => "number",
-                Value::Bool(_) => "boolean",
-                Value::Null => "object",
-                Value::Undefined => "undefined",
-            }
-            .into(),
-        )),
+        "typeof" => ResultFacts::exact(value)
+            .types
+            .typeof_name()
+            .map(|name| Value::String(name.into())),
         _ => None,
     }
 }
@@ -1339,7 +1380,7 @@ mod tests {
             ["__proto__"]:14, __proto__(){}, get __proto__(){}
         });"#;
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, source, SourceType::cjs())
+        let program = crate::parse_program_strict(&allocator, source, SourceType::cjs())
             .unwrap_or_else(|| unreachable!("literal property fixture"));
         let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
             unreachable!("one expression");
@@ -1434,7 +1475,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1523,7 +1564,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1580,7 +1621,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1628,7 +1669,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1675,7 +1716,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1716,7 +1757,7 @@ mod tests {
         ] {
             let allocator = Allocator::default();
             let source = format!("({expression});");
-            let program = crate::parse_as(&allocator, &source, SourceType::cjs())
+            let program = crate::parse_program_strict(&allocator, &source, SourceType::cjs())
                 .unwrap_or_else(|| unreachable!("{source}"));
             let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
                 unreachable!("one expression");
@@ -1733,7 +1774,7 @@ mod tests {
         use oxc_span::SourceType;
 
         let allocator = Allocator::default();
-        let program = crate::parse_as(
+        let program = crate::parse_program_strict(
             &allocator,
             r"tag`\xZ`; tag`\n`; tag`\ud800`;",
             SourceType::cjs(),
@@ -1787,8 +1828,38 @@ mod tests {
 #[cfg(test)]
 mod primitive_equality_tests {
     use super::{
-        Value, identical_primitive_value, identical_primitive_values, strict_primitive_equal,
+        ResultFacts, ResultTypes, Value, identical_primitive_value, identical_primitive_values,
+        strict_primitive_equal, strict_result_equality,
     };
+
+    #[test]
+    fn exact_nan_and_partial_result_domains_have_correct_strict_equality() {
+        let nan = Value::Number(f64::NAN);
+        let zero = Value::Number(-0.0);
+        let number = ResultFacts::of_type(ResultTypes::NUMBER);
+        assert_eq!(
+            strict_result_equality(Some(&nan), ResultFacts::exact(&nan), None, number),
+            Some(false)
+        );
+        assert_eq!(
+            strict_result_equality(Some(&zero), ResultFacts::exact(&zero), None, number),
+            None
+        );
+        let true_value = ResultFacts::with_truthiness(ResultTypes::BOOLEAN, true);
+        let false_value = ResultFacts::with_truthiness(ResultTypes::BOOLEAN, false);
+        assert_eq!(
+            strict_result_equality(None, true_value, None, true_value),
+            Some(true)
+        );
+        assert_eq!(
+            strict_result_equality(None, true_value, None, false_value),
+            Some(false)
+        );
+        assert_eq!(
+            strict_result_equality(None, true_value, None, number),
+            Some(false)
+        );
+    }
 
     #[test]
     fn strict_equality_and_fact_identity_differ_for_signed_zero_and_nan() {

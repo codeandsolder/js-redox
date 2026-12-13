@@ -225,7 +225,8 @@ fn analyze_inner(
     budget.checkpoint()?;
     let call_names = build_semantic_call_names(&mut module, func);
     let body = module.funcs[func].body().context("body")?;
-    let externref_bulk_copy_candidates = externref_bulk_copy_candidates(&module, body, &call_names);
+    let externref_bulk_copy_candidates =
+        externref_bulk_copy_candidates(&module, func, body, &call_names, budget)?;
 
     let (mut machines, metadata) = discover_state_machines(body, budget)?;
     budget.checkpoint()?;

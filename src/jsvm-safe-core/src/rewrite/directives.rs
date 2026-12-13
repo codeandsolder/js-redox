@@ -82,7 +82,9 @@ impl<'a> DirectiveInventory<'a> {
             return false;
         };
         let allocator = Allocator::default();
-        let Some(program) = crate::parse_as(&allocator, candidate, original.source_type) else {
+        let Some(program) =
+            crate::parse_program_strict(&allocator, candidate, original.source_type)
+        else {
             return false;
         };
         if !same_directives(&self.root, &program.directives) {
@@ -207,8 +209,9 @@ mod tests {
 
     fn accepts(original: &str, candidate: &str, edits: &[Replacement]) -> bool {
         let allocator = Allocator::default();
-        let program = crate::parse_as(&allocator, original, oxc_span::SourceType::cjs())
-            .unwrap_or_else(|| unreachable!());
+        let program =
+            crate::parse_program_strict(&allocator, original, oxc_span::SourceType::cjs())
+                .unwrap_or_else(|| unreachable!());
         let mut visitor = InventoryVisitor {
             source: original,
             inventory: DirectiveInventory::default(),
