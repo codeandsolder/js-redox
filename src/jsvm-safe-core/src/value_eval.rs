@@ -694,7 +694,7 @@ impl ResultFacts {
 }
 
 /// Strict equality of normal results, independent of evaluation effects.
-pub(crate) fn strict_result_equality(
+pub fn strict_result_equality(
     left: Option<&Value>,
     left_facts: ResultFacts,
     right: Option<&Value>,
@@ -716,7 +716,7 @@ pub(crate) fn strict_result_equality(
 
 /// Facts on normal completion of a unary operation; not an effect or
 /// non-throwing proof. Reference-sensitive deletion is handled by callers.
-pub(crate) fn normal_unary_result(op: &str, operand: ResultFacts) -> ResultFacts {
+pub fn normal_unary_result(op: &str, operand: ResultFacts) -> ResultFacts {
     match op {
         "!" => ResultFacts {
             types: ResultTypes::BOOLEAN,
@@ -733,7 +733,7 @@ pub(crate) fn normal_unary_result(op: &str, operand: ResultFacts) -> ResultFacts
 
 /// Normal result type including effectful coercions and operators which
 /// may throw. Callers must independently establish evaluation safety.
-pub(crate) fn normal_binary_result(
+pub fn normal_binary_result(
     op: &str,
     left: ResultTypes,
     right: ResultTypes,
