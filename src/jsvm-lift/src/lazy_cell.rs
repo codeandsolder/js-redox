@@ -13,12 +13,11 @@ use crate::{
         proven_origin_direct_call_event_unreachable,
     },
     state_flatten::{
-        CallArgumentEvent, IntegerParameterEvent, prove_function_if_ladder_event_before_barriers,
-        prove_function_if_ladder_event_unreachable_with_integer_parameters,
+        CallArgumentEvent, IntegerParameterEvent,
+        prove_function_event_unreachable_with_call_arguments,
+        prove_function_event_unreachable_with_integer_parameters,
+        prove_function_if_ladder_event_before_barriers,
         prove_function_if_ladder_states_before_event_with_integer_parameters,
-        prove_function_protected_if_ladder_event_unreachable_with_call_arguments,
-        prove_function_structured_branch_event_unreachable_with_integer_parameters,
-        prove_function_switch_event_unreachable_with_integer_parameters,
     },
     symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial},
 };
@@ -892,21 +891,7 @@ pub fn proven_fast_lazy_cell_factory_call(
         return None;
     }
     for barrier in &shape.post_construction_cell_reference_barriers {
-        if !prove_function_structured_branch_event_unreachable_with_integer_parameters(
-            program,
-            semantic.scoping(),
-            shape.function_start,
-            shape.function_end,
-            *barrier,
-            &mode_bindings,
-        ) && !prove_function_switch_event_unreachable_with_integer_parameters(
-            program,
-            semantic.scoping(),
-            shape.function_start,
-            shape.function_end,
-            *barrier,
-            &mode_bindings,
-        ) && !prove_function_if_ladder_event_unreachable_with_integer_parameters(
+        if !prove_function_event_unreachable_with_integer_parameters(
             source,
             program,
             semantic.scoping(),
@@ -2154,30 +2139,7 @@ fn event_unreachable_with_integer_parameter(
         provided_argument_count,
     } = facts;
     let bindings = BTreeMap::from([(parameter_index, value)]);
-    prove_function_if_ladder_event_unreachable_with_integer_parameters(
-        source,
-        program,
-        scoping,
-        IntegerParameterEvent {
-            function,
-            event,
-            parameter_bindings: &bindings,
-        },
-    ) || prove_function_switch_event_unreachable_with_integer_parameters(
-        program,
-        scoping,
-        function.start,
-        function.end,
-        event,
-        &bindings,
-    ) || prove_function_structured_branch_event_unreachable_with_integer_parameters(
-        program,
-        scoping,
-        function.start,
-        function.end,
-        event,
-        &bindings,
-    ) || prove_function_protected_if_ladder_event_unreachable_with_call_arguments(
+    prove_function_event_unreachable_with_call_arguments(
         source,
         program,
         scoping,

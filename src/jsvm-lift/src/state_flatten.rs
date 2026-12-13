@@ -872,99 +872,218 @@ pub fn prove_detected_if_ladder_event_unreachable_with_integer_bindings(
     })
 }
 
-/// Prove a flattened if-ladder event unreachable for one exact function when
-/// selected formal parameters have exact integer values at call time.
-///
-/// Parameter bindings are keyed by formal-parameter index, so callers can join
-/// against symbol-resolved direct-call proofs without relying on source names.
-#[must_use = "Use the returned exact bindings only for proven parameter values"]
-fn exact_integer_parameter_env(
-    function: &Function<'_>,
-    scoping: &Scoping,
-    parameter_bindings: &BTreeMap<usize, i64>,
-) -> Option<HashMap<String, Scalar>> {
-    #[derive(Default)]
-    struct DynamicScalarProbe {
-        dynamic_scope: bool,
-        arguments_object: bool,
-    }
-    impl<'a> Visit<'a> for DynamicScalarProbe {
-        fn visit_with_statement(&mut self, _statement: &oxc_ast::ast::WithStatement<'a>) {
-            self.dynamic_scope = true;
-        }
-        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-            if matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "eval") {
-                self.dynamic_scope = true;
-            }
-            walk::walk_call_expression(self, call);
-        }
-        fn visit_identifier_reference(
-            &mut self,
-            identifier: &oxc_ast::ast::IdentifierReference<'a>,
-        ) {
-            if identifier.name.as_str() == "arguments" {
-                self.arguments_object = true;
-            }
-        }
-        fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
-        fn visit_arrow_function_expression(
-            &mut self,
-            _function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-        ) {
-        }
-    }
-    let mut env = HashMap::new();
-    for (index, value) in parameter_bindings {
-        let parameter = function.params.items.get(*index)?;
-        let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
-            return None;
-        };
-        let symbol = identifier.symbol_id.get()?;
-        if scoping
-            .get_resolved_reference_ids(symbol)
-            .iter()
-            .any(|reference_id| scoping.get_reference(*reference_id).is_write())
-        {
-            // A mutable exact call argument cannot be assumed to retain its
-            // entry value, but it also must not invalidate unrelated stable
-            // parameter facts. Omit it from the scalar environment; any branch
-            // that actually depends on it will then fail closed as unknown.
-            continue;
-        }
-        env.insert(identifier.name.to_string(), Scalar::Int(*value));
-    }
-
-    let mut probe = DynamicScalarProbe::default();
-    probe.visit_function_body(function.body.as_deref()?);
-    (!probe.dynamic_scope && !probe.arguments_object).then_some(env)
+/// Validate the lexical model used by the legacy name-keyed state interpreter,
+/// separately from the symbol-keyed structured expression evaluator.
+struct InvocationScopeProbe<'s> {
+    scoping: &'s Scoping,
+    names: HashMap<String, Option<SymbolId>>,
+    name_model_valid: bool,
+    dynamic_scope: bool,
+    arguments_object: bool,
+    function_depth: usize,
+    lexical_depth: usize,
 }
 
-fn exact_call_parameter_env(
-    function: &Function<'_>,
-    scoping: &Scoping,
-    parameter_bindings: &BTreeMap<usize, i64>,
-    provided_argument_count: Option<usize>,
-) -> Option<HashMap<String, Scalar>> {
-    if function.params.rest.is_some() {
-        return None;
-    }
-    let mut env = exact_integer_parameter_env(function, scoping, parameter_bindings)?;
-    for (index, parameter) in function.params.items.iter().enumerate() {
-        if provided_argument_count.is_none_or(|count| index < count)
-            || parameter_bindings.contains_key(&index)
-        {
-            continue;
+impl InvocationScopeProbe<'_> {
+    fn record_name(&mut self, name: &str, symbol: Option<SymbolId>) {
+        if self.lexical_depth != 0 {
+            return;
         }
-        let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
-            // A missing argument can trigger defaults/destructuring semantics.
-            return None;
+        // The name interpreter treats undefined as the global constant.
+        if name == "undefined" && symbol.is_some() {
+            self.name_model_valid = false;
+        }
+        if let Some(previous) = self.names.get(name) {
+            self.name_model_valid &= *previous == symbol;
+        } else {
+            self.names.insert(name.to_string(), symbol);
+        }
+    }
+}
+
+impl<'a> Visit<'a> for InvocationScopeProbe<'_> {
+    fn visit_with_statement(&mut self, _statement: &oxc_ast::ast::WithStatement<'a>) {
+        self.dynamic_scope = true;
+    }
+
+    fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+        if jsvm_safe_core::is_potential_direct_eval(call) {
+            self.dynamic_scope = true;
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
+        if self.function_depth == 0 && identifier.name.as_str() == "arguments" {
+            self.arguments_object = true;
+        }
+        self.record_name(
+            identifier.name.as_str(),
+            resolved_reference_symbol(self.scoping, identifier.reference_id.get()),
+        );
+    }
+
+    fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
+        self.record_name(identifier.name.as_str(), identifier.symbol_id.get());
+    }
+
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        self.function_depth += 1;
+        self.lexical_depth += 1;
+        walk::walk_function(self, function, flags);
+        self.lexical_depth -= 1;
+        self.function_depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(
+        &mut self,
+        function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+        self.lexical_depth += 1;
+        walk::walk_arrow_function_expression(self, function);
+        self.lexical_depth -= 1;
+    }
+}
+
+/// Exact scalar facts for a single immutable function invocation. The
+/// structured proofs can use partial stable parameter facts, whereas the
+/// flattened-state theorem requires every supplied binding to be stable.
+pub(crate) struct ScalarInvocation<'f, 'a> {
+    function: &'f Function<'a>,
+    body: &'f FunctionBody<'a>,
+    integers: BTreeMap<String, i64>,
+    scoping: &'f Scoping,
+    stable_values: HashMap<SymbolId, Scalar>,
+    name_model_valid: bool,
+    all_bindings_stable: bool,
+    last_formals: HashMap<String, usize>,
+}
+
+impl<'f, 'a> ScalarInvocation<'f, 'a> {
+    pub(crate) fn new(
+        function: &'f Function<'a>,
+        scoping: &'f Scoping,
+        parameter_bindings: &BTreeMap<usize, i64>,
+    ) -> Option<Self> {
+        let body = function.body.as_deref()?;
+        let mut last_formals = HashMap::new();
+        for (index, parameter) in function.params.items.iter().enumerate() {
+            for identifier in parameter.pattern.get_binding_identifiers() {
+                last_formals.insert(identifier.name.to_string(), index);
+            }
+        }
+        let mut integers = BTreeMap::new();
+        let mut stable_values = HashMap::new();
+        let mut all_bindings_stable = true;
+        for (&index, &value) in parameter_bindings {
+            let parameter = function.params.items.get(index)?;
+            let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
+                return None;
+            };
+            let symbol = identifier.symbol_id.get()?;
+            if !crate::ast_utils::symbol_has_no_reference_writes(scoping, symbol)
+                || scoping
+                    .symbol_redeclarations(symbol)
+                    .iter()
+                    .any(|declaration| !function.params.span.contains_inclusive(declaration.span))
+            {
+                all_bindings_stable = false;
+                continue;
+            }
+            // In a non-strict duplicate formal list the rightmost formal
+            // determines the actual binding. Earlier argument values cannot
+            // be used as evidence for it.
+            if last_formals.get(identifier.name.as_str()) != Some(&index) {
+                continue;
+            }
+            integers.insert(identifier.name.to_string(), value);
+            stable_values.insert(symbol, Scalar::Int(value));
+        }
+        let mut probe = InvocationScopeProbe {
+            scoping,
+            names: HashMap::new(),
+            name_model_valid: true,
+            dynamic_scope: false,
+            arguments_object: false,
+            function_depth: 0,
+            lexical_depth: 0,
         };
-        if parameter.initializer.is_some() {
+        probe.visit_formal_parameters(&function.params);
+        probe.visit_function_body(body);
+        if probe.dynamic_scope || probe.arguments_object {
             return None;
         }
-        env.insert(identifier.name.to_string(), Scalar::Undefined);
+        Some(Self {
+            function,
+            body,
+            integers,
+            scoping,
+            stable_values,
+            name_model_valid: probe.name_model_valid,
+            all_bindings_stable,
+            last_formals,
+        })
     }
-    Some(env)
+
+    fn call_env(
+        &self,
+        parameter_bindings: &BTreeMap<usize, i64>,
+        provided_argument_count: Option<usize>,
+    ) -> Option<HashMap<String, Scalar>> {
+        if !self.name_model_valid || self.function.params.rest.is_some() {
+            return None;
+        }
+        let mut env = self
+            .integers
+            .iter()
+            .map(|(name, &value)| (name.clone(), Scalar::Int(value)))
+            .collect::<HashMap<_, _>>();
+        for (index, parameter) in self.function.params.items.iter().enumerate() {
+            if provided_argument_count.is_none_or(|count| index < count)
+                || parameter_bindings.contains_key(&index)
+            {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
+                return None;
+            };
+            if parameter.initializer.is_some()
+                || self
+                    .scoping
+                    .symbol_redeclarations(identifier.symbol_id.get()?)
+                    .iter()
+                    .any(|declaration| declaration.flags.is_function())
+            {
+                return None;
+            }
+            if self.last_formals.get(identifier.name.as_str()) != Some(&index) {
+                continue;
+            }
+            // The protected runner simulates writes from invocation entry;
+            // this is an initial value, not an immutable scalar fact.
+            env.insert(identifier.name.to_string(), Scalar::Undefined);
+        }
+        Some(env)
+    }
+
+    fn integer_event_unreachable(&self, source: &str, event: Span) -> bool {
+        self.branch_event_unreachable(event)
+            || self.switch_event_unreachable(event)
+            || self.ladder_goal(source, event, None)
+    }
+}
+
+fn with_scalar_invocation<T>(
+    program: &Program<'_>,
+    scoping: &Scoping,
+    function: Span,
+    bindings: &BTreeMap<usize, i64>,
+    mut evaluate: impl FnMut(&ScalarInvocation<'_, '_>) -> T,
+) -> Option<T> {
+    crate::ast_utils::with_function_at_span(program, function, |function| {
+        ScalarInvocation::new(function, scoping, bindings).map(|invocation| evaluate(&invocation))
+    })
+    .flatten()
 }
 
 fn branch_state_variable_for_span(
@@ -1352,85 +1471,87 @@ pub fn prove_function_protected_if_ladder_event_unreachable_with_call_arguments(
     scoping: &Scoping,
     facts: CallArgumentEvent<'_>,
 ) -> bool {
-    struct Harness<'s, 'b> {
-        source: &'s str,
-        scoping: &'b Scoping,
-        function_start: u32,
-        function_end: u32,
-        event: Span,
-        provided_argument_count: Option<usize>,
-        parameter_bindings: &'b BTreeMap<usize, i64>,
-        result: Option<bool>,
-    }
-
-    impl<'a> Visit<'a> for Harness<'_, '_> {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            if self.result.is_some() {
-                return;
-            }
-            if function.span.start != self.function_start || function.span.end != self.function_end
-            {
-                walk::walk_function(self, function, flags);
-                return;
-            }
-            let Some(body) = function.body.as_deref() else {
-                self.result = Some(false);
-                return;
-            };
-            let Some(mut env) = exact_call_parameter_env(
-                function,
-                self.scoping,
-                self.parameter_bindings,
-                self.provided_argument_count,
-            ) else {
-                self.result = Some(false);
-                return;
-            };
-
-            let Some(loop_span) = unique_protected_while_span(body, self.event) else {
-                self.result = Some(false);
-                return;
-            };
-            if execute_scalar_prefix_to_while(
-                &body.statements,
-                self.source,
-                loop_span.start,
-                &mut env,
-            )
-            .is_none()
-            {
-                self.result = Some(false);
-                return;
-            }
-
-            let mut runner = ProtectedLoopReachabilityRunner {
-                source: self.source,
-                event: self.event,
-                target: loop_span,
-                env,
-                result: None,
-            };
-            runner.visit_function_body(body);
-            self.result = Some(runner.result.unwrap_or(false));
-        }
-    }
-
-    let mut harness = Harness {
-        source,
+    with_scalar_invocation(
+        program,
         scoping,
-        function_start: facts.function.start,
-        function_end: facts.function.end,
-        event: facts.event,
-        provided_argument_count: facts.provided_argument_count,
-        parameter_bindings: facts.parameter_bindings,
-        result: None,
-    };
-    harness.visit_program(program);
-    harness.result.unwrap_or(false)
+        facts.function,
+        facts.parameter_bindings,
+        |invocation| invocation.protected_event_unreachable(source, facts),
+    )
+    .unwrap_or(false)
+}
+
+impl ScalarInvocation<'_, '_> {
+    pub(crate) fn excludes_event(&self, source: &str, facts: CallArgumentEvent<'_>) -> bool {
+        self.integer_event_unreachable(source, facts.event)
+            || self.protected_event_unreachable(source, facts)
+    }
+
+    fn protected_event_unreachable(&self, source: &str, facts: CallArgumentEvent<'_>) -> bool {
+        let Some(mut env) = self.call_env(facts.parameter_bindings, facts.provided_argument_count)
+        else {
+            return false;
+        };
+        let Some(loop_span) = unique_protected_while_span(self.body, facts.event) else {
+            return false;
+        };
+        if execute_scalar_prefix_to_while(&self.body.statements, source, loop_span.start, &mut env)
+            .is_none()
+        {
+            return false;
+        }
+        let mut runner = ProtectedLoopReachabilityRunner {
+            source,
+            event: facts.event,
+            target: loop_span,
+            env,
+            result: None,
+        };
+        runner.visit_function_body(self.body);
+        runner.result.unwrap_or(false)
+    }
+}
+
+/// Prove event exclusion for a call using all supported scalar control
+/// theorems, resolving its function and stable parameter facts only once.
+#[must_use = "Only a true result proves the event unreachable for this invocation"]
+pub fn prove_function_event_unreachable_with_call_arguments(
+    source: &str,
+    program: &Program<'_>,
+    scoping: &Scoping,
+    facts: CallArgumentEvent<'_>,
+) -> bool {
+    with_scalar_invocation(
+        program,
+        scoping,
+        facts.function,
+        facts.parameter_bindings,
+        |invocation| invocation.excludes_event(source, facts),
+    )
+    .unwrap_or(false)
+}
+
+/// Prove event exclusion under exact integer bindings without assuming any
+/// particular argument count or omitted-parameter values.
+#[must_use = "Only a true result proves the event unreachable for these integer facts"]
+pub fn prove_function_event_unreachable_with_integer_parameters(
+    source: &str,
+    program: &Program<'_>,
+    scoping: &Scoping,
+    facts: IntegerParameterEvent<'_>,
+) -> bool {
+    with_scalar_invocation(
+        program,
+        scoping,
+        facts.function,
+        facts.parameter_bindings,
+        |invocation| invocation.integer_event_unreachable(source, facts.event),
+    )
+    .unwrap_or(false)
 }
 
 struct ExactBooleanExpressionProbe<'e> {
-    env: &'e HashMap<String, Scalar>,
+    env: &'e dyn ScalarLookup,
     target: Span,
     result: ProbeResult<bool>,
 }
@@ -1469,60 +1590,26 @@ pub fn proven_function_boolean_expression_with_integer_parameters(
     expression: Span,
     parameter_bindings: &BTreeMap<usize, i64>,
 ) -> Option<bool> {
-    struct FunctionHarness<'b> {
-        scoping: &'b Scoping,
-        function_start: u32,
-        function_end: u32,
-        expression: Span,
-        parameter_bindings: &'b BTreeMap<usize, i64>,
-        result: ProbeResult<bool>,
-    }
-
-    impl<'a> Visit<'a> for FunctionHarness<'_> {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            if self.result.is_decided() {
-                return;
-            }
-            if function.span.start != self.function_start || function.span.end != self.function_end
-            {
-                walk::walk_function(self, function, flags);
-                return;
-            }
-            let Some(env) =
-                exact_integer_parameter_env(function, self.scoping, self.parameter_bindings)
-            else {
-                self.result = ProbeResult::Unproven;
-                return;
-            };
-            let Some(body) = function.body.as_deref() else {
-                self.result = ProbeResult::Unproven;
-                return;
-            };
-
+    with_scalar_invocation(
+        program,
+        scoping,
+        Span::new(function_start, function_end),
+        parameter_bindings,
+        |invocation| {
             let mut probe = ExactBooleanExpressionProbe {
-                env: &env,
-                target: self.expression,
+                env: invocation,
+                target: expression,
                 result: ProbeResult::default(),
             };
-            probe.visit_function_body(body);
-            self.result = ProbeResult::resolve(probe.result.into_proven());
-        }
-    }
-
-    let mut harness = FunctionHarness {
-        scoping,
-        function_start,
-        function_end,
-        expression,
-        parameter_bindings,
-        result: ProbeResult::default(),
-    };
-    harness.visit_program(program);
-    harness.result.into_proven()
+            probe.visit_function_body(invocation.body);
+            probe.result.into_proven()
+        },
+    )
+    .flatten()
 }
 
 struct StructuredBranchExclusionProbe<'e> {
-    env: &'e HashMap<String, Scalar>,
+    env: &'e dyn ScalarLookup,
     event: Span,
     excluded: bool,
 }
@@ -1628,60 +1715,30 @@ pub fn prove_function_structured_branch_event_unreachable_with_integer_parameter
     event: Span,
     parameter_bindings: &BTreeMap<usize, i64>,
 ) -> bool {
-    struct FunctionHarness<'b> {
-        scoping: &'b Scoping,
-        function_start: u32,
-        function_end: u32,
-        event: Span,
-        parameter_bindings: &'b BTreeMap<usize, i64>,
-        result: Option<bool>,
-    }
-
-    impl<'a> Visit<'a> for FunctionHarness<'_> {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            if self.result.is_some() {
-                return;
-            }
-            if function.span.start != self.function_start || function.span.end != self.function_end
-            {
-                walk::walk_function(self, function, flags);
-                return;
-            }
-            let Some(env) =
-                exact_integer_parameter_env(function, self.scoping, self.parameter_bindings)
-            else {
-                self.result = Some(false);
-                return;
-            };
-            let Some(body) = function.body.as_deref() else {
-                self.result = Some(false);
-                return;
-            };
-
-            let mut probe = StructuredBranchExclusionProbe {
-                env: &env,
-                event: self.event,
-                excluded: false,
-            };
-            probe.visit_function_body(body);
-            self.result = Some(probe.excluded);
-        }
-    }
-
-    let mut harness = FunctionHarness {
+    with_scalar_invocation(
+        program,
         scoping,
-        function_start,
-        function_end,
-        event,
+        Span::new(function_start, function_end),
         parameter_bindings,
-        result: None,
-    };
-    harness.visit_program(program);
-    harness.result.unwrap_or(false)
+        |invocation| invocation.branch_event_unreachable(event),
+    )
+    .unwrap_or(false)
+}
+
+impl ScalarInvocation<'_, '_> {
+    fn branch_event_unreachable(&self, event: Span) -> bool {
+        let mut probe = StructuredBranchExclusionProbe {
+            env: self,
+            event,
+            excluded: false,
+        };
+        probe.visit_function_body(self.body);
+        probe.excluded
+    }
 }
 
 struct StructuredSwitchExclusionProbe<'e> {
-    env: &'e HashMap<String, Scalar>,
+    env: &'e dyn ScalarLookup,
     event: Span,
     proofs: Vec<bool>,
 }
@@ -1796,56 +1853,26 @@ pub fn prove_function_switch_event_unreachable_with_integer_parameters(
     event: Span,
     parameter_bindings: &BTreeMap<usize, i64>,
 ) -> bool {
-    struct FunctionHarness<'b> {
-        scoping: &'b Scoping,
-        function_start: u32,
-        function_end: u32,
-        event: Span,
-        parameter_bindings: &'b BTreeMap<usize, i64>,
-        result: Option<bool>,
-    }
-
-    impl<'a> Visit<'a> for FunctionHarness<'_> {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            if self.result.is_some() {
-                return;
-            }
-            if function.span.start != self.function_start || function.span.end != self.function_end
-            {
-                walk::walk_function(self, function, flags);
-                return;
-            }
-            let Some(env) =
-                exact_integer_parameter_env(function, self.scoping, self.parameter_bindings)
-            else {
-                self.result = Some(false);
-                return;
-            };
-            let Some(body) = function.body.as_deref() else {
-                self.result = Some(false);
-                return;
-            };
-
-            let mut probe = StructuredSwitchExclusionProbe {
-                env: &env,
-                event: self.event,
-                proofs: Vec::new(),
-            };
-            probe.visit_function_body(body);
-            self.result = Some(probe.proofs.into_iter().any(|proof| proof));
-        }
-    }
-
-    let mut harness = FunctionHarness {
+    with_scalar_invocation(
+        program,
         scoping,
-        function_start,
-        function_end,
-        event,
+        Span::new(function_start, function_end),
         parameter_bindings,
-        result: None,
-    };
-    harness.visit_program(program);
-    harness.result.unwrap_or(false)
+        |invocation| invocation.switch_event_unreachable(event),
+    )
+    .unwrap_or(false)
+}
+
+impl ScalarInvocation<'_, '_> {
+    fn switch_event_unreachable(&self, event: Span) -> bool {
+        let mut probe = StructuredSwitchExclusionProbe {
+            env: self,
+            event,
+            proofs: Vec::new(),
+        };
+        probe.visit_function_body(self.body);
+        probe.proofs.into_iter().any(|proof| proof)
+    }
 }
 
 pub fn prove_function_if_ladder_event_unreachable_with_integer_parameters(
@@ -1895,7 +1922,7 @@ impl<'a> Visit<'a> for ScalarControlSafetyProbe<'_> {
         self.dynamic_scope = true;
     }
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "eval") {
+        if jsvm_safe_core::is_potential_direct_eval(call) {
             self.dynamic_scope = true;
         }
         walk::walk_call_expression(self, call);
@@ -2071,106 +2098,49 @@ fn prove_function_if_ladder_goal_with_integer_parameters(
     facts: IntegerParameterEvent<'_>,
     required_states: Option<&[u64]>,
 ) -> bool {
-    struct FunctionHarness<'s, 'b, 'r> {
-        source: &'s str,
-        function_start: u32,
-        function_end: u32,
-        event: Span,
-        parameter_bindings: &'b BTreeMap<usize, i64>,
-        required_states: Option<&'r [u64]>,
-        scoping: &'b Scoping,
-        result: Option<bool>,
-    }
-
-    impl<'a> Visit<'a> for FunctionHarness<'_, '_, '_> {
-        fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
-            if self.result.is_some() {
-                return;
-            }
-            if function.span.start != self.function_start || function.span.end != self.function_end
-            {
-                walk::walk_function(self, function, flags);
-                return;
-            }
-            let Some(body) = function.body.as_deref() else {
-                self.result = Some(false);
-                return;
-            };
-            let mut bindings = BTreeMap::new();
-            for (index, value) in self.parameter_bindings {
-                let Some(parameter) = function.params.items.get(*index) else {
-                    self.result = Some(false);
-                    return;
-                };
-                let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
-                    self.result = Some(false);
-                    return;
-                };
-                let Some(symbol) = identifier.symbol_id.get() else {
-                    self.result = Some(false);
-                    return;
-                };
-                if self
-                    .scoping
-                    .get_resolved_reference_ids(symbol)
-                    .iter()
-                    .any(|reference_id| self.scoping.get_reference(*reference_id).is_write())
-                {
-                    self.result = Some(false);
-                    return;
-                }
-                bindings.insert(identifier.name.to_string(), *value);
-            }
-
-            // Unknown calls may mutate arbitrary objects or throw, but they
-            // cannot rewrite these lexical scalar controls unless the function
-            // itself opens one of the dynamic/aliasing routes below.
-            let mut state_vars = BoundStateVariableCollector {
-                source: self.source,
-                event: self.event,
-                vars: Vec::new(),
-            };
-            state_vars.visit_function_body(body);
-            let [state_var] = state_vars.vars.as_slice() else {
-                self.result = Some(false);
-                return;
-            };
-            let state_var = state_var.clone();
-            let mut safety = ScalarControlSafetyProbe {
-                state_var: &state_var,
-                ..ScalarControlSafetyProbe::default()
-            };
-            safety.visit_function_body(body);
-            if safety.dynamic_scope || safety.arguments_object || safety.nested_state_reference {
-                self.result = Some(false);
-                return;
-            }
-
-            let mut collector = BoundStateMachineCollector {
-                source: self.source,
-                event: self.event,
-                bindings: &bindings,
-                required_states: self.required_states,
-                matches: 0,
-                result: false,
-            };
-            collector.visit_function_body(body);
-            self.result = Some(collector.matches == 1 && collector.result);
-        }
-    }
-
-    let mut harness = FunctionHarness {
-        source,
-        function_start: facts.function.start,
-        function_end: facts.function.end,
-        event: facts.event,
-        parameter_bindings: facts.parameter_bindings,
-        required_states,
+    with_scalar_invocation(
+        program,
         scoping,
-        result: None,
-    };
-    harness.visit_program(program);
-    harness.result.unwrap_or(false)
+        facts.function,
+        facts.parameter_bindings,
+        |invocation| invocation.ladder_goal(source, facts.event, required_states),
+    )
+    .unwrap_or(false)
+}
+
+impl ScalarInvocation<'_, '_> {
+    fn ladder_goal(&self, source: &str, event: Span, required_states: Option<&[u64]>) -> bool {
+        if !self.all_bindings_stable || !self.name_model_valid {
+            return false;
+        }
+        let mut state_vars = BoundStateVariableCollector {
+            source,
+            event,
+            vars: Vec::new(),
+        };
+        state_vars.visit_function_body(self.body);
+        let [state_var] = state_vars.vars.as_slice() else {
+            return false;
+        };
+        let mut safety = ScalarControlSafetyProbe {
+            state_var,
+            ..ScalarControlSafetyProbe::default()
+        };
+        safety.visit_function_body(self.body);
+        if safety.dynamic_scope || safety.arguments_object || safety.nested_state_reference {
+            return false;
+        }
+        let mut collector = BoundStateMachineCollector {
+            source,
+            event,
+            bindings: &self.integers,
+            required_states,
+            matches: 0,
+            result: false,
+        };
+        collector.visit_function_body(self.body);
+        collector.matches == 1 && collector.result
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3673,9 +3643,37 @@ fn eval_scalar_binary(operator: &str, left: Scalar, right: Scalar) -> Option<Sca
     }
 }
 
+trait ScalarLookup {
+    fn lookup(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Scalar>;
+}
+
+impl ScalarLookup for HashMap<String, Scalar> {
+    fn lookup(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Scalar> {
+        if identifier.name.as_str() == "undefined" {
+            Some(Scalar::Undefined)
+        } else {
+            self.get(identifier.name.as_str()).copied()
+        }
+    }
+}
+
+impl ScalarLookup for ScalarInvocation<'_, '_> {
+    fn lookup(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Scalar> {
+        match self
+            .scoping
+            .get_reference(identifier.reference_id.get()?)
+            .symbol_id()
+        {
+            Some(symbol) => self.stable_values.get(&symbol).copied(),
+            None if identifier.name.as_str() == "undefined" => Some(Scalar::Undefined),
+            None => None,
+        }
+    }
+}
+
 fn eval_expr_impl(
     expr: &Expression<'_>,
-    env: &HashMap<String, Scalar>,
+    env: &(impl ScalarLookup + ?Sized),
     budget: Option<&WorkBudget>,
 ) -> Result<Option<Scalar>, BudgetExceeded> {
     if let Some(budget) = budget {
@@ -3684,13 +3682,7 @@ fn eval_expr_impl(
     let result = match expr {
         Expression::NumericLiteral(number) => exact_i64(number.value).map(Scalar::Int),
         Expression::BooleanLiteral(boolean) => Some(Scalar::Int(i64::from(boolean.value))),
-        Expression::Identifier(identifier) => {
-            if identifier.name.as_str() == "undefined" {
-                Some(Scalar::Undefined)
-            } else {
-                env.get(identifier.name.as_str()).copied()
-            }
-        }
+        Expression::Identifier(identifier) => env.lookup(identifier),
         Expression::ParenthesizedExpression(parenthesized) => {
             return eval_expr_impl(&parenthesized.expression, env, budget);
         }
@@ -3744,7 +3736,7 @@ fn eval_expr_impl(
     Ok(result)
 }
 
-fn eval_expr(expr: &Expression<'_>, env: &HashMap<String, Scalar>) -> Option<Scalar> {
+fn eval_expr(expr: &Expression<'_>, env: &(impl ScalarLookup + ?Sized)) -> Option<Scalar> {
     eval_expr_impl(expr, env, None).unwrap_or(None)
 }
 
@@ -3755,14 +3747,14 @@ fn eval_expr(expr: &Expression<'_>, env: &HashMap<String, Scalar>) -> Option<Sca
 /// result established by the final expression. The scalar interpreter keeps
 /// using `eval_expr`; this relaxation is only for reachability proofs.
 ///
-/// Callers provide `env` from `exact_integer_parameter_env`: every represented
+/// Callers provide the stable scalar invocation environment: every represented
 /// binding has no resolved writes in this function, and dynamic scope / the
 /// sloppy `arguments` alias are rejected. Therefore opaque sequence prefixes
 /// may throw or mutate unrelated state, but cannot change a scalar binding used
 /// by the final supported expression.
 fn branch_scalar_on_normal_completion(
     expr: &Expression<'_>,
-    env: &HashMap<String, Scalar>,
+    env: &(impl ScalarLookup + ?Sized),
 ) -> Option<Scalar> {
     if let Some(value) = eval_expr(expr, env) {
         return Some(value);
@@ -3785,7 +3777,7 @@ fn branch_scalar_on_normal_completion(
     }
 }
 
-fn branch_truthiness(expr: &Expression<'_>, env: &HashMap<String, Scalar>) -> Option<bool> {
+fn branch_truthiness(expr: &Expression<'_>, env: &(impl ScalarLookup + ?Sized)) -> Option<bool> {
     if let Some(value) = branch_scalar_on_normal_completion(expr, env) {
         return Some(value.truthy());
     }
@@ -3892,7 +3884,7 @@ fn expression_has_boolean_result(expression: &Expression<'_>) -> bool {
 
 fn boolean_result_on_normal_completion(
     expression: &Expression<'_>,
-    env: &HashMap<String, Scalar>,
+    env: &(impl ScalarLookup + ?Sized),
 ) -> Option<bool> {
     expression_has_boolean_result(expression).then(|| branch_truthiness(expression, env))?
 }

@@ -1865,3 +1865,97 @@ fn while_initializer_does_not_prove_a_value_after_unknown_write() -> TestResult 
     assert!(!prove_while_order(source, "target()", &[])?);
     Ok(())
 }
+
+#[test]
+fn shared_scalar_invocation_uses_effective_formals_and_direct_eval_semantics() -> TestResult {
+    let cases = [
+        (
+            "function f(x) { { let x = 0; if (x === 0) target(); } }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { { let x = 0; consume(x); } if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(undefined) { if (undefined === 1) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { function change() { eval('x = 0'); } change(); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { (() => { arguments[0] = 0; })(); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { function other() { return arguments[0]; } if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { var x = 0; if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x, x) { if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x, x) { if (x === 0) target(); }",
+            BTreeMap::from([(0, 0), (1, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { (eval)('x = 0'); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { (0, eval)('x = 0'); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { switch (x) { case 0: target(); break; case 1: break; } }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+    ];
+    for (source, bindings, expected) in cases {
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, source, SourceType::cjs());
+        assert!(parsed.is_clean(), "{source}");
+        let semantic = oxc_semantic::SemanticBuilder::new().build(&parsed.program);
+        let function = last_direct_function_span(&parsed.program).test_value("exact function")?;
+        let event = source_span(source, "target()", "excluded event")?;
+        assert_eq!(
+            super::prove_function_event_unreachable_with_integer_parameters(
+                source,
+                &parsed.program,
+                semantic.semantic.scoping(),
+                IntegerParameterEvent {
+                    function: Span::new(function.start, function.end),
+                    event,
+                    parameter_bindings: &bindings,
+                },
+            ),
+            expected,
+            "{source}"
+        );
+    }
+    Ok(())
+}
