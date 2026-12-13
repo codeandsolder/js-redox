@@ -1870,6 +1870,41 @@ fn while_initializer_does_not_prove_a_value_after_unknown_write() -> TestResult 
 fn shared_scalar_invocation_uses_effective_formals_and_direct_eval_semantics() -> TestResult {
     let cases = [
         (
+            "function f(x) { { let x = 0; if (x === 0) target(); } }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { { let x = 0; consume(x); } if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(undefined) { if (undefined === 1) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { function change() { eval('x = 0'); } change(); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { (() => { arguments[0] = 0; })(); if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
+            "function f(x) { function other() { return arguments[0]; } if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            true,
+        ),
+        (
+            "function f(x) { var x = 0; if (x === 0) target(); }",
+            BTreeMap::from([(0, 1)]),
+            false,
+        ),
+        (
             "function f(x) { if (x === 0) target(); }",
             BTreeMap::from([(0, 1)]),
             true,

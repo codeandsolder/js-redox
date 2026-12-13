@@ -872,6 +872,79 @@ pub fn prove_detected_if_ladder_event_unreachable_with_integer_bindings(
     })
 }
 
+/// Validate the lexical model used by the legacy name-keyed state interpreter,
+/// separately from the symbol-keyed structured expression evaluator.
+struct InvocationScopeProbe<'s> {
+    scoping: &'s Scoping,
+    names: HashMap<String, Option<SymbolId>>,
+    name_model_valid: bool,
+    dynamic_scope: bool,
+    arguments_object: bool,
+    function_depth: usize,
+    lexical_depth: usize,
+}
+
+impl InvocationScopeProbe<'_> {
+    fn record_name(&mut self, name: &str, symbol: Option<SymbolId>) {
+        if self.lexical_depth != 0 {
+            return;
+        }
+        // The name interpreter treats undefined as the global constant.
+        if name == "undefined" && symbol.is_some() {
+            self.name_model_valid = false;
+        }
+        if let Some(previous) = self.names.get(name) {
+            self.name_model_valid &= *previous == symbol;
+        } else {
+            self.names.insert(name.to_string(), symbol);
+        }
+    }
+}
+
+impl<'a> Visit<'a> for InvocationScopeProbe<'_> {
+    fn visit_with_statement(&mut self, _statement: &oxc_ast::ast::WithStatement<'a>) {
+        self.dynamic_scope = true;
+    }
+
+    fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+        if jsvm_safe_core::is_potential_direct_eval(call) {
+            self.dynamic_scope = true;
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
+        if self.function_depth == 0 && identifier.name.as_str() == "arguments" {
+            self.arguments_object = true;
+        }
+        self.record_name(
+            identifier.name.as_str(),
+            resolved_reference_symbol(self.scoping, identifier.reference_id.get()),
+        );
+    }
+
+    fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
+        self.record_name(identifier.name.as_str(), identifier.symbol_id.get());
+    }
+
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        self.function_depth += 1;
+        self.lexical_depth += 1;
+        walk::walk_function(self, function, flags);
+        self.lexical_depth -= 1;
+        self.function_depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(
+        &mut self,
+        function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+        self.lexical_depth += 1;
+        walk::walk_arrow_function_expression(self, function);
+        self.lexical_depth -= 1;
+    }
+}
+
 /// Exact scalar facts for a single immutable function invocation. The
 /// structured proofs can use partial stable parameter facts, whereas the
 /// flattened-state theorem requires every supplied binding to be stable.
@@ -879,7 +952,9 @@ pub(crate) struct ScalarInvocation<'f, 'a> {
     function: &'f Function<'a>,
     body: &'f FunctionBody<'a>,
     integers: BTreeMap<String, i64>,
-    env: HashMap<String, Scalar>,
+    scoping: &'f Scoping,
+    stable_values: HashMap<SymbolId, Scalar>,
+    name_model_valid: bool,
     all_bindings_stable: bool,
     last_formals: HashMap<String, usize>,
 }
@@ -887,40 +962,9 @@ pub(crate) struct ScalarInvocation<'f, 'a> {
 impl<'f, 'a> ScalarInvocation<'f, 'a> {
     pub(crate) fn new(
         function: &'f Function<'a>,
-        scoping: &Scoping,
+        scoping: &'f Scoping,
         parameter_bindings: &BTreeMap<usize, i64>,
     ) -> Option<Self> {
-        #[derive(Default)]
-        struct DynamicScalarProbe {
-            dynamic_scope: bool,
-            arguments_object: bool,
-        }
-        impl<'a> Visit<'a> for DynamicScalarProbe {
-            fn visit_with_statement(&mut self, _statement: &oxc_ast::ast::WithStatement<'a>) {
-                self.dynamic_scope = true;
-            }
-            fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-                if jsvm_safe_core::is_potential_direct_eval(call) {
-                    self.dynamic_scope = true;
-                }
-                walk::walk_call_expression(self, call);
-            }
-            fn visit_identifier_reference(
-                &mut self,
-                identifier: &oxc_ast::ast::IdentifierReference<'a>,
-            ) {
-                if identifier.name.as_str() == "arguments" {
-                    self.arguments_object = true;
-                }
-            }
-            fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
-            fn visit_arrow_function_expression(
-                &mut self,
-                _function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-            ) {
-            }
-        }
-
         let body = function.body.as_deref()?;
         let mut last_formals = HashMap::new();
         for (index, parameter) in function.params.items.iter().enumerate() {
@@ -929,6 +973,7 @@ impl<'f, 'a> ScalarInvocation<'f, 'a> {
             }
         }
         let mut integers = BTreeMap::new();
+        let mut stable_values = HashMap::new();
         let mut all_bindings_stable = true;
         for (&index, &value) in parameter_bindings {
             let parameter = function.params.items.get(index)?;
@@ -936,7 +981,12 @@ impl<'f, 'a> ScalarInvocation<'f, 'a> {
                 return None;
             };
             let symbol = identifier.symbol_id.get()?;
-            if !crate::ast_utils::symbol_has_no_reference_writes(scoping, symbol) {
+            if !crate::ast_utils::symbol_has_no_reference_writes(scoping, symbol)
+                || scoping
+                    .symbol_redeclarations(symbol)
+                    .iter()
+                    .any(|declaration| !function.params.span.contains_inclusive(declaration.span))
+            {
                 all_bindings_stable = false;
                 continue;
             }
@@ -947,21 +997,29 @@ impl<'f, 'a> ScalarInvocation<'f, 'a> {
                 continue;
             }
             integers.insert(identifier.name.to_string(), value);
+            stable_values.insert(symbol, Scalar::Int(value));
         }
-        let mut probe = DynamicScalarProbe::default();
+        let mut probe = InvocationScopeProbe {
+            scoping,
+            names: HashMap::new(),
+            name_model_valid: true,
+            dynamic_scope: false,
+            arguments_object: false,
+            function_depth: 0,
+            lexical_depth: 0,
+        };
+        probe.visit_formal_parameters(&function.params);
         probe.visit_function_body(body);
         if probe.dynamic_scope || probe.arguments_object {
             return None;
         }
-        let env = integers
-            .iter()
-            .map(|(name, &value)| (name.clone(), Scalar::Int(value)))
-            .collect();
         Some(Self {
             function,
             body,
             integers,
-            env,
+            scoping,
+            stable_values,
+            name_model_valid: probe.name_model_valid,
             all_bindings_stable,
             last_formals,
         })
@@ -972,10 +1030,14 @@ impl<'f, 'a> ScalarInvocation<'f, 'a> {
         parameter_bindings: &BTreeMap<usize, i64>,
         provided_argument_count: Option<usize>,
     ) -> Option<HashMap<String, Scalar>> {
-        if self.function.params.rest.is_some() {
+        if !self.name_model_valid || self.function.params.rest.is_some() {
             return None;
         }
-        let mut env = self.env.clone();
+        let mut env = self
+            .integers
+            .iter()
+            .map(|(name, &value)| (name.clone(), Scalar::Int(value)))
+            .collect::<HashMap<_, _>>();
         for (index, parameter) in self.function.params.items.iter().enumerate() {
             if provided_argument_count.is_none_or(|count| index < count)
                 || parameter_bindings.contains_key(&index)
@@ -985,7 +1047,13 @@ impl<'f, 'a> ScalarInvocation<'f, 'a> {
             let BindingPattern::BindingIdentifier(identifier) = &parameter.pattern else {
                 return None;
             };
-            if parameter.initializer.is_some() {
+            if parameter.initializer.is_some()
+                || self
+                    .scoping
+                    .symbol_redeclarations(identifier.symbol_id.get()?)
+                    .iter()
+                    .any(|declaration| declaration.flags.is_function())
+            {
                 return None;
             }
             if self.last_formals.get(identifier.name.as_str()) != Some(&index) {
@@ -1483,7 +1551,7 @@ pub fn prove_function_event_unreachable_with_integer_parameters(
 }
 
 struct ExactBooleanExpressionProbe<'e> {
-    env: &'e HashMap<String, Scalar>,
+    env: &'e dyn ScalarLookup,
     target: Span,
     result: ProbeResult<bool>,
 }
@@ -1529,7 +1597,7 @@ pub fn proven_function_boolean_expression_with_integer_parameters(
         parameter_bindings,
         |invocation| {
             let mut probe = ExactBooleanExpressionProbe {
-                env: &invocation.env,
+                env: invocation,
                 target: expression,
                 result: ProbeResult::default(),
             };
@@ -1541,7 +1609,7 @@ pub fn proven_function_boolean_expression_with_integer_parameters(
 }
 
 struct StructuredBranchExclusionProbe<'e> {
-    env: &'e HashMap<String, Scalar>,
+    env: &'e dyn ScalarLookup,
     event: Span,
     excluded: bool,
 }
@@ -1660,7 +1728,7 @@ pub fn prove_function_structured_branch_event_unreachable_with_integer_parameter
 impl ScalarInvocation<'_, '_> {
     fn branch_event_unreachable(&self, event: Span) -> bool {
         let mut probe = StructuredBranchExclusionProbe {
-            env: &self.env,
+            env: self,
             event,
             excluded: false,
         };
@@ -1670,7 +1738,7 @@ impl ScalarInvocation<'_, '_> {
 }
 
 struct StructuredSwitchExclusionProbe<'e> {
-    env: &'e HashMap<String, Scalar>,
+    env: &'e dyn ScalarLookup,
     event: Span,
     proofs: Vec<bool>,
 }
@@ -1798,7 +1866,7 @@ pub fn prove_function_switch_event_unreachable_with_integer_parameters(
 impl ScalarInvocation<'_, '_> {
     fn switch_event_unreachable(&self, event: Span) -> bool {
         let mut probe = StructuredSwitchExclusionProbe {
-            env: &self.env,
+            env: self,
             event,
             proofs: Vec::new(),
         };
@@ -2042,7 +2110,7 @@ fn prove_function_if_ladder_goal_with_integer_parameters(
 
 impl ScalarInvocation<'_, '_> {
     fn ladder_goal(&self, source: &str, event: Span, required_states: Option<&[u64]>) -> bool {
-        if !self.all_bindings_stable {
+        if !self.all_bindings_stable || !self.name_model_valid {
             return false;
         }
         let mut state_vars = BoundStateVariableCollector {
@@ -3575,9 +3643,37 @@ fn eval_scalar_binary(operator: &str, left: Scalar, right: Scalar) -> Option<Sca
     }
 }
 
+trait ScalarLookup {
+    fn lookup(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Scalar>;
+}
+
+impl ScalarLookup for HashMap<String, Scalar> {
+    fn lookup(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Scalar> {
+        if identifier.name.as_str() == "undefined" {
+            Some(Scalar::Undefined)
+        } else {
+            self.get(identifier.name.as_str()).copied()
+        }
+    }
+}
+
+impl ScalarLookup for ScalarInvocation<'_, '_> {
+    fn lookup(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Scalar> {
+        match self
+            .scoping
+            .get_reference(identifier.reference_id.get()?)
+            .symbol_id()
+        {
+            Some(symbol) => self.stable_values.get(&symbol).copied(),
+            None if identifier.name.as_str() == "undefined" => Some(Scalar::Undefined),
+            None => None,
+        }
+    }
+}
+
 fn eval_expr_impl(
     expr: &Expression<'_>,
-    env: &HashMap<String, Scalar>,
+    env: &(impl ScalarLookup + ?Sized),
     budget: Option<&WorkBudget>,
 ) -> Result<Option<Scalar>, BudgetExceeded> {
     if let Some(budget) = budget {
@@ -3586,13 +3682,7 @@ fn eval_expr_impl(
     let result = match expr {
         Expression::NumericLiteral(number) => exact_i64(number.value).map(Scalar::Int),
         Expression::BooleanLiteral(boolean) => Some(Scalar::Int(i64::from(boolean.value))),
-        Expression::Identifier(identifier) => {
-            if identifier.name.as_str() == "undefined" {
-                Some(Scalar::Undefined)
-            } else {
-                env.get(identifier.name.as_str()).copied()
-            }
-        }
+        Expression::Identifier(identifier) => env.lookup(identifier),
         Expression::ParenthesizedExpression(parenthesized) => {
             return eval_expr_impl(&parenthesized.expression, env, budget);
         }
@@ -3646,7 +3736,7 @@ fn eval_expr_impl(
     Ok(result)
 }
 
-fn eval_expr(expr: &Expression<'_>, env: &HashMap<String, Scalar>) -> Option<Scalar> {
+fn eval_expr(expr: &Expression<'_>, env: &(impl ScalarLookup + ?Sized)) -> Option<Scalar> {
     eval_expr_impl(expr, env, None).unwrap_or(None)
 }
 
@@ -3664,7 +3754,7 @@ fn eval_expr(expr: &Expression<'_>, env: &HashMap<String, Scalar>) -> Option<Sca
 /// by the final supported expression.
 fn branch_scalar_on_normal_completion(
     expr: &Expression<'_>,
-    env: &HashMap<String, Scalar>,
+    env: &(impl ScalarLookup + ?Sized),
 ) -> Option<Scalar> {
     if let Some(value) = eval_expr(expr, env) {
         return Some(value);
@@ -3687,7 +3777,7 @@ fn branch_scalar_on_normal_completion(
     }
 }
 
-fn branch_truthiness(expr: &Expression<'_>, env: &HashMap<String, Scalar>) -> Option<bool> {
+fn branch_truthiness(expr: &Expression<'_>, env: &(impl ScalarLookup + ?Sized)) -> Option<bool> {
     if let Some(value) = branch_scalar_on_normal_completion(expr, env) {
         return Some(value.truthy());
     }
@@ -3794,7 +3884,7 @@ fn expression_has_boolean_result(expression: &Expression<'_>) -> bool {
 
 fn boolean_result_on_normal_completion(
     expression: &Expression<'_>,
-    env: &HashMap<String, Scalar>,
+    env: &(impl ScalarLookup + ?Sized),
 ) -> Option<bool> {
     expression_has_boolean_result(expression).then(|| branch_truthiness(expression, env))?
 }

@@ -1780,8 +1780,8 @@ struct ScalarCallKey {
     provided_count: Option<usize>,
 }
 
-struct PreparedScalarCall<'a> {
-    invocation: Option<ScalarInvocation<'a, 'a>>,
+struct PreparedScalarCall<'f, 'a> {
+    invocation: Option<ScalarInvocation<'f, 'a>>,
     bindings: BTreeMap<usize, i64>,
     unreachable: HashMap<Span, bool>,
 }
@@ -1798,11 +1798,11 @@ impl ScalarCallKey {
         }
     }
 
-    fn prepare<'a>(
+    fn prepare<'f, 'a>(
         &self,
-        functions: &HashMap<FunctionKey, &'a Function<'a>>,
-        scoping: &Scoping,
-    ) -> PreparedScalarCall<'a> {
+        functions: &'f HashMap<FunctionKey, &'a Function<'a>>,
+        scoping: &'f Scoping,
+    ) -> PreparedScalarCall<'f, 'a> {
         let bindings = self
             .arguments
             .iter()
@@ -1832,7 +1832,7 @@ struct FieldProof<'f, 'a> {
     budget: &'f WorkBudget,
     memo: HashMap<&'f ProvenOriginDirectCall, bool>,
     visiting: HashSet<&'f ProvenOriginDirectCall>,
-    invocations: HashMap<ScalarCallKey, PreparedScalarCall<'a>>,
+    invocations: HashMap<ScalarCallKey, PreparedScalarCall<'f, 'a>>,
 }
 
 impl<'f, 'a> FieldProof<'f, 'a> {
@@ -2014,7 +2014,7 @@ impl<'f, 'a> FieldProof<'f, 'a> {
     }
 }
 
-impl<'s, 'a> ReceiverAnalysis<'s, 'a> {
+impl<'a> ReceiverAnalysis<'_, 'a> {
     /// Prove preservation of an ordinary own-data field or its exact value.
     ///
     /// # Errors
