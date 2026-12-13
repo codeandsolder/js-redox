@@ -5,13 +5,12 @@ use jsvm_lift::{
     lexical_mutation::audit_lexical_binding_mutation,
     receiver_identity::{
         PrototypeMethodCallCandidate, ProvenOriginFlow, ProvenPrototypeMethodCallTarget,
-        propagate_matched_prototype_method_call_origins,
-        propagate_proven_prototype_method_call_origins, proven_exact_own_data_field_at_direct_call,
+        ReceiverAnalysis, propagate_matched_prototype_method_call_origins,
+        propagate_proven_prototype_method_call_origins,
         proven_origin_direct_call_event_unreachable,
         proven_original_prototype_phase_return_at_event,
         proven_own_data_field_at_runtime_method_call, proven_prototype_method_phase_at_event,
         proven_prototype_method_receiver_preservation_summary,
-        proven_prototype_string_at_allocation, proven_prototype_string_at_direct_calls,
         proven_receiver_preserving_prototype_method_call,
         structurally_matched_prototype_method_calls, structurally_proven_origin_flow,
         structurally_proven_own_data_field_initializations,
@@ -478,8 +477,9 @@ impl Inventory<'_, '_> {
 
     fn exact_field_report(&self, call_start: u32, field_property: Option<&str>) -> Result<()> {
         let property = field_property.context("--exact-field-call-start requires --field=NAME")?;
-        let flow =
-            structurally_proven_origin_flow(self.program, self.semantic.scoping(), self.budget)?;
+        let analysis =
+            ReceiverAnalysis::new(self.source, self.program, self.semantic, self.budget)?;
+        let flow = analysis.origin_flow()?;
         let mut targets = flow
             .direct_calls
             .iter()
@@ -488,14 +488,7 @@ impl Inventory<'_, '_> {
             .next()
             .context("no exact-origin direct call at requested start")?;
         anyhow::ensure!(targets.next().is_none(), "ambiguous direct call start");
-        let proofs = proven_exact_own_data_field_at_direct_call(
-            self.source,
-            self.program,
-            self.semantic,
-            property,
-            target,
-            self.budget,
-        )?
+        let proofs = analysis.exact_own_data_field_at_direct_call(property, target)?
         .into_iter()
         .map(|proof| {
             json!({
@@ -538,25 +531,19 @@ impl Inventory<'_, '_> {
         &self,
         target_origin: (u32, u32, u32, u32),
     ) -> Result<(Vec<Value>, Vec<Value>)> {
-        let prototype_string_assignments = structurally_proven_prototype_string_assignments(
-            self.program,
-            self.semantic.scoping(),
-            self.budget,
-        )?;
+        let analysis =
+            ReceiverAnalysis::new(self.source, self.program, self.semantic, self.budget)?;
+        let prototype_string_assignments = analysis.prototype_strings()?;
         let mut prototype_strings_at_allocation = Vec::new();
         let mut prototype_string_direct_calls = Vec::new();
         for assignment in prototype_string_assignments.iter().filter(|assignment| {
             assignment.constructor_start == target_origin.2
                 && assignment.constructor_end == target_origin.3
         }) {
-            let Some(string) = proven_prototype_string_at_allocation(
-                self.program,
-                self.semantic,
-                target_origin.2,
-                target_origin.3,
+            let Some(string) = analysis.prototype_string_at_allocation(
+                Span::new(target_origin.2, target_origin.3),
                 Span::new(target_origin.0, target_origin.1),
                 &assignment.property,
-                self.budget,
             )?
             else {
                 continue;
@@ -566,13 +553,7 @@ impl Inventory<'_, '_> {
                 "value": string.assignment.value,
                 "assignment": [string.assignment.assignment_start, string.assignment.assignment_end],
             }));
-            for proof in proven_prototype_string_at_direct_calls(
-                self.source,
-                self.program,
-                self.semantic,
-                &string,
-                self.budget,
-            )? {
+            for proof in analysis.prototype_string_at_direct_calls(&string)? {
                 prototype_string_direct_calls.push(json!({
                     "property": proof.string.assignment.property,
                     "value": proof.string.assignment.value,

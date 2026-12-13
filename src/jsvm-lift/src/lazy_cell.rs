@@ -8,12 +8,9 @@ use crate::{
     forwarding_semantics::ProvenLazyRegistryReadCall,
     numeric::{eval_js_bitwise_i64, exact_i64},
     receiver_identity::{
-        ProvenExactOwnDataFieldAtDirectCall, ProvenOriginDirectCall,
-        ProvenPrototypeStringAtDirectCall, proven_exact_own_data_field_at_direct_call,
+        FieldPreservation, ProvenExactOwnDataFieldAtDirectCall, ProvenOriginDirectCall,
+        ProvenPrototypeStringAtDirectCall, ReceiverAnalysis,
         proven_origin_direct_call_event_unreachable,
-        proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call,
-        proven_origin_direct_call_preserves_exact_property, proven_prototype_string_at_allocation,
-        proven_prototype_string_at_direct_calls,
     },
     state_flatten::{
         CallArgumentEvent, IntegerParameterEvent, prove_function_if_ladder_event_before_barriers,
@@ -2053,7 +2050,7 @@ struct IntegerParameterReachability {
     event: Span,
     parameter_index: usize,
     value: i64,
-    provided_argument_count: usize,
+    provided_argument_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2290,7 +2287,7 @@ fn exact_integer_parameter_provenance(
                     event,
                     parameter_index: *parameter_index,
                     value,
-                    provided_argument_count: incoming.argument_spans.len(),
+                    provided_argument_count: incoming.provided_argument_count,
                 },
             ) {
                 continue;
@@ -2363,7 +2360,7 @@ pub fn proven_slow_lazy_cell_exact_registry_assignments(
                 event,
                 parameter_index: *key_parameter_index,
                 value: exact_key_value,
-                provided_argument_count: caller.argument_spans.len(),
+                provided_argument_count: caller.provided_argument_count,
             },
         ) {
             return None;
@@ -3327,12 +3324,9 @@ pub fn proven_slow_lazy_cell_resolver_index(
 // Extract the two independent exact-value proofs at one concrete origin
 // call. The path-level theorem separately verifies each forwarding edge.
 fn proven_slow_cell_fields_at_direct_call(
-    source: &str,
-    program: &Program<'_>,
-    semantic: &Semantic<'_>,
+    analysis: &ReceiverAnalysis<'_, '_>,
     shape: &SlowLazyCellFactoryShape,
     call: &ProvenOriginDirectCall,
-    budget: &WorkBudget,
 ) -> Result<
     Option<(
         ProvenExactOwnDataFieldAtDirectCall,
@@ -3342,25 +3336,15 @@ fn proven_slow_cell_fields_at_direct_call(
 > {
     let allocation = Span::new(call.callee.allocation_start, call.callee.allocation_end);
 
-    let Some(string_at_allocation) = proven_prototype_string_at_allocation(
-        program,
-        semantic,
-        call.callee.constructor_start,
-        call.callee.constructor_end,
+    let Some(string_at_allocation) = analysis.prototype_string_at_allocation(
+        Span::new(call.callee.constructor_start, call.callee.constructor_end),
         allocation,
         &shape.method_key_field,
-        budget,
     )?
     else {
         return Ok(None);
     };
-    let method_key_proofs = proven_prototype_string_at_direct_calls(
-        source,
-        program,
-        semantic,
-        &string_at_allocation,
-        budget,
-    )?;
+    let method_key_proofs = analysis.prototype_string_at_direct_calls(&string_at_allocation)?;
     let mut method_keys = method_key_proofs
         .into_iter()
         .filter(|proof| proof.call == *call);
@@ -3371,14 +3355,8 @@ fn proven_slow_cell_fields_at_direct_call(
         return Ok(None);
     }
 
-    let prototype_field_proofs = proven_exact_own_data_field_at_direct_call(
-        source,
-        program,
-        semantic,
-        &shape.prototype_field,
-        call,
-        budget,
-    )?;
+    let prototype_field_proofs =
+        analysis.exact_own_data_field_at_direct_call(&shape.prototype_field, call)?;
     let mut prototype_fields = prototype_field_proofs.into_iter().filter(|proof| {
         proof.direct_call == *call
             && proof.initialization.allocation_start == call.callee.allocation_start
@@ -3415,14 +3393,9 @@ pub fn proven_slow_lazy_cell_state_fields(
     factory_call: &ProvenSlowLazyCellFactoryCall,
     budget: &WorkBudget,
 ) -> Result<Option<ProvenSlowLazyCellStateFields>, BudgetExceeded> {
-    let Some((prototype_field, method_key)) = proven_slow_cell_fields_at_direct_call(
-        source,
-        program,
-        semantic,
-        &factory_call.shape,
-        &factory_call.call,
-        budget,
-    )?
+    let analysis = ReceiverAnalysis::new(source, program, semantic, budget)?;
+    let Some((prototype_field, method_key)) =
+        proven_slow_cell_fields_at_direct_call(&analysis, &factory_call.shape, &factory_call.call)?
     else {
         return Ok(None);
     };
@@ -3471,8 +3444,9 @@ pub fn proven_slow_lazy_cell_state_fields_for_exact_assignment(
         return Ok(None);
     }
 
+    let analysis = ReceiverAnalysis::new(source, program, semantic, budget)?;
     let Some((prototype_field, method_key)) =
-        proven_slow_cell_fields_at_direct_call(source, program, semantic, shape, root, budget)?
+        proven_slow_cell_fields_at_direct_call(&analysis, shape, root)?
     else {
         return Ok(None);
     };
@@ -3481,23 +3455,12 @@ pub fn proven_slow_lazy_cell_state_fields_for_exact_assignment(
                            before: &ProvenOriginDirectCall|
      -> Result<bool, BudgetExceeded> {
         Ok(
-            proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call(
-                source,
-                program,
-                semantic.scoping(),
-                entry,
-                before,
-                &shape.prototype_field,
-                budget,
-            )? && proven_origin_direct_call_prefix_preserves_exact_property_before_direct_call(
-                source,
-                program,
-                semantic.scoping(),
-                entry,
-                before,
-                &shape.method_key_field,
-                budget,
-            )?,
+            analysis.prefix_preserves_exact_property(entry, before, &shape.prototype_field)?
+                && analysis.prefix_preserves_exact_property(
+                    entry,
+                    before,
+                    &shape.method_key_field,
+                )?,
         )
     };
     for pair in chain.windows(2) {
@@ -4243,20 +4206,15 @@ pub fn proven_slow_lazy_cell_prototype_carrier(
     {
         return Ok(None);
     }
-    if !proven_origin_direct_call_preserves_exact_property(
-        source,
-        program,
-        scoping,
+    let analysis = ReceiverAnalysis::new(source, program, semantic, budget)?;
+    if !analysis.preserves_field(
         &factory_call.call,
         &shape.prototype_field,
-        budget,
-    )? || !proven_origin_direct_call_preserves_exact_property(
-        source,
-        program,
-        scoping,
+        FieldPreservation::ExactValue,
+    )? || !analysis.preserves_field(
         &factory_call.call,
         &shape.method_key_field,
-        budget,
+        FieldPreservation::ExactValue,
     )? {
         return Ok(None);
     }

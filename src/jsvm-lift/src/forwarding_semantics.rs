@@ -1,6 +1,6 @@
 use crate::ast_utils::direct_expression_symbol;
 use crate::ast_utils::symbol_has_no_reference_writes;
-use crate::ast_utils::{FunctionInventory, fixed_parameter_symbols};
+use crate::ast_utils::{FunctionInventory, argument_expression, fixed_parameter_symbols};
 use crate::symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial};
 use jsvm_safe_core::ast_utils::last_sequence_expression;
 use jsvm_safe_core::{exact_u32, string_literal_value};
@@ -2820,21 +2820,6 @@ fn lazy_registry_accessor_proof(
         selector_key_symbol,
         selector_polynomial: slow.selector_polynomial.clone(),
     }))
-}
-
-fn argument_expression<'c, 'a>(
-    call: &'c CallExpression<'a>,
-    index: u32,
-) -> Option<&'c Expression<'a>> {
-    let index = usize::try_from(index).ok()?;
-    let prefix = call.arguments.get(..=index)?;
-    if prefix
-        .iter()
-        .any(|argument| matches!(argument, Argument::SpreadElement(_)))
-    {
-        return None;
-    }
-    prefix.last()?.as_expression()
 }
 
 fn project_registry_read(

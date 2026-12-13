@@ -144,6 +144,27 @@ pub(crate) fn with_function_at_span<T>(
     probe.result
 }
 
+/// Arguments preceding the first spread have exact runtime positions, regardless
+/// of the unknown number of arguments produced by that spread.
+pub(crate) fn positional_argument_prefix<'s, 'a>(
+    arguments: &'s [oxc_ast::ast::Argument<'a>],
+) -> &'s [oxc_ast::ast::Argument<'a>] {
+    let end = arguments
+        .iter()
+        .position(|argument| matches!(argument, oxc_ast::ast::Argument::SpreadElement(_)))
+        .unwrap_or(arguments.len());
+    &arguments[..end]
+}
+
+pub(crate) fn argument_expression<'s, 'a>(
+    call: &'s oxc_ast::ast::CallExpression<'a>,
+    index: u32,
+) -> Option<&'s Expression<'a>> {
+    positional_argument_prefix(&call.arguments)
+        .get(usize::try_from(index).ok()?)?
+        .as_expression()
+}
+
 /// Syntax inventory of ordinary functions and their direct lexical bindings.
 /// Recognition and mutability requirements belong to each consuming proof.
 #[derive(Default)]
