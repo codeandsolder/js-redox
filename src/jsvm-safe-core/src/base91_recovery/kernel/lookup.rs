@@ -223,10 +223,13 @@ impl ReceiverAliases {
                 (&member.object, member.property.name.to_string())
             }
             Expression::ComputedMemberExpression(member) if !member.optional => {
-                let Some(value) = constants.value(&member.expression) else {
+                let Some(value) = constants
+                    .value(&member.expression)
+                    .and_then(|value| value.js_utf8())
+                else {
                     return HashSet::new();
                 };
-                (&member.object, value.js_utf8()?)
+                (&member.object, value)
             }
             _ => return HashSet::new(),
         };
@@ -249,10 +252,13 @@ impl ReceiverAliases {
                 (&member.object, member.property.name.to_string())
             }
             AssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
-                let Some(value) = constants.value(&member.expression) else {
+                let Some(value) = constants
+                    .value(&member.expression)
+                    .and_then(|value| value.js_utf8())
+                else {
                     return HashSet::new();
                 };
-                (&member.object, value.js_utf8()?)
+                (&member.object, value)
             }
             _ => return HashSet::new(),
         };
