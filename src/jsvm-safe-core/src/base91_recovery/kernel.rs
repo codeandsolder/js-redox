@@ -304,7 +304,7 @@ impl<'s> Constants<'s> {
 
     fn key(&self, expression: &Expression<'_>) -> Option<StateKey> {
         if let Some(value) = self.value(expression) {
-            return Some(StateKey::Exact(value.js_string()));
+            return Some(StateKey::Exact(value.js_utf8()?));
         }
         let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
             return None;
@@ -390,7 +390,7 @@ impl<'s> Constants<'s> {
                     return None;
                 }
                 let index = usize::try_from(bases.iter().next()?.checked_add(*offset)?).ok()?;
-                Some(self.tables.get(table)?.get(index)?.js_string())
+                self.tables.get(table)?.get(index)?.js_utf8()
             }
         };
         Some((place.binding.clone(), key))

@@ -80,9 +80,12 @@ pub fn decode_lower_alphabet_base64_uri(input: &str) -> Option<String> {
     String::from_utf8(lower_engine()?.decode(encoded).ok()?).ok()
 }
 
-pub fn decode_lower_alphabet_base64_rc4(input: &str, key: &str) -> Option<String> {
+pub fn decode_lower_alphabet_base64_rc4(
+    input: &str,
+    key: ecma_semantics::JsStr<'_>,
+) -> Option<ecma_semantics::JsString> {
     let data = decode_lower_alphabet_base64_uri(input)?;
-    let key_units = key.encode_utf16().collect::<Vec<_>>();
+    let key_units = key.units().collect::<Vec<_>>();
     if key_units.is_empty() {
         return None;
     }
@@ -104,10 +107,14 @@ pub fn decode_lower_alphabet_base64_rc4(input: &str, key: &str) -> Option<String
         let stream = state[(usize::from(state[i]) + usize::from(state[j])) % 256];
         out.push(unit ^ stream);
     }
-    String::from_utf16(&out).ok()
+    Some(ecma_semantics::JsString::from_utf16(out))
 }
 
-pub fn decode_fixed_base64_utf16(input: &str, alphabet: &str, sanitized: bool) -> Option<String> {
+pub fn decode_fixed_base64_utf16(
+    input: ecma_semantics::JsStr<'_>,
+    alphabet: &str,
+    sanitized: bool,
+) -> Option<ecma_semantics::JsString> {
     let mut lookup = [-1_i32; 128];
     let mut alphabet_len = 0;
     for (index, unit) in alphabet.encode_utf16().enumerate() {
@@ -126,7 +133,7 @@ pub fn decode_fixed_base64_utf16(input: &str, alphabet: &str, sanitized: bool) -
     // positions, UTF-16 charAt and indexOf's -1 result for unknown units.
     // Missing positions are the empty string, whose indexOf result is 0.
     let units = input
-        .encode_utf16()
+        .units()
         .filter(|&unit| {
             !sanitized
                 || u8::try_from(unit).is_ok_and(|byte| {
@@ -154,8 +161,8 @@ pub fn decode_fixed_base64_utf16(input: &str, alphabet: &str, sanitized: bool) -
             push(((c & 3) << 6) | d)?;
         }
     }
-    // Never lossy-replace an unpaired surrogate in a proven literal.
-    String::from_utf16(&out).ok()
+    // The exact result may contain lone surrogates.
+    Some(ecma_semantics::JsString::from_utf16(out))
 }
 
 #[cfg(test)]
@@ -193,10 +200,10 @@ mod tests {
         let cipher = rc4_utf16(plain, key).unwrap_or_default();
         let encoded = lower_engine().map_or_default(|engine| engine.encode(cipher.as_bytes()));
         assert_eq!(
-            decode_lower_alphabet_base64_rc4(&encoded, key),
+            decode_lower_alphabet_base64_rc4(&encoded, key.into()),
             Some(plain.into())
         );
-        assert_eq!(decode_lower_alphabet_base64_rc4(&encoded, ""), None);
+        assert_eq!(decode_lower_alphabet_base64_rc4(&encoded, "".into()), None);
     }
 
     #[test]

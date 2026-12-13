@@ -12,7 +12,7 @@ use crate::registry_identity::{
     ProvenOriginRegistryReadCall, ProvenRegistryObjectOrigin, RegistryOriginIndex,
 };
 use crate::source_text::collapsed_source_text;
-use jsvm_safe_core::string_literal_value;
+use jsvm_safe_core::string_literal_utf8;
 use oxc_ast::{
     AstKind,
     ast::{
@@ -414,7 +414,7 @@ fn static_method(call: &CallExpression<'_>) -> Option<String> {
     match unwrap_parens(&call.callee) {
         Expression::StaticMemberExpression(sm) => Some(sm.property.name.to_string()),
         Expression::ComputedMemberExpression(cm) => match unwrap_parens(&cm.expression) {
-            Expression::StringLiteral(value) => string_literal_value(value),
+            Expression::StringLiteral(value) => string_literal_utf8(value),
             _ => None,
         },
         _ => None,

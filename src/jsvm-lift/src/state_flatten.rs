@@ -1,6 +1,7 @@
 mod initialization;
 use crate::ast_utils::enclosing_function_span;
-use crate::numeric::{eval_js_bitwise_i64, exact_i64, exact_u64, js_int32_from_i64};
+use crate::numeric::exact_u64;
+use crate::numeric::scalar::{Scalar, eval_scalar_binary, eval_scalar_unary};
 use crate::probe_result::ProbeResult;
 use crate::{
     ast_utils::{expr_ident, numeric_u64, target_ident},
@@ -681,99 +682,57 @@ fn prove_machine_states_before_event(
     })
 }
 
-fn prove_machine_states_before_event_with_integer_bindings(
-    machine: &IfLadderStateMachineCandidate,
-    body: &Statement<'_>,
-    required_states: &[u64],
-    event: Span,
-    bindings: &BTreeMap<String, i64>,
-) -> bool {
-    if required_states.is_empty() {
-        return false;
-    }
-    let Some(event_state) = branch_state_for_span(body, &machine.state_var, event) else {
-        return false;
-    };
-    let Ok(init_state) = i64::try_from(machine.init_state) else {
-        return false;
-    };
-    let mut env = bindings
-        .iter()
-        .map(|(name, value)| (name.clone(), Scalar::Int(*value)))
-        .collect::<HashMap<_, _>>();
-    env.insert(machine.state_var.clone(), Scalar::Int(init_state));
-    let mut seen = BTreeSet::new();
-    let mut visited = BTreeSet::new();
-
-    for _ in 0..256 {
-        let Some(Scalar::Int(state_i64)) = env.get(&machine.state_var).copied() else {
-            return false;
-        };
-        let Ok(state) = u64::try_from(state_i64) else {
-            return false;
-        };
-        visited.insert(state);
-        if state == event_state {
-            return required_states
-                .iter()
-                .all(|required| visited.contains(required));
-        }
-        if state == machine.exit_state || !seen.insert(state) {
-            return false;
-        }
-
-        let before = env.get(&machine.state_var).copied();
-        let mut semantic = Vec::new();
-        let mut ambiguous_envs = Vec::new();
-        match exec_statement(
-            body,
-            "",
-            &machine.state_var,
-            &mut env,
-            &mut semantic,
-            &mut ambiguous_envs,
-        ) {
-            ExecStatus::Return | ExecStatus::Throw => return false,
-            ExecStatus::Break | ExecStatus::Normal => {}
-        }
-        if env.get(&machine.state_var).copied() == before {
-            return false;
-        }
-    }
-    false
+#[derive(Clone, Copy)]
+enum MachineEventGoal<'a> {
+    Before(&'a [u64]),
+    Unreachable,
 }
 
-fn prove_machine_event_unreachable_with_integer_bindings(
+fn prove_machine_event_with_integer_bindings(
     machine: &IfLadderStateMachineCandidate,
     body: &Statement<'_>,
     event: Span,
     bindings: &BTreeMap<String, i64>,
+    goal: MachineEventGoal<'_>,
 ) -> bool {
+    if matches!(goal, MachineEventGoal::Before(required) if required.is_empty()) {
+        return false;
+    }
     let Some(event_state) = branch_state_for_span(body, &machine.state_var, event) else {
         return false;
     };
-    let Ok(init_state) = i64::try_from(machine.init_state) else {
+    let Some(init_state) = Scalar::from_state_id(machine.init_state) else {
         return false;
     };
-    let mut env = bindings
+    let Some(mut env) = bindings
         .iter()
-        .map(|(name, value)| (name.clone(), Scalar::Int(*value)))
-        .collect::<HashMap<_, _>>();
-    env.insert(machine.state_var.clone(), Scalar::Int(init_state));
+        .map(|(name, value)| Some((name.clone(), Scalar::from_integer(*value)?)))
+        .collect::<Option<HashMap<_, _>>>()
+    else {
+        return false;
+    };
+    env.insert(machine.state_var.clone(), init_state);
     let mut seen = BTreeSet::new();
+    let unreachable = matches!(goal, MachineEventGoal::Unreachable);
 
     for _ in 0..256 {
-        let Some(Scalar::Int(state_i64)) = env.get(&machine.state_var).copied() else {
-            return false;
-        };
-        let Ok(state) = u64::try_from(state_i64) else {
+        let Some(state) = env
+            .get(&machine.state_var)
+            .copied()
+            .and_then(Scalar::state_id)
+        else {
             return false;
         };
         if state == event_state {
-            return false;
+            return match goal {
+                MachineEventGoal::Before(required) => required
+                    .iter()
+                    .all(|required| *required == state || seen.contains(required)),
+                MachineEventGoal::Unreachable => false,
+            };
         }
         if state == machine.exit_state {
-            return true;
+            return unreachable;
         }
         if !seen.insert(state) {
             return false;
@@ -790,7 +749,7 @@ fn prove_machine_event_unreachable_with_integer_bindings(
             &mut semantic,
             &mut ambiguous_envs,
         ) {
-            ExecStatus::Return | ExecStatus::Throw => return true,
+            ExecStatus::Return | ExecStatus::Throw => return unreachable,
             ExecStatus::Break | ExecStatus::Normal => {}
         }
         if env.get(&machine.state_var).copied() == before {
@@ -798,6 +757,37 @@ fn prove_machine_event_unreachable_with_integer_bindings(
         }
     }
     false
+}
+
+fn prove_machine_states_before_event_with_integer_bindings(
+    machine: &IfLadderStateMachineCandidate,
+    body: &Statement<'_>,
+    required_states: &[u64],
+    event: Span,
+    bindings: &BTreeMap<String, i64>,
+) -> bool {
+    prove_machine_event_with_integer_bindings(
+        machine,
+        body,
+        event,
+        bindings,
+        MachineEventGoal::Before(required_states),
+    )
+}
+
+fn prove_machine_event_unreachable_with_integer_bindings(
+    machine: &IfLadderStateMachineCandidate,
+    body: &Statement<'_>,
+    event: Span,
+    bindings: &BTreeMap<String, i64>,
+) -> bool {
+    prove_machine_event_with_integer_bindings(
+        machine,
+        body,
+        event,
+        bindings,
+        MachineEventGoal::Unreachable,
+    )
 }
 
 // Locate the one already-identified machine regardless of whether it is
@@ -997,7 +987,7 @@ impl<'f, 'a> ScalarInvocation<'f, 'a> {
                 continue;
             }
             integers.insert(identifier.name.to_string(), value);
-            stable_values.insert(symbol, Scalar::Int(value));
+            stable_values.insert(symbol, Scalar::from_integer(value)?);
         }
         let mut probe = InvocationScopeProbe {
             scoping,
@@ -1036,8 +1026,8 @@ impl<'f, 'a> ScalarInvocation<'f, 'a> {
         let mut env = self
             .integers
             .iter()
-            .map(|(name, &value)| (name.clone(), Scalar::Int(value)))
-            .collect::<HashMap<_, _>>();
+            .map(|(name, &value)| Some((name.clone(), Scalar::from_integer(value)?)))
+            .collect::<Option<HashMap<_, _>>>()?;
         for (index, parameter) in self.function.params.items.iter().enumerate() {
             if provided_argument_count.is_none_or(|count| index < count)
                 || parameter_bindings.contains_key(&index)
@@ -1368,13 +1358,14 @@ impl ProtectedLoopReachabilityRunner<'_> {
         event_state: u64,
     ) -> bool {
         for _ in 0..256 {
-            let Some(Scalar::Int(state)) = self.env.get(state_var).copied() else {
+            let Some(false) = self
+                .env
+                .get(state_var)
+                .copied()
+                .and_then(|state| state.matches_event_state(event_state))
+            else {
                 return false;
             };
-            if u64::try_from(state).ok() == Some(event_state) {
-                return false;
-            }
-
             let mut semantic = Vec::new();
             let mut ambiguous_envs = Vec::new();
             match exec_statements(
@@ -2418,20 +2409,7 @@ fn eval_protected_binary(
     else {
         return Some(ProtectedScalarValue::Unknown);
     };
-    let value = match binary.operator.as_str() {
-        "==" | "===" => i64::from(match (left, right) {
-            (Scalar::Undefined, Scalar::Undefined) => true,
-            (Scalar::Int(left), Scalar::Int(right)) => left == right,
-            _ => false,
-        }),
-        "!=" | "!==" => i64::from(match (left, right) {
-            (Scalar::Undefined, Scalar::Undefined) => false,
-            (Scalar::Int(left), Scalar::Int(right)) => left != right,
-            _ => true,
-        }),
-        _ => return None,
-    };
-    Some(ProtectedScalarValue::Known(Scalar::Int(value)))
+    eval_scalar_binary(binary.operator.as_str(), left, right).map(ProtectedScalarValue::Known)
 }
 
 fn eval_protected_scalar_expression(
@@ -2440,17 +2418,21 @@ fn eval_protected_scalar_expression(
     env: &mut HashMap<SymbolId, Scalar>,
 ) -> Option<ProtectedScalarValue> {
     match expression {
-        Expression::NumericLiteral(number) => exact_i64(number.value)
-            .map(Scalar::Int)
-            .map(ProtectedScalarValue::Known),
-        Expression::BooleanLiteral(boolean) => Some(ProtectedScalarValue::Known(Scalar::Int(
-            i64::from(boolean.value),
-        ))),
+        Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => {
+            Scalar::literal(expression).map(ProtectedScalarValue::Known)
+        }
         Expression::Identifier(identifier) => {
-            if identifier.name.as_str() == "undefined" {
-                return Some(ProtectedScalarValue::Known(Scalar::Undefined));
-            }
-            let symbol = protected_identifier_symbol(semantic, identifier)?;
+            let Some(symbol) = protected_identifier_symbol(semantic, identifier) else {
+                return (identifier.name.as_str() == "undefined"
+                    && semantic
+                        .scoping()
+                        .get_reference(identifier.reference_id.get()?)
+                        .symbol_id()
+                        .is_none())
+                .then_some(ProtectedScalarValue::Known(Scalar::Undefined));
+            };
             Some(
                 env.get(&symbol)
                     .copied()
@@ -2490,14 +2472,7 @@ fn eval_protected_scalar_expression(
             else {
                 return Some(ProtectedScalarValue::Unknown);
             };
-            match unary.operator.as_str() {
-                "!" => Some(ProtectedScalarValue::Known(Scalar::Int(i64::from(
-                    !value.truthy(),
-                )))),
-                "+" => Some(ProtectedScalarValue::Known(Scalar::Int(value.int()?))),
-                "-" => Some(ProtectedScalarValue::Known(Scalar::Int(-value.int()?))),
-                _ => None,
-            }
+            eval_scalar_unary(unary.operator.as_str(), value).map(ProtectedScalarValue::Known)
         }
         Expression::BinaryExpression(binary) => eval_protected_binary(binary, semantic, env),
         Expression::ConditionalExpression(conditional) => {
@@ -2518,15 +2493,10 @@ fn eval_protected_scalar_expression(
             else {
                 return None;
             };
-            match logical.operator.as_str() {
-                "&&" if left.truthy() => {
-                    eval_protected_scalar_expression(&logical.right, semantic, env)
-                }
-                "||" if !left.truthy() => {
-                    eval_protected_scalar_expression(&logical.right, semantic, env)
-                }
-                "&&" | "||" => Some(ProtectedScalarValue::Known(left)),
-                _ => None,
+            if left.logical_evaluates_right(logical.operator.as_str())? {
+                eval_protected_scalar_expression(&logical.right, semantic, env)
+            } else {
+                Some(ProtectedScalarValue::Known(left))
             }
         }
         _ => None,
@@ -2600,18 +2570,26 @@ fn exec_protected_scalar_statements(
     ProtectedExecStatus::Normal
 }
 
-fn static_protected_scalar(expression: &Expression<'_>) -> Option<Scalar> {
+fn static_protected_scalar(expression: &Expression<'_>, semantic: &Semantic<'_>) -> Option<Scalar> {
     match expression {
-        Expression::NumericLiteral(number) => exact_i64(number.value).map(Scalar::Int),
-        Expression::BooleanLiteral(boolean) => Some(Scalar::Int(i64::from(boolean.value))),
-        Expression::Identifier(identifier) if identifier.name.as_str() == "undefined" => {
+        Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => Scalar::literal(expression),
+        Expression::Identifier(identifier)
+            if identifier.name.as_str() == "undefined"
+                && semantic
+                    .scoping()
+                    .get_reference(identifier.reference_id.get()?)
+                    .symbol_id()
+                    .is_none() =>
+        {
             Some(Scalar::Undefined)
         }
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "void" => {
             Some(Scalar::Undefined)
         }
         Expression::ParenthesizedExpression(parenthesized) => {
-            static_protected_scalar(&parenthesized.expression)
+            static_protected_scalar(&parenthesized.expression, semantic)
         }
         _ => None,
     }
@@ -2650,7 +2628,7 @@ fn finite_machine_scalar_domain(
         if assignment.operator.as_str() != "=" {
             return None;
         }
-        let value = static_protected_scalar(&assignment.right)?;
+        let value = static_protected_scalar(&assignment.right, semantic)?;
         if assignment.span.start < body_span.start {
             seeded = true;
         }
@@ -2799,20 +2777,21 @@ fn prove_protected_machine_event_unreachable_after_state(
     if environments.is_empty() {
         environments.push(HashMap::new());
     }
-    let Ok(start_state) = i64::try_from(start_state) else {
+    let Some(start_state) = Scalar::from_state_id(start_state) else {
         return false;
     };
 
     for mut env in environments {
-        env.insert(state_symbol, Scalar::Int(start_state));
+        env.insert(state_symbol, start_state);
         let mut terminated = false;
         for _ in 0..256 {
-            let Some(Scalar::Int(state)) = env.get(&state_symbol).copied() else {
+            let Some(false) = env
+                .get(&state_symbol)
+                .copied()
+                .and_then(|state| state.matches_event_state(event_state))
+            else {
                 return false;
             };
-            if u64::try_from(state).ok() == Some(event_state) {
-                return false;
-            }
             match exec_protected_scalar_statements(&try_statement.block.body, semantic, &mut env) {
                 ProtectedExecStatus::Normal => {}
                 ProtectedExecStatus::Break | ProtectedExecStatus::Return => {
@@ -3577,72 +3556,6 @@ pub struct OpcodeMapCandidate {
     pub handlers: Vec<OpcodeHandler>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scalar {
-    Int(i64),
-    Undefined,
-}
-
-impl Scalar {
-    const fn truthy(self) -> bool {
-        match self {
-            Self::Int(v) => v != 0,
-            Self::Undefined => false,
-        }
-    }
-
-    const fn int(self) -> Option<i64> {
-        match self {
-            Self::Int(v) => Some(v),
-            Self::Undefined => None,
-        }
-    }
-}
-
-fn eval_scalar_binary(operator: &str, left: Scalar, right: Scalar) -> Option<Scalar> {
-    match operator {
-        "==" | "===" => Some(Scalar::Int(i64::from(match (left, right) {
-            (Scalar::Undefined, Scalar::Undefined) => true,
-            (Scalar::Int(left), Scalar::Int(right)) => left == right,
-            _ => false,
-        }))),
-        "!=" | "!==" => Some(Scalar::Int(i64::from(match (left, right) {
-            (Scalar::Undefined, Scalar::Undefined) => false,
-            (Scalar::Int(left), Scalar::Int(right)) => left != right,
-            _ => true,
-        }))),
-        "<" => match (left.int(), right.int()) {
-            (Some(left), Some(right)) => Some(Scalar::Int(i64::from(left < right))),
-            _ => None,
-        },
-        "<=" => match (left.int(), right.int()) {
-            (Some(left), Some(right)) => Some(Scalar::Int(i64::from(left <= right))),
-            _ => None,
-        },
-        ">" => match (left.int(), right.int()) {
-            (Some(left), Some(right)) => Some(Scalar::Int(i64::from(left > right))),
-            _ => None,
-        },
-        ">=" => match (left.int(), right.int()) {
-            (Some(left), Some(right)) => Some(Scalar::Int(i64::from(left >= right))),
-            _ => None,
-        },
-        op @ ("&" | "|" | "^" | "<<" | ">>" | ">>>") => match (left.int(), right.int()) {
-            (Some(left), Some(right)) => eval_js_bitwise_i64(op, left, right).map(Scalar::Int),
-            _ => None,
-        },
-        "+" => match (left.int(), right.int()) {
-            (Some(left), Some(right)) => Some(Scalar::Int(left.wrapping_add(right))),
-            _ => None,
-        },
-        "-" => match (left.int(), right.int()) {
-            (Some(left), Some(right)) => Some(Scalar::Int(left.wrapping_sub(right))),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 trait ScalarLookup {
     fn lookup(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> Option<Scalar>;
 }
@@ -3680,8 +3593,9 @@ fn eval_expr_impl(
         budget.consume(1)?;
     }
     let result = match expr {
-        Expression::NumericLiteral(number) => exact_i64(number.value).map(Scalar::Int),
-        Expression::BooleanLiteral(boolean) => Some(Scalar::Int(i64::from(boolean.value))),
+        Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => Scalar::literal(expr),
         Expression::Identifier(identifier) => env.lookup(identifier),
         Expression::ParenthesizedExpression(parenthesized) => {
             return eval_expr_impl(&parenthesized.expression, env, budget);
@@ -3690,16 +3604,7 @@ fn eval_expr_impl(
             let Some(value) = eval_expr_impl(&unary.argument, env, budget)? else {
                 return Ok(None);
             };
-            match unary.operator.as_str() {
-                "!" => Some(Scalar::Int(i64::from(!value.truthy()))),
-                "~" => value
-                    .int()
-                    .map(|value| Scalar::Int(i64::from(!js_int32_from_i64(value)))),
-                "+" => value.int().map(Scalar::Int),
-                "-" => value.int().map(|value| Scalar::Int(-value)),
-                "void" => Some(Scalar::Undefined),
-                _ => None,
-            }
+            eval_scalar_unary(unary.operator.as_str(), value)
         }
         Expression::BinaryExpression(binary) => {
             let Some(left) = eval_expr_impl(&binary.left, env, budget)? else {
@@ -3714,12 +3619,10 @@ fn eval_expr_impl(
             let Some(left) = eval_expr_impl(&logical.left, env, budget)? else {
                 return Ok(None);
             };
-            match logical.operator.as_str() {
-                "&&" if left.truthy() => eval_expr_impl(&logical.right, env, budget)?,
-                "&&" => Some(left),
-                "||" if left.truthy() => Some(left),
-                "||" => eval_expr_impl(&logical.right, env, budget)?,
-                _ => None,
+            match left.logical_evaluates_right(logical.operator.as_str()) {
+                Some(true) => eval_expr_impl(&logical.right, env, budget)?,
+                Some(false) => Some(left),
+                None => None,
             }
         }
         Expression::ConditionalExpression(conditional) => {
@@ -3767,7 +3670,7 @@ fn branch_scalar_on_normal_completion(
         // have a known truthiness even when it has no scalar representation
         // of its own (for example, an empty array literal).
         Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
-            branch_truthiness(&unary.argument, env).map(|truthy| Scalar::Int(i64::from(!truthy)))
+            branch_truthiness(&unary.argument, env).map(|truthy| Scalar::Boolean(!truthy))
         }
         Expression::SequenceExpression(sequence) => sequence
             .expressions
@@ -3795,23 +3698,7 @@ fn branch_truthiness(expr: &Expression<'_>, env: &(impl ScalarLookup + ?Sized)) 
         Expression::BinaryExpression(binary) => {
             let left = branch_scalar_on_normal_completion(&binary.left, env)?;
             let right = branch_scalar_on_normal_completion(&binary.right, env)?;
-            match binary.operator.as_str() {
-                "==" | "===" => Some(match (left, right) {
-                    (Scalar::Undefined, Scalar::Undefined) => true,
-                    (Scalar::Int(a), Scalar::Int(b)) => a == b,
-                    _ => false,
-                }),
-                "!=" | "!==" => Some(match (left, right) {
-                    (Scalar::Undefined, Scalar::Undefined) => false,
-                    (Scalar::Int(a), Scalar::Int(b)) => a != b,
-                    _ => true,
-                }),
-                "<" => Some(left.int()? < right.int()?),
-                "<=" => Some(left.int()? <= right.int()?),
-                ">" => Some(left.int()? > right.int()?),
-                ">=" => Some(left.int()? >= right.int()?),
-                _ => None,
-            }
+            eval_scalar_binary(binary.operator.as_str(), left, right).map(Scalar::truthy)
         }
         Expression::LogicalExpression(logical) => {
             let left = branch_truthiness(&logical.left, env);
@@ -3913,20 +3800,19 @@ fn expression_definitely_throws_impl(
             if expression_definitely_throws_impl(&member.object, env, budget)? {
                 return Ok(true);
             }
-            Ok(matches!(
-                eval_expr_impl(&member.object, env, budget)?,
-                Some(Scalar::Undefined)
-            ))
+            Ok(!member.optional
+                && eval_expr_impl(&member.object, env, budget)?.is_some_and(Scalar::is_nullish))
         }
         Expression::ComputedMemberExpression(member) => {
             if expression_definitely_throws_impl(&member.object, env, budget)? {
                 return Ok(true);
             }
-            if matches!(
-                eval_expr_impl(&member.object, env, budget)?,
-                Some(Scalar::Undefined)
-            ) {
-                return Ok(true);
+            let receiver = eval_expr_impl(&member.object, env, budget)?;
+            if receiver.is_some_and(Scalar::is_nullish) {
+                return Ok(!member.optional);
+            }
+            if member.optional && receiver.is_none() {
+                return Ok(false);
             }
             expression_definitely_throws_impl(&member.expression, env, budget)
         }
@@ -3946,14 +3832,10 @@ fn expression_definitely_throws_impl(
             let Some(left) = eval_expr_impl(&logical.left, env, budget)? else {
                 return Ok(false);
             };
-            match logical.operator.as_str() {
-                "&&" if left.truthy() => {
-                    expression_definitely_throws_impl(&logical.right, env, budget)
-                }
-                "||" if !left.truthy() => {
-                    expression_definitely_throws_impl(&logical.right, env, budget)
-                }
-                _ => Ok(false),
+            if left.logical_evaluates_right(logical.operator.as_str()) == Some(true) {
+                expression_definitely_throws_impl(&logical.right, env, budget)
+            } else {
+                Ok(false)
             }
         }
         Expression::ConditionalExpression(conditional) => {
@@ -4047,8 +3929,8 @@ fn exec_control_logical(
     }
     Ok(
         if let Some(left) = eval_expr_impl(&logical.left, env, budget)? {
-            match logical.operator.as_str() {
-                "&&" if left.truthy() => {
+            match left.logical_evaluates_right(logical.operator.as_str()) {
+                Some(true) => {
                     return exec_control_expr_impl(
                         &logical.right,
                         source,
@@ -4058,18 +3940,8 @@ fn exec_control_logical(
                         budget,
                     );
                 }
-                "||" if !left.truthy() => {
-                    return exec_control_expr_impl(
-                        &logical.right,
-                        source,
-                        env,
-                        semantic,
-                        ambiguous_envs,
-                        budget,
-                    );
-                }
-                "&&" | "||" => ExecStatus::Normal,
-                _ => {
+                Some(false) => ExecStatus::Normal,
+                None => {
                     record_ambiguous_effect(source, logical.span, env, semantic, ambiguous_envs);
                     ExecStatus::Normal
                 }
@@ -4660,9 +4532,7 @@ impl LoopRunner<'_, '_> {
             .bindings
             .iter()
             .map(|(name, mask)| {
-                i64::try_from(opcode & mask)
-                    .ok()
-                    .map(|value| (name.clone(), Scalar::Int(value)))
+                Scalar::from_state_id(opcode & mask).map(|value| (name.clone(), value))
             })
             .collect::<Option<HashMap<_, _>>>()
         else {
@@ -4682,21 +4552,21 @@ impl LoopRunner<'_, '_> {
         for _ in 0..128 {
             self.budget.consume(1)?;
             path.push(state);
-            let Ok(state_i64) = i64::try_from(state) else {
+            let Some(state_value) = Scalar::from_state_id(state) else {
                 terminal = "integer-overflow".to_string();
                 break;
             };
-            env.insert(self.machine.state_var.clone(), Scalar::Int(state_i64));
+            env.insert(self.machine.state_var.clone(), state_value);
 
             if let (Some(shift), Some(selector)) =
                 (self.machine.shift, self.machine.selector_var.as_ref())
             {
                 let selected = (state >> shift) & self.machine.mask;
-                let Ok(selected) = i64::try_from(selected) else {
+                let Some(selected) = Scalar::from_state_id(selected) else {
                     terminal = "integer-overflow".to_string();
                     break;
                 };
-                env.insert(selector.clone(), Scalar::Int(selected));
+                env.insert(selector.clone(), selected);
             }
 
             let low = state & self.machine.mask;
@@ -4726,9 +4596,14 @@ impl LoopRunner<'_, '_> {
             }
 
             match env.get(&self.machine.state_var).copied() {
-                Some(Scalar::Int(next)) if next >= 0 => {
-                    let Ok(next) = u64::try_from(next) else {
-                        terminal = "integer-overflow".to_string();
+                Some(Scalar::Number(next)) => {
+                    let Some(next) = exact_u64(next) else {
+                        terminal = if next < 0.0 {
+                            "negative-state"
+                        } else {
+                            "nonintegral-or-out-of-range-state"
+                        }
+                        .to_string();
                         break;
                     };
                     if next == state {
@@ -4741,8 +4616,8 @@ impl LoopRunner<'_, '_> {
                     terminal = "exit".to_string();
                     break;
                 }
-                Some(Scalar::Int(_)) => {
-                    terminal = "negative-state".to_string();
+                Some(Scalar::Boolean(_) | Scalar::Null) => {
+                    terminal = "non-numeric-state".to_string();
                     break;
                 }
             }

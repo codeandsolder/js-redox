@@ -257,7 +257,7 @@ impl<'a> Visit<'a> for LiteralAt {
     fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
         if literal.span.start == self.start {
             self.value =
-                jsvm_safe_core::string_literal_value(literal).map(|value| (literal.span, value));
+                jsvm_safe_core::string_literal_utf8(literal).map(|value| (literal.span, value));
         }
         walk::walk_string_literal(self, literal);
     }

@@ -6631,7 +6631,8 @@ fn decoder_rotation_uses_exact_checksum_coercion_and_all_decoder_calls() {
     for (first, target, expected) in [
         ("bad", 22, 1),
         ("0x10", 16, 1),
-        ("18446744073709551616", 22, 0),
+        ("18446744073709551616", 22, 1),
+        ("1180591620717411434497", 22, 0),
     ] {
         let prefix = prefix.replace("'11'", &format!("'{first}'"));
         let source =

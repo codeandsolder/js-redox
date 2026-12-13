@@ -11,6 +11,7 @@ use crate::value_eval::{
     ResultFacts, ResultTypes, Value, eval, eval_unary_value, identical_primitive_value,
     is_prototype_setter, logical_evaluates_right, normal_unary_result,
 };
+use ecma_semantics::{JsStr, JsString};
 use foldhash::{HashMap as NumericMap, HashSet as NumericSet};
 use oxc_ast::ast::{
     BindingPattern, Comment, Expression, ForStatement, IdentifierReference, MemberExpression,
@@ -58,7 +59,7 @@ use heap::{
 
 enum Reference {
     Binding(CellId),
-    Member { receiver: Fact, key: String },
+    Member { receiver: Fact, key: JsString },
     // The source reference has been evaluated, but GetValue/PutValue
     // may run arbitrary external code. It cannot directly name a private
     // declarative cell (mapped arguments and deferred writers are excluded
@@ -83,7 +84,7 @@ impl Reference {
                 .heap_result(environment.read_binding(*symbol, analyzer.budget))
                 .map(|fact| Evaluation { fact, inert: true }),
             Self::Member { receiver, key } => {
-                let read = analyzer.read_descriptor(receiver, key, environment);
+                let read = analyzer.read_descriptor(receiver, key.view(), environment);
                 if read.is_none() && environment.reachable() {
                     Some(analyzer.opaque_effect(environment))
                 } else {
@@ -122,7 +123,7 @@ impl Reference {
                 let written = match receiver {
                     Fact::PartialPrimitive(_) => None,
                     Fact::Objects(locations) => {
-                        analyzer.write_descriptor(locations, key, value, environment)
+                        analyzer.write_descriptor(locations, key.view(), value, environment)
                     }
                     Fact::Primitive(receiver) => {
                         let plan = analyzer.heap_result(heap::plan_primitive_write(
@@ -910,7 +911,7 @@ impl Analyzer<'_, '_> {
 
     fn key(&mut self, expression: &Expression<'_>, environment: &mut Environment) -> Evaluation {
         if let Expression::BigIntLiteral(literal) = expression.without_parentheses() {
-            return Evaluation::primitive(Value::String(literal.value.to_string()), true);
+            return Evaluation::primitive(Value::String(literal.value.to_string().into()), true);
         }
         self.expression(expression, environment)
     }
@@ -920,7 +921,7 @@ impl Analyzer<'_, '_> {
     fn write_descriptor(
         &mut self,
         locations: &Locations,
-        key: &str,
+        key: JsStr<'_>,
         value: Option<&Fact>,
         environment: &mut Environment,
     ) -> Option<bool> {
@@ -974,7 +975,7 @@ impl Analyzer<'_, '_> {
     fn read_descriptor(
         &mut self,
         receiver: &Fact,
-        key: &str,
+        key: JsStr<'_>,
         environment: &mut Environment,
     ) -> Option<Evaluation> {
         let access = self.heap_result(environment.read_plan(receiver, key, self.budget))?;
@@ -1080,7 +1081,7 @@ impl Analyzer<'_, '_> {
         };
         // The receiver was evaluated before the key, but its contents must
         // be read *after* key evaluation, including any effects on aliases.
-        let Some(mut result) = self.read_descriptor(&receiver, &name, environment) else {
+        let Some(mut result) = self.read_descriptor(&receiver, name.view(), environment) else {
             return self.opaque_effect(environment);
         };
         result.inert &= object.inert && key.inert;
@@ -1110,7 +1111,7 @@ impl Analyzer<'_, '_> {
     ) -> Option<Evaluation> {
         match member {
             MemberExpression::StaticMemberExpression(member) => Some(Evaluation::primitive(
-                Value::String(member.property.name.to_string()),
+                Value::String(member.property.name.as_str().into()),
                 true,
             )),
             MemberExpression::ComputedMemberExpression(member) => {
@@ -1478,7 +1479,7 @@ impl Analyzer<'_, '_> {
         };
         Some(match receiver {
             Fact::PartialPrimitive(_) => self.opaque_effect(environment),
-            Fact::Objects(locations) => self.delete_reference(&locations, &name, environment),
+            Fact::Objects(locations) => self.delete_reference(&locations, name.view(), environment),
             Fact::Primitive(value) => {
                 let access = self.heap_result(heap::delete_primitive(
                     &value,
@@ -1497,7 +1498,7 @@ impl Analyzer<'_, '_> {
     fn delete_reference(
         &mut self,
         locations: &Locations,
-        key: &str,
+        key: JsStr<'_>,
         environment: &mut Environment,
     ) -> Evaluation {
         let Some(plan) = self.heap_result(environment.plan_delete(
@@ -1622,11 +1623,10 @@ impl Analyzer<'_, '_> {
             if !self.charge_values([key]) {
                 return self.barrier(environment);
             }
-            let Some(access) = self.heap_result(environment.has_property(
-                locations,
-                &key.js_string(),
-                self.budget,
-            )) else {
+            let key = key.js_string();
+            let Some(access) =
+                self.heap_result(environment.has_property(locations, &key, self.budget))
+            else {
                 return self.barrier(environment);
             };
             return match access {
@@ -2324,6 +2324,41 @@ mod tests {
                 ))
             })
             .collect())
+    }
+
+    #[test]
+    fn uncertain_array_length_conversion_does_not_prove_a_throw() -> Result<(), BudgetExceeded> {
+        let source = "let a=[7,8];try{a.length='1.00000000000000011102230246251565404236316680908203125';a[0]=9;}catch{}a[0];";
+        assert_eq!(reads(source)?, Vec::<(String, String)>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_property_keys_keep_surrogates_distinct_in_the_heap() -> Result<(), BudgetExceeded> {
+        for (source, expected) in [
+            (
+                r"let o={['\ud800']:7,['\ufffd']:8};o['\ud800'];o['\ufffd'];",
+                vec![(r"o['\ud800']", "7"), (r"o['\ufffd']", "8")],
+            ),
+            (
+                r"let o={['\ud800']:7,['\ufffd']:8};o['\ud800']=9;delete o['\ufffd'];o['\ud800'];",
+                vec![(r"o['\ud800']", "9")],
+            ),
+            (
+                r"let o={['\ud800']:7};let p={...o};p['\ud800'];",
+                vec![(r"p['\ud800']", "7")],
+            ),
+        ] {
+            assert_eq!(
+                reads(source)?,
+                expected
+                    .into_iter()
+                    .map(|(expr, value)| (expr.to_owned(), value.to_owned()))
+                    .collect::<Vec<_>>(),
+                "{source}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -4886,7 +4921,14 @@ mod tests {
                 "let s='é😀z';s.length;s[0];s[3];",
                 vec![("s.length", "4"), ("s[0]", "\"é\""), ("s[3]", "\"z\"")],
             ),
-            ("let s='😀',a=[7];s[0];s[1];a[0];", vec![("a[0]", "7")]),
+            (
+                "let s='😀',a=[7];s[0];s[1];a[0];",
+                vec![
+                    ("s[0]", "\"\\ud83d\""),
+                    ("s[1]", "\"\\ude00\""),
+                    ("a[0]", "7"),
+                ],
+            ),
             ("let s='abc',a=[7];s['01'];a[0];", vec![]),
             ("let s='abc',a=[7];s['-0'];a[0];", vec![]),
             ("let s='abc',a=[7];s[3];a[0];", vec![]),

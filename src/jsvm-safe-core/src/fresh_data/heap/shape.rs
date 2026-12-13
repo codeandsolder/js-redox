@@ -8,6 +8,7 @@ use super::{
     AllocationId, Enumerable, Environment, Fact, Locations, LookupKey, Properties, Property,
     Prototype, PrototypeVisit, canonical_array_index_key, charge,
 };
+use ecma_semantics::{JsStr, JsString};
 use foldhash::{HashMap as NumericMap, HashMapExt as _, HashSet as NumericSet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -95,7 +96,7 @@ impl KeyChange {
 /// plan can therefore detect transient structural mutations.
 #[derive(Clone)]
 pub(super) struct KeyShape {
-    names: Option<Rc<Vec<String>>>,
+    names: Option<Rc<Vec<JsString>>>,
     revision: Rc<()>,
     root_revision: Rc<()>,
 }
@@ -136,7 +137,7 @@ impl KeyShape {
 
     pub(super) fn insert(
         &mut self,
-        key: &str,
+        key: JsStr<'_>,
         before: Option<bool>,
         after: Option<bool>,
         change: KeyChange,
@@ -155,14 +156,14 @@ impl KeyShape {
             if before == Some(false) {
                 Rc::make_mut(names).push(key.to_owned());
             } else if after == Some(false) {
-                Rc::make_mut(names).retain(|name| name != key);
+                Rc::make_mut(names).retain(|name| name.view() != key);
             }
         }
     }
 
     pub(super) fn charge_insert(
         &self,
-        key: &str,
+        key: JsStr<'_>,
         before: Option<bool>,
         after: Option<bool>,
         budget: &WorkBudget,
@@ -205,15 +206,15 @@ impl KeyShape {
     }
 }
 
-fn charge_names(names: &[String], budget: &WorkBudget) -> Result<(), BudgetExceeded> {
+fn charge_names(names: &[JsString], budget: &WorkBudget) -> Result<(), BudgetExceeded> {
     charge(budget, names.len())?;
     for name in names {
-        charge(budget, name.len())?;
+        charge(budget, name.len_bytes())?;
     }
     Ok(())
 }
 
-type OrderedKeys<'a, T = bool> = Vec<(&'a str, T)>;
+type OrderedKeys<'a, T = bool> = Vec<(JsStr<'a>, T)>;
 type OrderedGraph<'a> = NumericMap<AllocationId, OrderedKeys<'a>>;
 
 impl Properties {
@@ -244,14 +245,14 @@ impl Properties {
         let mut indexed = Vec::new();
         let mut named_count = 0;
         for (key, property) in &self.listed {
-            charge(budget, key.len())?;
+            charge(budget, key.len_bytes())?;
             let attribute = match classify(property) {
                 Some(Some(attribute)) => attribute,
                 Some(None) => continue,
                 None => return Ok(None),
             };
             if let Some(index) = canonical_array_index_key(key) {
-                indexed.push((index, key.as_str(), attribute));
+                indexed.push((index, key.view(), attribute));
             } else {
                 named_count += 1;
             }
@@ -271,11 +272,11 @@ impl Properties {
             .map(|(_, key, enumerable)| (key, enumerable))
             .collect::<Vec<_>>();
         for key in names.iter() {
-            charge(budget, key.len())?;
+            charge(budget, key.len_bytes())?;
             let Some(Some(attribute)) = classify(self.get(key)) else {
                 return Ok(None);
             };
-            result.push((key.as_str(), attribute));
+            result.push((key.view(), attribute));
         }
         Ok(Some(result))
     }
@@ -299,7 +300,7 @@ impl Properties {
                 names = Rc::clone(source);
             } else {
                 for key in source.iter() {
-                    charge(budget, key.len())?;
+                    charge(budget, key.len_bytes())?;
                     match self.get(key).own_presence() {
                         Some(true) => {}
                         Some(false) => {
@@ -317,7 +318,7 @@ impl Properties {
             // when every possible copied named key already exists there.
             charge(budget, other.listed.capacity())?;
             for (key, property) in &other.listed {
-                charge(budget, key.len())?;
+                charge(budget, key.len_bytes())?;
                 if canonical_array_index_key(key).is_none()
                     && property.may_enumerate()
                     && self.get(key).own_presence() != Some(true)
@@ -393,7 +394,7 @@ struct ShapeWitness {
 /// Complete ordinary enumeration sequence and mutation witnesses for all
 /// possible receiver/prototype identities.
 pub(in crate::fresh_data) struct EnumerationPlan {
-    pub(in crate::fresh_data) keys: Vec<String>,
+    pub(in crate::fresh_data) keys: Vec<JsString>,
     revisions: Vec<ShapeWitness>,
 }
 
@@ -425,9 +426,9 @@ impl Environment {
     pub(in crate::fresh_data) fn own_key_snapshot(
         &self,
         id: AllocationId,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<JsString>,
         budget: &WorkBudget,
-    ) -> Result<Option<Vec<String>>, BudgetExceeded> {
+    ) -> Result<Option<Vec<JsString>>, BudgetExceeded> {
         let Some(data) = self.allocations.get(&id) else {
             return Ok(None);
         };
@@ -439,8 +440,8 @@ impl Environment {
         };
         let mut result = Vec::with_capacity(keys.len());
         for (key, ()) in keys {
-            charge(budget, key.len())?;
-            if !excluded.contains(key) {
+            charge(budget, key.as_wtf8().len())?;
+            if !excluded.contains(key.as_wtf8()) {
                 result.push(key.to_owned());
             }
         }
@@ -491,7 +492,7 @@ impl Environment {
             budget,
             expected
                 .iter()
-                .map(|key| key.len().saturating_add(1))
+                .map(|key| key.as_wtf8().len().saturating_add(1))
                 .fold(0usize, usize::saturating_add),
         )?;
         charge(budget, ordered.capacity())?;
@@ -512,7 +513,7 @@ impl Environment {
             });
         }
         Ok(Some(EnumerationPlan {
-            keys: expected.into_iter().map(str::to_owned).collect(),
+            keys: expected.into_iter().map(JsStr::to_owned).collect(),
             revisions,
         }))
     }
@@ -522,7 +523,7 @@ impl Environment {
         locations: &Locations,
         ordered: &OrderedGraph<'a>,
         budget: &WorkBudget,
-    ) -> Result<Option<Vec<&'a str>>, BudgetExceeded> {
+    ) -> Result<Option<Vec<JsStr<'a>>>, BudgetExceeded> {
         let Some(&first) = locations.first() else {
             return Ok(None);
         };
@@ -535,7 +536,7 @@ impl Environment {
                 return Ok(None);
             };
             for &(key, enumerable) in own {
-                charge(budget, key.len().saturating_add(1))?;
+                charge(budget, key.as_wtf8().len().saturating_add(1))?;
                 if seen.insert(key) && enumerable {
                     keys.push(key);
                 }
@@ -561,26 +562,26 @@ impl Environment {
         &self,
         locations: &Locations,
         ordered: &OrderedGraph<'_>,
-        expected: &[&str],
+        expected: &[JsStr<'_>],
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
         let mut emitted = HashSet::new();
         for &key in expected {
-            charge(budget, key.len().saturating_add(1))?;
+            charge(budget, key.as_wtf8().len().saturating_add(1))?;
             emitted.insert(key);
         }
         let mut candidates = HashSet::new();
         charge(budget, ordered.capacity())?;
         for keys in ordered.values() {
             for &(key, enumerable) in keys {
-                charge(budget, key.len().saturating_add(1))?;
+                charge(budget, key.as_wtf8().len().saturating_add(1))?;
                 if enumerable {
                     candidates.insert(key);
                 }
             }
         }
         for key in candidates {
-            let should_emit = emitted.contains(key);
+            let should_emit = emitted.contains(&key);
             let mut agrees = true;
             let complete = self.visit_resolved_descriptors(
                 locations,
@@ -602,7 +603,7 @@ impl Environment {
         &self,
         locations: &Locations,
         ordered: &OrderedGraph<'_>,
-        expected: &[&str],
+        expected: &[JsStr<'_>],
         budget: &WorkBudget,
     ) -> Result<bool, BudgetExceeded> {
         if expected.len() < 2 {
@@ -613,7 +614,7 @@ impl Environment {
         for (&id, keys) in ordered {
             let mut own = HashMap::with_capacity(keys.len());
             for (position, &(key, _)) in keys.iter().enumerate() {
-                charge(budget, key.len().saturating_add(1))?;
+                charge(budget, key.as_wtf8().len().saturating_add(1))?;
                 own.insert(key, position);
             }
             positions.insert(id, own);
@@ -626,7 +627,10 @@ impl Environment {
                 let Some(own) = positions.get(&id) else {
                     return Ok(PrototypeVisit::Unknown);
                 };
-                charge(budget, left.len().saturating_add(right.len()))?;
+                charge(
+                    budget,
+                    left.as_wtf8().len().saturating_add(right.as_wtf8().len()),
+                )?;
                 Ok(match (own.get(left), own.get(right)) {
                     (None, None) => PrototypeVisit::Follow,
                     (Some(left), right) if right.is_none_or(|right| left < right) => {

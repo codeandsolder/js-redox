@@ -7,6 +7,7 @@ use super::{
     iterators::{IteratorPath, IteratorRecord},
 };
 use crate::value_eval::literal_property_key;
+use ecma_semantics::JsString;
 use oxc_ast::ast::{
     ArrayAssignmentTarget, ArrayAssignmentTargetElement, AssignmentExpression, AssignmentTarget,
     AssignmentTargetMaybeDefault, AssignmentTargetProperty, Expression, ObjectAssignmentTarget,
@@ -16,7 +17,7 @@ use std::collections::HashSet;
 
 pub(super) struct ObjectPatternSource<'a> {
     value: Option<&'a Fact>,
-    excluded: Option<HashSet<String>>,
+    excluded: Option<HashSet<JsString>>,
 }
 
 impl<'a> ObjectPatternSource<'a> {
@@ -47,7 +48,7 @@ impl<'a> ObjectPatternSource<'a> {
     ) -> Option<()> {
         if let Some(excluded) = &mut self.excluded {
             if let Some(key) = key.primitive_value().map(Value::js_string) {
-                analyzer.heap_result(charge(analyzer.budget, key.len()))?;
+                analyzer.heap_result(charge(analyzer.budget, key.len_bytes()))?;
                 excluded.insert(key);
             } else {
                 self.excluded = None;
@@ -220,8 +221,10 @@ impl Analyzer<'_, '_> {
     )> {
         match property {
             AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(property) => {
-                let key =
-                    Evaluation::primitive(Value::String(property.binding.name.to_string()), true);
+                let key = Evaluation::primitive(
+                    Value::String(property.binding.name.as_str().into()),
+                    true,
+                );
                 let destination = Destination::Reference(
                     self.identifier_reference(&property.binding, environment)?,
                 );

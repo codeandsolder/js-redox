@@ -1,6 +1,6 @@
 //! Descriptive source metadata; only the presentation copy uses these names.
 use jsvm_safe_core::{
-    StaticPrimitiveValue, eval_static_primitive, exact_property_key, is_prototype_setter,
+    StaticPrimitiveValue, eval_static_primitive, exact_property_key_utf8, is_prototype_setter,
     statically_resolved_symbol, statically_unresolved_global_reference,
 };
 use oxc_ast::ast::{
@@ -23,7 +23,7 @@ impl OwnProperty<'_, '_> {
         let StaticPrimitiveValue::String(value) = eval_static_primitive(value)? else {
             return None;
         };
-        Some(value)
+        value.into_utf8().ok()
     }
 }
 
@@ -33,7 +33,7 @@ fn own_property<'e, 'a>(object: &'e ObjectExpression<'a>, wanted: &str) -> OwnPr
     for entry in object.properties.iter().rev() {
         let Some(key) = entry
             .key()
-            .and_then(|key| exact_property_key(key, eval_static_primitive))
+            .and_then(|key| exact_property_key_utf8(key, eval_static_primitive))
         else {
             return OwnProperty::Unknown;
         };
@@ -74,7 +74,7 @@ fn ordinary_copy_source(object: &ObjectExpression<'_>) -> bool {
     for entry in object.properties.iter().rev() {
         let Some(key) = entry
             .key()
-            .and_then(|key| exact_property_key(key, eval_static_primitive))
+            .and_then(|key| exact_property_key_utf8(key, eval_static_primitive))
         else {
             return false;
         };
@@ -96,7 +96,7 @@ fn ordinary_copy_source(object: &ObjectExpression<'_>) -> bool {
 
 fn unknown_descriptor_prototype(entry: &ObjectPropertyKind<'_>) -> bool {
     matches!(entry, ObjectPropertyKind::ObjectProperty(property)
-        if exact_property_key(&property.key, eval_static_primitive).as_deref() == Some("__proto__")
+        if exact_property_key_utf8(&property.key, eval_static_primitive).as_deref() == Some("__proto__")
             && is_prototype_setter(property, "__proto__")
             && eval_static_primitive(&property.value).is_none())
 }
@@ -183,6 +183,7 @@ fn explicit_function_name(call: &CallExpression<'_>, scoping: &Scoping) -> Optio
     let StaticPrimitiveValue::String(name) = eval_static_primitive(value)? else {
         return None;
     };
+    let name = name.into_utf8().ok()?;
     (name.len() >= 3
         && name.len() <= 80
         && name.chars().any(char::is_alphabetic)
@@ -262,7 +263,7 @@ fn identity_display_name(call: &CallExpression<'_>, scoping: &Scoping) -> Option
             "__proto__" => return None,
             "displayName" => {
                 name = match eval_static_primitive(&assignment.right) {
-                    Some(StaticPrimitiveValue::String(value)) => Some(value),
+                    Some(StaticPrimitiveValue::String(value)) => value.into_utf8().ok(),
                     _ => None,
                 };
             }

@@ -2,8 +2,8 @@
 //! constructing one of its instances.
 
 use super::{
-    ResultTypes, Value, eval, exact_computed_property_key, inert_literal_facts,
-    inert_literal_value, literal_property_key,
+    ResultTypes, Value, eval, exact_computed_property_key_utf8, inert_literal_facts,
+    inert_literal_value, literal_property_key_utf8,
 };
 use oxc_ast::ast::{
     Class, ClassElement, Expression, MethodDefinitionType, PropertyDefinitionType, PropertyKey,
@@ -36,7 +36,7 @@ fn inert_heritage(expression: &Expression<'_>) -> bool {
 /// and may throw before any later definitions or static initializers run.
 fn inert_class_key(key: &PropertyKey<'_>, is_static: bool) -> bool {
     let Some(expression) = key.as_expression() else {
-        return !is_static || literal_property_key(key).as_deref() != Some("prototype");
+        return !is_static || literal_property_key_utf8(key).as_deref() != Some("prototype");
     };
     let Some(facts) = inert_literal_facts(expression) else {
         return false;
@@ -47,7 +47,8 @@ fn inert_class_key(key: &PropertyKey<'_>, is_static: bool) -> bool {
     }
     !is_static
         || !facts.types.includes(ResultTypes::STRING)
-        || exact_computed_property_key(expression, eval).is_some_and(|name| name != "prototype")
+        || exact_computed_property_key_utf8(expression, eval)
+            .is_some_and(|name| name != "prototype")
 }
 
 fn inert_element(element: &ClassElement<'_>) -> bool {

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use jsvm_safe_core::ast_utils::clipped_source_text;
-use jsvm_safe_core::string_literal_value;
+use jsvm_safe_core::string_literal_utf8;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, CallExpression, ExportAllDeclaration, ExportFromDeclaration, ExportNamedDeclaration,
@@ -51,7 +51,7 @@ impl Collector<'_> {
 
     fn literal_expr(expr: &Expression<'_>) -> Option<String> {
         match expr {
-            Expression::StringLiteral(value) => string_literal_value(value),
+            Expression::StringLiteral(value) => string_literal_utf8(value),
             Expression::TemplateLiteral(value) if value.expressions.is_empty() => value
                 .quasis
                 .first()
@@ -62,7 +62,7 @@ impl Collector<'_> {
 
     fn literal_arg(arg: &Argument<'_>) -> Option<String> {
         match arg {
-            Argument::StringLiteral(value) => string_literal_value(value),
+            Argument::StringLiteral(value) => string_literal_utf8(value),
             Argument::TemplateLiteral(value) if value.expressions.is_empty() => value
                 .quasis
                 .first()
@@ -80,7 +80,7 @@ impl Collector<'_> {
 
     fn worker_url_from_arg(arg: &Argument<'_>) -> Option<String> {
         match arg {
-            Argument::StringLiteral(value) => string_literal_value(value),
+            Argument::StringLiteral(value) => string_literal_utf8(value),
             Argument::TemplateLiteral(value) if value.expressions.is_empty() => value
                 .quasis
                 .first()
@@ -97,7 +97,7 @@ impl Collector<'_> {
 
 impl<'a> Visit<'a> for Collector<'_> {
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-        if let Some(specifier) = string_literal_value(&it.source) {
+        if let Some(specifier) = string_literal_utf8(&it.source) {
             self.push("import_static", specifier, it.span.start, it.span.end);
         }
         walk::walk_import_declaration(self, it);
@@ -108,14 +108,14 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
-        if let Some(specifier) = string_literal_value(&it.source) {
+        if let Some(specifier) = string_literal_utf8(&it.source) {
             self.push("reexport_named", specifier, it.span.start, it.span.end);
         }
         walk::walk_export_from_declaration(self, it);
     }
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
-        if let Some(specifier) = string_literal_value(&it.source) {
+        if let Some(specifier) = string_literal_utf8(&it.source) {
             self.push("reexport_all", specifier, it.span.start, it.span.end);
         }
         walk::walk_export_all_declaration(self, it);

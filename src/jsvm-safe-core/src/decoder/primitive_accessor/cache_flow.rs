@@ -1,7 +1,7 @@
 //! Symbolic hit/miss execution of a confined memoized accessor tail.
 //! The proof does not depend on statement layout or temporary names.
 use super::{Bindings, Installation};
-use crate::value_eval::{eval, exact_computed_property_key};
+use crate::value_eval::{eval, exact_computed_property_key_utf8};
 use oxc_ast::ast::{
     AssignmentTarget, Expression, Statement, VariableDeclaration, VariableDeclarationKind,
 };
@@ -151,7 +151,7 @@ impl Proof<'_, '_> {
                     }
                     Role::Memo => (self.expression(&member.expression, path)? == Role::Key)
                         .then(|| path.cached()),
-                    Role::Decoder => (exact_computed_property_key(&member.expression, eval)?
+                    Role::Decoder => (exact_computed_property_key_utf8(&member.expression, eval)?
                         == self.installation.method)
                         .then_some(Role::Helper),
                     _ => None,
