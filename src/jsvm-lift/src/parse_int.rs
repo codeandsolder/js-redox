@@ -81,7 +81,9 @@ fn expression_from_program<'a>(
 }
 
 /// Resolve a standalone `parseInt("literal", radix)` expression, including a
-/// source-discovered direct alias. This uses the shared portable parser;
+/// source-discovered direct alias.
+///
+/// This uses the shared portable parser;
 /// only an exact nonnegative integer result is a diagnostic bytecode index.
 #[must_use = "Use the resolved integer only when the literal call is recognized"]
 pub fn resolve_literal_parse_int(preview: &str, aliases: &BTreeSet<String>) -> Option<u64> {
