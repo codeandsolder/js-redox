@@ -45,11 +45,19 @@ impl Prefix {
     }
 }
 
-/// Complete aligned ranges need no allocation or reference counting.
-/// Only a genuinely branching prefix owns shared storage.
+const BLOCK_BITS: u32 = u64::BITS.trailing_zeros();
+
+const fn membership_bit(id: usize) -> u64 {
+    1u64 << (id & ((1usize << BLOCK_BITS) - 1))
+}
+
+/// A machine-word bitmap represents any subset of an aligned 64-identity
+/// block. Complete aligned ranges and partial blocks need no allocation;
+/// only a branch spanning multiple blocks owns shared storage.
 #[derive(Clone)]
 enum Node {
     Full(Prefix),
+    Block { base: usize, mask: u64 },
     Split(Rc<Branch>),
 }
 
@@ -68,9 +76,22 @@ const fn prefix(id: usize, bits: u32) -> usize {
 }
 
 impl Node {
+    const fn block(base: usize, mask: u64) -> Self {
+        if mask == u64::MAX {
+            Self::Full(Prefix::new(base, BLOCK_BITS))
+        } else {
+            Self::Block { base, mask }
+        }
+    }
+
+    const fn singleton(id: usize) -> Self {
+        Self::block(prefix(id, BLOCK_BITS), membership_bit(id))
+    }
+
     fn prefix(&self) -> Prefix {
         match self {
             Self::Full(prefix) => *prefix,
+            Self::Block { base, .. } => Prefix::new(*base, BLOCK_BITS),
             Self::Split(branch) => branch.prefix,
         }
     }
@@ -78,6 +99,16 @@ impl Node {
     fn same_node(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Full(left), Self::Full(right)) => left == right,
+            (
+                Self::Block {
+                    base: left,
+                    mask: lm,
+                },
+                Self::Block {
+                    base: right,
+                    mask: rm,
+                },
+            ) => left == right && lm == rm,
             (Self::Split(left), Self::Split(right)) => Rc::ptr_eq(left, right),
             _ => false,
         }
@@ -89,7 +120,7 @@ impl Node {
     }
 
     fn split(parent: Prefix, left: Self, right: Self) -> Self {
-        debug_assert!(parent.bits > 0);
+        debug_assert!(parent.bits > BLOCK_BITS);
         debug_assert!(parent.contains(left.prefix().base));
         debug_assert!(parent.contains(right.prefix().base));
         debug_assert!(!parent.right_half(left.prefix().base));
@@ -115,6 +146,7 @@ impl Node {
             }
             match node {
                 Self::Full(_) => return Ok(true),
+                Self::Block { mask, .. } => return Ok(mask & membership_bit(id) != 0),
                 Self::Split(branch) => {
                     node = if prefix.right_half(id) {
                         &branch.right
@@ -139,6 +171,9 @@ impl Node {
             return match (a, b) {
                 (Self::Full(_), _) => Ok(a.clone()),
                 (_, Self::Full(_)) => Ok(b.clone()),
+                (Self::Block { base, mask: left }, Self::Block { mask: right, .. }) => {
+                    Ok(Self::block(*base, left | right))
+                }
                 (Self::Split(al), Self::Split(bl)) => {
                     let left = Self::union(&al.left, &bl.left, budget)?;
                     let right = Self::union(&al.right, &bl.right, budget)?;
@@ -148,6 +183,9 @@ impl Node {
                         Ok(Self::replace_children(al, left, right))
                     }
                 }
+                // A branch spans more than one bitmap block, so their
+                // prefixes cannot be equal.
+                _ => unreachable!("a block and a branch cannot share a radix prefix"),
             };
         }
         if ap.covers(bp) {
@@ -199,7 +237,7 @@ impl Node {
         charge(budget, 1)?;
         let current = self.prefix();
         if !current.contains(id) {
-            let leaf = Self::Full(Prefix::new(id, 0));
+            let leaf = Self::singleton(id);
             let parent = current.spanning(leaf.prefix());
             let (left, right) = if current.base < id {
                 (self.clone(), leaf)
@@ -209,8 +247,13 @@ impl Node {
             *self = Self::split(parent, left, right);
             return Ok(());
         }
-        let Self::Split(branch) = self else {
-            return Ok(());
+        let branch = match self {
+            Self::Full(_) => return Ok(()),
+            Self::Block { base, mask } => {
+                *self = Self::block(*base, *mask | membership_bit(id));
+                return Ok(());
+            }
+            Self::Split(branch) => branch,
         };
         let right_half = current.right_half(id);
         if let Some(unique) = Rc::get_mut(branch) {
@@ -235,7 +278,7 @@ impl Node {
 
     /// Identities below the conservative floor already may exist. Drop
     /// wholly subsumed subtrees when the floor advances. Keeping a full
-    /// range which straddles the floor needs no expansion or extra memory.
+    /// range or bitmap which straddles the floor needs no expansion.
     fn trim(&self, floor: usize, budget: &WorkBudget) -> Result<Tree, BudgetExceeded> {
         charge(budget, 1)?;
         let current = self.prefix();
@@ -291,7 +334,7 @@ impl IdentityOrigins {
         if let Some(previous) = &mut self.births {
             previous.insert(id, budget)?;
         } else {
-            self.births = Some(Node::Full(Prefix::new(id, 0)));
+            self.births = Some(Node::singleton(id));
         }
         Ok(())
     }
@@ -408,6 +451,43 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_births_cover_complete_blocks_without_inventing_holes()
+    -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("block-membership");
+        let starts = [0, 64, 128, usize::MAX - 63];
+        for start in starts {
+            let mut even = IdentityOrigins::new(0);
+            let mut odd = IdentityOrigins::new(0);
+            for offset in 0..64 {
+                let target = if offset % 2 == 0 { &mut even } else { &mut odd };
+                target.record(start + offset, &budget)?;
+            }
+            let snapshot = even.clone();
+            for offset in 0..64 {
+                assert_eq!(even.may_exist(start + offset, &budget)?, offset % 2 == 0);
+                assert_eq!(odd.may_exist(start + offset, &budget)?, offset % 2 != 0);
+            }
+            even.join(&odd, &budget)?;
+            for offset in 0..64 {
+                assert!(even.may_exist(start + offset, &budget)?);
+                assert_eq!(
+                    snapshot.may_exist(start + offset, &budget)?,
+                    offset % 2 == 0
+                );
+            }
+            if let Some(before) = start.checked_sub(1) {
+                assert!(!even.may_exist(before, &budget)?);
+            }
+            if let Some(after) = start.checked_add(64) {
+                assert!(!even.may_exist(after, &budget)?);
+            }
+            even.join(&IdentityOrigins::new(start + 17), &budget)?;
+            assert!(even.may_exist(start + 63, &budget)?);
         }
         Ok(())
     }
