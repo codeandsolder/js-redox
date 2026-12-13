@@ -258,10 +258,34 @@ impl<T> ReachingObservations<T> {
         }
     }
 
-    fn merge(&mut self, other: Self, equivalent: impl Fn(&T, &T) -> bool) {
-        for (key, observation) in other.values {
-            self.observe(key, observation, &equivalent);
+    fn merge_join(&mut self, other: &mut Self, combine: impl Fn(&mut T, &T) -> bool) {
+        let used = other.values.len();
+        if used == 0 {
+            other.trim_empty(0);
+            return;
         }
+        if self.values.is_empty() {
+            // Moving the table preserves all witnesses without reinserting
+            // them; the empty former parent allocation can become scratch.
+            std::mem::swap(&mut self.values, &mut other.values);
+        } else {
+            for (key, observation) in other.values.drain() {
+                self.observe_join(key, observation, &combine);
+            }
+        }
+        other.trim_empty(used);
+    }
+
+    fn trim_empty(&mut self, used: usize) {
+        if let Some(capacity) = coverage::scratch_shrink_target(self.values.capacity(), used) {
+            self.values.shrink_to(capacity);
+        }
+    }
+
+    fn clear_for_reuse(&mut self) {
+        let used = self.values.len();
+        self.values.clear();
+        self.trim_empty(used);
     }
 }
 
@@ -409,21 +433,28 @@ impl FreshDataReads {
         dispatch::render_reaching_dispatch(&self.dispatches, statement, scoping, source)
     }
 
-    fn merge(&mut self, other: Self) {
-        for (key, observation) in other.results.values {
-            self.results
-                .observe_join(key, observation, ReachingResult::join);
-        }
-        for (key, observation) in other.chain_prefixes.values {
-            self.chain_prefixes
-                .observe_join(key, observation, |left, right| {
-                    chains::join_prefix(left, *right)
-                });
-        }
-        self.dispatches.merge(other.dispatches, PartialEq::eq);
+    fn merge(&mut self, other: &mut Self) {
+        self.results
+            .merge_join(&mut other.results, ReachingResult::join);
+        self.chain_prefixes
+            .merge_join(&mut other.chain_prefixes, |left, right| {
+                chains::join_prefix(left, *right)
+            });
+        self.dispatches
+            .merge_join(&mut other.dispatches, |left, right| left == right);
         self.loop_completions
-            .merge(other.loop_completions, identical_primitive_value);
-        self.gaps.merge(other.gaps);
+            .merge_join(&mut other.loop_completions, |left, right| {
+                identical_primitive_value(left, right)
+            });
+        self.gaps.merge(&mut other.gaps);
+    }
+
+    fn clear_for_reuse(&mut self) {
+        self.results.clear_for_reuse();
+        self.chain_prefixes.clear_for_reuse();
+        self.dispatches.clear_for_reuse();
+        self.loop_completions.clear_for_reuse();
+        self.gaps.clear_for_reuse();
     }
 
     fn discard_unobserved(
@@ -439,7 +470,7 @@ impl FreshDataReads {
             .saturating_add(self.dispatches.values.capacity())
             .saturating_add(self.loop_completions.values.capacity())
             .saturating_add(visited.capacity());
-        let Some(excluded) = std::mem::take(&mut self.gaps).normalize(count, budget)? else {
+        let Some(excluded) = self.gaps.normalize(count, budget)? else {
             return Ok(());
         };
         self.results
@@ -494,6 +525,7 @@ struct Analyzer<'c, 'ast> {
     activation_fuel: usize,
     reads: FreshDataReads,
     visited_lists: NumericSet<(u32, u32)>,
+    spare_observations: Option<coverage::ObservationBuffers>,
     budget: &'c WorkBudget,
     failure: Option<BudgetExceeded>,
     next_identity: AllocationId,
@@ -544,6 +576,7 @@ impl<'c, 'ast> Analyzer<'c, 'ast> {
             activation_fuel: 0,
             reads: FreshDataReads::default(),
             visited_lists: NumericSet::default(),
+            spare_observations: None,
             budget,
             failure: None,
             next_identity: 0,
@@ -5912,6 +5945,28 @@ mod tests {
         let nested =
             "let a=[7];let x=0;for(let i=0;i<2;i++){for(let j=0;j<(i===0?1:flag);j++){x=a[0];}}x;";
         assert_eq!(reads(nested)?, [] as [(String, String); 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_activations_and_nested_loops_do_not_share_observations() -> Result<(), BudgetExceeded>
+    {
+        let source = "let f=x=>{let inside=[x];for(let i=0;i<2;i++){inside[0];}return inside;};let first=f(7),second=f(9);first[0];second[0];";
+        assert_eq!(
+            reads(source)?,
+            vec![
+                ("first[0]".into(), "7".into()),
+                ("second[0]".into(), "9".into())
+            ]
+        );
+        let source = "let f=x=>{let inside=[x];for(let i=0;i<2;i++){for(let j=0;j<2;j++){inside[0];}}return inside;};let first=f(7),second=f(9);first[0];second[0];";
+        assert_eq!(
+            reads(source)?,
+            vec![
+                ("first[0]".into(), "7".into()),
+                ("second[0]".into(), "9".into())
+            ]
+        );
         Ok(())
     }
 
