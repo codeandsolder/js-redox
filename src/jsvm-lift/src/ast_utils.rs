@@ -144,6 +144,80 @@ pub(crate) fn with_function_at_span<T>(
     probe.result
 }
 
+/// Syntax inventory of ordinary functions and their direct lexical bindings.
+/// Recognition and mutability requirements belong to each consuming proof.
+#[derive(Default)]
+pub(crate) struct FunctionInventory<'a> {
+    pub(crate) functions: Vec<&'a Function<'a>>,
+    pub(crate) bindings: Vec<(SymbolId, &'a Function<'a>)>,
+}
+
+impl<'a> FunctionInventory<'a> {
+    pub(crate) fn record(
+        &mut self,
+        kind: oxc_ast::AstKind<'a>,
+        poller: &mut work_budget::BudgetPoller,
+    ) {
+        match kind {
+            oxc_ast::AstKind::Function(function) => {
+                self.functions.push(function);
+                if let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                    self.bindings.push((symbol, function));
+                }
+            }
+            oxc_ast::AstKind::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    if !poller.poll(1) {
+                        break;
+                    }
+                    if let BindingPattern::BindingIdentifier(identifier) = &declarator.id
+                        && let Some(symbol) = identifier.symbol_id.get()
+                        && let Some(Expression::FunctionExpression(function)) = &declarator.init
+                    {
+                        self.bindings.push((symbol, function));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn collect(
+        program: &oxc_ast::ast::Program<'a>,
+        budget: &work_budget::WorkBudget,
+    ) -> Result<Self, work_budget::BudgetExceeded> {
+        use oxc_ast_visit::{Visit, walk};
+        struct Collector<'a> {
+            inventory: FunctionInventory<'a>,
+            poller: work_budget::BudgetPoller,
+        }
+        impl<'a> Visit<'a> for Collector<'a> {
+            fn visit_statement(&mut self, statement: &oxc_ast::ast::Statement<'a>) {
+                if self.poller.poll(1) {
+                    walk::walk_statement(self, statement);
+                }
+            }
+            fn visit_expression(&mut self, expression: &Expression<'a>) {
+                if self.poller.poll(1) {
+                    walk::walk_expression(self, expression);
+                }
+            }
+            fn enter_node(&mut self, kind: oxc_ast::AstKind<'a>) {
+                if self.poller.poll(1) {
+                    self.inventory.record(kind, &mut self.poller);
+                }
+            }
+        }
+        let mut collector = Collector {
+            inventory: Self::default(),
+            poller: work_budget::BudgetPoller::new(budget, 256),
+        };
+        collector.visit_program(program);
+        collector.poller.finish()?;
+        Ok(collector.inventory)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

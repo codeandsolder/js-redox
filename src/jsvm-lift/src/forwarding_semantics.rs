@@ -1,6 +1,6 @@
 use crate::ast_utils::direct_expression_symbol;
-use crate::ast_utils::fixed_parameter_symbols;
 use crate::ast_utils::symbol_has_no_reference_writes;
+use crate::ast_utils::{FunctionInventory, fixed_parameter_symbols};
 use crate::symbolic_integer::{IntegerPolynomial, normalize_integer_polynomial};
 use jsvm_safe_core::ast_utils::last_sequence_expression;
 use jsvm_safe_core::{exact_u32, string_literal_value};
@@ -1880,7 +1880,7 @@ struct RegistryCallSite<'a> {
 
 struct RegistryInventoryCollector<'s, 'a> {
     scoping: &'s Scoping,
-    bindings: Vec<(SymbolId, &'a Function<'a>)>,
+    functions: FunctionInventory<'a>,
     calls: Vec<RegistryCallSite<'a>>,
     poller: BudgetPoller,
 }
@@ -1903,24 +1903,6 @@ impl<'a> Visit<'a> for RegistryInventoryCollector<'_, 'a> {
             return;
         }
         match kind {
-            oxc_ast::AstKind::Function(function) => {
-                if let Some(symbol) = function.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                    self.bindings.push((symbol, function));
-                }
-            }
-            oxc_ast::AstKind::VariableDeclaration(declaration) => {
-                for declarator in &declaration.declarations {
-                    if !self.poller.poll(1) {
-                        break;
-                    }
-                    if let BindingPattern::BindingIdentifier(identifier) = &declarator.id
-                        && let Some(symbol) = identifier.symbol_id.get()
-                        && let Some(Expression::FunctionExpression(function)) = &declarator.init
-                    {
-                        self.bindings.push((symbol, function));
-                    }
-                }
-            }
             oxc_ast::AstKind::CallExpression(call) if !call.optional => {
                 if let Expression::Identifier(callee) = last_sequence_expression(&call.callee)
                     && let Some(symbol) = callee
@@ -1931,7 +1913,7 @@ impl<'a> Visit<'a> for RegistryInventoryCollector<'_, 'a> {
                     self.calls.push(RegistryCallSite { symbol, call });
                 }
             }
-            _ => {}
+            _ => self.functions.record(kind, &mut self.poller),
         }
     }
 }
@@ -1944,14 +1926,14 @@ impl<'a> RegistryInventory<'a> {
     ) -> Result<Self, BudgetExceeded> {
         let mut collector = RegistryInventoryCollector {
             scoping,
-            bindings: Vec::new(),
+            functions: FunctionInventory::default(),
             calls: Vec::new(),
             poller: BudgetPoller::new(budget, 256),
         };
         collector.visit_program(program);
         collector.poller.finish()?;
         let mut eligibility = HashMap::new();
-        collector.bindings.retain(|(symbol, _)| {
+        collector.functions.bindings.retain(|(symbol, _)| {
             *eligibility.entry(*symbol).or_insert_with(|| {
                 scoping.symbol_redeclarations(*symbol).is_empty()
                     && symbol_has_no_reference_writes(scoping, *symbol)
@@ -1964,14 +1946,14 @@ impl<'a> RegistryInventory<'a> {
         let mut facts = HashMap::new();
         // One function can have both its expression name and an outer
         // variable binding. Compute its structural body facts only once.
-        for &(_, function) in &collector.bindings {
+        for &(_, function) in &collector.functions.bindings {
             budget.consume(1)?;
             if let std::collections::hash_map::Entry::Vacant(entry) = facts.entry(function.span) {
                 entry.insert(RegistryFunctionFacts::collect(function, budget)?);
             }
         }
         Ok(Self {
-            bindings: collector.bindings,
+            bindings: collector.functions.bindings,
             calls: collector.calls,
             facts,
         })
