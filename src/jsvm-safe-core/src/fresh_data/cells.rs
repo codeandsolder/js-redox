@@ -73,6 +73,57 @@ fn charge_cells(cells: &InstanceCells, budget: &WorkBudget) -> Result<(), Budget
     Ok(())
 }
 
+/// A fallible filter can keep a value, replace it, or remove it. Preserve
+/// the original table until every decision and value copy has succeeded.
+enum Filtered<V> {
+    Keep,
+    Remove,
+    Replace(V),
+}
+
+/// Allocate the replacement only when a decision changes the table.
+/// Before that point all visited values were retained, so reconstruct
+/// just the unchanged prefix without repeating any fallible predicates.
+/// This avoids temporary vectors and new hash tables on no-op filters.
+fn changed_map<K, V>(
+    source: &HashMap<K, V>,
+    budget: &WorkBudget,
+    mut decide: impl FnMut(K, &V) -> Result<Filtered<V>, BudgetExceeded>,
+    mut copy: impl FnMut(&V) -> Result<V, BudgetExceeded>,
+) -> Result<Option<HashMap<K, V>>, BudgetExceeded>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    charge(budget, source.capacity())?;
+    let mut changed: Option<HashMap<K, V>> = None;
+    for (index, (&key, value)) in source.iter().enumerate() {
+        let decision = decide(key, value)?;
+        if changed.is_none() {
+            if matches!(decision, Filtered::Keep) {
+                continue;
+            }
+            charge(budget, index)?;
+            let mut prefix = HashMap::with_capacity(index);
+            for (&key, value) in source.iter().take(index) {
+                prefix.insert(key, copy(value)?);
+            }
+            changed = Some(prefix);
+        }
+        if let Some(result) = &mut changed {
+            match decision {
+                Filtered::Keep => {
+                    result.insert(key, copy(value)?);
+                }
+                Filtered::Replace(value) => {
+                    result.insert(key, value);
+                }
+                Filtered::Remove => {}
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Widening is used only by an isolated loop-progress trial; ordinary
 /// reaching joins retain their exact primitive refinements.
 #[derive(Clone, Copy)]
@@ -220,32 +271,33 @@ impl CellStore {
         mut keep: impl FnMut(CellId) -> Result<bool, BudgetExceeded>,
         budget: &WorkBudget,
     ) -> Result<(), BudgetExceeded> {
-        charge(budget, self.instances.capacity())?;
-        let mut instances = HashMap::new();
-        let mut unchanged = true;
-        for (&instance, cells) in self.instances.iter() {
-            charge(budget, cells.capacity())?;
-            let mut retained = Vec::new();
-            for (&binding, fact) in cells.iter() {
-                if fact.is_primitive() && keep(CellId { instance, binding })? {
-                    retained.push((binding, fact));
-                }
-            }
-            if retained.len() == cells.len() {
-                instances.insert(instance, Rc::clone(cells));
-                continue;
-            }
-            unchanged = false;
-            if retained.is_empty() {
-                continue;
-            }
-            let mut filtered = HashMap::with_capacity(retained.len());
-            for (binding, fact) in retained {
-                filtered.insert(binding, fact.copy(budget)?);
-            }
-            instances.insert(instance, Rc::new(filtered));
-        }
-        if !unchanged {
+        let changed = changed_map(
+            &self.instances,
+            budget,
+            |instance, cells| {
+                let filtered = changed_map(
+                    cells,
+                    budget,
+                    |binding, fact| {
+                        Ok(
+                            if fact.is_primitive() && keep(CellId { instance, binding })? {
+                                Filtered::Keep
+                            } else {
+                                Filtered::Remove
+                            },
+                        )
+                    },
+                    |fact| fact.copy(budget),
+                )?;
+                Ok(match filtered {
+                    None => Filtered::Keep,
+                    Some(filtered) if filtered.is_empty() => Filtered::Remove,
+                    Some(filtered) => Filtered::Replace(Rc::new(filtered)),
+                })
+            },
+            |cells| Ok(Rc::clone(cells)),
+        )?;
+        if let Some(instances) = changed {
             self.instances = Rc::new(instances);
         }
         Ok(())
@@ -375,4 +427,69 @@ fn join_cells(
         }
     });
     failure
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value_eval::Value;
+    use work_budget::BudgetLimits;
+
+    #[test]
+    fn opaque_filter_preserves_selected_primitives_and_independent_snapshots()
+    -> Result<(), BudgetExceeded> {
+        let budget = WorkBudget::unlimited("primitive-filter");
+        let mut store = CellStore::default();
+        let a = CellId::symbol(0, SymbolId::new(0));
+        let b = CellId::symbol(0, SymbolId::new(1));
+        let c = CellId::symbol(1, SymbolId::new(0));
+        let d = CellId::symbol(2, SymbolId::new(0));
+        store.insert(a, Fact::Primitive(Value::Number(7.0)), &budget)?;
+        store.insert(b, Fact::Primitive(Value::Number(9.0)), &budget)?;
+        store.insert(c, Fact::Primitive(Value::Bool(true)), &budget)?;
+        store.insert(d, Fact::Objects(Rc::from([3])), &budget)?;
+        let snapshot = store.clone();
+
+        // The entire replacement is transactional, even when some earlier
+        // predicates already selected cells for removal.
+        let exhausted = WorkBudget::new("filter-failure", BudgetLimits::work(0));
+        let mut visited = 0;
+        assert!(
+            store
+                .retain_primitives(
+                    |_| {
+                        visited += 1;
+                        if visited == 2 {
+                            exhausted.consume(1)?;
+                        }
+                        Ok(false)
+                    },
+                    &budget
+                )
+                .is_err()
+        );
+        assert!(store.same_state(&snapshot, &budget)?);
+
+        store.retain_primitives(|cell| Ok(cell != b), &budget)?;
+        assert!(matches!(
+            store.get(a),
+            Some(Fact::Primitive(Value::Number(7.0)))
+        ));
+        assert!(matches!(
+            store.get(c),
+            Some(Fact::Primitive(Value::Bool(true)))
+        ));
+        assert!(store.get(b).is_none());
+        assert!(store.get(d).is_none());
+        assert!(matches!(
+            snapshot.get(b),
+            Some(Fact::Primitive(Value::Number(9.0)))
+        ));
+        assert!(matches!(snapshot.get(d), Some(Fact::Objects(_))));
+
+        let retained = store.clone();
+        store.retain_primitives(|_| Ok(true), &budget)?;
+        assert!(store.same_state(&retained, &budget)?);
+        Ok(())
+    }
 }
