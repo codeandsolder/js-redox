@@ -637,7 +637,6 @@ struct Base91CallCollector<'s, 'd> {
     decoders: &'d HashMap<SymbolId, &'d DecoderCandidate>,
     array_reads: &'d HashMap<Span, Value>,
     facts: &'d BindingFacts,
-    reference_spans: &'d HashMap<ReferenceId, Span>,
     budget: &'d WorkBudget,
     failure: Option<BudgetExceeded>,
     replacements: Vec<Replacement>,
@@ -914,13 +913,11 @@ fn collect_decoder_rewrites(
     } else {
         confined_array_read_values(program, scoping, facts, budget)?
     };
-    let reference_spans = facts.reference_spans();
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
         array_reads: &array_reads,
         facts,
-        reference_spans,
         budget,
         failure: None,
         replacements: Vec::new(),

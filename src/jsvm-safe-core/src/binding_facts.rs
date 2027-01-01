@@ -55,7 +55,7 @@ fn instance_initializer(kind: AstKind<'_>) -> Option<Span> {
 /// numeric-state proofs. An unrelated bundled helper must not disable
 /// source reconstruction throughout an entire source file.
 #[derive(Debug, Default)]
-pub(super) struct NumericStateAliasRisks {
+pub struct NumericStateAliasRisks {
     /// The nearest ordinary function owns the arguments object; arrows share
     /// it, whereas an ordinary nested function has its own arguments object.
     stack: Vec<(Span, bool)>,
