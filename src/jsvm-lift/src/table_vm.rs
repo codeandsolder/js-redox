@@ -1478,11 +1478,18 @@ fn analyze_impl(
         let inferred;
         let (install_flow, read_flow) = match origins {
             RegistryOrigins::Infer => {
-                inferred = structurally_proven_runtime_origin_flow(
-                    program,
-                    &semantic_ret.semantic,
-                    budget,
-                )?;
+                inferred = if forwarded_calls.is_empty() && read_calls.is_empty() {
+                    // There is nothing to join against receiver origins.
+                    // Ordinary literal/assigned tables still use the analyzer
+                    // below, but need no whole-program origin propagation.
+                    ProvenOriginFlow::default()
+                } else {
+                    structurally_proven_runtime_origin_flow(
+                        program,
+                        &semantic_ret.semantic,
+                        budget,
+                    )?
+                };
                 (&inferred, &inferred)
             }
             RegistryOrigins::Supplied { installs, reads } => (installs, reads),
@@ -1560,6 +1567,7 @@ mod tests {
     use oxc_allocator::Allocator;
     use oxc_span::SourceType;
     use rolldown_redox::ecmascript::parse_program;
+    use std::fmt::Write as _;
     use work_budget::{BudgetExceededKind, BudgetLimits, WorkBudget};
 
     fn test_budget() -> WorkBudget {
@@ -1784,6 +1792,46 @@ mod tests {
         assert_eq!(object.container_kind, "object");
         assert_eq!((object.entries, object.function_values), (8, 8));
         assert_eq!(object.handlers[0].key, "0");
+        Ok(())
+    }
+
+    #[test]
+    fn literal_table_inventory_needs_no_unrelated_receiver_flow() -> TestResult {
+        let mut source = String::from("const table=[()=>0,()=>1,()=>2,()=>3];\n");
+        for index in 0..128 {
+            writeln!(source, "function C{index}(){{this.x=1;}} new C{index}();")
+                .test_value("build unrelated allocations")?;
+        }
+        let allocator = Allocator::default();
+        let parsed = parse_program(&allocator, &source, SourceType::cjs());
+        assert!(parsed.is_clean());
+
+        let limit = 1_000_000;
+        let inferred = WorkBudget::new("infer-origins", BudgetLimits::work(limit));
+        let explicit = WorkBudget::new("explicit-origins", BudgetLimits::work(limit));
+        let no_origins = super::ProvenOriginFlow::default();
+        let actual =
+            analyze(&source, &parsed.program, &inferred).test_value("ordinary table inventory")?;
+        let expected = analyze_with_registry_origins(
+            &source,
+            &parsed.program,
+            &no_origins,
+            &no_origins,
+            &explicit,
+        )
+        .test_value("table inventory with no registry origins")?;
+        assert_eq!(actual.handler_function_tables.len(), 1);
+        assert_eq!(actual.handler_function_tables[0].binding, "table");
+        assert_eq!(
+            serde_json::to_value(actual).test_value("inferred report")?,
+            serde_json::to_value(expected).test_value("explicit report")?
+        );
+        let actual_work = limit - inferred.remaining_work().test_value("inferred work")?;
+        let expected_work = limit - explicit.remaining_work().test_value("explicit work")?;
+        assert!(
+            actual_work <= expected_work + 128,
+            "literal-only analysis consumed {actual_work}, explicit {expected_work}"
+        );
         Ok(())
     }
 
