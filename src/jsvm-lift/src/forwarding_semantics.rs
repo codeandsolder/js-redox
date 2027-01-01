@@ -14,7 +14,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::{operator::UnaryOperator, scope::ScopeFlags, symbol::SymbolId};
 use std::{
     cell::OnceCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
 };
 use work_budget::{BudgetExceeded, BudgetPoller, WorkBudget};
 
@@ -1895,12 +1895,14 @@ struct RegistryInventory<'a> {
 struct RegistryCallSite<'a> {
     symbol: SymbolId,
     call: &'a CallExpression<'a>,
+    owner: Option<Span>,
 }
 
 struct RegistryInventoryCollector<'s, 'a> {
     scoping: &'s Scoping,
     functions: FunctionInventory<'a>,
     calls: Vec<RegistryCallSite<'a>>,
+    owner: Option<Span>,
     poller: BudgetPoller,
 }
 
@@ -1917,6 +1919,24 @@ impl<'a> Visit<'a> for RegistryInventoryCollector<'_, 'a> {
         }
     }
 
+    // Track the nearest ordinary function. Parameter-initializer calls may
+    // overapproximate dependencies, but cannot establish a delegate proof:
+    // the delegate verifier still examines only the function body.
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        let previous = self.owner.replace(function.span);
+        walk::walk_function(self, function, flags);
+        self.owner = previous;
+    }
+
+    fn visit_arrow_function_expression(
+        &mut self,
+        function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+    ) {
+        let previous = self.owner.take();
+        walk::walk_arrow_function_expression(self, function);
+        self.owner = previous;
+    }
+
     fn enter_node(&mut self, kind: oxc_ast::AstKind<'a>) {
         if !self.poller.poll(1) {
             return;
@@ -1929,7 +1949,11 @@ impl<'a> Visit<'a> for RegistryInventoryCollector<'_, 'a> {
                         .get()
                         .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
                 {
-                    self.calls.push(RegistryCallSite { symbol, call });
+                    self.calls.push(RegistryCallSite {
+                        symbol,
+                        call,
+                        owner: self.owner,
+                    });
                 }
             }
             _ => self.functions.record(kind, &mut self.poller),
@@ -1947,16 +1971,30 @@ impl<'a> RegistryInventory<'a> {
             scoping,
             functions: FunctionInventory::default(),
             calls: Vec::new(),
+            owner: None,
             poller: BudgetPoller::new(budget, 256),
         };
         collector.visit_program(program);
         collector.poller.finish()?;
+        // Proofs can only affect direct call sites, including calls inside
+        // delegate bodies. Do not analyze unused function bodies just because
+        // they happen to have a stable lexical binding.
+        let mut called = HashSet::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        for site in &collector.calls {
+            if !poller.poll(1) {
+                break;
+            }
+            called.insert(site.symbol);
+        }
+        poller.finish()?;
         let mut eligibility = HashMap::new();
         collector.functions.bindings.retain(|(symbol, _)| {
-            *eligibility.entry(*symbol).or_insert_with(|| {
-                scoping.symbol_redeclarations(*symbol).is_empty()
-                    && symbol_has_no_reference_writes(scoping, *symbol)
-            })
+            called.contains(symbol)
+                && *eligibility.entry(*symbol).or_insert_with(|| {
+                    scoping.symbol_redeclarations(*symbol).is_empty()
+                        && symbol_has_no_reference_writes(scoping, *symbol)
+                })
         });
         collector
             .calls
@@ -1976,6 +2014,89 @@ impl<'a> RegistryInventory<'a> {
             calls: collector.calls,
             facts,
         })
+    }
+
+    /// Index eligible caller bindings by the callee symbols on which their
+    /// delegate proof can depend. Named function expressions can contribute
+    /// more than one lexical binding for the same body.
+    fn delegate_dependents(
+        &self,
+        known: &HashMap<SymbolId, RegistryForwarderProof>,
+        budget: &WorkBudget,
+    ) -> Result<HashMap<SymbolId, Vec<usize>>, BudgetExceeded> {
+        let mut owners = HashMap::<Span, Vec<usize>>::new();
+        let mut poller = BudgetPoller::new(budget, 256);
+        for (index, &(symbol, function)) in self.bindings.iter().enumerate() {
+            if !poller.poll(1) {
+                break;
+            }
+            if !known.contains_key(&symbol)
+                && self
+                    .facts
+                    .get(&function.span)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|facts| facts.parameters.len() >= 3)
+            {
+                owners.entry(function.span).or_default().push(index);
+            }
+        }
+        let mut dependents = HashMap::<SymbolId, Vec<usize>>::new();
+        for site in &self.calls {
+            if !poller.poll(1) {
+                break;
+            }
+            if let Some(indices) = site.owner.and_then(|owner| owners.get(&owner)) {
+                dependents.entry(site.symbol).or_default().extend(indices);
+            }
+        }
+        poller.finish()?;
+        Ok(dependents)
+    }
+
+    fn resolve_forwarders(
+        &self,
+        scoping: &Scoping,
+        budget: &WorkBudget,
+    ) -> Result<HashMap<SymbolId, RegistryForwarderProof>, BudgetExceeded> {
+        let mut proofs = self.resolve(budget, |_, facts| {
+            registry_forwarder_proof(scoping, facts, budget)
+        })?;
+        if proofs.is_empty() {
+            return Ok(proofs);
+        }
+        let dependents = self.delegate_dependents(&proofs, budget)?;
+        let mut frontier = proofs.keys().copied().collect::<Vec<_>>();
+        while !frontier.is_empty() {
+            budget.checkpoint()?;
+            let mut pending = BTreeSet::new();
+            for symbol in frontier {
+                budget.consume(1)?;
+                for &index in dependents.get(&symbol).into_iter().flatten() {
+                    budget.consume(1)?;
+                    if !proofs.contains_key(&self.bindings[index].0) {
+                        pending.insert(index);
+                    }
+                }
+            }
+
+            // Evaluate a complete round against the previous proof map.
+            // In-place propagation could accept a caller before another
+            // callee in the same round has revealed conflicting evidence.
+            let mut next = HashMap::new();
+            for index in pending {
+                budget.consume(1)?;
+                let (symbol, function) = self.bindings[index];
+                if let Some(facts) = self.facts.get(&function.span).and_then(Option::as_ref)
+                    && let Some(proof) = registry_delegate_proof(scoping, facts, &proofs, budget)?
+                {
+                    next.insert(symbol, proof);
+                }
+            }
+            frontier = next.keys().copied().collect();
+            proofs.extend(next);
+        }
+        budget.checkpoint()?;
+        Ok(proofs)
     }
 
     fn resolve<T>(
@@ -2040,26 +2161,7 @@ impl<'s, 'a> RegistryAnalysis<'s, 'a> {
     fn forwarders(&self) -> Result<&HashMap<SymbolId, RegistryForwarderProof>, BudgetExceeded> {
         let inventory = self.inventory()?;
         self.forwarders
-            .get_or_init(|| {
-                let mut proofs = inventory.resolve(self.budget, |_, facts| {
-                    registry_forwarder_proof(self.scoping, facts, self.budget)
-                })?;
-                loop {
-                    self.budget.consume(1)?;
-                    let delegates = inventory.resolve(self.budget, |symbol, facts| {
-                        if proofs.contains_key(&symbol) {
-                            Ok(None)
-                        } else {
-                            registry_delegate_proof(self.scoping, facts, &proofs, self.budget)
-                        }
-                    })?;
-                    if delegates.is_empty() {
-                        break;
-                    }
-                    proofs.extend(delegates);
-                }
-                Ok(proofs)
-            })
+            .get_or_init(|| inventory.resolve_forwarders(self.scoping, self.budget))
             .as_ref()
             .map_err(Clone::clone)
     }

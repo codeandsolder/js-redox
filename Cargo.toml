@@ -27,7 +27,7 @@ cast_possible_wrap = "deny"
 cast_precision_loss = "deny"
 
 [workspace.dependencies]
-ecma-semantics = { git = "https://github.com/codeandsolder/ecma-semantics.git", rev = "961972d6313ce031ef5ec714ad80d99c8fd01083" }
+ecma-semantics = { git = "https://github.com/codeandsolder/ecma-semantics.git", rev = "5dd5d15b3bbc636919791c0c883bac7c76233d5e" }
 anyhow = "1"
 base64 = "0.23"
 foldhash = "0.2"
@@ -56,10 +56,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 sha2 = "0.11"
-string_wizard = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "f9c1b3673c45e98908e0735ebd7eea12c6a32e3d", default-features = false }
-rolldown_redox = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "f9c1b3673c45e98908e0735ebd7eea12c6a32e3d", default-features = false }
+string_wizard = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "2793001f1ddc6319956d0f5cc8d2bc86490635d5", default-features = false }
+rolldown_redox = { git = "https://github.com/codeandsolder/rolldown-crates-redox.git", rev = "2793001f1ddc6319956d0f5cc8d2bc86490635d5", default-features = false }
 url = "2"
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "65b4463e0c4fecaad255cd4fcfe4cc8642ee1f92", default-features = false, features = ["tokio-rt", "cookies", "cookies-psl", "gzip", "brotli", "deflate", "stream"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "aa4083697ec8fb14b8da1212e022b35a07ba46f8", default-features = false, features = ["tokio-rt", "cookies", "cookies-psl", "gzip", "brotli", "deflate", "stream"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 futures-util = { version = "0.3", default-features = false }
 rustls-native-certs = "0.8"
