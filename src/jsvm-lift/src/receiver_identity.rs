@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use jsvm_safe_core::ast_utils::last_sequence_expression;
-use jsvm_safe_core::{eval_static_primitive, string_literal_value};
+use jsvm_safe_core::{eval_static_primitive, string_literal_utf8};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, CallExpression, Expression,
     Function, FunctionBody, NewExpression, ObjectPropertyKind, Program, Statement,
@@ -3840,7 +3840,7 @@ fn proof_property_key(
             bindings.get(&symbol).cloned()
         }
         Expression::ArrayExpression(array) if array.elements.is_empty() => Some(String::new()),
-        expression => Some(eval_static_primitive(expression)?.js_string()),
+        expression => eval_static_primitive(expression)?.js_utf8(),
     }
 }
 
@@ -3912,7 +3912,7 @@ fn static_member_name<'a>(expression: &'a Expression<'a>) -> Option<(&'a Express
             else {
                 return None;
             };
-            Some((&member.object, string_literal_value(property)?))
+            Some((&member.object, string_literal_utf8(property)?))
         }
         _ => None,
     }
@@ -4327,7 +4327,7 @@ impl<'c, 'f> PrototypeMethodProof<'c, 'f> {
         } else if let Some(functions) = possible_regular_functions(value) {
             self.record_method(owner, property, functions, span.start, span.end);
         } else if let Expression::StringLiteral(literal) = last_sequence_expression(value) {
-            if let Some(value) = string_literal_value(literal) {
+            if let Some(value) = string_literal_utf8(literal) {
                 self.record_string(owner, property, value, span.start, span.end);
             } else {
                 self.invalidate_property(owner, property);
@@ -5168,7 +5168,7 @@ impl<'a> Visit<'a> for ReceiverEffectProbe {
         if direct_this(&member.object) {
             match last_sequence_expression(&member.expression) {
                 Expression::StringLiteral(property) => {
-                    if let Some(property) = string_literal_value(property) {
+                    if let Some(property) = string_literal_utf8(property) {
                         self.reads.insert(property);
                     } else {
                         self.dynamic_access = true;

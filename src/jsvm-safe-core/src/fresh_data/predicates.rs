@@ -279,7 +279,9 @@ impl Analyzer<'_, '_> {
         };
         let narrowed = if typeof_cell.is_some() {
             if let Value::String(name) = other {
-                typeof_refinement(facts, &name, equal).map(Fact::from_primitive_facts)
+                name.as_utf8()
+                    .and_then(|name| typeof_refinement(facts, name, equal))
+                    .map(Fact::from_primitive_facts)
             } else {
                 None
             }

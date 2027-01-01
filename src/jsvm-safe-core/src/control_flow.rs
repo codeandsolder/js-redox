@@ -685,7 +685,10 @@ fn simulate_update(
         env.set(location, None);
         return Some((StateFlow::Normal, None));
     };
-    let old = old.number();
+    let Some(old) = old.number() else {
+        env.set(location, None);
+        return Some((StateFlow::Normal, None));
+    };
     let next = match update.operator.as_str() {
         "++" => old + 1.0,
         "--" => old - 1.0,

@@ -1,11 +1,12 @@
 //! Exact primitive-only intrinsic operations for explicitly opted-in
 //! helpers. The caller must establish the ordinary-intrinsic contract.
-//! UTF-16 indices are used even though the shared value domain stores UTF-8.
+//! UTF-16 indices preserve lone surrogate values.
 use super::{Compiler, PureExpr, charge_value};
 use crate::{
     numeric::{exact_u64, exact_usize, js_number_from_u64},
-    value_eval::{Value, exact_member_expression, js_to_uint32},
+    value_eval::{Value, exact_member_expression},
 };
+use ecma_semantics::{JsString, Portable, number, string};
 use oxc_ast::ast::{CallExpression, Expression};
 use work_budget::WorkBudget;
 
@@ -18,6 +19,8 @@ pub(super) enum Intrinsic {
     ToString,
     FromCharCode,
     DecodeUriComponent,
+    ParseInt,
+    ParseFloat,
 }
 
 impl Compiler<'_> {
@@ -34,6 +37,10 @@ impl Compiler<'_> {
         }
         let (operation, receiver) = if self.global_name(&call.callee, "decodeURIComponent") {
             (Intrinsic::DecodeUriComponent, None)
+        } else if self.global_name(&call.callee, "parseInt") {
+            (Intrinsic::ParseInt, None)
+        } else if self.global_name(&call.callee, "parseFloat") {
+            (Intrinsic::ParseFloat, None)
         } else {
             let (receiver, name) = exact_member_expression(&call.callee)?;
             if name == "fromCharCode" && self.global_name(receiver, "String") {
@@ -79,14 +86,7 @@ fn slice_index(number: f64, length: usize) -> Option<usize> {
     })
 }
 
-fn decode_uri_component(text: &str) -> Option<String> {
-    ecma_semantics::string::decode_uri_component(ecma_semantics::JsStr::from_utf8(text))
-        .ok()?
-        .into_utf8()
-        .ok()
-}
-
-fn integer_radix(number: f64, radix: u32) -> Option<String> {
+fn integer_radix(number: f64, radix: u32) -> Option<JsString> {
     // Radix conversion of arbitrary fractional Number values is not an
     // exact integer algorithm. The default radix uses the shared JS renderer.
     if radix == 10 {
@@ -116,7 +116,7 @@ fn integer_radix(number: f64, radix: u32) -> Option<String> {
     if number < 0.0 {
         digits.push('-');
     }
-    Some(digits.into_iter().rev().collect())
+    Some(digits.into_iter().rev().collect::<String>().into())
 }
 
 fn primitive_to_string(receiver: Value, arguments: &[Value]) -> Option<Value> {
@@ -126,7 +126,7 @@ fn primitive_to_string(receiver: Value, arguments: &[Value]) -> Option<Value> {
         Value::Number(number) => {
             let radix = match arguments.first() {
                 None | Some(Value::Undefined) => 10,
-                Some(value) => u32::try_from(exact_u64(integer(value.number()))?).ok()?,
+                Some(value) => u32::try_from(exact_u64(integer(value.number()?))?).ok()?,
             };
             integer_radix(number, radix)?
         }
@@ -141,15 +141,7 @@ fn index_of(haystack: &[u16], needle: &[u16], position: f64) -> Option<Value> {
             .max(0.0)
             .min(length_number(haystack.len())),
     )?;
-    let result = if needle.is_empty() {
-        Some(start)
-    } else {
-        haystack
-            .get(start..)?
-            .windows(needle.len())
-            .position(|window| window == needle)
-            .map(|index| start + index)
-    };
+    let result = ecma_semantics::find_units(haystack, needle, start);
     Some(Value::Number(result.map_or(-1.0, length_number)))
 }
 
@@ -173,36 +165,42 @@ impl Intrinsic {
         let first = arguments.first().unwrap_or(&Value::Undefined);
         let result = match self {
             Self::CharAt | Self::CharCodeAt => {
-                let unit = exact_usize(integer(first.number()))
+                let unit = exact_usize(integer(first.number()?))
                     .and_then(|index| units.get(index).copied());
                 if matches!(self, Self::CharCodeAt) {
                     Value::Number(unit.map_or(f64::NAN, f64::from))
                 } else {
-                    Value::String(match unit {
-                        Some(unit) => String::from_utf16(&[unit]).ok()?,
-                        None => String::new(),
-                    })
+                    Value::String(
+                        unit.map_or_else(JsString::new, |unit| JsString::from_utf16([unit])),
+                    )
                 }
             }
             Self::IndexOf => {
-                let needle = first.js_string().encode_utf16().collect::<Vec<_>>();
-                let work = units.len().saturating_mul(needle.len().max(1));
+                let needle = first.js_string().units().collect::<Vec<_>>();
+                let work = units.len().saturating_add(needle.len()).saturating_add(1);
                 budget
                     .consume(u64::try_from(work).unwrap_or(u64::MAX))
                     .ok()?;
-                index_of(units, &needle, arguments.get(1).map_or(0.0, Value::number))?
+                index_of(
+                    units,
+                    &needle,
+                    match arguments.get(1) {
+                        Some(value) => value.number()?,
+                        None => 0.0,
+                    },
+                )?
             }
             Self::Slice => {
-                let start = slice_index(first.number(), units.len())?;
+                let start = slice_index(first.number()?, units.len())?;
                 let end = match arguments.get(1) {
                     None | Some(Value::Undefined) => units.len(),
-                    Some(end) => slice_index(end.number(), units.len())?,
+                    Some(end) => slice_index(end.number()?, units.len())?,
                 }
                 .max(start);
                 budget
                     .consume(u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX))
                     .ok()?;
-                Value::String(String::from_utf16(units.get(start..end)?).ok()?)
+                Value::String(JsString::from_utf16(units.get(start..end)?.iter().copied()))
             }
             _ => return None,
         };
@@ -218,20 +216,31 @@ impl Intrinsic {
     ) -> Option<Value> {
         let first = arguments.first().unwrap_or(&Value::Undefined);
         let result = match self {
-            Self::FromCharCode => {
-                let units = arguments
+            Self::FromCharCode => Value::String(string::from_char_code(
+                arguments
                     .iter()
-                    .map(|value| u16::try_from(js_to_uint32(value.number()) & 0xffff).ok())
-                    .collect::<Option<Vec<_>>>()?;
-                Value::String(String::from_utf16(&units).ok()?)
+                    .map(Value::number)
+                    .collect::<Option<Vec<_>>>()?,
+            )),
+            Self::DecodeUriComponent => {
+                Value::String(string::decode_uri_component(first.js_string().view()).ok()?)
             }
-            Self::DecodeUriComponent => Value::String(decode_uri_component(&first.js_string())?),
+            Self::ParseInt => {
+                let radix = arguments.get(1).unwrap_or(&Value::Undefined).number()?;
+                Value::Number(
+                    number::parse_int(first.js_string().view(), number::to_int32(radix), &Portable)
+                        .ok()?,
+                )
+            }
+            Self::ParseFloat => {
+                Value::Number(number::parse_float(first.js_string().view(), &Portable).ok()?)
+            }
             Self::ToString => primitive_to_string(receiver?, arguments)?,
             Self::CharAt | Self::CharCodeAt | Self::IndexOf | Self::Slice => {
                 let Value::String(text) = receiver? else {
                     return None;
                 };
-                let units = text.encode_utf16().collect::<Vec<_>>();
+                let units = text.units().collect::<Vec<_>>();
                 return self.evaluate_string_units(&units, arguments, budget);
             }
         };

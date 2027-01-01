@@ -460,7 +460,7 @@ fn detect_operator_proxy_table(object: &ObjectExpression<'_>) -> Option<Structur
         if property.key.is_computed() || property.shorthand {
             continue;
         }
-        let Some(key) = jsvm_safe_core::exact_property_key(
+        let Some(key) = jsvm_safe_core::exact_property_key_utf8(
             &property.key,
             jsvm_safe_core::eval_static_primitive,
         ) else {

@@ -2,7 +2,9 @@ use crate::numeric::exact_u64;
 pub(crate) use jsvm_safe_core::ast_utils::{
     direct_expression_symbol, identifier_symbol, parenthesized_expression_symbol,
 };
-use oxc_ast::ast::{AssignmentTarget, BindingPattern, Expression, FormalParameter, Function};
+use oxc_ast::ast::{
+    AssignmentTarget, BindingPattern, Expression, FormalParameter, Function, ModuleExportName,
+};
 use oxc_semantic::Scoping;
 use oxc_syntax::symbol::SymbolId;
 
@@ -27,6 +29,16 @@ pub fn numeric_u64(expr: &Expression<'_>) -> Option<u64> {
     match expr.without_parentheses() {
         Expression::NumericLiteral(number) => exact_u64(number.value),
         _ => None,
+    }
+}
+
+/// Public ESM name when its spelling can be represented as UTF-8.
+/// String-literal names with unpaired surrogates deliberately return None.
+pub(crate) fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
+    match name {
+        ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
+        ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
+        ModuleExportName::StringLiteral(id) => id.value.as_str(),
     }
 }
 

@@ -8,7 +8,7 @@ use super::{
     ApiBindingWitness, BTreeSet, BindingPattern, CallExpression, Expression, FetchInitMethod,
     GetSpan, MutationPath, Program, ProvenConstantEnvironment, ReferenceId, Scoping, Span,
     StaticPrimitiveValue, SymbolId, VariableDeclarator, Visit, allowed_fetch_path,
-    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, exact_property_key,
+    allowed_send_beacon_path, allowed_websocket_path, allowed_xhr_path, exact_property_key_utf8,
     fetch_init_method, global_path, literal_method_evidence, method_from_init,
     method_value_evidence, owned_source_text, parenthesized_expression_symbol,
     parenthesized_reference_id, static_string, symbol_has_no_reference_writes, walk,
@@ -134,9 +134,11 @@ impl<'e, 'a> ForwardedValue<'e, 'a> {
     ) -> FetchInitMethod {
         match self {
             Self::Primitive { value, span } => match value.as_ref() {
-                StaticPrimitiveValue::String(literal) => {
-                    literal_method_evidence(source, literal, *span)
-                }
+                StaticPrimitiveValue::String(literal) => literal
+                    .as_utf8()
+                    .map_or(FetchInitMethod::Unknown, |literal| {
+                        literal_method_evidence(source, literal, *span)
+                    }),
                 _ => FetchInitMethod::Unknown,
             },
             Self::Expression(expr) => method_value_evidence(source, expr, scoping, constants),
@@ -286,7 +288,7 @@ impl ApiArguments {
                 ForwardedValue::Primitive { value, span } => {
                     self.prefix.push(Rc::new(ArgumentEvidence {
                         string: match value.as_ref() {
-                            StaticPrimitiveValue::String(text) => Some(text.clone()),
+                            StaticPrimitiveValue::String(text) => text.as_utf8().map(str::to_owned),
                             _ => None,
                         },
                         expression: Some(owned_source_text(source, span)),
@@ -1276,7 +1278,7 @@ impl BindingCollector<'_, '_> {
                     return;
                 };
                 for property in &object.properties {
-                    let key = exact_property_key(&property.key, |expr| {
+                    let key = exact_property_key_utf8(&property.key, |expr| {
                         self.constants.exact_primitive(expr, self.scoping)
                     });
                     let Some(key) = key else {

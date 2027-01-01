@@ -55,14 +55,7 @@ impl EvalState {
         if byte_len > MAX_STATIC_BUFFER_BYTES {
             return None;
         }
-        let id = self.buffers.len();
-        self.buffers.push(StaticBuffer {
-            bytes: vec![0; byte_len],
-            valid: true,
-            writes: 0,
-            allocation_span: span,
-        });
-        Some(StaticValue::Buffer(id))
+        self.allocate_initialized(vec![0; byte_len], span)
     }
 
     fn allocate_initialized(&mut self, bytes: Vec<u8>, span: Span) -> Option<StaticValue> {

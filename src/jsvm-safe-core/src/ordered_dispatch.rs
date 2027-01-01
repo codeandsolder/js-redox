@@ -129,7 +129,7 @@ fn statement_text<'s>(source: &'s str, statements: &[Statement<'_>]) -> Option<&
 
 #[derive(PartialEq, Eq, Hash)]
 enum StrictKey<'a> {
-    String(&'a str),
+    String(&'a ecma_semantics::JsString),
     Number(u64),
     Bool(bool),
     Null,

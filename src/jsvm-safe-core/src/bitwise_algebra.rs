@@ -201,8 +201,11 @@ fn bits(
                 _ => None,
             }
         }
-        _ if coerced => crate::value_eval::eval(expr)
-            .map(|value| Bits::Constant(crate::value_eval::js_to_int32(value.number()))),
+        _ if coerced => crate::value_eval::eval(expr).and_then(|value| {
+            Some(Bits::Constant(crate::value_eval::js_to_int32(
+                value.number()?,
+            )))
+        }),
         _ => None,
     }
 }

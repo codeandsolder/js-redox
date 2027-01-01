@@ -6,6 +6,7 @@ use super::{
     Access, AllocationId, Analyzer, Environment, Fact, OwnData,
     heap::{OwnCopyPlan, ReadPlan, charge},
 };
+use ecma_semantics::JsString;
 use std::collections::HashSet;
 
 impl Analyzer<'_, '_> {
@@ -14,7 +15,7 @@ impl Analyzer<'_, '_> {
         &mut self,
         target: &mut OwnData,
         source: Option<&Fact>,
-        excluded: Option<&HashSet<String>>,
+        excluded: Option<&HashSet<JsString>>,
         environment: &mut Environment,
     ) -> Option<bool> {
         if !environment.reachable() {
@@ -71,7 +72,7 @@ impl Analyzer<'_, '_> {
         &mut self,
         target: &mut OwnData,
         id: AllocationId,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<JsString>,
         environment: &mut Environment,
     ) -> Option<bool> {
         let Some(keys) =
@@ -108,7 +109,7 @@ impl Analyzer<'_, '_> {
     fn copy_key(
         &mut self,
         target: &mut OwnData,
-        key: &str,
+        key: &JsString,
         access: Access<ReadPlan>,
         present: bool,
         environment: &mut Environment,

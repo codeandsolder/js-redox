@@ -360,12 +360,7 @@ impl<'s> Plan<'s> {
     }
 
     fn branch(&mut self, site: Span, yes: &str, no: &str, then: impl FnOnce(&mut Self)) {
-        let incoming = self.normal.clone();
-        self.normal = incoming.assumed(site, true, yes, no);
-        then(self);
-        let surviving = self.normal.clone();
-        self.normal = incoming.assumed(site, false, yes, no);
-        self.normal.merge(surviving);
+        self.branch_both(site, yes, no, then, |_| {});
     }
 
     fn branch_both(

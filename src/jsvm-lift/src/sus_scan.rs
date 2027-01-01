@@ -213,7 +213,7 @@ impl Collector<'_> {
     }
 
     fn argument_static_string(arg: &Argument<'_>) -> Option<String> {
-        Some(eval_static_primitive(arg.as_expression()?)?.js_string())
+        eval_static_primitive(arg.as_expression()?)?.js_utf8()
     }
 
     fn identifier(expr: &Expression<'_>) -> Option<String> {

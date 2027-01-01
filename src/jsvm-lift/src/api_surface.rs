@@ -3,7 +3,7 @@ use crate::source_text::SourceLineIndex;
 use crate::source_text::owned_source_text;
 use anyhow::{Result, anyhow};
 use jsvm_safe_core::{
-    ProvenConstantEnvironment, StaticPrimitiveValue, exact_property_key, is_prototype_setter,
+    ProvenConstantEnvironment, StaticPrimitiveValue, exact_property_key_utf8, is_prototype_setter,
 };
 use jsvm_safe_core::{
     ast_utils::{contains_with_statement, parenthesized_reference_id},
@@ -646,7 +646,7 @@ impl SinkMutationCollector<'_, '_> {
                     continue;
                 }
                 let key = item.key().and_then(|key| {
-                    exact_property_key(key, |expr| {
+                    exact_property_key_utf8(key, |expr| {
                         self.constants.exact_primitive(expr, self.scoping)
                     })
                 });
@@ -759,7 +759,7 @@ fn literal_data_key(
     property: &oxc_ast::ast::ObjectProperty<'_>,
     primitive: impl FnOnce(&Expression<'_>) -> Option<StaticPrimitiveValue>,
 ) -> Option<String> {
-    let name = exact_property_key(&property.key, primitive)?;
+    let name = exact_property_key_utf8(&property.key, primitive)?;
     if is_prototype_setter(property, &name) {
         return None;
     }
@@ -797,7 +797,7 @@ fn fetch_init_method(
     let mut state = FetchInitMethod::NoOwnMethod;
     for item in &object.properties {
         let Some(name) = item.key().and_then(|key| {
-            exact_property_key(key, |expr| constants.exact_primitive(expr, scoping))
+            exact_property_key_utf8(key, |expr| constants.exact_primitive(expr, scoping))
         }) else {
             state = FetchInitMethod::Unknown;
             continue;

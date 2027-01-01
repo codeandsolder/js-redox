@@ -185,7 +185,7 @@ impl RestMutations<'_> {
     ) -> Option<MutationEvidence> {
         let mut constants = self.constants.clone();
         if let Some(value) = constants.value(key) {
-            return property_write(&mut constants, &value.js_string(), rhs);
+            return property_write(&mut constants, &value.js_utf8()?, rhs);
         }
         let mut length = constants.clone();
         if let Some(rhs) = rhs
@@ -202,7 +202,9 @@ impl RestMutations<'_> {
             return None;
         };
         (!member.optional
-            && constants.require_member(member, |value| scratch_key(&value.js_string())))
+            && constants.require_member(member, |value| {
+                value.js_string().as_utf8().is_some_and(scratch_key)
+            }))
         .then_some(MutationEvidence::ConditionalScratch)
     }
 

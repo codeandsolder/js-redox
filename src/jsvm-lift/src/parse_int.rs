@@ -1,4 +1,5 @@
-use crate::numeric::exact_u64;
+use ecma_semantics::{Portable, number};
+use jsvm_safe_core::{eval_static_primitive, string_literal_value};
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
@@ -80,7 +81,10 @@ fn expression_from_program<'a>(
 }
 
 /// Resolve a standalone `parseInt("literal", radix)` expression, including a
-/// source-discovered direct alias. Unsupported edge cases remain symbolic.
+/// source-discovered direct alias.
+///
+/// This uses the shared portable parser;
+/// only an exact nonnegative integer result is a diagnostic bytecode index.
 #[must_use = "Use the resolved integer only when the literal call is recognized"]
 pub fn resolve_literal_parse_int(preview: &str, aliases: &BTreeSet<String>) -> Option<u64> {
     let allocator = Allocator::default();
@@ -102,27 +106,30 @@ pub fn resolve_literal_parse_int(preview: &str, aliases: &BTreeSet<String>) -> O
     if callee.name.as_str() != "parseInt" && !aliases.contains(callee.name.as_str()) {
         return None;
     }
-    if call.arguments.len() != 2 {
+    if call.optional || !(1..=2).contains(&call.arguments.len()) {
         return None;
     }
     let Argument::StringLiteral(text) = &call.arguments[0] else {
         return None;
     };
-    let Argument::NumericLiteral(radix) = &call.arguments[1] else {
-        return None;
+    let radix = match call.arguments.get(1) {
+        Some(argument) => eval_static_primitive(argument.as_expression()?)?.number()?,
+        None => 0.0,
     };
-    let radix = u32::try_from(exact_u64(radix.value)?).ok()?;
-    if !(2..=36).contains(&radix) {
-        return None;
-    }
-    let raw = text.value.as_str()?.trim();
-    let raw = raw.strip_prefix('+').unwrap_or(raw);
-    u64::from_str_radix(raw, radix).ok()
+    number::exact_u64(
+        number::parse_int(
+            string_literal_value(text)?.view(),
+            number::to_int32(radix),
+            &Portable,
+        )
+        .ok()?,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_int_aliases, resolve_literal_parse_int};
+    use std::collections::BTreeSet;
 
     #[test]
     fn discovers_direct_aliases_and_resolves_literal_calls() {
@@ -137,6 +144,27 @@ mod tests {
             resolve_literal_parse_int("parseInt(\"101\", 2)", &aliases),
             Some(5)
         );
+    }
+
+    #[test]
+    fn literal_diagnostics_use_javascript_prefix_and_radix_rules() {
+        let aliases = BTreeSet::new();
+        for (source, expected) in [
+            (r"parseInt('\ufeff0x10tail')", Some(16)),
+            (r"parseInt('12\ud8003', 4294967306)", Some(12)),
+            (
+                r"parseInt('9007199254740993', 10)",
+                Some(9_007_199_254_740_992),
+            ),
+            ("parseInt('zz', 36)", None),
+            ("parseInt('18446744073709551616', 10)", None),
+        ] {
+            assert_eq!(
+                resolve_literal_parse_int(source, &aliases),
+                expected,
+                "{source}"
+            );
+        }
     }
 
     #[test]

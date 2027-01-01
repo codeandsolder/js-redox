@@ -3,7 +3,7 @@ use crate::forwarding_semantics::{
     only_unconditional_statements_budgeted, structurally_proven_forwarding_installers,
 };
 use anyhow::{Result, ensure};
-use jsvm_safe_core::string_literal_value;
+use jsvm_safe_core::string_literal_utf8;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, Expression, Function, ReturnStatement,
@@ -453,11 +453,11 @@ impl<'a> Visit<'a> for CallCollector<'_> {
                 walk::walk_call_expression(self, it);
                 return;
             };
-            let Some(source_property) = string_literal_value(source_property) else {
+            let Some(source_property) = string_literal_utf8(source_property) else {
                 walk::walk_call_expression(self, it);
                 return;
             };
-            let Some(alias_property) = string_literal_value(alias_property) else {
+            let Some(alias_property) = string_literal_utf8(alias_property) else {
                 walk::walk_call_expression(self, it);
                 return;
             };

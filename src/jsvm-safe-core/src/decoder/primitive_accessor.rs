@@ -9,13 +9,14 @@ use super::{
 };
 use crate::{
     BindingFacts,
+    ast_utils::flatten_sequence_operands,
     pure_function::PureFunction,
     value_eval::{
-        Value, eval, exact_computed_property_key, exact_member_expression,
+        Value, eval, exact_computed_property_key_utf8, exact_member_expression,
         identical_primitive_value, known_bool,
     },
 };
-use ecma_semantics::{JsStr, number::canonical_numeric_index};
+use ecma_semantics::{JsStr, Portable, number::canonical_numeric_index};
 use oxc_ast::ast::{AssignmentTarget, Expression, Function, Statement, VariableDeclarationKind};
 use oxc_semantic::Scoping;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
@@ -86,7 +87,7 @@ impl Bindings<'_> {
             }
             AssignmentTarget::ComputedMemberExpression(member) if !member.optional => (
                 &member.object,
-                exact_computed_property_key(&member.expression, eval)?,
+                exact_computed_property_key_utf8(&member.expression, eval)?,
             ),
             _ => return None,
         };
@@ -120,16 +121,6 @@ fn fresh_function_property(name: &str) -> bool {
             | "__lookupGetter__"
             | "__lookupSetter__"
     )
-}
-
-fn flatten_expression<'a>(expression: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
-    if let Expression::SequenceExpression(sequence) = expression.without_parentheses() {
-        for expression in &sequence.expressions {
-            flatten_expression(expression, out);
-        }
-    } else {
-        out.push(expression);
-    }
 }
 
 struct Installation {
@@ -181,7 +172,7 @@ fn installation(
         let Statement::ExpressionStatement(statement) = statement else {
             return None;
         };
-        flatten_expression(&statement.expression, &mut effects);
+        flatten_sequence_operands(&statement.expression, &mut effects);
     }
     let mut cache = None;
     let mut method = None;
@@ -343,6 +334,7 @@ fn cache_suffixes<'a>(
         let Value::String(text) = value else {
             return None;
         };
+        let text = text.as_utf8()?;
         budget
             .consume(u64::try_from(text.len().saturating_add(1)).ok()?)
             .ok()?;
@@ -365,6 +357,7 @@ fn cache_entries<'a>(
         let Value::String(first) = table.get(rotation)? else {
             return None;
         };
+        let first = first.as_utf8()?;
         for index in 0..table.len() {
             let key = format!("{index}{first}");
             budget
@@ -373,6 +366,7 @@ fn cache_entries<'a>(
             let Value::String(encoded) = table.get((rotation + index) % table.len())? else {
                 return None;
             };
+            let encoded = encoded.as_utf8()?;
             visit(key, encoded);
         }
     }
@@ -418,7 +412,7 @@ fn invalid_index_collisions<'a>(
     let firsts = table
         .iter()
         .map(|value| match value {
-            Value::String(text) => Some(text.as_str()),
+            Value::String(text) => text.as_utf8(),
             _ => None,
         })
         .collect::<Option<HashSet<_>>>()?;
@@ -426,6 +420,7 @@ fn invalid_index_collisions<'a>(
         let Value::String(first) = value else {
             return None;
         };
+        let first = first.as_utf8()?;
         // Any canonical number beginning with a valid index's decimal
         // spelling can extend it only with these ASCII characters.
         for (end, _) in first
@@ -445,7 +440,10 @@ fn invalid_index_collisions<'a>(
                 budget
                     .consume(u64::try_from(key.len().saturating_add(1)).ok()?)
                     .ok()?;
-                if (key == "-0" || canonical_numeric_index(JsStr::from_utf8(&key)).is_none())
+                if (key == "-0"
+                    || canonical_numeric_index(JsStr::from_utf8(&key), &Portable)
+                        .ok()?
+                        .is_none())
                     || crate::value_eval::canonical_array_index_key(&key).is_some_and(|number| {
                         usize::try_from(number).is_ok_and(|number| number < table.len())
                     })
@@ -455,6 +453,7 @@ fn invalid_index_collisions<'a>(
                 let Value::String(encoded) = table.get((rotation + index) % table.len())? else {
                     return None;
                 };
+                let encoded = encoded.as_utf8()?;
                 if values.get(encoded).is_some_and(Value::truthy) {
                     conflicts.insert(encoded);
                 }
@@ -479,12 +478,13 @@ impl PrimitiveAccessor {
             let Value::String(text) = value else {
                 return None;
             };
-            if attempted.insert(text.as_str()) {
+            let text = text.as_utf8()?;
+            if attempted.insert(text) {
                 // A failed activation has no output certificate. It need
                 // not invalidate unrelated cache keys. The parent budget
                 // must still be live before publishing any partial table.
                 if let Some(decoded) = self.helper.evaluate([Some(value)], budget) {
-                    values.insert(text.clone(), decoded);
+                    values.insert(text.to_owned(), decoded);
                 }
                 budget.checkpoint().ok()?;
             }

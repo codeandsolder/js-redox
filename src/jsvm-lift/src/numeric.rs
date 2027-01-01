@@ -1,3 +1,5 @@
+pub mod scalar;
+
 pub use jsvm_safe_core::{exact_i64, exact_u64};
 
 /// JavaScript `ToInt32` for values that are already proven exact signed integers.

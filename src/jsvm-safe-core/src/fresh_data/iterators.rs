@@ -122,7 +122,11 @@ impl Analyzer<'_, '_> {
         key: Option<&str>,
         environment: Environment,
     ) -> Option<Vec<ReturnSummary<Option<ProtocolMethod>>>> {
-        let access = self.heap_result(environment.method_plan(receiver, key, self.budget))?;
+        let access = self.heap_result(environment.method_plan(
+            receiver,
+            key.map(ecma_semantics::JsStr::from_utf8),
+            self.budget,
+        ))?;
         let methods = self.protocol_read_paths(access, environment, Some)?;
         methods
             .into_iter()

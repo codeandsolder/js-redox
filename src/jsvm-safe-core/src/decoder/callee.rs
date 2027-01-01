@@ -203,15 +203,15 @@ pub(super) enum ArgumentValue<'a> {
 impl ArgumentValue<'_> {
     pub(super) fn number(self) -> Option<f64> {
         match self {
-            Self::Primitive(value) => Some(value.number()),
+            Self::Primitive(value) => value.number(),
             Self::BigInt(_) => None,
         }
     }
 
-    pub(super) fn property_key(self) -> String {
+    pub(super) fn property_key(self) -> ecma_semantics::JsString {
         match self {
             Self::Primitive(value) => value.js_string(),
-            Self::BigInt(value) => value.to_owned(),
+            Self::BigInt(value) => value.into(),
         }
     }
 }

@@ -9,7 +9,7 @@ use super::{
     input::{InputLoop, InputMatch, LookupInput},
     method, parenthesized_expression_symbol,
 };
-use crate::{base91::Base91Alphabet, base91_recovery::owning_function_scope, string_literal_value};
+use crate::{base91::Base91Alphabet, base91_recovery::owning_function_scope, string_literal_utf8};
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, CallExpression, Expression, IdentifierReference,
     VariableDeclarator, WithStatement,
@@ -55,7 +55,7 @@ fn expression_path(constants: &Constants<'_>, expression: &Expression<'_>) -> Op
         ),
         Expression::ComputedMemberExpression(member) if !member.optional => Some(
             expression_path(constants, &member.object)?
-                .append(constants.value(&member.expression)?.js_string()),
+                .append(constants.value(&member.expression)?.js_utf8()?),
         ),
         _ => None,
     }
@@ -84,7 +84,7 @@ fn target_path(
         ),
         AssignmentTarget::ComputedMemberExpression(member) if !member.optional => (
             expression_path(constants, &member.object)?
-                .append(constants.value(&member.expression)?.js_string()),
+                .append(constants.value(&member.expression)?.js_utf8()?),
             root_reference(&member.object)?,
         ),
         _ => return None,
@@ -223,10 +223,13 @@ impl ReceiverAliases {
                 (&member.object, member.property.name.to_string())
             }
             Expression::ComputedMemberExpression(member) if !member.optional => {
-                let Some(value) = constants.value(&member.expression) else {
+                let Some(value) = constants
+                    .value(&member.expression)
+                    .and_then(|value| value.js_utf8())
+                else {
                     return HashSet::new();
                 };
-                (&member.object, value.js_string())
+                (&member.object, value)
             }
             _ => return HashSet::new(),
         };
@@ -249,10 +252,13 @@ impl ReceiverAliases {
                 (&member.object, member.property.name.to_string())
             }
             AssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
-                let Some(value) = constants.value(&member.expression) else {
+                let Some(value) = constants
+                    .value(&member.expression)
+                    .and_then(|value| value.js_utf8())
+                else {
                     return HashSet::new();
                 };
-                (&member.object, value.js_string())
+                (&member.object, value)
             }
             _ => return HashSet::new(),
         };
@@ -339,7 +345,7 @@ fn literal_alphabet(expression: &Expression<'_>) -> Option<String> {
     let Expression::StringLiteral(literal) = expression.without_parentheses() else {
         return None;
     };
-    let value = string_literal_value(literal)?;
+    let value = string_literal_utf8(literal)?;
     Base91Alphabet::parse(&value)?;
     Some(value)
 }

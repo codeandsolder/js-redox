@@ -5,7 +5,7 @@
 //! output.
 use super::source_edits::{SourceEdit, apply};
 use jsvm_safe_core::{
-    BindingFacts, eval_static_primitive, exact_computed_property_key,
+    BindingFacts, eval_static_primitive, exact_computed_property_key_utf8,
     statically_unresolved_global_reference,
 };
 use oxc_allocator::Allocator;
@@ -56,7 +56,7 @@ fn intrinsic_path<'a>(expression: &'a Expression<'_>, scoping: &Scoping) -> Opti
         match member {
             oxc_ast::ast::MemberExpression::StaticMemberExpression(_) => {}
             oxc_ast::ast::MemberExpression::ComputedMemberExpression(computed) => {
-                exact_computed_property_key(&computed.expression, eval_static_primitive)?;
+                exact_computed_property_key_utf8(&computed.expression, eval_static_primitive)?;
             }
             oxc_ast::ast::MemberExpression::PrivateFieldExpression(_) => return None,
         }

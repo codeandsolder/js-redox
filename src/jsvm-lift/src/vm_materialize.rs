@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 use work_budget::WorkBudget;
 
@@ -210,25 +210,8 @@ fn control_for(label: &str) -> &'static str {
 }
 
 fn checked_project_path(project: &Path, relative: &str, label: &str) -> Result<PathBuf> {
-    if relative.is_empty() || relative.contains('\\') {
-        bail!("{label}: expected a non-empty project-relative POSIX path");
-    }
-    let bytes = relative.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        bail!("{label}: drive-qualified path is not allowed");
-    }
-    let path = Path::new(relative);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        bail!("{label}: path must stay inside the capture project");
-    }
-    Ok(project.join(path))
+    crate::capture_project::validate_project_relative_path(relative, label)?;
+    Ok(project.join(relative))
 }
 
 fn read_switch_ir(project: &Path, relative: &str) -> Result<SwitchIrDocument> {
@@ -705,6 +688,33 @@ mod tests {
     use super::*;
     use crate::analysis_artifacts::{JSVM_INDEX, load_artifact, write_artifact};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn vm_artifact_paths_require_canonical_project_relative_names() -> Result<()> {
+        let project = Path::new("capture");
+        assert_eq!(
+            checked_project_path(project, "analysis/jsvm/0007.json", "IR")?,
+            project.join("analysis/jsvm/0007.json"),
+        );
+        for invalid in [
+            "",
+            "/tmp/file",
+            "../file",
+            "a/../file",
+            "a/./file",
+            "a//file",
+            "a/",
+            "C:file",
+            "a\\file",
+            "a\0file",
+        ] {
+            assert!(
+                checked_project_path(project, invalid, "IR").is_err(),
+                "{invalid:?}"
+            );
+        }
+        Ok(())
+    }
 
     fn test_project() -> Result<PathBuf> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();

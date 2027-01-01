@@ -1393,7 +1393,12 @@ pub(super) const COPY_DATA_PROPERTIES_PRESERVES_EXACT_ENUMERABILITY_ALIASES_AND_
     ),
     (
         "let a={__proto__:null,...'😀z'};a[0];a[1];a[2];a[3];",
-        &[("a[2]", r#""z""#), ("a[3]", "void 0")],
+        &[
+            ("a[0]", r#""\ud83d""#),
+            ("a[1]", r#""\ude00""#),
+            ("a[2]", r#""z""#),
+            ("a[3]", "void 0"),
+        ],
     ),
     (
         "let a={['__proto__']:7};let b={__proto__:null,...a};b.__proto__;b.x;",

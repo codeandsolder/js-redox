@@ -17,7 +17,7 @@ use crate::string_exposure::{
     ArrayUseInventory, conditional_constant_tables, confined_array_read_values,
     expose_static_strings_validated,
 };
-use crate::value_eval::{Value, string_literal_value};
+use crate::value_eval::{Value, string_literal_utf8};
 use crate::{array_element, statically_resolved_symbol};
 use oxc_ast::ast::{Argument, AssignmentTarget, Expression};
 use oxc_ast_visit::{Visit, walk};
@@ -272,7 +272,7 @@ impl<'a> Visit<'a> for ProviderCollector<'_> {
                 .iter()
                 .map(array_element)
                 .map(|value| match value {
-                    Some(Value::String(value)) => Some(value),
+                    Some(Value::String(value)) => value.into_utf8().ok(),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>();
@@ -333,7 +333,7 @@ struct AlphabetPreflight {
 impl<'a> Visit<'a> for AlphabetPreflight {
     fn visit_string_literal(&mut self, literal: &oxc_ast::ast::StringLiteral<'a>) {
         if !self.found
-            && let Some(value) = string_literal_value(literal)
+            && let Some(value) = string_literal_utf8(literal)
         {
             self.found = Base91Alphabet::parse(&value).is_some();
         }

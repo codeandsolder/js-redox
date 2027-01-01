@@ -4,8 +4,9 @@
 //! This is ONLY a presentation transform for `src/_readable/`.
 //! `src/_deobfuscated/` keeps the semantics-preserving original names.
 use super::source_edits::{SourceEdit, apply_owned};
+use crate::ast_utils::module_export_name;
 use jsvm_safe_core::{
-    eval_static_primitive, exact_computed_property_key, statically_resolved_symbol,
+    eval_static_primitive, exact_computed_property_key_utf8, statically_resolved_symbol,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -49,7 +50,7 @@ fn exact_member_key(member: &MemberExpression<'_>) -> Option<String> {
     match member {
         MemberExpression::StaticMemberExpression(member) => Some(member.property.name.to_string()),
         MemberExpression::ComputedMemberExpression(member) => {
-            exact_computed_property_key(&member.expression, eval_static_primitive)
+            exact_computed_property_key_utf8(&member.expression, eval_static_primitive)
         }
         MemberExpression::PrivateFieldExpression(_) => None,
     }
@@ -114,14 +115,6 @@ fn name_from_path(path: &[String]) -> Option<String> {
 
 fn name_from_member_alias(expression: &Expression<'_>) -> Option<String> {
     name_from_path(&member_path(expression)?)
-}
-
-fn module_export_name<'a>(name: &'a ModuleExportName<'_>) -> Option<&'a str> {
-    match name {
-        ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
-        ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
-        ModuleExportName::StringLiteral(id) => id.value.as_str(),
-    }
 }
 
 fn assignment_property_name(target: &AssignmentTarget<'_>) -> Option<String> {
@@ -195,7 +188,7 @@ impl<'a> Visit<'a> for NameCandidates<'_> {
     fn visit_binding_property(&mut self, property: &BindingProperty<'a>) {
         if !property.shorthand
             && let Some(name) =
-                jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
+                jsvm_safe_core::exact_property_key_utf8(&property.key, eval_static_primitive)
             && meaningful_property_name(&name)
             && let Some(binding) = property_binding_identifier(property)
             && minified_binding(&binding.name)
@@ -507,7 +500,7 @@ impl<'a> Visit<'a> for ScopedReferences<'_> {
             && let Expression::Identifier(id) = property.value.without_parentheses()
             && minified_binding(&id.name)
             && let Some(name) =
-                jsvm_safe_core::exact_property_key(&property.key, eval_static_primitive)
+                jsvm_safe_core::exact_property_key_utf8(&property.key, eval_static_primitive)
         {
             self.record_named_role(id, &name, RoleKind::Property);
         }

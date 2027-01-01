@@ -13,7 +13,7 @@ use crate::{
     stable_origins::{ResolvedOrigin as Resolved, StableOrigins},
 };
 use anyhow::{Context, Result, ensure};
-use jsvm_safe_core::{ProvenConstantEnvironment, exact_computed_property_key};
+use jsvm_safe_core::{ProvenConstantEnvironment, exact_computed_property_key_utf8};
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
@@ -450,7 +450,7 @@ impl<'s, 'a> OriginIndex<'s, 'a> {
                 (Some(member.property.name.to_string()), member.property.span)
             }
             MemberExpression::ComputedMemberExpression(member) => (
-                exact_computed_property_key(&member.expression, |expression| {
+                exact_computed_property_key_utf8(&member.expression, |expression| {
                     self.constants
                         .exact_primitive(expression, self.semantic.scoping())
                 }),

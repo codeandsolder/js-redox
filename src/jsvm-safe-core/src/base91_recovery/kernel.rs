@@ -12,7 +12,7 @@ mod input;
 mod lookup;
 mod schedule;
 mod source_origin;
-use crate::ast_utils::parenthesized_expression_symbol;
+use crate::ast_utils::{parenthesized_expression_symbol, single_nested_statement};
 pub use argument::{ArgumentOrigins, FirstArgument, IndexEvidence, IndexOrigin, first_argument};
 pub use input::InputEvidence;
 use input::InputLoop;
@@ -304,7 +304,7 @@ impl<'s> Constants<'s> {
 
     fn key(&self, expression: &Expression<'_>) -> Option<StateKey> {
         if let Some(value) = self.value(expression) {
-            return Some(StateKey::Exact(value.js_string()));
+            return Some(StateKey::Exact(value.js_utf8()?));
         }
         let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
             return None;
@@ -390,7 +390,7 @@ impl<'s> Constants<'s> {
                     return None;
                 }
                 let index = usize::try_from(bases.iter().next()?.checked_add(*offset)?).ok()?;
-                Some(self.tables.get(table)?.get(index)?.js_string())
+                self.tables.get(table)?.get(index)?.js_utf8()
             }
         };
         Some((place.binding.clone(), key))
@@ -455,22 +455,12 @@ fn width_witness(
     ])
 }
 
-fn single_statement<'a, 's>(mut statement: &'s Statement<'a>) -> Option<&'s Statement<'a>> {
-    while let Statement::BlockStatement(block) = statement {
-        let [inner] = block.body.as_slice() else {
-            return None;
-        };
-        statement = inner;
-    }
-    Some(statement)
-}
-
 fn invalid_digit_guard(
     constants: &mut Constants<'_>,
     statement: &IfStatement<'_>,
 ) -> Option<Vec<Witness>> {
     if statement.alternate.is_some()
-        || !matches!(single_statement(&statement.consequent)?, Statement::ContinueStatement(continuation) if continuation.label.is_none())
+        || !matches!(single_nested_statement(&statement.consequent)?, Statement::ContinueStatement(continuation) if continuation.label.is_none())
     {
         return None;
     }
@@ -498,7 +488,8 @@ fn first_digit_witness(
     if !constants.require(&test.right, 0) {
         return None;
     }
-    let Statement::ExpressionStatement(first) = single_statement(&statement.consequent)? else {
+    let Statement::ExpressionStatement(first) = single_nested_statement(&statement.consequent)?
+    else {
         return None;
     };
     let Expression::AssignmentExpression(assignment) = first.expression.without_parentheses()

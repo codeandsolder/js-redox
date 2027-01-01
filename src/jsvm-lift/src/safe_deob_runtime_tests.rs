@@ -198,7 +198,7 @@ fn assert_main_contract(file: &str, outcome: &SafeDeobOutcome) {
         "from-char-code-alias.js" => {
             assert!(count(report, "from_char_code_alias") >= 4);
             assert!(!outcome.source.contains("c(68)"));
-            assert!(outcome.source.contains("c(0xd800)"));
+            assert!(!outcome.source.contains("c(0xd800)"));
             assert!(outcome.source.contains("mutable(65)"));
         }
         "selector-trailing-params.js" => {

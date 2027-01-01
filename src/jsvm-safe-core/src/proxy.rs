@@ -1,5 +1,5 @@
 use crate::binding_facts::BindingFacts;
-use crate::value_eval::{Value, eval, exact_property_key, is_prototype_setter};
+use crate::value_eval::{Value, eval, exact_property_key_utf8, is_prototype_setter};
 use crate::{direct_identifier_name, reference_is_statically_resolved_read};
 use oxc_ast::ast::{
     BindingPattern, ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
@@ -64,7 +64,7 @@ impl<'a> Visit<'a> for MemberReferenceCollector {
     fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
         self.record_object(
             &it.object,
-            eval(&it.expression).map(|value| value.js_string()),
+            eval(&it.expression).and_then(|value| value.js_utf8()),
         );
         walk::walk_computed_member_expression(self, it);
     }
@@ -160,18 +160,25 @@ fn analyze_proxy_return(
     })
 }
 
+fn analyze_proxy_body(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    body: &oxc_ast::ast::FunctionBody<'_>,
+) -> Option<ProxyProperty> {
+    if !body.directives.is_empty() {
+        return None;
+    }
+    let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
+        return None;
+    };
+    analyze_proxy_return(params, ret.argument.as_ref()?)
+}
+
 fn analyze_proxy_function(function: &oxc_ast::ast::Function<'_>) -> Option<ProxyProperty> {
     if function.generator || function.r#async {
         return None;
     }
     let body = function.body.as_ref()?;
-    if !body.directives.is_empty() || body.statements.len() != 1 {
-        return None;
-    }
-    let Statement::ReturnStatement(ret) = &body.statements[0] else {
-        return None;
-    };
-    analyze_proxy_return(&function.params, ret.argument.as_ref()?)
+    analyze_proxy_body(&function.params, body)
 }
 
 fn analyze_proxy_arrow(
@@ -188,13 +195,7 @@ fn analyze_proxy_arrow(
     let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &function.body else {
         return None;
     };
-    if !body.directives.is_empty() || body.statements.len() != 1 {
-        return None;
-    }
-    let Statement::ReturnStatement(ret) = &body.statements[0] else {
-        return None;
-    };
-    analyze_proxy_return(&function.params, ret.argument.as_ref()?)
+    analyze_proxy_body(&function.params, body)
 }
 
 fn analyze_proxy_object(
@@ -202,7 +203,10 @@ fn analyze_proxy_object(
 ) -> HashMap<String, ProxyProperty> {
     let mut properties = HashMap::new();
     for item in &object.properties {
-        let Some(key) = item.key().and_then(|key| exact_property_key(key, eval)) else {
+        let Some(key) = item
+            .key()
+            .and_then(|key| exact_property_key_utf8(key, eval))
+        else {
             // A spread or unknown key can overwrite any earlier own key.
             properties.clear();
             continue;
@@ -318,7 +322,10 @@ pub fn static_proxy_member<'a>(
             let Value::String(key) = eval(&member.expression)? else {
                 return None;
             };
-            Some((facts.initialized_read(scoping, &member.object)?, key))
+            Some((
+                facts.initialized_read(scoping, &member.object)?,
+                key.into_utf8().ok()?,
+            ))
         }
         _ => None,
     }

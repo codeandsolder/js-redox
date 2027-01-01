@@ -572,7 +572,7 @@ impl Interpreter<'_> {
     }
 
     fn property_key(&mut self, expression: &Expression<'_>) -> Option<PropertyKey> {
-        if let Some(name) = jsvm_safe_core::exact_computed_property_key(expression, |expr| {
+        if let Some(name) = jsvm_safe_core::exact_computed_property_key_utf8(expression, |expr| {
             self.constants.exact_primitive(expr, self.scoping)
         }) {
             return Some(PropertyKey::Named { name });

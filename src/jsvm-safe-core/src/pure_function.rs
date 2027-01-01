@@ -88,7 +88,7 @@ struct Cell {
 
 fn charge_value(value: &Value, budget: &WorkBudget) -> Option<()> {
     let units = match value {
-        Value::String(text) => text.len().saturating_add(1),
+        Value::String(text) => text.len_bytes().saturating_add(1),
         _ => 1,
     };
     budget
@@ -122,9 +122,9 @@ impl Cell {
         };
         if self.utf16.get().is_none() {
             budget
-                .consume(u64::try_from(text.len().saturating_add(1)).ok()?)
+                .consume(u64::try_from(text.len_bytes().saturating_add(1)).ok()?)
                 .ok()?;
-            self.utf16.set(text.encode_utf16().collect()).ok()?;
+            self.utf16.set(text.units().collect()).ok()?;
         }
         self.utf16.get().map(Vec::as_slice)
     }
@@ -143,11 +143,11 @@ impl Cell {
             return None;
         };
         budget
-            .consume(u64::try_from(suffix.len().saturating_add(1)).ok()?)
+            .consume(u64::try_from(suffix.len_bytes().saturating_add(1)).ok()?)
             .ok()?;
         // String's geometric capacity growth makes total reallocation work
         // linear in the appended bytes. Invalidate the indexed snapshot.
-        text.push_str(&suffix);
+        text.append(suffix.view());
         self.utf16.take();
         Some(())
     }
@@ -286,6 +286,24 @@ impl PureExpr {
         operation.evaluate(receiver, &arguments, budget)
     }
 
+    fn eval_string_length(&self, cells: &mut [Cell], budget: &WorkBudget) -> Option<Value> {
+        let length = if let Self::Cell(index) = self {
+            budget.consume(1).ok()?;
+            match cells.get(*index)?.value.as_ref()? {
+                Value::String(text) => text.len_utf16(),
+                _ => return None,
+            }
+        } else {
+            let Value::String(text) = self.eval(cells, budget)? else {
+                return None;
+            };
+            text.len_utf16()
+        };
+        Some(Value::Number(crate::numeric::js_number_from_u64(
+            u64::try_from(length).ok()?,
+        )))
+    }
+
     fn eval(&self, cells: &mut [Cell], budget: &WorkBudget) -> Option<Value> {
         budget.consume(1).ok()?;
         match self {
@@ -321,7 +339,7 @@ impl PureExpr {
                 prefix,
             } => {
                 let cell = cells.get_mut(*index)?;
-                let previous = cell.read(budget)?.number();
+                let previous = cell.read(budget)?.number()?;
                 let next = match operator {
                     UpdateOperator::Increment => previous + 1.0,
                     UpdateOperator::Decrement => previous - 1.0,
@@ -365,20 +383,7 @@ impl PureExpr {
                 receiver,
                 arguments,
             } => Self::eval_intrinsic(*operation, receiver.as_deref(), arguments, cells, budget),
-            Self::StringLength(receiver) => {
-                let length = if let Self::Cell(index) = receiver.as_ref() {
-                    budget.consume(1).ok()?;
-                    cells.get(*index)?.string_units(budget)?.len()
-                } else {
-                    let Value::String(text) = receiver.eval(cells, budget)? else {
-                        return None;
-                    };
-                    text.encode_utf16().count()
-                };
-                Some(Value::Number(crate::numeric::js_number_from_u64(
-                    u64::try_from(length).ok()?,
-                )))
-            }
+            Self::StringLength(receiver) => receiver.eval_string_length(cells, budget),
             Self::Sequence(items) => {
                 let (last, prefix) = items.split_last()?;
                 for item in prefix {
@@ -1015,11 +1020,52 @@ mod tests {
     }
 
     #[test]
+    fn primitive_helpers_share_prefix_parsing_and_radix_coercion() {
+        for (helper, expected) in [
+            (r"function f(){return parseInt('\ufeff-0x10tail');}", "-16"),
+            (
+                r"function f(){return parseInt('12\ud8003', 4294967306);}",
+                "12",
+            ),
+            (r"function f(){return parseFloat('1e+');}", "1"),
+            (r"function f(){return parseFloat('-.5e2rest');}", "-50"),
+        ] {
+            let actual = evaluate_helper(helper, &[]).and_then(|value| value.render());
+            assert_eq!(actual.as_deref(), Some(expected), "{helper}");
+        }
+        for helper in [
+            "function f(){return parseFloat('1.00000000000000011102230246251565404236316680908203125');}",
+            "function f(){let parseInt=other;return parseInt('12');}",
+        ] {
+            assert!(evaluate_helper(helper, &[]).is_none(), "{helper}");
+        }
+    }
+
+    #[test]
+    fn primitive_helpers_preserve_lone_surrogate_units() {
+        for (helper, expected) in [
+            (r"function f(s){return s.charAt(0);}", r#""\ud83d""#),
+            (r"function f(s){return s.slice(1,2);}", r#""\ude00""#),
+            (r"function f(s){return s.indexOf('\ude00');}", "1"),
+            (r"function f(s){return s.charAt(0)+s.charAt(1);}", r#""😀""#),
+            (
+                r"function f(s){return String.fromCharCode(55296);}",
+                r#""\ud800""#,
+            ),
+        ] {
+            let actual = evaluate_helper(helper, &[Value::String("😀".into())])
+                .and_then(|value| value.render());
+            assert_eq!(actual.as_deref(), Some(expected), "{helper}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires Node"]
     fn node_confirms_bounded_primitive_helpers_match_javascript_control_and_string_semantics()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut cases = Vec::new();
         for (helper, arguments) in [
+            ("function f(){return '😀'.charAt(0);}", vec![]),
             (
                 "function f(s){let out='';for(let i=0;i<s['length'];i++){const c=s['charCodeAt'](i);out+=('%'+('00'+c['toString'](16))['slice'](-2));}return decodeURIComponent(out);}",
                 vec![Value::String("hello".into())],
@@ -1103,7 +1149,6 @@ mod tests {
             "function f(){var x='abc';x[0]='d';return x;}",
             "function f(){let x=1;for(let i=0;i<2;i++){if(i===1)return y;let y=x;}return 0;}",
             "function f(){return decodeURIComponent('%FF');}",
-            "function f(){return '😀'.charAt(0);}",
             "function f(){return (1.25).toString(16);}",
             "function f(){for(;;){} }",
             "function f(){let x=1;{const y=0;y=2;}return x;}",

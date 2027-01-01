@@ -100,7 +100,7 @@ impl<'s, 'a> ValueBuilder<'s, 'a> {
         }
         if let Some(value) = self.primitive(expr) {
             if let StaticPrimitiveValue::String(text) = &value {
-                self.budget.consume(text.len() as u64)?;
+                self.budget.consume(text.len_bytes() as u64)?;
             }
             return Ok(ForwardedValue::Primitive {
                 value: Rc::new(value),

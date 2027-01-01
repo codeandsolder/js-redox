@@ -1,14 +1,14 @@
 //! Structural proof of the complete effect and termination shape of a
 //! checksum-controlled rotation. Bindings here are semantic IDs, never
 //! names recovered by a regular expression.
-use super::{
-    Decoder, assignment_identifier, js_number_from_i64, js_parse_int, numeric_object_values,
-};
+use super::{Decoder, assignment_identifier, js_number_from_i64, numeric_object_values};
 use crate::{
+    ast_utils::single_nested_statement,
     binding_facts::BindingFacts,
     expression_integer,
     value_eval::{exact_member_expression, inert_literal_value, known_bool, string_literal_value},
 };
+use ecma_semantics::{Portable, number};
 use oxc_ast::ast::{
     CallExpression, Expression, ForStatementInit, Function, Statement, VariableDeclaration,
     VariableDeclarationKind,
@@ -26,8 +26,8 @@ pub(super) enum ChecksumExpression {
     ParseInt {
         decoder: SymbolId,
         raw: i64,
-        key: Option<String>,
-        radix: u32,
+        key: Option<ecma_semantics::JsString>,
+        radix: i32,
     },
 }
 
@@ -87,9 +87,9 @@ impl ChecksumExpression {
                 let value = decoder.value_for_raw_rotated_with_key(
                     js_number_from_i64(*raw),
                     rotation,
-                    key.as_deref(),
+                    key.as_ref().map(ecma_semantics::JsString::view),
                 )?;
-                js_parse_int(&value.js_string(), *radix)
+                number::parse_int(value.js_string().view(), *radix, &Portable).ok()
             }
         }
     }
@@ -319,7 +319,13 @@ impl Setup<'_> {
             None => None,
         };
         let radix = match call.arguments.get(1) {
-            Some(argument) => u32::try_from(self.integer(argument.as_expression()?)?).ok()?,
+            Some(argument) => {
+                let expression = argument.as_expression()?;
+                let radix = crate::value_eval::eval(expression)
+                    .and_then(|value| value.number())
+                    .or_else(|| self.integer(expression).map(js_number_from_i64))?;
+                number::to_int32(radix)
+            }
             None => 0,
         };
         Some(ChecksumExpression::ParseInt {
@@ -385,7 +391,7 @@ impl Setup<'_> {
     }
 
     fn loop_body(&self, statement: &Statement<'_>) -> Option<(i64, ChecksumExpression)> {
-        let Statement::TryStatement(statement) = single_statement(statement)? else {
+        let Statement::TryStatement(statement) = single_nested_statement(statement)? else {
             return None;
         };
         if statement.finalizer.is_some() {
@@ -423,7 +429,7 @@ impl Setup<'_> {
         let Statement::IfStatement(branch) = first else {
             return None;
         };
-        let Statement::BreakStatement(exit) = single_statement(&branch.consequent)? else {
+        let Statement::BreakStatement(exit) = single_nested_statement(&branch.consequent)? else {
             return None;
         };
         if exit.label.is_some() {
@@ -460,7 +466,7 @@ fn rotation_step(
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> Option<()> {
-    let Statement::ExpressionStatement(statement) = single_statement(statement)? else {
+    let Statement::ExpressionStatement(statement) = single_nested_statement(statement)? else {
         return None;
     };
     let Expression::CallExpression(push) = statement.expression.without_parentheses() else {
@@ -493,17 +499,6 @@ pub(super) const fn ordinary_declaration(declaration: &VariableDeclaration<'_>) 
             | VariableDeclarationKind::Let
             | VariableDeclarationKind::Const
     )
-}
-
-fn single_statement<'a>(statement: &'a Statement<'a>) -> Option<&'a Statement<'a>> {
-    if let Statement::BlockStatement(block) = statement {
-        let [statement] = block.body.as_slice() else {
-            return None;
-        };
-        single_statement(statement)
-    } else {
-        Some(statement)
-    }
 }
 
 /// The actual invocation supplies either a provider, a provider and a
