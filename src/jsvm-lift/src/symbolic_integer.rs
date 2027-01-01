@@ -1,6 +1,7 @@
 use crate::ast_utils::assignment_target_symbol;
 use crate::ast_utils::direct_expression_symbol;
-use crate::numeric::{eval_js_bitwise_i64, exact_i64, js_int32_from_i64};
+use crate::numeric::scalar::{Scalar, eval_scalar_unary};
+use crate::numeric::{eval_js_bitwise_i64, exact_i64};
 use oxc_ast::ast::Expression;
 use oxc_semantic::Scoping;
 use oxc_span::GetSpan;
@@ -157,9 +158,12 @@ impl<C: std::hash::BuildHasher, A: std::hash::BuildHasher> Normalizer<'_, '_, '_
                     "-" => argument.negated(),
                     "~" => {
                         let value = i64::try_from(argument.constant_value()?).ok()?;
-                        Some(IntegerPolynomial::constant(i128::from(!js_int32_from_i64(
-                            value,
-                        ))))
+                        let Scalar::Number(value) =
+                            eval_scalar_unary("~", Scalar::from_integer(value)?)?
+                        else {
+                            return None;
+                        };
+                        Some(IntegerPolynomial::constant(i128::from(exact_i64(value)?)))
                     }
                     _ => None,
                 }
@@ -181,7 +185,7 @@ impl<C: std::hash::BuildHasher, A: std::hash::BuildHasher> Normalizer<'_, '_, '_
                     "%" => {
                         let left = left.constant_value()?;
                         let right = right.constant_value()?;
-                        (right != 0).then(|| IntegerPolynomial::constant(left % right))
+                        left.checked_rem(right).map(IntegerPolynomial::constant)
                     }
                     _ => None,
                 }
@@ -210,8 +214,12 @@ impl<C: std::hash::BuildHasher, A: std::hash::BuildHasher> Normalizer<'_, '_, '_
     }
 }
 
-/// Normalize a supported integer expression into a canonical polynomial over
+/// Normalize a mathematical integer expression into a canonical polynomial over
 /// symbol-resolved variables.
+///
+/// This is a structural algebraic domain, not an evaluator of concrete
+/// JavaScript Numbers; callers must separately establish intermediate exactness
+/// before treating a normalized identity as a runtime proof.
 ///
 /// `opaque_constants` can discharge independently proven calls/member reads by
 /// exact source span. Assignments whose RHS is intentionally unconstrained may be

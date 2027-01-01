@@ -269,8 +269,8 @@ impl PureExpr {
                 .iter()
                 .map(|argument| argument.eval(cells, budget))
                 .collect::<Option<Vec<_>>>()?;
-            return operation.evaluate_string_units(
-                cells.get(*index)?.string_units(budget)?,
+            return operation.evaluate_string(
+                ecma_semantics::UnitView::Snapshot(cells.get(*index)?.string_units(budget)?),
                 &arguments,
                 budget,
             );
@@ -1020,6 +1020,87 @@ mod tests {
     }
 
     #[test]
+    fn bounded_math_helpers_preserve_argument_evaluation_and_coercion() {
+        for (helper, expected) in [
+            ("function f(){return Math.round('-0.5');}", "-0"),
+            ("function f(){return Math['clz32']();}", "32"),
+            ("function f(){return Math.imul(true,'7');}", "7"),
+            (
+                "function f(){return Math.f16round(1.0004882812500002);}",
+                "1.0009765625",
+            ),
+            ("function f(){return Math.sqrt('9');}", "3"),
+            ("function f(){return Math.min(null,-0);}", "-0"),
+            ("function f(){return Math.pow(void 0,0);}", "1"),
+            ("function f(){let x=2;return Math.abs(-3,x=7)+x;}", "10"),
+            ("function f(){return Math.hypot(0,-0);}", "0"),
+            ("function f(){return Math.atan2(-0,0);}", "-0"),
+        ] {
+            let actual = evaluate_helper(helper, &[]).and_then(|value| value.render());
+            assert_eq!(actual.as_deref(), Some(expected), "{helper}");
+        }
+        for helper in [
+            "function f(){return Math.sin(1);}",
+            "function f(){return Math.hypot(3,4);}",
+            "function f(){return Math.random();}",
+            "function f(Math){return Math.abs(-3);}",
+            "function f(){let Math=other;return Math.abs(-3);}",
+            "function f(){return Math.max(1,...other);}",
+        ] {
+            assert!(evaluate_helper(helper, &[]).is_none(), "{helper}");
+        }
+    }
+
+    #[test]
+    fn bounded_helpers_share_decimal_and_utf16_semantics() {
+        for (helper, expected) in [
+            ("function f(){return (2.55).toFixed(1);}", r#""2.5""#),
+            ("function f(){return (-0.0001).toFixed(2);}", r#""-0.00""#),
+            (
+                "function f(){return (999.9).toPrecision(3);}",
+                r#""1.00e+3""#,
+            ),
+            (
+                "function f(){return (1200).toExponential();}",
+                r#""1.2e+3""#,
+            ),
+            ("function f(){return 'aaaa'.lastIndexOf('aa',2);}", "2"),
+            ("function f(){return '😀'.at(-1);}", r#""\ude00""#),
+            ("function f(){return '😀'.codePointAt(0);}", "128512"),
+            ("function f(){return '😀'.codePointAt(2);}", "void 0"),
+            ("function f(){return 'abc'.substring(2,1);}", r#""b""#),
+            ("function f(){return 'abc'.substr(-2,1);}", r#""b""#),
+            ("function f(){return 'abc'.startsWith('bc',1);}", "true"),
+            ("function f(){return 'abc'.endsWith('b',2);}", "true"),
+            ("function f(){return 'abc'.includes('d');}", "false"),
+            (
+                "function f(){return String.fromCodePoint(0x1f600,0xd800);}",
+                r#""😀\ud800""#,
+            ),
+            (
+                "function f(){let s='abc';return s.at((s='changed',-1))+s;}",
+                r#""cchanged""#,
+            ),
+            (
+                "function f(){let n=1;return (1.25).toFixed(n=2)+n;}",
+                r#""1.252""#,
+            ),
+        ] {
+            let actual = evaluate_helper(helper, &[]).and_then(|value| value.render());
+            assert_eq!(actual.as_deref(), Some(expected), "{helper}");
+        }
+        for helper in [
+            "function f(){return (1).toFixed(101);}",
+            "function f(){return '1'.toFixed(2);}",
+            "function f(){return String.fromCodePoint(0x110000);}",
+            "function f(){return String.fromCodePoint(1.5);}",
+            "function f(String){return String.fromCodePoint(65);}",
+        ] {
+            assert!(evaluate_helper(helper, &[]).is_none(), "{helper}");
+        }
+    }
+
+    #[test]
     fn primitive_helpers_share_prefix_parsing_and_radix_coercion() {
         for (helper, expected) in [
             (r"function f(){return parseInt('\ufeff-0x10tail');}", "-16"),
@@ -1065,6 +1146,31 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut cases = Vec::new();
         for (helper, arguments) in [
+            (
+                "function f(s){return s.at(-1)+s.substring(3,1)+s.lastIndexOf('a');}",
+                vec![Value::String("a😀a".into())],
+            ),
+            (
+                "function f(){return (2.55).toFixed(1)+':'+(999.9).toPrecision(3)+':'+(1200).toExponential();}",
+                vec![],
+            ),
+            (
+                "function f(){return String.fromCodePoint(0x1f600,0xd800).charCodeAt(2);}",
+                vec![],
+            ),
+            (
+                "function f(s){return s.includes('😀')+':'+s.endsWith('a')+':'+s.codePointAt(1);}",
+                vec![Value::String("a😀a".into())],
+            ),
+            (
+                "function f(s){return Math.imul(s,3)+Math.clz32(s);}",
+                vec![Value::String("4294967295".into())],
+            ),
+            ("function f(){return Math.round(-0.5);}", vec![]),
+            (
+                "function f(){return Math.f16round(1.0004882812500002);}",
+                vec![],
+            ),
             ("function f(){return '😀'.charAt(0);}", vec![]),
             (
                 "function f(s){let out='';for(let i=0;i<s['length'];i++){const c=s['charCodeAt'](i);out+=('%'+('00'+c['toString'](16))['slice'](-2));}return decodeURIComponent(out);}",

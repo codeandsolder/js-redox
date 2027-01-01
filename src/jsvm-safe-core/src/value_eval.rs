@@ -162,7 +162,7 @@ pub enum Value {
 impl Value {
     /// Borrow the known primitive without copying. Object and Symbol
     /// identity remain separate proof domains.
-    const fn primitive(&self) -> Primitive<'_> {
+    pub(crate) const fn primitive(&self) -> Primitive<'_> {
         match self {
             Self::String(value) => Primitive::String(value.view()),
             Self::Number(value) => Primitive::Number(*value),
@@ -172,7 +172,7 @@ impl Value {
         }
     }
 
-    fn from_primitive(value: ecma_semantics::Value) -> Option<Self> {
+    pub(crate) fn from_primitive(value: ecma_semantics::Value) -> Option<Self> {
         match value {
             ecma_semantics::Value::String(value) => Some(Self::String(value)),
             ecma_semantics::Value::Number(value) => Some(Self::Number(value)),
