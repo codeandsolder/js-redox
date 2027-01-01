@@ -6,7 +6,6 @@ pub use kernel::{
 
 use crate::base91::Base91Alphabet;
 use crate::binding_facts::BindingFacts;
-use crate::control_flow::collect_reference_spans;
 use crate::decoder::prove_returning_rotation;
 use crate::execution_regions::{
     CompletionRegion, collect_completion_regions, collect_discarded_values,
@@ -638,7 +637,6 @@ struct Base91CallCollector<'s, 'd> {
     decoders: &'d HashMap<SymbolId, &'d DecoderCandidate>,
     array_reads: &'d HashMap<Span, Value>,
     facts: &'d BindingFacts,
-    reference_spans: &'d HashMap<ReferenceId, Span>,
     budget: &'d WorkBudget,
     failure: Option<BudgetExceeded>,
     replacements: Vec<Replacement>,
@@ -699,7 +697,6 @@ impl Base91CallCollector<'_, '_> {
         let scope = self.scoping.get_reference(reference).scope_id();
         if !self.facts.proves_execution_region_through_observations(
             self.scoping,
-            self.reference_spans,
             decoder.initialized.owner,
             decoder.initialized.after,
             (scope, call.span),
@@ -916,13 +913,11 @@ fn collect_decoder_rewrites(
     } else {
         confined_array_read_values(program, scoping, facts, budget)?
     };
-    let reference_spans = collect_reference_spans(program);
     let mut call_collector = Base91CallCollector {
         scoping,
         decoders: &decoder_map,
         array_reads: &array_reads,
         facts,
-        reference_spans: &reference_spans,
         budget,
         failure: None,
         replacements: Vec::new(),

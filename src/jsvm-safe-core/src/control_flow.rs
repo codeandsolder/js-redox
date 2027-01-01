@@ -24,25 +24,6 @@ use oxc_syntax::{
 };
 use std::collections::{HashMap, HashSet};
 
-#[derive(Default)]
-struct ReferenceSpanCollector {
-    spans: HashMap<ReferenceId, Span>,
-}
-
-impl<'a> Visit<'a> for ReferenceSpanCollector {
-    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        if let Some(reference_id) = it.reference_id.get() {
-            self.spans.insert(reference_id, it.span);
-        }
-    }
-}
-
-pub fn collect_reference_spans(program: &oxc_ast::ast::Program<'_>) -> HashMap<ReferenceId, Span> {
-    let mut collector = ReferenceSpanCollector::default();
-    collector.visit_program(program);
-    collector.spans
-}
-
 pub fn assignment_identifier<'a>(
     expression: &'a Expression<'a>,
 ) -> Option<(

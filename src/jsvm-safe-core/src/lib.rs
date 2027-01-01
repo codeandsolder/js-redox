@@ -57,7 +57,7 @@ pub use numeric::{exact_i64, exact_u32, exact_u64, exact_usize, js_number_equal}
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, ComputedMemberExpression,
     Expression, ExpressionStatement, IfStatement, LogicalExpression, Program, Statement,
-    StaticMemberExpression, UnaryExpression, WithStatement,
+    StaticMemberExpression, UnaryExpression,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
@@ -220,150 +220,51 @@ fn collect_shorthand_spans(program: &oxc_ast::ast::Program<'_>) -> HashSet<(u32,
     collector.spans
 }
 
-struct FromCharCodeAliasCollector<'c> {
-    scoping: &'c Scoping,
-    facts: &'c BindingFacts,
-    candidates: HashMap<SymbolId, u32>,
-}
-
-impl<'a> Visit<'a> for FromCharCodeAliasCollector<'_> {
-    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'a>) {
-        for declaration in &it.declarations {
-            let BindingPattern::BindingIdentifier(binding) = &declaration.id else {
-                continue;
-            };
-            let Some(symbol) = binding.symbol_id.get() else {
-                continue;
-            };
-            let Some(Expression::StaticMemberExpression(member)) = &declaration.init else {
-                continue;
-            };
-            if member.optional || member.property.name.as_str() != "fromCharCode" {
-                continue;
-            }
-            let Expression::Identifier(object) = &member.object else {
-                continue;
-            };
-            // Match the ordinary global String builtin only. A locally shadowed
-            // `String` binding is not evidence for builtin fromCharCode semantics.
-            if object.name.as_str() == "String"
-                && object.reference_id.get().is_some_and(|reference| {
-                    self.facts.proves_global_reference(self.scoping, reference)
-                })
-                && self.facts.binding_has_stable_value(self.scoping, symbol)
-            {
-                self.candidates.insert(symbol, declaration.span().end);
-            }
-        }
-        walk::walk_variable_declaration(self, it);
-    }
-}
-
 fn collect_from_char_code_aliases(
-    program: &oxc_ast::ast::Program<'_>,
+    declarations: &[&oxc_ast::ast::VariableDeclaration<'_>],
     scoping: &Scoping,
     facts: &BindingFacts,
 ) -> HashMap<SymbolId, u32> {
-    let mut collector = FromCharCodeAliasCollector {
-        scoping,
-        facts,
-        candidates: HashMap::new(),
-    };
-    collector.visit_program(program);
-    collector.candidates.retain(|symbol, _| {
+    let mut candidates = HashMap::new();
+    for declaration in declarations
+        .iter()
+        .flat_map(|declaration| &declaration.declarations)
+    {
+        let BindingPattern::BindingIdentifier(binding) = &declaration.id else {
+            continue;
+        };
+        let Some(symbol) = binding.symbol_id.get() else {
+            continue;
+        };
+        let Some(Expression::StaticMemberExpression(member)) = &declaration.init else {
+            continue;
+        };
+        if member.optional || member.property.name.as_str() != "fromCharCode" {
+            continue;
+        }
+        let Expression::Identifier(object) = &member.object else {
+            continue;
+        };
+        // Match the ordinary global String builtin only. A locally shadowed
+        // `String` binding is not evidence for builtin fromCharCode semantics.
+        if object.name.as_str() == "String"
+            && object
+                .reference_id
+                .get()
+                .is_some_and(|reference| facts.proves_global_reference(scoping, reference))
+            && facts.binding_has_stable_value(scoping, symbol)
+        {
+            candidates.insert(symbol, declaration.span().end);
+        }
+    }
+    candidates.retain(|symbol, _| {
         symbol_has_only_read_references(scoping, *symbol)
             && scoping
                 .get_resolved_reference_ids(*symbol)
                 .iter()
                 .all(|&reference| facts.resolved_symbol(scoping, reference) == Some(*symbol))
     });
-    collector.candidates
-}
-
-/// Dynamic eval and mapped arguments are function-local hazards for
-/// numeric-state proofs. An unrelated bundled helper must not disable
-/// source reconstruction throughout an entire source file.
-#[derive(Default)]
-struct NumericStateAliasRisks {
-    /// The nearest ordinary function owns the arguments object; arrows share
-    /// it, whereas an ordinary nested function has its own arguments object.
-    stack: Vec<(Span, bool)>,
-    unsafe_functions: HashSet<(u32, u32)>,
-    unsafe_top_level: bool,
-}
-
-impl NumericStateAliasRisks {
-    fn mark_eval_or_with(&mut self) {
-        if self.stack.is_empty() {
-            self.unsafe_top_level = true;
-        }
-        // Direct eval (or with) in a nested function may mutate lexical
-        // bindings of any enclosing function, so include every ancestor.
-        for (span, _) in &self.stack {
-            self.unsafe_functions.insert((span.start, span.end));
-        }
-    }
-
-    fn mark_arguments(&mut self) {
-        // A reference in an arrow resolves the nearest ordinary function's
-        // arguments object; only that function and the enclosed arrows can
-        // observe or modify the mapped parameters through that object.
-        let start = self.stack.iter().rposition(|(_, ordinary)| *ordinary);
-        if let Some(start) = start {
-            for (span, _) in &self.stack[start..] {
-                self.unsafe_functions.insert((span.start, span.end));
-            }
-        } else if self.stack.is_empty() {
-            self.unsafe_top_level = true;
-        } else {
-            for (span, _) in &self.stack {
-                self.unsafe_functions.insert((span.start, span.end));
-            }
-        }
-    }
-}
-
-impl NumericStateAliasRisks {
-    fn analyze(program: &oxc_ast::ast::Program<'_>) -> Self {
-        let mut risks = Self::default();
-        risks.visit_program(program);
-        risks
-    }
-}
-
-impl<'a> Visit<'a> for NumericStateAliasRisks {
-    fn visit_function(&mut self, function: &oxc_ast::ast::Function<'a>, flags: ScopeFlags) {
-        self.stack.push((function.span, true));
-        walk::walk_function(self, function, flags);
-        self.stack.pop();
-    }
-
-    fn visit_arrow_function_expression(
-        &mut self,
-        function: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
-        self.stack.push((function.span, false));
-        walk::walk_arrow_function_expression(self, function);
-        self.stack.pop();
-    }
-
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if is_potential_direct_eval(call) {
-            self.mark_eval_or_with();
-        }
-        walk::walk_call_expression(self, call);
-    }
-
-    fn visit_with_statement(&mut self, statement: &WithStatement<'a>) {
-        self.mark_eval_or_with();
-        walk::walk_with_statement(self, statement);
-    }
-
-    fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
-        if id.name == "arguments" {
-            self.mark_arguments();
-        }
-    }
+    candidates
 }
 
 /// Ephemeral lexical-function context; restored after every visitor descent.
@@ -1807,27 +1708,6 @@ pub fn is_potential_direct_eval(call: &CallExpression<'_>) -> bool {
     matches!(call.callee.without_parentheses(), Expression::Identifier(identifier) if identifier.name == "eval")
 }
 
-#[derive(Default)]
-struct DirectEvalProbe {
-    found: bool,
-}
-
-impl<'a> Visit<'a> for DirectEvalProbe {
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if is_potential_direct_eval(call) {
-            self.found = true;
-            return;
-        }
-        walk::walk_call_expression(self, call);
-    }
-}
-
-fn has_direct_eval(program: &oxc_ast::ast::Program<'_>) -> bool {
-    let mut probe = DirectEvalProbe::default();
-    probe.visit_program(program);
-    probe.found
-}
-
 fn remove_unused_proven_helpers(
     scoping: &Scoping,
     facts: &binding_facts::BindingFacts,
@@ -1880,7 +1760,7 @@ fn transform_once(
         program,
         scoping,
         &constants.initialization,
-        &constants.reference_spans,
+        constants.initialization.reference_spans(),
         budget,
     )?;
     budget.checkpoint()?;
@@ -1902,13 +1782,13 @@ fn transform_once(
     }
     let mut initial_replacements = Vec::new();
     budget.checkpoint()?;
-    let invocation_only_scopes = callable_observation::CallableUses::collect(
+    let invocation_only_scopes = callable_observation::CallableUses::scopes_for_rewrite(
+        decoder_analysis.callable_uses,
         program,
         scoping,
         &constants.initialization,
-        false,
-    )
-    .invocation_only_scopes(budget)?;
+        budget,
+    )?;
     let arrays = static_readonly_arrays(program, scoping, &constants.initialization);
     let pure_functions = collect_pure_functions(program, scoping, &constants.initialization);
     let fresh_data = fresh_data::FreshDataReads::analyze(
@@ -1922,9 +1802,6 @@ fn transform_once(
     let shorthand_spans = collect_shorthand_spans(program);
     let proxies = collect_proxy_objects(program, scoping, &constants.initialization);
     budget.checkpoint()?;
-    let from_char_code_aliases =
-        collect_from_char_code_aliases(program, scoping, &constants.initialization);
-    budget.checkpoint()?;
     let selector_dispatchers = collect_selector_dispatchers(
         program,
         scoping,
@@ -1932,13 +1809,13 @@ fn transform_once(
         &constants.stable_var_numbers,
     );
     budget.checkpoint()?;
-    let numeric_state_risks = NumericStateAliasRisks::analyze(program);
+    let numeric_state_risks = &constants.initialization.numeric_state_risks;
     initial_replacements.extend(remove_unused_proven_helpers(
         scoping,
         &constants.initialization,
         &decoder_analysis.removable_helpers,
         &pure_functions,
-        has_direct_eval(program),
+        numeric_state_risks.direct_eval_present,
     ));
     budget.checkpoint()?;
 
@@ -1956,10 +1833,10 @@ fn transform_once(
         shorthand_spans: &shorthand_spans,
         proxies: &proxies,
         pure_functions: &pure_functions,
-        from_char_code_aliases: &from_char_code_aliases,
+        from_char_code_aliases: &decoder_analysis.from_char_code_aliases,
         selector_dispatchers: &selector_dispatchers,
         external_arithmetic_entries: HashMap::new(),
-        reference_spans: &constants.reference_spans,
+        reference_spans: constants.initialization.reference_spans(),
         protected_spans: &decoder_analysis.protected_spans,
         // Only dynamic scopes or arguments aliases in the *relevant lexical
         // function* can expose otherwise dead local state writes. Nonlocal

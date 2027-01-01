@@ -1,14 +1,11 @@
 //! Shared stable primitive initializer and captured-read proofs.
 use crate::{
-    BindingFacts, StaticPrimitiveValue,
-    control_flow::collect_reference_spans,
-    exact_i64,
+    BindingFacts, StaticPrimitiveValue, exact_i64,
     value_eval::{Value, eval_with_resolver},
 };
 use oxc_ast::ast::{Expression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator};
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ReferenceId, Scoping};
-use oxc_span::Span;
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 use std::collections::{HashMap, HashSet};
 use work_budget::{BudgetExceeded, WorkBudget};
@@ -24,7 +21,6 @@ pub struct ProvenConstantEnvironment {
     pub(super) initialization: BindingFacts,
     captured_reads: HashSet<ReferenceId>,
     pub(super) stable_var_numbers: HashMap<SymbolId, i64>,
-    pub(super) reference_spans: HashMap<ReferenceId, Span>,
 }
 
 struct ConstantValueCollector<'s, 'c> {
@@ -66,7 +62,7 @@ impl ConstantValueCollector<'_, '_> {
         self.budget
             .consume(u64::try_from(references.len()).unwrap_or(u64::MAX))?;
         for &reference in references {
-            let Some(&span) = self.constants.reference_spans.get(&reference) else {
+            let Some(&span) = facts.reference_spans().get(&reference) else {
                 continue;
             };
             let info = self.scoping.get_reference(reference);
@@ -80,7 +76,6 @@ impl ConstantValueCollector<'_, '_> {
             }
             if facts.proves_initialized_through_observations(
                 self.scoping,
-                &self.constants.reference_spans,
                 symbol,
                 info.scope_id(),
                 span,
@@ -125,7 +120,6 @@ impl ProvenConstantEnvironment {
             initialization: BindingFacts::analyze(program, scoping),
             captured_reads: HashSet::new(),
             stable_var_numbers: HashMap::new(),
-            reference_spans: collect_reference_spans(program),
         };
         let mut collector = ConstantValueCollector {
             scoping,
@@ -166,12 +160,8 @@ impl ProvenConstantEnvironment {
         let Some(reference) = identifier.reference_id.get() else {
             return Ok(None);
         };
-        self.initialization.initialized_binding_reference(
-            scoping,
-            &self.reference_spans,
-            reference,
-            budget,
-        )
+        self.initialization
+            .initialized_binding_reference(scoping, reference, budget)
     }
 
     /// Resolve a lexical primitive only when its initialization is proved
